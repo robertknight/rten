@@ -205,7 +205,7 @@ int main(void) {
     const char *input_names[] = {"input"};
     const RtenValue *inputs[] = {input};
     const char *output_names[] = {"output"};
-    if (rten_model_run(model, input_names, inputs, 1, output_names, &output, 1, &err) !=
+    if (rten_model_run(model, input_names, inputs, 1, output_names, &output, 1, NULL, &err) !=
         RTEN_STATUS_OK) {
         report_error("Model run failed", err);
         goto cleanup;

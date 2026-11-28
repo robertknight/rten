@@ -18,11 +18,12 @@ mod value;
 
 pub use error::{RtenError, RtenStatus, rten_error_free, rten_error_message, rten_error_status};
 pub use model::{
-    RtenDim, RtenModel, RtenModelOptions, rten_model_free, rten_model_input_count,
+    RtenDim, RtenModel, RtenModelOptions, RtenRunOptions, rten_model_free, rten_model_input_count,
     rten_model_input_name, rten_model_load_buffer, rten_model_load_file, rten_model_load_mmap,
     rten_model_node_dtype, rten_model_node_shape, rten_model_options_free, rten_model_options_new,
     rten_model_options_set_optimize, rten_model_options_set_prepack_weights,
-    rten_model_output_count, rten_model_output_name, rten_model_run,
+    rten_model_output_count, rten_model_output_name, rten_model_run, rten_run_options_free,
+    rten_run_options_new,
 };
 pub use value::{
     RtenValue, RtenValueKind, rten_value_data, rten_value_dtype, rten_value_free, rten_value_kind,

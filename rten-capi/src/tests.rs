@@ -323,7 +323,10 @@ fn test_run() {
     let a_data = [1., 2., 3., 4., 5., 6.];
     let b_data = [10., 20., 30., 40., 50., 60.];
 
-    // Run once with copied inputs and once with borrowed inputs.
+    let run_opts = rten_run_options_new();
+
+    // Run once with copied inputs and default options, and once with
+    // borrowed inputs and explicit options.
     for borrow in [false, true] {
         let a = new_f32_tensor(&shape, &a_data, borrow);
         let b = new_f32_tensor(&shape, &b_data, borrow);
@@ -341,6 +344,7 @@ fn test_run() {
                 output_names.as_ptr(),
                 output.ptr(),
                 1,
+                borrow.then_some(&*run_opts),
                 None,
             )
         };
@@ -362,6 +366,8 @@ fn test_run() {
         rten_value_free(Some(a));
         rten_value_free(Some(b));
     }
+
+    rten_run_options_free(Some(run_opts));
 }
 
 #[test]
@@ -424,6 +430,7 @@ fn test_run_errors() {
                 output_names.as_ptr(),
                 output.ptr(),
                 1,
+                None,
                 err.arg(),
             )
         };

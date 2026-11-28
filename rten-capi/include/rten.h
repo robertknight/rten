@@ -106,6 +106,14 @@ typedef struct RtenModel RtenModel;
 typedef struct RtenModelOptions RtenModelOptions;
 
 /**
+ * Options for running a model.
+ *
+ * Options may be used by several concurrent model runs, but must not be
+ * modified while a run is using them.
+ */
+typedef struct RtenRunOptions RtenRunOptions;
+
+/**
  * A tensor or sequence passed to or returned from the C API.
  *
  * Values are immutable once created, and may be used from several threads
@@ -191,6 +199,16 @@ void rten_model_options_set_optimize(struct RtenModelOptions *opts,
  */
 void rten_model_options_set_prepack_weights(struct RtenModelOptions *opts,
                                             int enable);
+
+/**
+ * Create run options with default settings.
+ */
+struct RtenRunOptions *rten_run_options_new(void);
+
+/**
+ * Free run options.
+ */
+void rten_run_options_free(struct RtenRunOptions *opts);
 
 /**
  * Load an ONNX model from a file. `opts` may be NULL to use
@@ -279,15 +297,16 @@ enum RtenStatus rten_model_node_shape(const struct RtenModel *model,
  * Run the model.
  *
  * `inputs[i]` is the value for the node called `input_names[i]`. Inputs are
- * borrowed and remain owned by the caller.
+ * borrowed and remain owned by the caller. The dtype and shape for inputs
+ * are validated against the model's metadata.
  *
  * On success, `outputs[i]` receives a newly allocated value for the node
  * called `output_names[i]`, which the caller must free with
- * `rten_value_free`. Outputs may name any value node in the graph, not just
- * the model's outputs. On failure, no outputs are written.
+ * `rten_value_free`. On failure, no outputs are written.
+ *
+ * `opts` specifies per-run inference options and may be NULL to use defaults.
  *
  * Returns `RTEN_STATUS_NOT_FOUND` if any name does not match a node in the
- * model. Inputs are validated against the dtype and shape specified in the
  * model.
  */
 enum RtenStatus rten_model_run(const struct RtenModel *model,
@@ -297,6 +316,7 @@ enum RtenStatus rten_model_run(const struct RtenModel *model,
                                const char *const *output_names,
                                struct RtenValue **outputs,
                                size_t n_outputs,
+                               const struct RtenRunOptions *opts,
                                struct RtenError **err);
 
 /**

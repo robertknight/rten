@@ -18,6 +18,14 @@ pub struct RtenModelOptions {
     opts: ModelOptions,
 }
 
+/// Options for running a model.
+///
+/// Options may be used by several concurrent model runs, but must not be
+/// modified while a run is using them.
+pub struct RtenRunOptions {
+    opts: RunOptions,
+}
+
 /// A loaded model.
 ///
 /// A model is immutable after loading. It may be run concurrently from
@@ -120,6 +128,20 @@ pub extern "C" fn rten_model_options_set_prepack_weights(
     enable: c_int,
 ) {
     opts.opts.prepack_weights(enable != 0);
+}
+
+/// Create run options with default settings.
+#[unsafe(no_mangle)]
+pub extern "C" fn rten_run_options_new() -> Box<RtenRunOptions> {
+    Box::new(RtenRunOptions {
+        opts: RunOptions::default(),
+    })
+}
+
+/// Free run options.
+#[unsafe(no_mangle)]
+pub extern "C" fn rten_run_options_free(opts: Option<Box<RtenRunOptions>>) {
+    drop(opts);
 }
 
 /// Shared implementation of the model loading functions.
@@ -309,15 +331,16 @@ pub unsafe extern "C" fn rten_model_node_shape<'a>(
 /// Run the model.
 ///
 /// `inputs[i]` is the value for the node called `input_names[i]`. Inputs are
-/// borrowed and remain owned by the caller.
+/// borrowed and remain owned by the caller. The dtype and shape for inputs
+/// are validated against the model's metadata.
 ///
 /// On success, `outputs[i]` receives a newly allocated value for the node
 /// called `output_names[i]`, which the caller must free with
-/// `rten_value_free`. Outputs may name any value node in the graph, not just
-/// the model's outputs. On failure, no outputs are written.
+/// `rten_value_free`. On failure, no outputs are written.
+///
+/// `opts` specifies per-run inference options and may be NULL to use defaults.
 ///
 /// Returns `RTEN_STATUS_NOT_FOUND` if any name does not match a node in the
-/// model. Inputs are validated against the dtype and shape specified in the
 /// model.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rten_model_run(
@@ -328,6 +351,7 @@ pub unsafe extern "C" fn rten_model_run(
     output_names: *const *const c_char,
     outputs: *mut MaybeUninit<Box<RtenValue<'static>>>,
     n_outputs: usize,
+    opts: Option<&RtenRunOptions>,
     err: Option<&mut MaybeUninit<Box<RtenError>>>,
 ) -> RtenStatus {
     try_call(err, || {
@@ -354,7 +378,7 @@ pub unsafe extern "C" fn rten_model_run(
             .map(|&name| model.find_node(unsafe { str_arg(name, "output_names[i]")? }))
             .collect::<Result<Vec<_>, Error>>()?;
 
-        let mut opts = RunOptions::default();
+        let mut opts = opts.map(|opts| opts.opts.clone()).unwrap_or_default();
         opts.thread_pool = run_thread_pool();
         let results = model
             .model
