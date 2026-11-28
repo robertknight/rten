@@ -1,0 +1,5 @@
+# Files downloaded or built when running the examples.
+/classify
+/dog.jpg
+/mobilenetv2-12.onnx
+/stb_image.h

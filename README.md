@@ -179,3 +179,9 @@ or both using `just wasm-all`. The non-SIMD builds are significantly slower.
 
 At runtime, you can find out which build is supported by calling the
 `binaryName()` function exported by this package.
+
+## C API
+
+The [rten-capi](rten-capi/) crate provides a C API, for using RTen from C and
+other languages which can call C functions. See
+[rten-capi/README.md](rten-capi/README.md) for build instructions and usage.

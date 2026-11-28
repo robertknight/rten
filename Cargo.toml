@@ -2,6 +2,7 @@
 members = [
   ".",
   "rten-base",
+  "rten-capi",
   "rten-cli",
   "rten-fft",
   "rten-gemm",

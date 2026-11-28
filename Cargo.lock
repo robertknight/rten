@@ -686,6 +686,16 @@ name = "rten-bench"
 version = "0.1.0"
 
 [[package]]
+name = "rten-capi"
+version = "0.28.0"
+dependencies = [
+ "rten",
+ "rten-base",
+ "rten-onnx",
+ "rten-tensor",
+]
+
+[[package]]
 name = "rten-cli"
 version = "0.28.0"
 dependencies = [
