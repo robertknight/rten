@@ -11,7 +11,7 @@ include = ["/src", "/README.md"]
 [dependencies]
 argh = { workspace = true }
 fastrand = { workspace = true }
-rten = { path = "../", version = "0.28.0", features=["all-ops", "mmap"] }
+rten = { path = "../rten", version = "0.28.0", features=["all-ops", "mmap"] }
 rten-base = { path = "../rten-base", version = "0.28.0" }
 rten-serialize = { path = "../rten-serialize", version = "0.28.0", features = ["safetensors"] }
 

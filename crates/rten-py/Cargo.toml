@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 [dependencies]
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
-rten = { path = "..", version = "0.28.0", features = ["all-ops", "mmap"] }
+rten = { path = "../rten", version = "0.28.0", features = ["all-ops", "mmap"] }
 rten-tensor = { path = "../rten-tensor", version = "0.28.0" }
 
 [features]

@@ -7,7 +7,7 @@ classes for the image.
 Build the Python bindings with `just build-py`, then run this example from the
 root of the repository with:
 
-    uv run --project rten-py --no-sync --with pillow python rten-py/examples/classify_image.py
+    uv run --project crates/rten-py --no-sync --with pillow python crates/rten-py/examples/classify_image.py
 """
 
 import argparse

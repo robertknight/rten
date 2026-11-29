@@ -61,8 +61,8 @@ the examples locally. Many of the examples use Hugging Face's
 [Optimum](https://github.com/huggingface/optimum) or other Python-based tools to
 export the ONNX model, so you will need a recent Python version installed.
 
-The examples are located in the [rten-examples/](rten-examples/) directory.
-See the [README](rten-examples/) for descriptions of all the examples and steps
+The examples are located in the [crates/rten-examples/](crates/rten-examples/) directory.
+See the [README](crates/rten-examples/) for descriptions of all the examples and steps
 to run them. As a quick-start, here are the steps to run the image
 classification example:
 
@@ -93,11 +93,11 @@ cargo install rten-cli
 rten model.onnx
 ```
 
-See the [rten-cli README](rten-cli/) for more information.
+See the [rten-cli README](crates/rten-cli/) for more information.
 
 ## Usage in Python
 
-The [rten-py](rten-py/) crate provides Python bindings which take and return
+The [rten-py](crates/rten-py/) crate provides Python bindings which take and return
 numpy arrays. To build the Python bindings locally you will need to install
 [uv](https://docs.astral.sh/uv/), then run:
 
@@ -115,7 +115,7 @@ model = rten.Model("model.onnx")
 outputs = model.run(None, {"input": np.zeros((1, 3, 224, 224), np.float32)})
 ```
 
-See the [rten-py README](rten-py/README.md) for further details.
+See the [rten-py README](crates/rten-py/README.md) for further details.
 
 ## Usage in JavaScript
 
@@ -182,6 +182,6 @@ At runtime, you can find out which build is supported by calling the
 
 ## C API
 
-The [rten-capi](rten-capi/) crate provides a C API, for using RTen from C and
+The [rten-capi](crates/rten-capi/) crate provides a C API, for using RTen from C and
 other languages which can call C functions. See
-[rten-capi/README.md](rten-capi/README.md) for build instructions and usage.
+[crates/rten-capi/README.md](crates/rten-capi/README.md) for build instructions and usage.

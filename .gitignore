@@ -17,5 +17,5 @@ dist/
 /models/
 
 # Model files written by tests
-/model-load-file-test.onnx
-/model-load-mmap-test.onnx
+/crates/rten/model-load-file-test.onnx
+/crates/rten/model-load-mmap-test.onnx

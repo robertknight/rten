@@ -1404,8 +1404,8 @@ mod tests {
             assert_eq!(result.shape().as_slice(), &[1, 10]);
         };
 
-        let model_path = "rten-onnx/test-data/mnist.onnx";
-        let external_model_path = "rten-onnx/test-data/mnist-external/mnist.onnx";
+        let model_path = "../rten-onnx/test-data/mnist.onnx";
+        let external_model_path = "../rten-onnx/test-data/mnist-external/mnist.onnx";
 
         // Load from file path.
         let model = Model::load_file(model_path).unwrap();
@@ -1430,9 +1430,10 @@ mod tests {
         check_model(model);
 
         // Load from static slice with external data
-        let model_static = include_bytes!("../rten-onnx/test-data/mnist-external/mnist.onnx");
-        let model_data_static =
-            crate::include_external_data!("../rten-onnx/test-data/mnist-external/mnist.onnx.data");
+        let model_static = include_bytes!("../../rten-onnx/test-data/mnist-external/mnist.onnx");
+        let model_data_static = crate::include_external_data!(
+            "../../rten-onnx/test-data/mnist-external/mnist.onnx.data"
+        );
         let model = ModelOptions::with_all_ops()
             .external_data_static("mnist.onnx.data", model_data_static)
             .load_static_slice(model_static)

@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn test_rnn_pytorch() {
-        let dict = read_json_file("pytorch-ref-tests/rnn.json");
+        let dict = read_json_file("../../pytorch-ref-tests/rnn.json");
 
         #[derive(Debug)]
         struct Case {

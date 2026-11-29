@@ -1,0 +1,83 @@
+[package]
+name = "rten"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Machine learning runtime"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+readme = "../../README.md"
+include = ["/src", "/CHANGELOG.md", "/docs"]
+rust-version = "1.94.0"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+flatbuffers = { workspace = true, optional = true }
+memmap2 = { version = "0.9.4", optional = true }
+num_cpus = "1.16.0"
+rayon = { workspace = true }
+rten-base = { path = "../rten-base", version = "0.28.0" }
+rten-fft = { path = "../rten-fft", version = "0.28.0", optional = true }
+rten-gemm = { path = "../rten-gemm", version = "0.28.0" }
+rten-model-file = { path = "../rten-model-file", version = "0.28.0", optional = true }
+rten-onnx = { path = "../rten-onnx", version = "0.28.0", optional = true }
+rten-parallel = { path = "../rten-parallel", version = "0.28.0" }
+rten-shape-inference = { path = "../rten-shape-inference", version = "0.28.0" }
+rten-simd = { path = "../rten-simd", version = "0.28.0" }
+rten-tensor = { path = "../rten-tensor", version = "0.28.0" }
+rten-vecmath = { path = "../rten-vecmath", version = "0.28.0" }
+rustc-hash = { workspace = true }
+smallvec = { workspace = true }
+typeid = { workspace = true}
+
+[dev-dependencies]
+libm = { workspace = true }
+rten-bench = { path = "../rten-bench" }
+rten-testing = { path = "../rten-testing" }
+serde_json = { workspace = true }
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+default = ["contrib", "onnx_format"]
+
+# Enable all features that affect supported operators
+all-ops = ["fft", "random"]
+# Enable non-standard "contrib" operators from ONNX Runtime.
+contrib = ["onnx_format"]
+# Enables FFT operators (DFT, STFT etc.)
+fft = ["dep:rten-fft"]
+# Enable loading models using memory mapping
+mmap = ["dep:memmap2"]
+# Enable support for loading .onnx models
+onnx_format = ["dep:rten-onnx"]
+# Generate WebAssembly API using wasm-bindgen.
+wasm_api = []
+# Enable operators that generate random numbers.
+random = []
+# Enable support for loading .rten models
+rten_format = ["dep:flatbuffers", "dep:rten-model-file"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.100"
+
+[lints.clippy]
+# `assert!(const)` effectively used as a static assert, which compiler will
+# optimize away.
+assertions_on_constants = "allow"
+# Clippy frequently suggests to replace for loops with const bounds (often used
+# in performance-critical loops) with iterators, which is more verbose and
+# potentially less efficient.
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+uninlined_format_args = "allow"
+
+[package.metadata.docs.rs]
+# These features should match the features enabled by `just docs`.
+features = [
+  "fft",
+  "mmap",
+  "random",
+]
