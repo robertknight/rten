@@ -25,6 +25,9 @@ pub enum RtenStatus {
 
     /// Operation is not supported in the current state.
     Unsupported = 5,
+
+    /// An output buffer provided by the caller was too small.
+    BufferTooSmall = 6,
 }
 
 /// Error returned by a fallible function, with a status code and message.

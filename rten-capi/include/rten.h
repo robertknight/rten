@@ -56,6 +56,10 @@ typedef enum RtenStatus {
    * Operation is not supported in the current state.
    */
   RTEN_STATUS_UNSUPPORTED = 5,
+  /**
+   * An output buffer provided by the caller was too small.
+   */
+  RTEN_STATUS_BUFFER_TOO_SMALL = 6,
 } RtenStatus;
 
 /**
@@ -281,11 +285,13 @@ enum RtenStatus rten_model_node_dtype(const struct RtenModel *model,
 /**
  * Get the expected shape of the value node called `name`.
  *
- * Writes up to `capacity` dims into `dims` and returns the actual number of
- * dims via `ndim`. Call with `capacity = 0` to query the rank first.
+ * Writes the rank of the node via `ndim` and the dims into `dims`, which has
+ * space for `capacity` dims. To query only the rank, pass NULL for `dims` and
+ * zero for `capacity`.
  *
- * Returns `RTEN_STATUS_NOT_FOUND` if there is no such node or its shape is
- * not known.
+ * Returns `RTEN_STATUS_BUFFER_TOO_SMALL` if `dims` is not NULL and `capacity`
+ * is less than the rank. In that case `ndim` is still written. Returns
+ * `RTEN_STATUS_NOT_FOUND` if there is no such node or its shape is not known.
  */
 enum RtenStatus rten_model_node_shape(const struct RtenModel *model,
                                       const char *name,

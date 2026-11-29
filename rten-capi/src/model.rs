@@ -288,11 +288,13 @@ pub struct RtenDim<'a> {
 
 /// Get the expected shape of the value node called `name`.
 ///
-/// Writes up to `capacity` dims into `dims` and returns the actual number of
-/// dims via `ndim`. Call with `capacity = 0` to query the rank first.
+/// Writes the rank of the node via `ndim` and the dims into `dims`, which has
+/// space for `capacity` dims. To query only the rank, pass NULL for `dims` and
+/// zero for `capacity`.
 ///
-/// Returns `RTEN_STATUS_NOT_FOUND` if there is no such node or its shape is
-/// not known.
+/// Returns `RTEN_STATUS_BUFFER_TOO_SMALL` if `dims` is not NULL and `capacity`
+/// is less than the rank. In that case `ndim` is still written. Returns
+/// `RTEN_STATUS_NOT_FOUND` if there is no such node or its shape is not known.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rten_model_node_shape<'a>(
     model: Option<&'a RtenModel>,
@@ -304,12 +306,27 @@ pub unsafe extern "C" fn rten_model_node_shape<'a>(
     try_call(None, || {
         let model = required(model, "model")?;
         let ndim = required(ndim, "ndim")?;
+        let rank_query = dims.is_null() && capacity == 0;
         let dims = unsafe { slice_arg_mut(dims, capacity, "dims")? };
         let name = unsafe { str_arg(name, "name")? };
         let shape = model
             .find_node_info(name)?
             .shape()
             .ok_or_else(|| Error::not_found(format!("shape of \"{name}\" is unknown")))?;
+
+        *ndim = shape.len();
+        if rank_query {
+            return Ok(());
+        }
+        if capacity < shape.len() {
+            return Err(Error::new(
+                RtenStatus::BufferTooSmall,
+                format!(
+                    "capacity {capacity} is less than rank {} of \"{name}\"",
+                    shape.len()
+                ),
+            ));
+        }
 
         for (c_dim, dim) in dims.iter_mut().zip(&shape) {
             c_dim.write(match dim {
@@ -323,7 +340,6 @@ pub unsafe extern "C" fn rten_model_node_shape<'a>(
                 },
             });
         }
-        *ndim = shape.len();
         Ok(())
     })
 }

@@ -254,15 +254,17 @@ fn test_model_node_dtype() {
     assert_eq!(status, RtenStatus::NotFound);
 }
 
-/// Call `rten_model_node_shape` for `name` with a buffer of `capacity` dims.
+/// Call `rten_model_node_shape` for `name` with a buffer of `capacity` dims,
+/// or a NULL buffer if `capacity` is `None`.
 ///
-/// Returns the status, the number of dims reported and the dims written.
+/// Returns the status, the number of dims reported and the contents of the
+/// buffer.
 fn node_shape<'a>(
     model: &'a RtenModel,
     name: &CStr,
-    capacity: usize,
+    capacity: Option<usize>,
 ) -> (RtenStatus, usize, Vec<RtenDim<'a>>) {
-    let mut dims: Vec<MaybeUninit<RtenDim>> = (0..capacity)
+    let mut dims: Vec<MaybeUninit<RtenDim>> = (0..capacity.unwrap_or(0))
         .map(|_| {
             MaybeUninit::new(RtenDim {
                 size: 0,
@@ -275,8 +277,12 @@ fn node_shape<'a>(
         rten_model_node_shape(
             Some(model),
             name.as_ptr(),
-            dims.as_mut_ptr(),
-            capacity,
+            if capacity.is_some() {
+                dims.as_mut_ptr()
+            } else {
+                ptr::null_mut()
+            },
+            capacity.unwrap_or(0),
             Some(&mut ndim),
         )
     };
@@ -293,25 +299,44 @@ fn test_model_node_shape() {
     let model = load_model(&add_model_buffer());
 
     // Query rank without a buffer.
-    let (status, ndim, _) = node_shape(&model, c"a", 0);
+    let (status, ndim, _) = node_shape(&model, c"a", None);
     assert_eq!(status, RtenStatus::Ok);
     assert_eq!(ndim, 2);
 
-    let (status, ndim, dims) = node_shape(&model, c"a", 2);
-    assert_eq!(status, RtenStatus::Ok);
-    assert_eq!(ndim, 2);
-    assert_eq!(dims[0].size, -1);
-    assert_eq!(unsafe { c_str(dims[0].name) }, Some("batch"));
-    assert_eq!(dims[1].size, 3);
-    assert!(dims[1].name.is_none());
+    // Buffers with space for exactly the rank, and more.
+    for capacity in [2, 3] {
+        let (status, ndim, dims) = node_shape(&model, c"a", Some(capacity));
+        assert_eq!(status, RtenStatus::Ok);
+        assert_eq!(ndim, 2);
+        assert_eq!(dims[0].size, -1);
+        assert_eq!(unsafe { c_str(dims[0].name) }, Some("batch"));
+        assert_eq!(dims[1].size, 3);
+        assert!(dims[1].name.is_none());
+    }
 
-    // Buffer smaller than the rank.
-    let (status, ndim, dims) = node_shape(&model, c"a", 1);
-    assert_eq!(status, RtenStatus::Ok);
-    assert_eq!(ndim, 2);
-    assert_eq!(dims[0].size, -1);
+    // Buffers smaller than the rank, including an empty non-NULL buffer.
+    // Nothing is written to the buffer, but the rank is reported.
+    for capacity in [0, 1] {
+        let (status, ndim, dims) = node_shape(&model, c"a", Some(capacity));
+        assert_eq!(status, RtenStatus::BufferTooSmall);
+        assert_eq!(ndim, 2);
+        assert!(dims.iter().all(|d| d.size == 0));
+    }
 
-    let (status, _, _) = node_shape(&model, c"missing", 0);
+    // NULL buffer with non-zero capacity.
+    let mut ndim = 0;
+    let status = unsafe {
+        rten_model_node_shape(
+            Some(&model),
+            c"a".as_ptr(),
+            ptr::null_mut(),
+            2,
+            Some(&mut ndim),
+        )
+    };
+    assert_eq!(status, RtenStatus::InvalidArgument);
+
+    let (status, _, _) = node_shape(&model, c"missing", None);
     assert_eq!(status, RtenStatus::NotFound);
 }
 
