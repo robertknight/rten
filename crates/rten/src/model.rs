@@ -1404,8 +1404,14 @@ mod tests {
             assert_eq!(result.shape().as_slice(), &[1, 10]);
         };
 
-        let model_path = "../rten-onnx/test-data/mnist.onnx";
-        let external_model_path = "../rten-onnx/test-data/mnist-external/mnist.onnx";
+        let model_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rten-onnx/test-data/mnist.onnx"
+        );
+        let external_model_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rten-onnx/test-data/mnist-external/mnist.onnx"
+        );
 
         // Load from file path.
         let model = Model::load_file(model_path).unwrap();

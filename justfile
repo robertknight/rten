@@ -7,6 +7,11 @@ wasm_target_features := if relaxed == "y" {
   "-C target-feature=+simd128"
 }
 
+# Runner for WASM tests and benchmarks. Cargo runs test binaries from the
+# package directory. Access to the repository root is granted so that tests can
+# read fixtures from other crates via `CARGO_MANIFEST_DIR`.
+wasm_runner := "wasmtime --dir . --dir " + justfile_directory()
+
 model_schema := "crates/rten-model-file/src/schema.fbs"
 
 # List available recipes.
@@ -109,15 +114,15 @@ wasm-docs:
 wasm-test package="rten":
     # WASM tests run with `--nocapture` as otherwise assertion failure panic
     # messages are not printed if a test assert fails.
-    rm -f target/wasm32-wasip1/debug/deps/{{replace(package, "-", "_")}}-*.wasm
-    RUSTFLAGS="{{wasm_target_features}}" cargo build --target wasm32-wasip1 --tests -p {{package}}
-    wasmtime --dir . target/wasm32-wasip1/debug/deps/{{replace(package, "-", "_")}}-*.wasm --nocapture
+    RUSTFLAGS="{{wasm_target_features}}" \
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="{{wasm_runner}}" \
+    cargo test --target wasm32-wasip1 -p {{package}} --lib -- --nocapture
 
 # Run a benchmark for a package under WASM.
 wasm-bench package="rten" bench="":
-    rm -f target/wasm32-wasip1/release/deps/{{replace(package, "-", "_")}}-*.wasm
-    RUSTFLAGS="{{wasm_target_features}}" cargo build --target wasm32-wasip1 --tests -p {{package}} -r
-    wasmtime --dir . target/wasm32-wasip1/release/deps/{{replace(package, "-", "_")}}-*.wasm --nocapture --ignored {{bench}}
+    RUSTFLAGS="{{wasm_target_features}}" \
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="{{wasm_runner}}" \
+    cargo test --target wasm32-wasip1 -p {{package}} --lib -r -- --nocapture --ignored {{bench}}
 
 # Generate reference outputs for RNN tests using PyTorch.
 gen-pytorch-references:
