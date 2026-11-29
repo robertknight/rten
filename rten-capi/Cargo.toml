@@ -1,0 +1,22 @@
+[package]
+name = "rten-capi"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "C API for the RTen machine learning runtime"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+rust-version = "1.94.0"
+publish = false
+
+[lib]
+name = "rten_capi"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+rten = { path = "..", version = "0.28.0", features = ["all-ops", "mmap"] }
+rten-base = { path = "../rten-base", version = "0.28.0" }
+rten-tensor = { path = "../rten-tensor", version = "0.28.0" }
+
+[dev-dependencies]
+rten-onnx = { path = "../rten-onnx" }

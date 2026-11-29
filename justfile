@@ -66,6 +66,11 @@ miri:
 test:
     cargo test --no-fail-fast --workspace --features rten/all-ops,rten/mmap,rten-generate/text-decoder,rten-tensor/serde,rten-serialize/npy,rten-serialize/npz
 
+# Generate the C API header from the rten-capi crate. Requires cbindgen
+# (`cargo install cbindgen`).
+capi-header:
+    cbindgen --quiet --config rten-capi/cbindgen.toml --crate rten-capi --output rten-capi/include/rten.h
+
 # Build the Python bindings.
 build-py profile="release":
     # The profile defaults to release because debug builds are too slow for most
