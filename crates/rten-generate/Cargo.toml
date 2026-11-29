@@ -10,7 +10,7 @@ include = ["/src", "/README.md"]
 
 [dependencies]
 fastrand = { workspace = true }
-rten = { path = "../", version = "0.28.0" }
+rten = { path = "../rten", version = "0.28.0" }
 rten-base = { path = "../rten-base", version = "0.28.0" }
 rten-simd = { path = "../rten-simd", version = "0.28.0" }
 rten-text = { path = "../rten-text", version = "0.28.0", optional = true }

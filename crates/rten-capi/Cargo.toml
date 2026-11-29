@@ -14,7 +14,7 @@ name = "rten_capi"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-rten = { path = "..", version = "0.28.0", features = ["all-ops", "mmap"] }
+rten = { path = "../rten", version = "0.28.0", features = ["all-ops", "mmap"] }
 rten-base = { path = "../rten-base", version = "0.28.0" }
 rten-tensor = { path = "../rten-tensor", version = "0.28.0" }
 

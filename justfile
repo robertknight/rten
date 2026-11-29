@@ -7,7 +7,12 @@ wasm_target_features := if relaxed == "y" {
   "-C target-feature=+simd128"
 }
 
-model_schema := "rten-model-file/src/schema.fbs"
+# Runner for WASM tests and benchmarks. Cargo runs test binaries from the
+# package directory. Access to the repository root is granted so that tests can
+# read fixtures from other crates via `CARGO_MANIFEST_DIR`.
+wasm_runner := "wasmtime --dir . --dir " + justfile_directory()
+
+model_schema := "crates/rten-model-file/src/schema.fbs"
 
 # List available recipes.
 _default:
@@ -29,7 +34,7 @@ cli-no-lto:
 
 # Generate Rust and Python code for reading the model schema.
 schema:
-    flatc -o rten-model-file/src/ --rust {{model_schema}}
+    flatc -o crates/rten-model-file/src/ --rust {{model_schema}}
     cargo fmt
     flatc -o rten-convert/rten_convert --gen-onefile --gen-object-api --python {{model_schema}}
 
@@ -69,7 +74,7 @@ test:
 # Generate the C API header from the rten-capi crate. Requires cbindgen
 # (`cargo install cbindgen`).
 capi-header:
-    cbindgen --quiet --config rten-capi/cbindgen.toml --crate rten-capi --output rten-capi/include/rten.h
+    cbindgen --quiet --config crates/rten-capi/cbindgen.toml --crate rten-capi --output crates/rten-capi/include/rten.h
 
 # Build the Python bindings.
 build-py profile="release":
@@ -78,15 +83,15 @@ build-py profile="release":
     #
     # `--reinstall-package rten` forces the extension module to be rebuilt if the
     # Rust sources changed.
-    cd rten-py && MATURIN_PEP517_ARGS="--profile {{profile}}" uv sync --reinstall-package rten
+    cd crates/rten-py && MATURIN_PEP517_ARGS="--profile {{profile}}" uv sync --reinstall-package rten
 
 # Build the Python bindings and run their tests.
 test-py: (build-py "dev")
-    cd rten-py && uv run --no-sync pytest tests
+    cd crates/rten-py && uv run --no-sync pytest tests
 
 # Build the WASM library and JS bindings.
 wasm:
-    RUSTFLAGS="{{wasm_target_features}}" cargo build --features=wasm_api --release --target wasm32-unknown-unknown
+    RUSTFLAGS="{{wasm_target_features}}" cargo build -p rten --features=wasm_api --release --target wasm32-unknown-unknown
     wasm-bindgen target/wasm32-unknown-unknown/release/rten.wasm --out-dir dist/ --target web --weak-refs
     # This makes the binary smaller but also removes all symbols. Comment this
     # out to get a release WASM build with symbols.
@@ -109,15 +114,15 @@ wasm-docs:
 wasm-test package="rten":
     # WASM tests run with `--nocapture` as otherwise assertion failure panic
     # messages are not printed if a test assert fails.
-    rm -f target/wasm32-wasip1/debug/deps/{{replace(package, "-", "_")}}-*.wasm
-    RUSTFLAGS="{{wasm_target_features}}" cargo build --target wasm32-wasip1 --tests -p {{package}}
-    wasmtime --dir . target/wasm32-wasip1/debug/deps/{{replace(package, "-", "_")}}-*.wasm --nocapture
+    RUSTFLAGS="{{wasm_target_features}}" \
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="{{wasm_runner}}" \
+    cargo test --target wasm32-wasip1 -p {{package}} --lib -- --nocapture
 
 # Run a benchmark for a package under WASM.
 wasm-bench package="rten" bench="":
-    rm -f target/wasm32-wasip1/release/deps/{{replace(package, "-", "_")}}-*.wasm
-    RUSTFLAGS="{{wasm_target_features}}" cargo build --target wasm32-wasip1 --tests -p {{package}} -r
-    wasmtime --dir . target/wasm32-wasip1/release/deps/{{replace(package, "-", "_")}}-*.wasm --nocapture --ignored {{bench}}
+    RUSTFLAGS="{{wasm_target_features}}" \
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="{{wasm_runner}}" \
+    cargo test --target wasm32-wasip1 -p {{package}} --lib -r -- --nocapture --ignored {{bench}}
 
 # Generate reference outputs for RNN tests using PyTorch.
 gen-pytorch-references:

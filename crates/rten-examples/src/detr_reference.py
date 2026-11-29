@@ -11,7 +11,7 @@ from transformers import RTDetrForObjectDetection, RTDetrImageProcessor
 image_processor = RTDetrImageProcessor.from_pretrained("PekingU/rtdetr_r18vd")
 model = RTDetrForObjectDetection.from_pretrained("PekingU/rtdetr_r18vd")
 
-image_path = Path(__file__).parent / Path("../../tools/test-images/sofa-cats.jpg")
+image_path = Path(__file__).parent / Path("../../../tools/test-images/sofa-cats.jpg")
 image = Image.open(image_path)
 inputs = image_processor(images=image, return_tensors="pt")
 

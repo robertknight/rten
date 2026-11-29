@@ -26,15 +26,15 @@ repository:
 
 ```sh
 cargo build --release -p rten-capi
-cd rten-capi/examples
+cd crates/rten-capi/examples
 
 # Download the model, test image and image decoder.
 curl -LO https://github.com/onnx/models/raw/main/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx
 curl -LO https://github.com/pytorch/hub/raw/master/images/dog.jpg
 curl -LO https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
 
-cc -I../include classify.c -L../../target/release -lrten_capi -lm -o classify
-LD_LIBRARY_PATH=../../target/release ./classify
+cc -I../include classify.c -L../../../target/release -lrten_capi -lm -o classify
+LD_LIBRARY_PATH=../../../target/release ./classify
 ```
 
 On macOS, use `DYLD_LIBRARY_PATH` instead of `LD_LIBRARY_PATH`.

@@ -2,7 +2,7 @@ name: Python wheels
 on:
   pull_request:
     paths:
-    - 'rten-py/**'
+    - 'crates/rten-py/**'
     - '.github/workflows/python-wheels.yml'
   workflow_dispatch:
 
@@ -29,7 +29,7 @@ jobs:
     - name: Build wheel
       uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
       with:
-        working-directory: rten-py
+        working-directory: crates/rten-py
         target: ${{ matrix.target }}
         manylinux: auto
         args: --out dist
@@ -44,13 +44,13 @@ jobs:
         # `--no-index`. This ensures pip uses the wheel rather than an `rten`
         # package from PyPI.
         python -m pip install numpy pytest onnx
-        python -m pip install --no-index --find-links rten-py/dist rten
-        python -m pytest rten-py/tests
+        python -m pip install --no-index --find-links crates/rten-py/dist rten
+        python -m pytest crates/rten-py/tests
     - name: Upload wheel
       uses: actions/upload-artifact@v7
       with:
         name: wheel-${{ matrix.name }}
-        path: rten-py/dist/*.whl
+        path: crates/rten-py/dist/*.whl
 
   sdist:
     runs-on: ubuntu-latest
@@ -60,11 +60,11 @@ jobs:
     - name: Build sdist
       uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
       with:
-        working-directory: rten-py
+        working-directory: crates/rten-py
         command: sdist
         args: --out dist
     - name: Upload sdist
       uses: actions/upload-artifact@v7
       with:
         name: sdist
-        path: rten-py/dist/*.tar.gz
+        path: crates/rten-py/dist/*.tar.gz

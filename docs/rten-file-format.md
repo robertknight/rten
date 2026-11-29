@@ -70,7 +70,7 @@ specification](https://onnx.ai/onnx/operators/). Constant nodes describe the
 data type and shape of tensors. The data for a tensor can either be stored
 inline in the model or externally in the tensor data section.
 
-The FlatBuffers schema can be found in `rten-model-file/src/schema.fbs`.
+The FlatBuffers schema can be found in `crates/rten-model-file/src/schema.fbs`.
 
 ### Tensor data
 

@@ -12,7 +12,7 @@ In detail, the process is:
 
 1. Define the implementation of the new operator in Rust. This is a struct
    that implements the `Operator` trait. Operators are defined in modules
-   under `src/ops/`. Closely related operators are grouped into modules.
+   under `crates/rten/src/ops/`. Closely related operators are grouped into modules.
 2. Add tests for the new operator at the bottom of the module where the
    operator is defined.
 3. Export the operator from the `ops/mod.rs` module
@@ -25,7 +25,7 @@ If the new operator is a fusion of more primitive operations and represented by
 subgraphs of these primitives in existing ONNX models, a graph fusion
 optimization can be defined. Fusions pattern-match subgraphs in models and
 replace the subgraph by the fused operator, in order to improve performance.
-Fusions are defined in `src/optimize.rs`.
+Fusions are defined in `crates/rten/src/optimize.rs`.
 
 ## Adding partial support for a new operator
 
