@@ -281,6 +281,7 @@ impl OnnxOpRegistry {
         register_op!("com.microsoft", BiasGelu, feature = "contrib");
         register_op!("com.microsoft", DynamicQuantizeLSTM, feature = "contrib");
         register_op!("com.microsoft", FastGelu, feature = "contrib");
+        register_op!("com.microsoft", GatherBlockQuantized, feature = "contrib");
         register_op!("com.microsoft", "Gelu", GeluMicrosoft, feature = "contrib");
         register_op!("com.microsoft", GroupQueryAttention, feature = "contrib");
         register_op!("com.microsoft", MatMulNBits, feature = "contrib");
@@ -1190,6 +1191,20 @@ impl_read_op!(GatherElements, |attrs: &Attrs| {
 impl_read_op!(GatherND, |attrs: &Attrs| {
     let batch_dims = attrs.get_as_int("batch_dims")?.unwrap_or(0);
     Ok(ops::GatherND { batch_dims })
+});
+
+#[cfg(feature = "contrib")]
+impl_read_op!("com.microsoft", GatherBlockQuantized, |attrs: &Attrs| {
+    let bits = attrs.get_as_int("bits")?.unwrap_or(4);
+    let block_size = attrs.get_as_int("block_size")?.unwrap_or(128);
+    let gather_axis = attrs.get_as_int("gather_axis")?.unwrap_or(0);
+    let quantize_axis = attrs.get_as_int("quantize_axis")?.unwrap_or(1);
+    Ok(ops::GatherBlockQuantized {
+        bits,
+        block_size,
+        gather_axis,
+        quantize_axis,
+    })
 });
 
 impl_read_op!(Gelu, |attrs: &Attrs| {
