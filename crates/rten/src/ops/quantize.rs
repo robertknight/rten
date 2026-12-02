@@ -394,17 +394,7 @@ where
 
     let input = input.to_contiguous_in(pool);
 
-    let chunk_size = 4096;
-    let (x_min, x_max) = input
-        .data()
-        .par_chunks(chunk_size)
-        .map(|chunk| vecmath::MinMax::new(chunk).dispatch())
-        .reduce(
-            || (f32::MAX, f32::MIN),
-            |(prev_min, prev_max), (chunk_min, chunk_max)| {
-                (chunk_min.min(prev_min), chunk_max.max(prev_max))
-            },
-        );
+    let (x_min, x_max) = par_min_max(input.data());
 
     let x_min_adjusted = x_min.min(q_min);
     let x_max_adjusted = x_max.max(q_min);
@@ -431,6 +421,24 @@ where
         scale: scale_tensor,
         zero_point: zero_point_tensor,
     })
+}
+
+/// Return the minimum and maximum values in `data`, computed in parallel.
+fn par_min_max(data: &[f32]) -> (f32, f32) {
+    let chunk_size = 4096;
+    let mut chunk_min_max = vec![(f32::MAX, f32::MIN); data.len().div_ceil(chunk_size)];
+    chunk_min_max
+        .par_iter_mut()
+        .zip(data.par_chunks(chunk_size))
+        .for_each_erased(|(min_max, chunk)| {
+            *min_max = vecmath::MinMax::new(chunk).dispatch();
+        });
+    chunk_min_max.into_iter().fold(
+        (f32::MAX, f32::MIN),
+        |(prev_min, prev_max), (chunk_min, chunk_max)| {
+            (chunk_min.min(prev_min), chunk_max.max(prev_max))
+        },
+    )
 }
 
 #[derive(Debug)]

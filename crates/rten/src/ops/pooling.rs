@@ -536,10 +536,16 @@ fn global_pool<T: Clone + Send + Sync>(
     let n_out = batch * chan;
     let mut out_data = pool.alloc::<T>(n_out);
 
-    out_data.par_extend(input.lanes(2).into_par_iter().map(|chan_data| {
-        let chan_slice = chan_data.as_slice().unwrap();
-        kernel(chan_slice)
-    }));
+    out_data.spare_capacity_mut()[..n_out]
+        .par_iter_mut()
+        .zip(input.lanes(2).into_par_iter())
+        .for_each_erased(|(out, chan_data)| {
+            let chan_slice = chan_data.as_slice().unwrap();
+            out.write(kernel(chan_slice));
+        });
+
+    // Safety: The loop above initialized `n_out` elements.
+    unsafe { out_data.set_len(n_out) };
 
     Ok(Tensor::from_data(&out_shape, out_data))
 }
