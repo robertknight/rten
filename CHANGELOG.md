@@ -5,6 +5,104 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Breaking changes:**
+
+- The `ModelMetadata` accessor methods which only returned values for `.rten`
+  format models have been removed
+  (https://github.com/robertknight/rten/pull/1555)
+
+### Highlights
+
+- Added Python bindings (https://github.com/robertknight/rten/pull/1565)
+
+- Added a C API (https://github.com/robertknight/rten/pull/1567)
+
+### rten
+
+- Added `Scan` operator (https://github.com/robertknight/rten/pull/1385)
+
+- Added `GatherBlockQuantized` contrib operator (https://github.com/robertknight/rten/pull/1569)
+
+- Added initial support for models with bfloat16 weights, which are converted
+  to float32 at load time (https://github.com/robertknight/rten/pull/1549)
+
+- Added `RunOptions::with_seed` to make runs of models containing random
+  operators reproducible. Random operators without a `seed` attribute derive
+  their seed from the per-run seed and the node name
+  (https://github.com/robertknight/rten/pull/1558)
+
+- Replaced RustFFT with the new `rten-fft` crate as the backend for the `DFT`
+  and `STFT` operators. This reduces compile time and binary size and improves
+  performance (https://github.com/robertknight/rten/pull/1518)
+
+- Parallelized and vectorized the random operators (`RandomUniform`,
+  `RandomNormal`, `Dropout`, `Multinomial` etc.)
+  (https://github.com/robertknight/rten/pull/1559,
+  https://github.com/robertknight/rten/pull/1560)
+
+- Optimized the `Range` operator and improved its accuracy for `f32` ranges.
+  Float ranges with a non-finite length now return an error instead of looping
+  forever (https://github.com/robertknight/rten/pull/1552)
+
+- Operators and constants which become unused after graph optimization are
+  now removed, reducing peak memory usage
+  (https://github.com/robertknight/rten/pull/1570)
+
+- Fixed a panic in `STFT` when the window is longer than the signal
+  (https://github.com/robertknight/rten/pull/1550)
+
+- Fixed incorrect allocation counts and peak memory usage reported by the
+  profiler for models with subgraphs
+  (https://github.com/robertknight/rten/pull/1547)
+
+- Fixed issues caused by graphs containing multiple nodes with the same name.
+  Adding a node with a duplicate name is now an error
+  (https://github.com/robertknight/rten/pull/1557)
+
+### rten-cli
+
+- Added a `--seed` option which sets the per-run seed for random operators and
+  random input generation. This makes runs of models with random operators
+  reproducible (https://github.com/robertknight/rten/pull/1558)
+
+- Expanded the README with installation and usage instructions
+  (https://github.com/robertknight/rten/pull/1553)
+
+### rten-fft
+
+- New crate providing FFT implementations built on rten-simd, used by the
+  `DFT` and `STFT` operators (https://github.com/robertknight/rten/pull/1518)
+
+### rten-simd
+
+- Added bfloat16 support (bitwise ops, loads/stores and conversion to/from
+  f32) (https://github.com/robertknight/rten/pull/1549)
+
+- Removed the `From<f32> for f16` impl, since this conversion is lossy
+  (https://github.com/robertknight/rten/pull/1549)
+
+- Added `u32` vectors, the `MulHigh` trait and f32 `sqrt`
+  (https://github.com/robertknight/rten/pull/1559)
+
+- Fixed missed inlining on x86 that caused some AVX2 / AVX-512 code paths to
+  call intrinsic functions instead of using inline instructions
+  (https://github.com/robertknight/rten/pull/1561)
+
+### rten-tensor
+
+- Optimized `Tensor::from_simple_fn_in`
+  (https://github.com/robertknight/rten/pull/1560)
+
+### rten-vecmath
+
+- Added kernels for converting between bfloat16 and f32
+  (https://github.com/robertknight/rten/pull/1549)
+
+- Added vectorized Philox random number generation kernels for uniform and
+  normal distributions (https://github.com/robertknight/rten/pull/1559)
+
 ## [0.28.0] - 2026-11-08
 
 **Breaking changes:**
