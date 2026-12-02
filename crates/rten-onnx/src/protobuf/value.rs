@@ -1,5 +1,6 @@
 //! Traits and types for reading primitive values in Protocol Buffers messages.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 
@@ -241,6 +242,208 @@ impl<R: BufRead> Position for ReadPos<R> {
     }
 }
 
+/// Protocol Buffers value reader for a file or a buffer.
+///
+/// Using one type for both sources, instead of a generic parameter, means that
+/// message decoding code is only compiled once. Values are read from a slice
+/// which is either the whole input buffer, or a chunk of the file. The file is
+/// only read from when the slice has been used up.
+pub struct FileOrBuf<'a> {
+    /// The input buffer, or the buffer that file chunks are read into.
+    buf: Cow<'a, [u8]>,
+    /// Read position in `buf`.
+    pos: usize,
+    /// End of valid data in `buf`.
+    end: usize,
+    /// Stream offset of `buf[0]`.
+    offset: u64,
+    file: Option<File>,
+}
+
+impl<'a> FileOrBuf<'a> {
+    /// Create a reader for a file.
+    pub fn file(file: File) -> Self {
+        Self::file_with_chunk_size(file, 8 * 1024)
+    }
+
+    fn file_with_chunk_size(file: File, chunk_size: usize) -> Self {
+        Self {
+            buf: Cow::Owned(vec![0; chunk_size]),
+            pos: 0,
+            end: 0,
+            offset: 0,
+            file: Some(file),
+        }
+    }
+
+    /// Create a reader for a buffer.
+    pub fn buf(buf: &'a [u8]) -> Self {
+        Self {
+            end: buf.len(),
+            buf: Cow::Borrowed(buf),
+            pos: 0,
+            offset: 0,
+            file: None,
+        }
+    }
+
+    /// Read the next chunk of the file into `buf`.
+    ///
+    /// This must only be called when all buffered data has been consumed.
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) -> std::io::Result<()> {
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
+        self.offset += self.pos as u64;
+        self.pos = 0;
+        self.end = 0;
+        self.end = file.read(self.buf.to_mut())?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_slow(&mut self) -> Result<u64, ProtobufError> {
+        Ok(read_varint(self)?)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_exact_slow(&mut self, mut out: &mut [u8]) -> std::io::Result<()> {
+        while !out.is_empty() {
+            let n = self.read(out)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_slow(&mut self, len: usize) -> std::io::Result<()> {
+        let target = self.position().saturating_add(len as u64);
+        if let Some(file) = &mut self.file {
+            file.seek(SeekFrom::Start(target))?;
+            self.offset = target;
+            self.pos = 0;
+            self.end = 0;
+        } else {
+            // Skipping past the end of a buffer is allowed, as with `Cursor`.
+            // Subsequent reads will fail with an EOF error.
+            self.offset = target - self.end as u64;
+            self.pos = self.end;
+        }
+        Ok(())
+    }
+}
+
+impl ReadValue for FileOrBuf<'_> {
+    type Types = OwnedValues;
+
+    fn read_i32(&mut self) -> Result<i32, ProtobufError> {
+        let mut buf = [0; 4];
+        self.read_exact(&mut buf)?;
+        Ok(i32::from_le_bytes(buf))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, ProtobufError> {
+        let mut buf = [0; 8];
+        self.read_exact(&mut buf)?;
+        Ok(i64::from_le_bytes(buf))
+    }
+
+    // Decode from the buffered data without going through `fill_buf`, since
+    // the refill check there makes parsing ~12% slower.
+    #[inline]
+    fn read_varint(&mut self) -> Result<u64, ProtobufError> {
+        let mut avail = &self.buf[self.pos..self.end];
+        let avail_len = avail.len();
+        match read_varint(&mut avail) {
+            Ok(value) => {
+                self.pos += avail_len - avail.len();
+                Ok(value)
+            }
+            // The varint may continue in the next chunk of the file.
+            Err(_) if self.file.is_some() => self.read_varint_slow(),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, ProtobufError> {
+        let mut buf = vec![0; len];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_string(&mut self, len: usize) -> Result<String, ProtobufError> {
+        let bytes = self.read_bytes(len)?;
+        String::from_utf8(bytes).map_err(|_| ProtobufError::new(ErrorKind::InvalidUtf8))
+    }
+
+    #[inline]
+    fn skip(&mut self, len: usize) -> Result<(), ProtobufError> {
+        if len <= self.end - self.pos {
+            self.pos += len;
+        } else {
+            self.skip_slow(len)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn position(&self) -> u64 {
+        self.offset + self.pos as u64
+    }
+}
+
+impl Read for FileOrBuf<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // Bypass the buffer for large reads from a file.
+        if self.pos == self.end
+            && out.len() >= self.buf.len()
+            && let Some(file) = &mut self.file
+        {
+            let n = file.read(out)?;
+            self.offset += n as u64;
+            return Ok(n);
+        }
+
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    #[inline]
+    fn read_exact(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        if let Some(avail) = self.buf[self.pos..self.end].get(..out.len()) {
+            out.copy_from_slice(avail);
+            self.pos += out.len();
+            Ok(())
+        } else {
+            self.read_exact_slow(out)
+        }
+    }
+}
+
+impl BufRead for FileOrBuf<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos >= self.end {
+            self.refill()?;
+        }
+        Ok(&self.buf[self.pos..self.end])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.pos = (self.pos + amount).min(self.end);
+    }
+}
+
 /// Wraps a [`ReadValue`] to limit the maximum offset in the stream that can
 /// be read up to.
 ///
@@ -335,7 +538,7 @@ impl<'a, R: ReadValue> ReadValue for LimitReader<'a, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LimitReader, ReadValue, ValueReader};
+    use super::{FileOrBuf, LimitReader, ReadValue, ValueReader};
     use crate::protobuf::ErrorKind;
     use crate::protobuf::varint::encode_varint_vec;
 
@@ -422,5 +625,80 @@ mod tests {
         let mut lr = LimitReader::new(&mut reader, varint_len as u64 - 1);
         let err = lr.read_varint().err().unwrap();
         assert!(matches!(err.kind(), ErrorKind::InvalidVarint));
+    }
+
+    #[test]
+    fn test_file_or_buf() {
+        let bytes: Vec<u8> = (0..100).collect();
+        let mut data = Vec::new();
+        data.extend((42i32).to_le_bytes());
+        data.extend(encode_varint_vec(u64::MAX));
+        data.extend(&bytes);
+        data.extend((84i64).to_le_bytes());
+        data.extend([0; 10]);
+        data.extend("hello world".as_bytes());
+        data.extend(encode_varint_vec(1234));
+
+        let check_reader = |mut reader: FileOrBuf| {
+            assert_eq!(reader.read_i32().unwrap(), 42);
+            assert_eq!(reader.read_varint().unwrap(), u64::MAX);
+            assert_eq!(reader.position(), 14);
+
+            assert_eq!(reader.read_bytes(bytes.len()).unwrap(), bytes);
+            assert_eq!(reader.read_i64().unwrap(), 84);
+            assert_eq!(reader.position(), 122);
+
+            reader.skip(10).unwrap();
+            assert_eq!(reader.position(), 132);
+
+            assert_eq!(reader.read_string(11).unwrap(), "hello world");
+            assert_eq!(reader.read_varint().unwrap(), 1234);
+            assert_eq!(reader.position(), data.len() as u64);
+
+            let err = reader.read_varint().err().unwrap();
+            assert!(matches!(err.kind(), ErrorKind::Eof));
+
+            // Skipping past the end is allowed, but reads then fail.
+            reader.skip(5).unwrap();
+            assert_eq!(reader.position(), data.len() as u64 + 5);
+            assert!(reader.read_i32().is_err());
+        };
+
+        check_reader(FileOrBuf::buf(&data));
+
+        let path =
+            std::env::temp_dir().join(format!("rten-onnx-test-file-or-buf-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+
+        // Use chunk sizes which split values across chunks, and which are
+        // smaller and larger than the bytes field.
+        for chunk_size in [1, 2, 3, 7, 16, 1024] {
+            let file = std::fs::File::open(&path).unwrap();
+            check_reader(FileOrBuf::file_with_chunk_size(file, chunk_size));
+        }
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_file_or_buf_truncated_varint() {
+        let mut data = encode_varint_vec(1234);
+        data.pop();
+
+        let err = FileOrBuf::buf(&data).read_varint().err().unwrap();
+        assert!(matches!(err.kind(), ErrorKind::InvalidVarint));
+
+        let path = std::env::temp_dir().join(format!(
+            "rten-onnx-test-file-or-buf-truncated-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let err = FileOrBuf::file_with_chunk_size(file, 1)
+            .read_varint()
+            .err()
+            .unwrap();
+        assert!(matches!(err.kind(), ErrorKind::InvalidVarint));
+        std::fs::remove_file(&path).unwrap();
     }
 }
