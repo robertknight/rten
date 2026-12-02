@@ -241,6 +241,90 @@ impl<R: BufRead> Position for ReadPos<R> {
     }
 }
 
+/// Reader for a file or a buffer.
+///
+/// Using one type for both sources, instead of a generic parameter, means that
+/// message decoding code is only compiled once.
+pub enum FileOrBuf<'a> {
+    File(ReadPos<BufReader<File>>),
+    Buf(Cursor<&'a [u8]>),
+}
+
+impl<'a> FileOrBuf<'a> {
+    /// Create a reader for a file.
+    pub fn file(file: File) -> Self {
+        Self::File(ReadPos::new(BufReader::new(file)))
+    }
+
+    /// Create a reader for a buffer.
+    pub fn buf(buf: &'a [u8]) -> Self {
+        Self::Buf(Cursor::new(buf))
+    }
+}
+
+impl Read for FileOrBuf<'_> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Buf(r) => r.read(buf),
+        }
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(r) => r.read_exact(buf),
+            Self::Buf(r) => r.read_exact(buf),
+        }
+    }
+}
+
+impl BufRead for FileOrBuf<'_> {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Self::File(r) => r.fill_buf(),
+            Self::Buf(r) => r.fill_buf(),
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, amount: usize) {
+        match self {
+            Self::File(r) => r.consume(amount),
+            Self::Buf(r) => r.consume(amount),
+        }
+    }
+}
+
+impl Seek for FileOrBuf<'_> {
+    fn seek(&mut self, seek: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(seek),
+            Self::Buf(r) => r.seek(seek),
+        }
+    }
+
+    #[inline]
+    fn seek_relative(&mut self, offset: i64) -> std::io::Result<()> {
+        match self {
+            Self::File(r) => r.seek_relative(offset),
+            Self::Buf(r) => r.seek_relative(offset),
+        }
+    }
+}
+
+impl Position for FileOrBuf<'_> {
+    #[inline]
+    fn position(&self) -> u64 {
+        match self {
+            Self::File(r) => r.position(),
+            Self::Buf(r) => r.position(),
+        }
+    }
+}
+
 /// Wraps a [`ReadValue`] to limit the maximum offset in the stream that can
 /// be read up to.
 ///

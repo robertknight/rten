@@ -12,8 +12,8 @@ use std::fmt;
 use std::fs::File;
 
 use crate::protobuf::{
-    DecodeMessage, EncodeMessage, Fields, MessageWriter, OwnedValues, ProtobufError, ReadValue,
-    ValueReader, ValueWriter, WriteValue,
+    DecodeMessage, EncodeMessage, Fields, FileOrBuf, MessageWriter, OwnedValues, ProtobufError,
+    ReadValue, ValueReader, ValueWriter, WriteValue,
 };
 
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -892,14 +892,12 @@ impl ModelProto {
 
     /// Deserialize a `ModelProto` from a file.
     pub fn parse_file(file: File) -> Result<Self, ProtobufError> {
-        let reader = ValueReader::from_file(file);
-        ModelProto::decode(reader)
+        ModelProto::decode(ValueReader::new(FileOrBuf::file(file)))
     }
 
     /// Deserialize a `ModelProto` from a buffer.
     pub fn parse_buf(buf: &[u8]) -> Result<Self, ProtobufError> {
-        let reader = ValueReader::from_buf(buf);
-        ModelProto::decode(reader)
+        ModelProto::decode(ValueReader::new(FileOrBuf::buf(buf)))
     }
 
     /// Serialize this model to a file.
