@@ -26,7 +26,7 @@ pub trait OpLoadContext {
 /// Deserialize operators from .rten model files.
 #[derive(Default)]
 pub struct RtenOpRegistry {
-    ops: HashMap<sg::OperatorType, &'static ReadOpFunction>,
+    ops: HashMap<sg::OperatorType, ReadOpFunction>,
 }
 
 impl RtenOpRegistry {
@@ -39,7 +39,7 @@ impl RtenOpRegistry {
 
     /// Register the default/built-in implementation of an operator.
     pub fn register_op<Op: ReadOp + 'static>(&mut self) {
-        self.register_op_with_factory(Op::op_type(), &Op::read_boxed);
+        self.register_op_with_factory(Op::op_type(), Op::read_boxed);
     }
 
     /// Deserialize an operator from a model file using the operators in the
@@ -55,11 +55,7 @@ impl RtenOpRegistry {
 
     /// Register an operator with a custom factory to deserialize it from a
     /// model file.
-    fn register_op_with_factory(
-        &mut self,
-        op_type: sg::OperatorType,
-        factory: &'static ReadOpFunction,
-    ) {
+    fn register_op_with_factory(&mut self, op_type: sg::OperatorType, factory: ReadOpFunction) {
         self.ops.insert(op_type, factory);
     }
 
@@ -88,7 +84,7 @@ impl RtenOpRegistry {
                             feature: $feature.to_string(),
                         })
                     }
-                    reg.register_op_with_factory(sg::OperatorType::$op, &stub);
+                    reg.register_op_with_factory(sg::OperatorType::$op, stub);
                 }
             };
         }
@@ -296,7 +292,7 @@ fn opt_vec_from_attr(attr: Option<flatbuffers::Vector<u32>>) -> Option<Vec<usize
 type ReadOpResult = Result<Arc<dyn Operator + Send + Sync>, ReadOpError>;
 
 /// A function that deserializes an operator node.
-type ReadOpFunction = dyn Fn(&sg::OperatorNode, &dyn OpLoadContext) -> ReadOpResult;
+type ReadOpFunction = fn(&sg::OperatorNode, &dyn OpLoadContext) -> ReadOpResult;
 
 /// Trait that deserializes an operator from a `.rten` file into an [`Operator`]
 /// implementation.

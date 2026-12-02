@@ -29,7 +29,7 @@ use crate::value::{DataType, Scalar};
 pub struct OnnxOpRegistry {
     /// Map from operator type (the `NodeProto.op_type` protobuf field) to
     /// deserialization function.
-    ops: FxHashMap<OpId<'static>, &'static ReadOpFunction>,
+    ops: FxHashMap<OpId<'static>, ReadOpFunction>,
 }
 
 impl OnnxOpRegistry {
@@ -41,12 +41,12 @@ impl OnnxOpRegistry {
 
     /// Register the default/built-in implementation of an operator.
     pub fn register_op<Op: ReadOp + 'static>(&mut self) {
-        self.register_op_with_factory(Op::id(), &Op::read_boxed);
+        self.register_op_with_factory(Op::id(), Op::read_boxed);
     }
 
     /// Register an operator with a custom factory to deserialize it from a
     /// model file.
-    fn register_op_with_factory(&mut self, id: OpId<'static>, factory: &'static ReadOpFunction) {
+    fn register_op_with_factory(&mut self, id: OpId<'static>, factory: ReadOpFunction) {
         self.ops.insert(id, factory);
     }
 
@@ -93,7 +93,7 @@ impl OnnxOpRegistry {
                         })
                     }
                     let id = OpId::new(stringify!($op));
-                    reg.register_op_with_factory(id, &stub);
+                    reg.register_op_with_factory(id, stub);
                 }
             };
 
@@ -117,7 +117,7 @@ impl OnnxOpRegistry {
                         })
                     }
                     let id = OpId::with_domain($domain, $op_type);
-                    reg.register_op_with_factory(id, &stub);
+                    reg.register_op_with_factory(id, stub);
                 }
             };
         }
@@ -443,7 +443,7 @@ impl<Op: Operator + Send + Sync> From<ParsedOp<Op>> for DynParsedOp {
 
 type ReadOpResult = Result<DynParsedOp, ReadOpError>;
 
-type ReadOpFunction = dyn Fn(&onnx::NodeProto, &dyn OpLoadContext) -> ReadOpResult;
+type ReadOpFunction = fn(&onnx::NodeProto, &dyn OpLoadContext) -> ReadOpResult;
 
 pub trait ReadOp: Operator + Sized + Send + Sync {
     /// Return the operator domain and op type.
