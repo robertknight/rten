@@ -17,8 +17,8 @@ use crate::operator::{
     OutputTypeList, OutputTypesContext,
 };
 use crate::ops::convert::{cast, cast_in_place};
-use crate::ops::{map_value, map_value_view};
-use crate::value::{DataType, Value, ValueType, ValueView};
+use crate::ops::{map_value, map_value_view, map_view_as_bits};
+use crate::value::{BitCastTo, DataType, Value, ValueType, ValueView};
 
 /// Given the shapes of two inputs to a binary operation, return the shape
 /// that will result from broadcasting them following NumPy rules or `None`
@@ -1282,11 +1282,16 @@ impl Operator for Where {
         let inputs = ctx.inputs();
         let condition = inputs.require_as(0)?;
         let x = inputs.require(1)?;
+        let y = inputs.require(2)?;
 
-        map_value_view!(x, x, [FloatTensor, Int32Tensor], {
-            let y = inputs.require_as(2)?;
-            where_op(ctx.pool(), condition, x, y).into_op_result()
+        // Share code between types with the same element size.
+        map_view_as_bits!(x, x, dtype, {
+            let y = y
+                .bits_as(dtype)
+                .map_err(|error| OpError::InputCastFailed { index: 2, error })?;
+            where_op(ctx.pool(), condition, x, y).map(|out| out.bit_cast_to(dtype))
         })
+        .into_op_result()
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -1309,13 +1314,13 @@ mod tests {
 
     use super::fast_broadcast_cycles_repeats;
     use super::{
-        Add, DivMode, Pow, add, add_in_place, and, div, div_in_place, equal, greater,
+        Add, DivMode, Pow, Where, add, add_in_place, and, div, div_in_place, equal, greater,
         greater_or_equal, less, less_or_equal, mod_op, mul, mul_in_place, or, pow, pow_in_place,
         sub, sub_in_place, where_op, xor,
     };
     use crate::buffer_pool::BufferPool;
     use crate::operator::{InputList, OpError, OpRunContext, Operator, OperatorExt, OutputMask};
-    use crate::value::Value;
+    use crate::value::{DataType, TryFromValueError, Value, ValueType};
 
     #[test]
     fn test_fast_broadcast_cycles_repeats() {
@@ -2081,6 +2086,66 @@ mod tests {
         let result = where_op(&pool, cond.view(), x.view(), y.view()).unwrap();
         let expected = Tensor::from([[1, 3], [2, 4]]);
         assert_eq!(&result, &expected);
+    }
+
+    #[test]
+    fn test_where_op_dtypes() {
+        #[derive(Debug)]
+        struct Case {
+            x: Value,
+            y: Value,
+            expected: Value,
+        }
+
+        let cases = [
+            Case {
+                x: Tensor::from([1., 2.]).into(),
+                y: Tensor::from([3., 4.]).into(),
+                expected: Tensor::from([1., 4.]).into(),
+            },
+            Case {
+                x: Tensor::from([1, 2]).into(),
+                y: Tensor::from([3, 4]).into(),
+                expected: Tensor::from([1, 4]).into(),
+            },
+            Case {
+                x: Tensor::from([1i8, 2]).into(),
+                y: Tensor::from([3i8, 4]).into(),
+                expected: Tensor::from([1i8, 4]).into(),
+            },
+            Case {
+                x: Tensor::from([1u8, 2]).into(),
+                y: Tensor::from([3u8, 4]).into(),
+                expected: Tensor::from([1u8, 4]).into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let cond = Tensor::from([1, 0]);
+            let result: Value = Where {}
+                .run_simple((cond.view(), case.x.as_view(), case.y.as_view()))
+                .unwrap();
+            assert_eq!(result, case.expected);
+        })
+    }
+
+    #[test]
+    fn test_where_op_mixed_types() {
+        // Use types with the same element width.
+        let cond = Tensor::from([1, 0]);
+        let x = Tensor::from([1., 2.]);
+        let y = Tensor::from([3, 4]);
+        let result: Result<Value, _> = Where {}.run_simple((cond.view(), x.view(), y.view()));
+        assert_eq!(
+            result.err(),
+            Some(OpError::InputCastFailed {
+                index: 2,
+                error: TryFromValueError::WrongType {
+                    actual: ValueType::Tensor(DataType::Int32),
+                    expected: ValueType::Tensor(DataType::Float),
+                },
+            })
+        );
     }
 
     #[test]
