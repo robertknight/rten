@@ -1118,6 +1118,44 @@ impl<'a> TryFrom<ValueView<'a>> for &'a Sequence {
     }
 }
 
+/// Element types used to share code between sequences whose tensors have
+/// elements of the same size.
+pub(crate) trait SequenceBits: Sized {
+    /// Reinterpret tensors with elements of type `Self` as `dtype` and create
+    /// a sequence from them.
+    ///
+    /// Panics if `dtype` does not have the same element size as `Self`.
+    fn into_sequence(items: Vec<Tensor<Self>>, dtype: DataType) -> Sequence;
+}
+
+impl SequenceBits for i32 {
+    fn into_sequence(items: Vec<Tensor<i32>>, dtype: DataType) -> Sequence {
+        match dtype {
+            DataType::Int32 => items.into(),
+            DataType::Float => items
+                .into_iter()
+                .map(|t| t.bit_cast::<f32>())
+                .collect::<Vec<_>>()
+                .into(),
+            DataType::Int8 | DataType::UInt8 => panic!("dtype should have 32-bit elements"),
+        }
+    }
+}
+
+impl SequenceBits for i8 {
+    fn into_sequence(items: Vec<Tensor<i8>>, dtype: DataType) -> Sequence {
+        match dtype {
+            DataType::Int8 => items.into(),
+            DataType::UInt8 => items
+                .into_iter()
+                .map(|t| t.bit_cast::<u8>())
+                .collect::<Vec<_>>()
+                .into(),
+            DataType::Int32 | DataType::Float => panic!("dtype should have 8-bit elements"),
+        }
+    }
+}
+
 impl TryFrom<Value> for Sequence {
     type Error = TryFromValueError;
 
