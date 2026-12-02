@@ -1,6 +1,5 @@
-use std::mem::MaybeUninit;
-
 use rayon::prelude::*;
+use rten_base::byte_cast::{cast_mut_slice, cast_uninit_mut_slice};
 use rten_parallel::ErasedForEach;
 use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
@@ -9,14 +8,14 @@ use rten_tensor::prelude::*;
 use rten_tensor::{AssumeInit, NdTensor, Scalar, Tensor, TensorView};
 use rten_vecmath as vecmath;
 
-use crate::buffer_pool::BufferPool;
+use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, UnaryOp};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext, check_eq,
 };
 use crate::ops::{map_value_view, resolve_axis};
-use crate::value::{DataType, Value, ValueType, ValueView};
+use crate::value::{BitCastTo, DataType, DataTypeOf, Value, ValueType, ValueView};
 
 /// Convert a quantized tensor element to a higher precision value.
 pub trait Dequantize<To> {
@@ -134,68 +133,13 @@ impl Operator for DequantizeLinear {
     }
 }
 
-/// Convert a high precision tensor element to a quantized value.
-///
-/// The conversion is done according to:
-///
-/// ```text
-/// y = saturate((self / scale) + zero_point)
-/// ```
-///
-/// For efficiency the `quantize` method takes the reciprocal of the scale.
-///
-/// See https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html for
-/// additional details.
-pub trait Quantize<To> {
-    /// Quantize a single value.
-    fn quantize(self, inv_scale: Self, zero_point: To) -> To;
+/// Element types that [`quantize_linear`] can produce.
+pub trait QuantizedType: Copy + DataTypeOf {}
 
-    /// Quantize a slice of values in `src`, writing to `dest` and returning the
-    /// initialized slice.
-    fn quantize_slice<'a>(
-        src: &[Self],
-        dest: &'a mut [MaybeUninit<To>],
-        inv_scale: Self,
-        zero_point: To,
-    ) -> &'a mut [To]
-    where
-        Self: Copy + Sized,
-        To: Copy,
-    {
-        assert_eq!(src.len(), dest.len());
-        for (x, y) in src.iter().zip(dest.iter_mut()) {
-            y.write(x.quantize(inv_scale, zero_point));
-        }
-        unsafe { dest.assume_init() }
-    }
-}
+impl QuantizedType for u8 {}
+impl QuantizedType for i8 {}
 
-impl Quantize<u8> for f32 {
-    fn quantize(self, inv_scale: Self, zero_point: u8) -> u8 {
-        let y = (self * inv_scale).round_ties_even();
-        let y = y + zero_point as f32;
-        y as u8 // saturating cast
-    }
-
-    fn quantize_slice<'a>(
-        src: &[f32],
-        dest: &'a mut [MaybeUninit<u8>],
-        inv_scale: f32,
-        zero_point: u8,
-    ) -> &'a mut [u8] {
-        vecmath::Quantize::new(src, dest, inv_scale, zero_point).dispatch()
-    }
-}
-
-impl Quantize<i8> for f32 {
-    fn quantize(self, inv_scale: Self, zero_point: i8) -> i8 {
-        let y = (self * inv_scale).round_ties_even();
-        let y = y + zero_point as f32;
-        y as i8 // saturating cast
-    }
-}
-
-pub fn quantize_linear<T: Copy + Default + Send + Sync + Scalar + 'static>(
+pub fn quantize_linear<T: QuantizedType>(
     pool: &BufferPool,
     input: TensorView<f32>,
     scale: TensorView<f32>,
@@ -203,8 +147,74 @@ pub fn quantize_linear<T: Copy + Default + Send + Sync + Scalar + 'static>(
     axis: isize,
 ) -> Result<Tensor<T>, OpError>
 where
-    f32: Quantize<T>,
+    for<'a> TensorView<'a, T>: Into<ValueView<'a>>,
+    Tensor<T>: TryFrom<Value>,
 {
+    let zero_point = zero_point.map(|zp| zp.into());
+    let output = quantize_linear_value(pool, input, scale, zero_point, axis, T::dtype_of())?;
+    let Ok(output) = output.try_into() else {
+        panic!("output should have type {}", T::dtype_of());
+    };
+    Ok(output)
+}
+
+/// Quantize `input` to an 8-bit integer `dtype`.
+///
+/// `zero_point` must have type `dtype` if present.
+fn quantize_linear_value(
+    pool: &BufferPool,
+    input: TensorView<f32>,
+    scale: TensorView<f32>,
+    zero_point: Option<ValueView>,
+    axis: isize,
+    dtype: DataType,
+) -> Result<Value, OpError> {
+    let signed = match dtype {
+        DataType::Int8 => true,
+        DataType::UInt8 => false,
+        _ => return Err(OpError::UnsupportedType),
+    };
+    let zero_point = zero_point
+        .map(|zp| zp.bits_as(dtype))
+        .transpose()
+        .map_err(|_| OpError::UnsupportedType)?;
+    let output = quantize_linear_x8(pool, input, scale, zero_point, axis, signed)?;
+    Ok(output.bit_cast_to(dtype))
+}
+
+/// Quantize `x` to `i8` if `SIGNED` is true, or `u8` otherwise, returning
+/// the bits of the result as `i8`.
+///
+/// The conversion is done according to:
+///
+/// ```text
+/// y = saturate((x / scale) + zero_point)
+/// ```
+///
+/// For efficiency this takes the reciprocal of the scale. `zero_point` is the
+/// zero point converted to `f32`. See
+/// <https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html>.
+#[inline(always)]
+fn quantize_x8<const SIGNED: bool>(x: f32, inv_scale: f32, zero_point: f32) -> i8 {
+    let y = (x * inv_scale).round_ties_even() + zero_point;
+    // Saturating casts
+    if SIGNED { y as i8 } else { y as u8 as i8 }
+}
+
+/// Quantize `input` to `i8` if `signed` is true or `u8` otherwise, returning
+/// the bits of the output elements as `i8`.
+///
+/// The zero point is interpreted in the same way as the output.
+fn quantize_linear_x8(
+    pool: &BufferPool,
+    input: TensorView<f32>,
+    scale: TensorView<f32>,
+    zero_point: Option<TensorView<i8>>,
+    axis: isize,
+    signed: bool,
+) -> Result<Tensor<i8>, OpError> {
+    let zero_to_f32 = |zp: i8| if signed { zp as f32 } else { zp as u8 as f32 };
+
     // Treat both a scalar and single-element vector as selecting per-tensor
     // quantization. This deviates from the ONNX spec but is necessary for
     // compatibility with ONNX Runtime and its quantization tools.
@@ -215,25 +225,56 @@ where
                 "scale and zero_point must have same shape",
             ))?
         } else {
-            T::default()
+            0
+        };
+        let zero_point_f32 = zero_to_f32(zero_point);
+
+        // Copy non-contiguous inputs, since quantizing contiguous data is
+        // much faster.
+        let contiguous_copy;
+        let data = if let Some(data) = input.data() {
+            data
+        } else {
+            contiguous_copy = input.to_tensor_in(pool).auto_return(pool);
+            contiguous_copy.data().unwrap()
         };
 
-        if let Some(data) = input.data() {
-            let chunk_size = 4096;
-            let buf = par_init_chunks(
-                pool.alloc(data.len()),
-                data.len(),
-                chunk_size,
-                |chunk_idx, dst_chunk| {
-                    let src_chunk = &data[chunk_idx * chunk_size..][..dst_chunk.len()];
-                    Quantize::quantize_slice(src_chunk, dst_chunk, inv_scale, zero_point)
-                },
-            );
+        // The SIMD kernel for `u8` handles NaN and out-of-range values
+        // differently than the scalar path. Use it only for inputs which were
+        // already contiguous, so results don't depend on the copy above.
+        let use_simd = !signed && input.data().is_some();
+        let chunk_size = 4096;
+        let buf = par_init_chunks(
+            pool.alloc(data.len()),
+            data.len(),
+            chunk_size,
+            |chunk_idx, dst_chunk| {
+                let src_chunk = &data[chunk_idx * chunk_size..][..dst_chunk.len()];
+                if use_simd {
+                    // Casting between `i8` and `u8` slices cannot fail.
+                    let dst_u8 = cast_uninit_mut_slice(dst_chunk).unwrap();
+                    let out =
+                        vecmath::Quantize::new(src_chunk, dst_u8, inv_scale, zero_point as u8)
+                            .dispatch();
+                    return cast_mut_slice(out).unwrap();
+                }
 
-            Ok(Tensor::from_data(input.shape(), buf))
-        } else {
-            Ok(input.map_in(pool, |x| x.quantize(inv_scale, zero_point)))
-        }
+                let src_dst = src_chunk.iter().zip(dst_chunk.iter_mut());
+                if signed {
+                    for (x, y) in src_dst {
+                        y.write(quantize_x8::<true>(*x, inv_scale, zero_point_f32));
+                    }
+                } else {
+                    for (x, y) in src_dst {
+                        y.write(quantize_x8::<false>(*x, inv_scale, zero_point_f32));
+                    }
+                }
+                // Safety: All elements were initialized.
+                unsafe { dst_chunk.assume_init() }
+            },
+        );
+
+        Ok(Tensor::from_data(input.shape(), buf))
     } else if let Ok(scale) = scale.into_rank::<1>() {
         let axis = resolve_axis(input.ndim(), axis)?;
         check_eq!(
@@ -241,25 +282,47 @@ where
             input.size(axis),
             "scale length does not match size of quantization axis"
         )?;
-        let zero_point = if let Some(zp) = zero_point {
+        let zero_point: Vec<f32> = if let Some(zp) = zero_point {
             zp.into_rank::<1>()
                 .map_err(|_| OpError::invalid_value("scale and zero point must have same shape"))?
-                .as_cow()
+                .iter()
+                .map(|&zp| zero_to_f32(zp))
+                .collect()
         } else {
-            NdTensor::zeros(scale.shape()).into_cow()
+            vec![0.; scale.size(0)]
         };
 
+        let (min, max) = if signed { (-128., 127.) } else { (0., 255.) };
         let mut output = Tensor::uninit_in(pool, input.shape());
         output
             .axis_iter_mut(axis)
             .into_par_iter()
             .zip(input.axis_iter(axis))
             .zip(scale.iter())
-            .zip(zero_point.iter())
+            .zip(zero_point.par_iter())
             .for_each_erased(|(((mut out_slice, in_slice), &scale), &zero_point)| {
                 let inv_scale = 1. / scale;
-                for (y, &x) in out_slice.iter_mut().zip(in_slice.iter()) {
-                    y.write(x.quantize(inv_scale, zero_point));
+                if let (Some(out), Some(src)) = (out_slice.data_mut(), in_slice.data()) {
+                    let out_src = out.iter_mut().zip(src);
+                    if signed {
+                        for (y, &x) in out_src {
+                            y.write(quantize_x8::<true>(x, inv_scale, zero_point));
+                        }
+                    } else {
+                        for (y, &x) in out_src {
+                            y.write(quantize_x8::<false>(x, inv_scale, zero_point));
+                        }
+                    }
+                } else {
+                    // Compute the same result as `quantize_x8` using one loop
+                    // for both signed and unsigned outputs. A loop for each
+                    // is much slower here, as the tensor iterators are no
+                    // longer inlined.
+                    for (y, &x) in out_slice.iter_mut().zip(in_slice.iter()) {
+                        let q = (x * inv_scale).round_ties_even() + zero_point;
+                        // Saturating cast. NaN values map to zero.
+                        y.write(q.clamp(min, max) as i32 as i8);
+                    }
                 }
             });
 
@@ -294,31 +357,16 @@ impl Operator for QuantizeLinear {
         let y_scale = inputs.require_as(1)?;
         let y_zero_point = inputs.get(2);
 
-        match (y_zero_point, self.output_dtype) {
-            (Some(ValueView::UInt8Tensor(y_zero_point)), Some(DataType::UInt8) | None) => {
-                quantize_linear(pool, input, y_scale, Some(y_zero_point.view()), self.axis)
-                    .into_op_result()
-            }
-            (None, Some(DataType::UInt8)) => {
-                quantize_linear::<u8>(pool, input.view(), y_scale.view(), None, self.axis)
-                    .into_op_result()
-            }
-            (Some(ValueView::Int8Tensor(y_zero_point)), Some(DataType::Int8) | None) => {
-                quantize_linear(
-                    pool,
-                    input.view(),
-                    y_scale.view(),
-                    Some(y_zero_point.view()),
-                    self.axis,
-                )
-                .into_op_result()
-            }
-            (None, Some(DataType::Int8)) => {
-                quantize_linear::<i8>(pool, input.view(), y_scale.view(), None, self.axis)
-                    .into_op_result()
-            }
-            _ => Err(OpError::UnsupportedType),
-        }
+        let dtype = match (
+            y_zero_point.as_ref().map(|zp| zp.dtype()),
+            self.output_dtype,
+        ) {
+            (Some(ValueType::Tensor(zp_dtype)), None) => zp_dtype,
+            (Some(ValueType::Tensor(zp_dtype)), Some(dtype)) if zp_dtype == dtype => dtype,
+            (None, Some(dtype)) => dtype,
+            _ => return Err(OpError::UnsupportedType),
+        };
+        quantize_linear_value(pool, input, y_scale, y_zero_point, self.axis, dtype).into_op_result()
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -347,12 +395,15 @@ pub struct DynamicQuantizeOutput<T> {
     pub zero_point: Tensor<T>,
 }
 
-pub fn dynamic_quantize_linear<T: Copy + Default + Send + Sync + Scalar + 'static>(
+pub fn dynamic_quantize_linear<T>(
     pool: &BufferPool,
     input: TensorView<f32>,
 ) -> Result<DynamicQuantizeOutput<T>, OpError>
 where
-    f32: Quantize<T> + SaturatingCast<T>,
+    T: Copy + Default + Scalar + QuantizedType,
+    f32: SaturatingCast<T>,
+    for<'a> TensorView<'a, T>: Into<ValueView<'a>>,
+    Tensor<T>: TryFrom<Value>,
 {
     // From the ONNX spec, this operator is defined in terms of other ONNX
     // operators as:
@@ -488,9 +539,9 @@ impl Operator for DynamicQuantizeLinear {
 
 #[cfg(test)]
 mod tests {
-    use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::test_util::expect_equal_with_tolerance;
+    use rten_tensor::{Tensor, TensorView};
     use rten_testing::TestCases;
 
     use super::{dequantize_linear, dynamic_quantize_linear, quantize_linear};
@@ -704,6 +755,87 @@ mod tests {
                 _ => panic!("unsupported quantized type"),
             };
         })
+    }
+
+    #[test]
+    fn test_quantize_linear_saturation_and_nan() {
+        let pool = BufferPool::new();
+        let values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e10,
+            -1e10,
+            0.25,
+            0.75,
+            -0.25,
+            63.75,
+            -64.3,
+            120.,
+            -120.,
+        ];
+        let scale = 0.5;
+
+        // Quantize with per-tensor and per-axis scales, from non-contiguous
+        // inputs and, if `check_contiguous` is true, contiguous inputs.
+        fn check<T: super::QuantizedType + rten_tensor::Scalar + PartialEq + std::fmt::Debug>(
+            pool: &BufferPool,
+            values: &[f32],
+            scale: f32,
+            zero_point: T,
+            check_contiguous: bool,
+            reference: impl Fn(f32) -> T,
+        ) where
+            for<'a> TensorView<'a, T>: Into<crate::value::ValueView<'a>>,
+            Tensor<T>: TryFrom<Value>,
+        {
+            let input = Tensor::from(values.to_vec());
+            let expected = input.map(|&x| reference(x));
+            let scale_scalar = Tensor::from(scale);
+            let zp_scalar = Tensor::from(zero_point);
+
+            if check_contiguous {
+                let result = quantize_linear(
+                    pool,
+                    input.view(),
+                    scale_scalar.view(),
+                    Some(zp_scalar.view()),
+                    0,
+                )
+                .unwrap();
+                assert_eq!(result, expected);
+            }
+
+            let input_2d = Tensor::from_data(&[2, values.len() / 2], values.to_vec());
+            let input_t = input_2d.transposed();
+            let expected_t = input_t.map(|&x| reference(x));
+            let result = quantize_linear(
+                pool,
+                input_t.view(),
+                scale_scalar.view(),
+                Some(zp_scalar.view()),
+                0,
+            )
+            .unwrap();
+            assert_eq!(result, expected_t);
+
+            let scale_vec = Tensor::from(vec![scale; values.len() / 2]);
+            let zp_vec = Tensor::from(vec![zero_point; values.len() / 2]);
+            let result =
+                quantize_linear(pool, input_t, scale_vec.view(), Some(zp_vec.view()), 0).unwrap();
+            assert_eq!(result, expected_t);
+        }
+
+        let zp_i8 = 3i8;
+        check(&pool, &values, scale, zp_i8, true, |x| {
+            ((x / scale).round_ties_even() + zp_i8 as f32) as i8
+        });
+        // Contiguous `u8` inputs use a SIMD kernel which handles NaN and
+        // out-of-range values differently.
+        let zp_u8 = 130u8;
+        check(&pool, &values, scale, zp_u8, false, |x| {
+            ((x / scale).round_ties_even() + zp_u8 as f32) as u8
+        });
     }
 
     #[test]
