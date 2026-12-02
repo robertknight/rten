@@ -165,13 +165,41 @@ fn is_known_copy_or_uninit_type<T>() -> bool {
         .contains(&typeid::of::<T>())
 }
 
+/// Unsigned integer types used to copy elements of the same size.
+trait CopyAs: Copy {
+    /// Copy `src` into `dest`.
+    fn copy_into_slice(
+        src: TensorView<MaybeUninit<Self>>,
+        dest: &mut [MaybeUninit<MaybeUninit<Self>>],
+    );
+}
+
+// These impls are not generic, so they are compiled once in this crate,
+// rather than in each crate that copies tensors.
+macro_rules! impl_copy_as {
+    ($ty:ty) => {
+        impl CopyAs for $ty {
+            fn copy_into_slice(
+                src: TensorView<MaybeUninit<Self>>,
+                dest: &mut [MaybeUninit<MaybeUninit<Self>>],
+            ) {
+                copy_into_slice_impl(src, dest);
+            }
+        }
+    };
+}
+impl_copy_as!(u8);
+impl_copy_as!(u16);
+impl_copy_as!(u32);
+impl_copy_as!(u64);
+
 /// Copy `src` into `dest` by reinterpreting elements as `MaybeUninit<U>`.
 ///
 /// # Safety
 ///
 /// `T` must be a type for which [`is_known_copy_or_uninit_type`] returns true,
 /// and `U` must be an unsigned integer with the same size and alignment as `T`.
-unsafe fn copy_into_slice_as<'a, T: Clone, U: Copy>(
+unsafe fn copy_into_slice_as<'a, T: Clone, U: CopyAs>(
     src: TensorView<T>,
     dest: &'a mut [MaybeUninit<T>],
 ) -> &'a mut [T] {
@@ -181,9 +209,9 @@ unsafe fn copy_into_slice_as<'a, T: Clone, U: Copy>(
     let dest = unsafe {
         std::slice::from_raw_parts_mut(dest_ptr as *mut MaybeUninit<MaybeUninit<U>>, len)
     };
-    copy_into_slice_impl(src, dest);
+    U::copy_into_slice(src, dest);
 
-    // Safety: `copy_into_slice_impl` initialized all elements of `dest`.
+    // Safety: `copy_into_slice` initialized all elements of `dest`.
     unsafe { std::slice::from_raw_parts_mut(dest_ptr as *mut T, len) }
 }
 
