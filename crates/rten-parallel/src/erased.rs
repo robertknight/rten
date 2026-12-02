@@ -6,6 +6,9 @@
 //! non-generic function, so that only the code which processes each chunk of
 //! items is instantiated per call site.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rayon::iter::IndexedParallelIterator;
 use rayon::iter::plumbing::{Producer, ProducerCallback};
 
@@ -151,6 +154,34 @@ pub trait ErasedForEach: IndexedParallelIterator {
         });
     }
 
+    /// Call a fallible function `f` for each item in parallel.
+    ///
+    /// This is equivalent to [`ParallelIterator::try_for_each`](rayon::iter::ParallelIterator::try_for_each)
+    /// for functions that return `Result<(), E>`, with the same code size
+    /// benefits as [`for_each_erased`](Self::for_each_erased). After an error
+    /// occurs, `f` is not called for any items not yet started, and one of
+    /// the errors is returned.
+    fn try_for_each_erased<E: Send, F: Fn(Self::Item) -> Result<(), E> + Sync + Send>(
+        self,
+        f: F,
+    ) -> Result<(), E> {
+        let failed = AtomicBool::new(false);
+        let error = Mutex::new(None);
+        self.for_each_erased(|item| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(err) = f(item) {
+                failed.store(true, Ordering::Relaxed);
+                error.lock().unwrap().get_or_insert(err);
+            }
+        });
+        match error.into_inner().unwrap() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Call `f` for each item in parallel and return the sum of the results.
     ///
     /// This is equivalent to `self.map(f).sum::<usize>()`, with the same
@@ -195,6 +226,22 @@ mod tests {
             let sum = (0..len).into_par_iter().map_sum_erased(|x| x * 2);
             assert_eq!(sum, (0..len).map(|x| x * 2).sum::<usize>());
         }
+    }
+
+    #[test]
+    fn test_try_for_each_erased() {
+        let count = AtomicUsize::new(0);
+        let result: Result<(), usize> = (0..1000).into_par_iter().try_for_each_erased(|_x| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(count.load(Ordering::SeqCst), 1000);
+
+        let result = (0..1000)
+            .into_par_iter()
+            .try_for_each_erased(|x| if x % 100 == 99 { Err(x) } else { Ok(()) });
+        assert!(matches!(result, Err(x) if x % 100 == 99));
     }
 
     #[test]

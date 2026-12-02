@@ -404,7 +404,7 @@ impl<LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT> GemmExecutor<LhsT, RhsT, OutT
                 a.par_iter()
                     .zip(b)
                     .zip(out_data.par_chunks_mut(out_mat_stride))
-                    .try_for_each(|((a_mat, b_mat), out_mat)| {
+                    .try_for_each_erased(|((a_mat, b_mat), out_mat)| {
                         self.gemm_uninit(out_mat, *a_mat, *b_mat, opts.clone())
                             .map(|_| ())
                     })?;
