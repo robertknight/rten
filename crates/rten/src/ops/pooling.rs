@@ -2,6 +2,7 @@ use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 use rten_base::num::div_ceil;
+use rten_parallel::ErasedForEach;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
@@ -381,7 +382,7 @@ where
         .axis_iter_mut(0)
         .into_par_iter()
         .zip(input.axis_iter(0))
-        .map(|(mut out_item, in_item)| {
+        .map_sum_erased(|(mut out_item, in_item)| {
             let [_, out_h, out_w] = out_item.shape();
             let mut n_init = 0;
 
@@ -422,8 +423,7 @@ where
             }
 
             n_init
-        })
-        .sum::<usize>();
+        });
 
     assert!(n_init == output.len());
     let output = unsafe { output.assume_init() };

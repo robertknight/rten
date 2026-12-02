@@ -20,10 +20,12 @@ trait DynProducer: Send {
     fn len(&self) -> usize;
 
     /// Split the producer at `index` and process both halves in parallel.
-    fn split_and_join(&mut self, index: usize, splitter: Splitter);
+    ///
+    /// Returns the sum of results for both halves.
+    fn split_and_join(&mut self, index: usize, splitter: Splitter) -> usize;
 
-    /// Process all items in the producer.
-    fn run(&mut self);
+    /// Process all items in the producer and return the sum of results.
+    fn run(&mut self) -> usize;
 }
 
 struct ErasedProducer<'a, P, F> {
@@ -47,21 +49,21 @@ impl<'a, P, F> ErasedProducer<'a, P, F> {
 impl<P, F> DynProducer for ErasedProducer<'_, P, F>
 where
     P: Producer,
-    F: Fn(P::Item) + Sync,
+    F: Fn(P::Item) -> usize + Sync,
 {
     fn len(&self) -> usize {
         self.len
     }
 
-    fn split_and_join(&mut self, index: usize, splitter: Splitter) {
+    fn split_and_join(&mut self, index: usize, splitter: Splitter) -> usize {
         let (left, right) = self.producer.take().unwrap().split_at(index);
         let mut left = ErasedProducer::new(left, index, self.f);
         let mut right = ErasedProducer::new(right, self.len - index, self.f);
-        join(&mut left, &mut right, splitter);
+        join(&mut left, &mut right, splitter)
     }
 
-    fn run(&mut self) {
-        self.producer.take().unwrap().into_iter().for_each(self.f);
+    fn run(&mut self) -> usize {
+        self.producer.take().unwrap().into_iter().map(self.f).sum()
     }
 }
 
@@ -97,19 +99,20 @@ impl Splitter {
     }
 }
 
-fn join(left: &mut dyn DynProducer, right: &mut dyn DynProducer, splitter: Splitter) {
-    rayon::join_context(
+fn join(left: &mut dyn DynProducer, right: &mut dyn DynProducer, splitter: Splitter) -> usize {
+    let (left_sum, right_sum) = rayon::join_context(
         |ctx| drive(left, splitter, ctx.migrated()),
         |ctx| drive(right, splitter, ctx.migrated()),
     );
+    left_sum + right_sum
 }
 
-fn drive(producer: &mut dyn DynProducer, mut splitter: Splitter, migrated: bool) {
+fn drive(producer: &mut dyn DynProducer, mut splitter: Splitter, migrated: bool) -> usize {
     let len = producer.len();
     if splitter.try_split(len, migrated) {
-        producer.split_and_join(len / 2, splitter);
+        producer.split_and_join(len / 2, splitter)
     } else {
-        producer.run();
+        producer.run()
     }
 }
 
@@ -118,13 +121,13 @@ struct Callback<'a, F> {
     f: &'a F,
 }
 
-impl<T, F: Fn(T) + Sync> ProducerCallback<T> for Callback<'_, F> {
-    type Output = ();
+impl<T, F: Fn(T) -> usize + Sync> ProducerCallback<T> for Callback<'_, F> {
+    type Output = usize;
 
-    fn callback<P: Producer<Item = T>>(self, producer: P) {
+    fn callback<P: Producer<Item = T>>(self, producer: P) -> usize {
         let splitter = Splitter::new(self.len, producer.min_len(), producer.max_len());
         let mut producer = ErasedProducer::new(producer, self.len, self.f);
-        drive(&mut producer, splitter, false);
+        drive(&mut producer, splitter, false)
     }
 }
 
@@ -138,8 +141,19 @@ pub trait ErasedForEach: IndexedParallelIterator {
     /// scheduling. This adds a small overhead (a dynamic call) for each split,
     /// which is negligible unless items are very cheap.
     fn for_each_erased<F: Fn(Self::Item) + Sync + Send>(self, f: F) {
+        self.map_sum_erased(|item| {
+            f(item);
+            0
+        });
+    }
+
+    /// Call `f` for each item in parallel and return the sum of the results.
+    ///
+    /// This is equivalent to `self.map(f).sum::<usize>()`, with the same
+    /// code size benefits as [`for_each_erased`](Self::for_each_erased).
+    fn map_sum_erased<F: Fn(Self::Item) -> usize + Sync + Send>(self, f: F) -> usize {
         let len = self.len();
-        self.with_producer(Callback { len, f: &f });
+        self.with_producer(Callback { len, f: &f })
     }
 }
 
@@ -168,6 +182,14 @@ mod tests {
                 });
             assert!(data.iter().enumerate().all(|(i, x)| *x == i * 2));
             assert_eq!(sum.load(Ordering::SeqCst), (0..len).sum::<usize>());
+        }
+    }
+
+    #[test]
+    fn test_map_sum_erased() {
+        for len in [0, 1, 7, 1000] {
+            let sum = (0..len).into_par_iter().map_sum_erased(|x| x * 2);
+            assert_eq!(sum, (0..len).map(|x| x * 2).sum::<usize>());
         }
     }
 
