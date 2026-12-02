@@ -10,7 +10,7 @@ use std::fmt::{Debug, Display};
 use rten_base::bit_set::BitSet;
 use rten_gemm::PackedBMatrix;
 use rten_tensor::errors::DimensionError;
-use rten_tensor::{Layout, Storage, TensorBase};
+use rten_tensor::{Layout, Storage, TensorBase, TensorView};
 use smallvec::SmallVec;
 
 use crate::BufferPool;
@@ -18,7 +18,9 @@ use crate::graph::{CaptureEnv, Graph, RunError, RunOptions};
 use crate::infer_shapes::InferShapes;
 use crate::random_seed::RandomSeed;
 use crate::timing::Profiler;
-use crate::value::{DataType, DataTypeOf, TryFromValueError, Value, ValueType, ValueView};
+use crate::value::{
+    BitsView, DataType, DataTypeOf, TryFromValueError, Value, ValueType, ValueView,
+};
 use crate::weight_cache::WeightCache;
 
 /// An operator input which has been pre-packed for more efficient use during
@@ -876,6 +878,23 @@ impl<'a> InputList<'a> {
                 .try_into()
                 .map_err(|error| OpError::InputCastFailed { index, error })
         })
+    }
+
+    /// Bit-cast a required input to a tensor view of type `X`.
+    ///
+    /// This is like [`require_as`](Self::require_as) but the input must have
+    /// data type `dtype`, which has the same size as `X`.
+    pub(crate) fn bit_cast_as<X>(
+        &self,
+        index: usize,
+        dtype: DataType,
+    ) -> Result<TensorView<'a, X>, OpError>
+    where
+        TensorView<'a, X>: TryFrom<BitsView<'a>>,
+    {
+        self.require(index)?
+            .bit_cast_as(dtype)
+            .map_err(|error| OpError::InputCastFailed { index, error })
     }
 
     /// Return the index of the first input which is present (not `None`).
