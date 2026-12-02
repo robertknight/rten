@@ -16,6 +16,7 @@ use crate::operator::{
     InPlaceInputs, IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType,
     OutputTypeList, OutputTypesContext,
 };
+use crate::ops::convert::{cast, cast_in_place};
 use crate::ops::{map_value, map_value_view};
 use crate::value::{DataType, Value, ValueType, ValueView};
 
@@ -1055,7 +1056,21 @@ impl Pow {
                 pow(ctx.pool(), base, exponent).map(|t| t.into())
             }
             (ValueView::Int32Tensor(base), ValueView::FloatTensor(exponent)) => {
-                pow(ctx.pool(), base, exponent).map(|t| t.into())
+                // Compute in float and convert back to int, as described in
+                // `FastPow`. This reuses the float implementation rather than
+                // compiling another version of `pow`.
+                let pool = ctx.pool();
+                let base = cast(pool, base.into(), DataType::Float)?;
+                let Value::FloatTensor(base) = base else {
+                    unreachable!("cast should return a float tensor");
+                };
+                let output = pow(pool, base.auto_return(pool).view(), exponent)?;
+                // nb. Avoid `expect` here as it would require formatting a
+                // `Value`, which adds a lot of code.
+                let Ok(output) = cast_in_place(output.into(), DataType::Int32) else {
+                    panic!("contiguous tensor should cast in place");
+                };
+                Ok(output)
             }
             (ValueView::Int32Tensor(base), ValueView::Int32Tensor(exponent)) => {
                 pow(ctx.pool(), base, exponent).map(|t| t.into())
@@ -1100,9 +1115,10 @@ impl Operator for Pow {
                     pow_in_place(base.view_mut(), exponent);
                     Ok(base.into())
                 }
-                (Value::Int32Tensor(mut base), ValueView::FloatTensor(exponent)) => {
-                    pow_in_place(base.view_mut(), exponent);
-                    Ok(base.into())
+                (base @ Value::Int32Tensor(_), exponent @ ValueView::FloatTensor(_)) => {
+                    let output = self.eval(ctx, base.as_view(), exponent);
+                    base.add_to_pool(ctx.pool());
+                    output
                 }
                 (Value::Int32Tensor(mut base), ValueView::Int32Tensor(exponent)) => {
                     pow_in_place(base.view_mut(), exponent);
@@ -1293,9 +1309,9 @@ mod tests {
 
     use super::fast_broadcast_cycles_repeats;
     use super::{
-        Add, DivMode, add, add_in_place, and, div, div_in_place, equal, greater, greater_or_equal,
-        less, less_or_equal, mod_op, mul, mul_in_place, or, pow, pow_in_place, sub, sub_in_place,
-        where_op, xor,
+        Add, DivMode, Pow, add, add_in_place, and, div, div_in_place, equal, greater,
+        greater_or_equal, less, less_or_equal, mod_op, mul, mul_in_place, or, pow, pow_in_place,
+        sub, sub_in_place, where_op, xor,
     };
     use crate::buffer_pool::BufferPool;
     use crate::operator::{InputList, OpError, OpRunContext, Operator, OperatorExt, OutputMask};
@@ -1903,6 +1919,53 @@ mod tests {
                 }
                 _ => unimplemented!("unsupported types"),
             }
+        })
+    }
+
+    #[test]
+    fn test_pow_op_int_base_float_exponent() {
+        #[derive(Debug)]
+        struct Case {
+            base: Tensor<i32>,
+            exponent: Tensor<f32>,
+            expected: Tensor<i32>,
+        }
+
+        let cases = [
+            Case {
+                base: Tensor::from([[4, 9], [16, 25]]),
+                exponent: Tensor::from([0.5]),
+                expected: Tensor::from([[2, 3], [4, 5]]),
+            },
+            // Non-contiguous base.
+            Case {
+                base: {
+                    let mut x = Tensor::from([[4, 9], [16, 25]]);
+                    x.transpose();
+                    x
+                },
+                exponent: Tensor::from([0.5, 2.]),
+                expected: Tensor::from([[2, 256], [3, 625]]),
+            },
+            // Base is broadcast.
+            Case {
+                base: Tensor::from([2]),
+                exponent: Tensor::from([1., 2., -1.]),
+                expected: Tensor::from([2, 4, 0]),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = Pow {};
+            let result: Tensor<i32> = op
+                .run_simple((case.base.view(), case.exponent.view()))
+                .unwrap();
+            assert_eq!(result, case.expected);
+
+            let result: Tensor<i32> = op
+                .run_simple_in_place(case.base.clone(), (case.base.view(), case.exponent.view()))
+                .unwrap();
+            assert_eq!(result, case.expected);
         })
     }
 

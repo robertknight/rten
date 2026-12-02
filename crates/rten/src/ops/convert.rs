@@ -18,7 +18,7 @@ use crate::operator::{
 use crate::ops::map_view_as_bits;
 use crate::value::{BitCastTo, DataType, Value, ValueType, ValueView};
 
-fn cast(pool: &BufferPool, input: ValueView, dtype: DataType) -> Result<Value, OpError> {
+pub(crate) fn cast(pool: &BufferPool, input: ValueView, dtype: DataType) -> Result<Value, OpError> {
     // Make the input contiguous, sharing code between types of the same size.
     map_view_as_bits!(input, input, src_dtype, {
         if src_dtype == dtype {
@@ -87,7 +87,7 @@ where
 
 /// Cast elements of `input` to a given dtype in place, or return the input
 /// value if the cast is not possible.
-fn cast_in_place(mut input: Value, dtype: DataType) -> Result<Value, Value> {
+pub(crate) fn cast_in_place(mut input: Value, dtype: DataType) -> Result<Value, Value> {
     let ValueType::Tensor(src_dtype) = input.dtype() else {
         return Err(input);
     };
