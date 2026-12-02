@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 
 use rten_base::bit_set::BitSet;
-use rten_base::byte_cast::FromByteArray;
+use rten_base::byte_cast::{FromByteArray, cast_slice};
 use rten_base::num;
 
 use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 
-use crate::buffer_pool::BufferPool;
+use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{
     InferShapes, InferShapesContext, InferShapesError, SymTensor, SymbolGen, UnaryOp,
 };
@@ -15,91 +15,111 @@ use crate::operator::{
     InPlaceInputs, IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType,
     OutputTypeList, OutputTypesContext,
 };
-use crate::value::{DataType, Value, ValueType, ValueView};
+use crate::ops::map_view_as_bits;
+use crate::value::{BitCastTo, DataType, Value, ValueType, ValueView};
 
 fn cast(pool: &BufferPool, input: ValueView, dtype: DataType) -> Result<Value, OpError> {
-    macro_rules! cast_as {
-        ($x:ident) => {
-            Ok($x.to_tensor_in(pool).into())
-        };
+    // Make the input contiguous, sharing code between types of the same size.
+    map_view_as_bits!(input, input, src_dtype, {
+        if src_dtype == dtype {
+            return Ok(input.to_tensor_in(pool).bit_cast_to(dtype));
+        }
+        let input = input.to_contiguous_in(pool).auto_return(pool);
+        let bytes = cast_slice(input.data()).expect("should cast to bytes");
+        Ok(cast_bytes(pool, bytes, input.shape(), src_dtype, dtype))
+    })
+}
 
-        ($x:ident, $dest_ty:ty) => {
-            Ok($x.map_in(pool, |x| *x as $dest_ty).into())
-        };
+/// Convert elements in `src`, which contains elements of type `src_dtype`,
+/// to `dtype` and return a tensor with a given shape.
+///
+/// `src_dtype` and `dtype` must be different.
+fn cast_bytes(
+    pool: &BufferPool,
+    src: &[u8],
+    shape: &[usize],
+    src_dtype: DataType,
+    dtype: DataType,
+) -> Value {
+    fn convert<S: FromByteArray + num::Cast<D>, D>(
+        pool: &BufferPool,
+        src: &[u8],
+        shape: &[usize],
+    ) -> Tensor<D> {
+        let src: &[S] = cast_slice(src).expect("should be aligned for source type");
+        let mut data = pool.alloc(src.len());
+        data.extend(src.iter().map(|&x| x.cast()));
+        Tensor::from_data(shape, data)
     }
 
-    match dtype {
-        DataType::Int32 => match input {
-            ValueView::Int32Tensor(t) => cast_as!(t),
-            ValueView::FloatTensor(t) => cast_as!(t, i32),
-            ValueView::Int8Tensor(t) => cast_as!(t, i32),
-            ValueView::UInt8Tensor(t) => cast_as!(t, i32),
-
-            // The ONNX Cast op doesn't support sequences, although logically
-            // this could be supported by casting each tensor in the sequence.
-            ValueView::Sequence(_) => Err(OpError::UnsupportedType),
-        },
-        DataType::Float => match input {
-            ValueView::FloatTensor(t) => cast_as!(t),
-            ValueView::Int32Tensor(t) => cast_as!(t, f32),
-            ValueView::Int8Tensor(t) => cast_as!(t, f32),
-            ValueView::UInt8Tensor(t) => cast_as!(t, f32),
-            ValueView::Sequence(_) => Err(OpError::UnsupportedType),
-        },
-        DataType::Int8 => match input {
-            ValueView::Int8Tensor(t) => cast_as!(t),
-            ValueView::FloatTensor(t) => cast_as!(t, i8),
-            ValueView::Int32Tensor(t) => cast_as!(t, i8),
-            ValueView::UInt8Tensor(t) => cast_as!(t, i8),
-            ValueView::Sequence(_) => Err(OpError::UnsupportedType),
-        },
-        DataType::UInt8 => match input {
-            ValueView::UInt8Tensor(t) => cast_as!(t),
-            ValueView::FloatTensor(t) => cast_as!(t, u8),
-            ValueView::Int32Tensor(t) => cast_as!(t, u8),
-            ValueView::Int8Tensor(t) => cast_as!(t, u8),
-            ValueView::Sequence(_) => Err(OpError::UnsupportedType),
-        },
+    use DataType::*;
+    match (src_dtype, dtype) {
+        (Int32, Float) => convert::<i32, f32>(pool, src, shape).into(),
+        (Int32, Int8) => convert::<i32, i8>(pool, src, shape).into(),
+        (Int32, UInt8) => convert::<i32, u8>(pool, src, shape).into(),
+        (Float, Int32) => convert::<f32, i32>(pool, src, shape).into(),
+        (Float, Int8) => convert::<f32, i8>(pool, src, shape).into(),
+        (Float, UInt8) => convert::<f32, u8>(pool, src, shape).into(),
+        (Int8, Int32) => convert::<i8, i32>(pool, src, shape).into(),
+        (Int8, Float) => convert::<i8, f32>(pool, src, shape).into(),
+        (Int8, UInt8) => convert::<i8, u8>(pool, src, shape).into(),
+        (UInt8, Int32) => convert::<u8, i32>(pool, src, shape).into(),
+        (UInt8, Float) => convert::<u8, f32>(pool, src, shape).into(),
+        (UInt8, Int8) => convert::<u8, i8>(pool, src, shape).into(),
+        (Int32, Int32) | (Float, Float) | (Int8, Int8) | (UInt8, UInt8) => {
+            panic!("source and destination types should differ")
+        }
     }
 }
 
-/// Cast a tensor from type T to U in-place.
+/// Cast elements of `data` from type T to U in-place.
 ///
 /// T and U must have the same size and alignment.
-fn cast_tensor<T, U>(mut data: Tensor<T>) -> Tensor<U>
+fn cast_slice_in_place<T, U>(data: &mut [T])
 where
     T: FromByteArray + num::Cast<U>,
     U: FromByteArray<Bytes = T::Bytes, Align = T::Align>,
 {
-    data.apply(|x| num::Cast::<U>::cast(*x).cast_bytes());
-    data.bit_cast()
+    for x in data {
+        *x = num::Cast::<U>::cast(*x).cast_bytes();
+    }
 }
 
 /// Cast elements of `input` to a given dtype in place, or return the input
 /// value if the cast is not possible.
-fn cast_in_place(input: Value, dtype: DataType) -> Result<Value, Value> {
-    match dtype {
-        DataType::Int32 => match input {
-            Value::Int32Tensor(t) => Ok(t.into()),
-            Value::FloatTensor(t) => Ok(cast_tensor::<_, i32>(t).into()),
-            _ => Err(input),
-        },
-        DataType::Float => match input {
-            Value::FloatTensor(t) => Ok(t.into()),
-            Value::Int32Tensor(t) => Ok(cast_tensor::<_, f32>(t).into()),
-            _ => Err(input),
-        },
-        DataType::Int8 => match input {
-            Value::Int8Tensor(t) => Ok(t.into()),
-            Value::UInt8Tensor(t) => Ok(cast_tensor::<_, i8>(t).into()),
-            _ => Err(input),
-        },
-        DataType::UInt8 => match input {
-            Value::UInt8Tensor(t) => Ok(t.into()),
-            Value::Int8Tensor(t) => Ok(cast_tensor::<_, u8>(t).into()),
-            _ => Err(input),
-        },
+fn cast_in_place(mut input: Value, dtype: DataType) -> Result<Value, Value> {
+    let ValueType::Tensor(src_dtype) = input.dtype() else {
+        return Err(input);
+    };
+    if src_dtype == dtype {
+        return Ok(input);
     }
+
+    let cast_ok = match &mut input {
+        Value::FloatTensor(t) if dtype == DataType::Int32 => {
+            t.data_mut().map(cast_slice_in_place::<f32, i32>).is_some()
+        }
+        Value::Int32Tensor(t) if dtype == DataType::Float => {
+            t.data_mut().map(cast_slice_in_place::<i32, f32>).is_some()
+        }
+        Value::UInt8Tensor(t) if dtype == DataType::Int8 => {
+            t.data_mut().map(cast_slice_in_place::<u8, i8>).is_some()
+        }
+        Value::Int8Tensor(t) if dtype == DataType::UInt8 => {
+            t.data_mut().map(cast_slice_in_place::<i8, u8>).is_some()
+        }
+        _ => false,
+    };
+    if !cast_ok {
+        return Err(input);
+    }
+
+    let output = input
+        .into_bits()
+        .expect("should be a tensor")
+        .into_value(dtype)
+        .expect("dtype should have same size");
+    Ok(output)
 }
 
 #[derive(Debug)]
@@ -283,6 +303,7 @@ impl Operator for BitCast {
 #[cfg(test)]
 mod tests {
     use rten_tensor::Tensor;
+    use rten_tensor::prelude::*;
     use rten_testing::TestCases;
 
     use super::{BitCast, Cast, CastLike};
@@ -415,6 +436,56 @@ mod tests {
                 input: Tensor::from([f32::MIN, f32::MAX]).into(),
                 dtype: DataType::Int32,
                 expected: Tensor::from([i32::MIN, i32::MAX]).into(),
+            },
+            // f32 -> u8
+            Case {
+                input: Tensor::from([-1., 1.5, 300.]).into(),
+                dtype: DataType::UInt8,
+                expected: Tensor::from([0u8, 1, 255]).into(),
+            },
+            // i8 -> f32
+            Case {
+                input: Tensor::from([-128i8, 0, 127]).into(),
+                dtype: DataType::Float,
+                expected: Tensor::from([-128., 0., 127.]).into(),
+            },
+            // u8 -> i32
+            Case {
+                input: Tensor::from([0u8, 255]).into(),
+                dtype: DataType::Int32,
+                expected: Tensor::from([0, 255]).into(),
+            },
+            // u8 -> i8
+            Case {
+                input: Tensor::from([0u8, 255]).into(),
+                dtype: DataType::Int8,
+                expected: Tensor::from([0i8, -1]).into(),
+            },
+            // i8 -> u8
+            Case {
+                input: Tensor::from([0i8, -1]).into(),
+                dtype: DataType::UInt8,
+                expected: Tensor::from([0u8, 255]).into(),
+            },
+            // Non-contiguous i32 -> f32
+            Case {
+                input: {
+                    let mut x = Tensor::from([[1, 2], [3, 4]]);
+                    x.transpose();
+                    x.into()
+                },
+                dtype: DataType::Float,
+                expected: Tensor::from([[1., 3.], [2., 4.]]).into(),
+            },
+            // Non-contiguous f32 -> i8
+            Case {
+                input: {
+                    let mut x = Tensor::from([[1., 2.], [3., 4.]]);
+                    x.transpose();
+                    x.into()
+                },
+                dtype: DataType::Int8,
+                expected: Tensor::from([[1i8, 3], [2, 4]]).into(),
             },
         ];
 

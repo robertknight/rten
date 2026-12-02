@@ -277,8 +277,16 @@ macro_rules! impl_cast {
     };
 }
 impl_cast!(i32, f32);
+impl_cast!(i32, i8);
+impl_cast!(i32, u8);
 impl_cast!(f32, i32);
+impl_cast!(f32, i8);
+impl_cast!(f32, u8);
+impl_cast!(i8, i32);
+impl_cast!(i8, f32);
 impl_cast!(i8, u8);
+impl_cast!(u8, i32);
+impl_cast!(u8, f32);
 impl_cast!(u8, i8);
 
 #[cfg(test)]
