@@ -568,12 +568,12 @@ impl GraphOptimizer {
             diag.set_level(level);
         }
 
-        // Remove unused operator outputs.
+        // Remove unused operators and operator outputs.
         //
         // This is done first so that later passes, in particular constant
         // propagation, don't evaluate operators which would fail because an
         // unsupported output was requested.
-        self.remove_unused_outputs(&mut graph_mut);
+        self.remove_unused_nodes(&mut graph_mut);
 
         // Perform shape inference to update type and shape metadata for nodes.
         //
@@ -717,31 +717,51 @@ impl GraphOptimizer {
             }
         }
 
+        // Remove nodes made unused by constant propagation and fusion.
+        // This frees the memory used by eg. quantized weights that were
+        // replaced by dequantized constants.
+        self.remove_unused_nodes(&mut graph_mut);
+
         Ok(graph_mut.finalize_graph())
     }
 
-    /// Mark operator outputs whose values are not used anywhere in the graph
-    /// as unused, and remove the corresponding value nodes.
-    fn remove_unused_outputs(&self, graph: &mut GraphMutator) {
-        let captured_values = graph.graph().subgraph_capture_value_ids();
+    /// Remove operators which do not contribute to graph outputs or subgraph
+    /// captures, together with their output values and any constants that are
+    /// no longer used.
+    fn remove_unused_nodes(&self, graph: &mut GraphMutator) {
+        // Find used nodes by traversing backwards from graph outputs and
+        // values captured by subgraphs.
+        let mut used = FxHashSet::default();
+        let mut pending: Vec<NodeId> = graph.output_ids().to_vec();
+        pending.extend(graph.graph().subgraph_capture_value_ids());
 
-        // Check if a value is used - either as a graph output, captured by a
-        // subgraph or as an input to another operator.
-        let is_used = |value_id: NodeId| {
-            graph.output_ids().contains(&value_id)
-                || captured_values.contains(&value_id)
-                || graph
-                    .graph()
-                    .get_consumers(value_id)
-                    .is_some_and(|consumers| !consumers.is_empty())
-        };
+        while let Some(value_id) = pending.pop() {
+            if !used.insert(value_id) {
+                continue;
+            }
+            let Some((op_id, op)) = graph.graph().get_source_node(value_id) else {
+                continue;
+            };
+            if used.insert(op_id) {
+                pending.extend(op.input_ids().iter().flatten().copied());
+            }
+        }
 
         let unused: Vec<NodeId> = graph
             .graph()
             .iter()
-            .filter_map(|(_, node)| node.as_operator())
-            .flat_map(|op| op.output_ids().iter().flatten().copied())
-            .filter(|&id| !is_used(id))
+            .filter(|(id, node)| {
+                if used.contains(id) {
+                    return false;
+                }
+                match node {
+                    Node::Operator(_) | Node::Constant(_) => true,
+                    // Remove values produced by operators, but not graph
+                    // inputs or captures.
+                    Node::Value(_) => graph.graph().get_source_node(*id).is_some(),
+                }
+            })
+            .map(|(id, _)| id)
             .collect();
 
         graph.remove_nodes(&unused);
