@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Error, Formatter};
 
-use crate::layout::{Layout, MatrixLayout, SizeArray};
-use crate::{AsView, NdTensorView, Storage, TensorBase};
+use crate::layout::Layout;
+use crate::{AsView, Storage, TensorBase};
 
 /// Configuration for debug formatting of a tensor.
 #[derive(Clone, Debug)]
@@ -26,50 +26,138 @@ impl Default for FormatOptions {
     }
 }
 
-/// Format a single vector of a tensor as a list (`[0, 1, 2, ... n]`).
-fn write_vector<'a, T: Debug + 'a>(
+/// Function which formats the element of a tensor at a given index.
+type FormatElement<'a> = dyn Fn(&[usize], &mut Formatter<'_>) -> Result<(), Error> + 'a;
+
+/// A [`Debug`]-implementing wrapper around an element of a tensor.
+struct Element<'a> {
+    index: &'a [usize],
+    fmt_elem: &'a FormatElement<'a>,
+}
+
+impl Debug for Element<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
+        (self.fmt_elem)(self.index, f)
+    }
+}
+
+/// Format a vector from a tensor as a list (`[0, 1, 2, ... n]`).
+///
+/// The vector consists of the `len` elements whose index matches `index`
+/// except in the last dimension.
+fn write_vector(
     opts: &FormatOptions,
     f: &mut Formatter<'_>,
-    row: NdTensorView<T, 1>,
+    index: &mut [usize],
+    len: usize,
+    fmt_elem: &FormatElement,
 ) -> Result<(), Error> {
-    let mut entries = row.iter();
     let head_len = opts.max_columns / 2;
     let tail_len = opts.max_columns.div_ceil(2);
-    let body_len = row.len().saturating_sub(head_len + tail_len);
+    let body_len = len.saturating_sub(head_len + tail_len);
+    let last = index.len() - 1;
 
     let mut data_fmt = f.debug_list();
-    data_fmt.entries(entries.by_ref().take(head_len));
-    if body_len > 0 {
-        data_fmt.entry(&format_args!("..."));
-        entries.nth(body_len - 1);
+    for i in (0..head_len.min(len)).chain(head_len + body_len..len) {
+        if body_len > 0 && i == head_len + body_len {
+            data_fmt.entry(&format_args!("..."));
+        }
+        index[last] = i;
+        data_fmt.entry(&Element { index, fmt_elem });
     }
-    data_fmt.entries(entries);
     data_fmt.finish()
 }
 
-/// Format a single sub-matrix from a tensor.
+/// Format a sub-matrix from a tensor.
+///
+/// The sub-matrix consists of the elements whose index matches `index`
+/// except in the last two dimensions.
 ///
 /// `extra_indent` specifies the amount of additional indentation to
 /// apply to rows after the first one. The first row is assumed not to
 /// require any indentation.
-fn write_matrix<T: Debug>(
+fn write_matrix(
     opts: &FormatOptions,
     f: &mut Formatter<'_>,
-    mat: NdTensorView<T, 2>,
+    index: &mut [usize],
+    shape: [usize; 2],
     extra_indent: usize,
+    fmt_elem: &FormatElement,
 ) -> Result<(), Error> {
-    write!(f, "[")?;
-    for row in 0..mat.rows().min(opts.max_rows) {
-        write_vector(opts, f, mat.slice(row))?;
+    let [rows, cols] = shape;
+    let row_dim = index.len() - 2;
 
-        if row < mat.rows().min(opts.max_rows) - 1 {
+    write!(f, "[")?;
+    for row in 0..rows.min(opts.max_rows) {
+        index[row_dim] = row;
+        write_vector(opts, f, index, cols, fmt_elem)?;
+
+        if row < rows.min(opts.max_rows) - 1 {
             write!(f, ",\n{:>width$}", ' ', width = extra_indent + 1)?;
-        } else if mat.rows() > opts.max_rows {
+        } else if rows > opts.max_rows {
             write!(f, ",\n{}...", " ".repeat(extra_indent + 1))?;
         }
     }
     write!(f, "]")?;
     Ok(())
+}
+
+/// Format a tensor with a given shape and strides.
+fn write_tensor(
+    opts: &FormatOptions,
+    f: &mut Formatter<'_>,
+    shape: &[usize],
+    strides: &[usize],
+    fmt_elem: &FormatElement,
+) -> Result<(), Error> {
+    let mut index = vec![0; shape.len()];
+
+    match shape.len() {
+        0 => write!(
+            f,
+            "({:?})",
+            Element {
+                index: &index,
+                fmt_elem
+            }
+        )?,
+        1 => write_vector(opts, f, &mut index, shape[0], fmt_elem)?,
+        n => {
+            // Format tensors with >= 2 dims as a sequence of matrices.
+            let outer_dims = n - 2;
+            write!(f, "{}", "[".repeat(outer_dims))?;
+
+            let n_matrices: usize = shape.iter().take(outer_dims).product();
+            let matrix_shape = [shape[n - 2], shape[n - 1]];
+
+            for i in 0..n_matrices.min(opts.max_matrices) {
+                if i > 0 {
+                    write!(f, "{}", " ".repeat(outer_dims))?;
+
+                    // Advance to the index of the next matrix.
+                    for dim in (0..outer_dims).rev() {
+                        index[dim] += 1;
+                        if index[dim] < shape[dim] {
+                            break;
+                        }
+                        index[dim] = 0;
+                    }
+                }
+
+                write_matrix(opts, f, &mut index, matrix_shape, outer_dims, fmt_elem)?;
+
+                if i < n_matrices.min(opts.max_matrices) - 1 {
+                    write!(f, ",\n\n")?;
+                } else if n_matrices > opts.max_matrices {
+                    write!(f, "\n\n{}...\n\n", " ".repeat(outer_dims))?;
+                }
+            }
+
+            write!(f, "{}", "]".repeat(outer_dims))?;
+        }
+    }
+
+    write!(f, ", shape={:?}, strides={:?}", shape, strides)
 }
 
 /// A [`Debug`]-implementing wrapper around a tensor reference with custom
@@ -90,46 +178,13 @@ where
     S::Elem: Debug,
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
-        let tensor = self.tensor;
-
-        match tensor.ndim() {
-            0 => write!(f, "({:?})", tensor.item().unwrap())?,
-            1 => write_vector(&self.opts, f, tensor.nd_view())?,
-            n => {
-                // Format tensors with >= 2 dims as a sequence of matrices.
-                let outer_dims = n - 2;
-                write!(f, "{}", "[".repeat(outer_dims))?;
-
-                let n_matrices: usize = tensor.shape().iter().take(outer_dims).product();
-
-                for (i, mat) in tensor
-                    .inner_iter::<2>()
-                    .enumerate()
-                    .take(self.opts.max_matrices)
-                {
-                    if i > 0 {
-                        write!(f, "{}", " ".repeat(outer_dims))?;
-                    }
-
-                    write_matrix(&self.opts, f, mat, outer_dims)?;
-
-                    if i < n_matrices.min(self.opts.max_matrices) - 1 {
-                        write!(f, ",\n\n")?;
-                    } else if n_matrices > self.opts.max_matrices {
-                        write!(f, "\n\n{}...\n\n", " ".repeat(outer_dims))?;
-                    }
-                }
-
-                write!(f, "{}", "]".repeat(outer_dims))?;
-            }
-        }
-
-        write!(
-            f,
-            ", shape={:?}, strides={:?}",
-            tensor.shape(),
-            tensor.strides()
-        )
+        // Format elements via a type-erased function, so that only this
+        // function is duplicated for each element type.
+        let tensor = self.tensor.as_dyn();
+        let fmt_elem = |index: &[usize], f: &mut Formatter<'_>| {
+            tensor.get(index).expect("index should be valid").fmt(f)
+        };
+        write_tensor(&self.opts, f, tensor.shape(), tensor.strides(), &fmt_elem)
     }
 }
 
@@ -148,6 +203,7 @@ mod tests {
 
     use super::{FormatOptions, FormatTensor};
     use crate::Tensor;
+    use crate::prelude::*;
 
     #[test]
     fn test_debug() {
@@ -221,6 +277,33 @@ mod tests {
                 expected: "
 [[1.0, 2.0],
  [3.0, 4.0]], shape=[2, 2], strides=[2, 1]"
+                    .trim(),
+            },
+            // Transposed matrix
+            Case {
+                tensor: {
+                    let mut x = Tensor::from([[1., 2.], [3., 4.]]);
+                    x.transpose();
+                    x
+                },
+                opts: FormatOptions::default(),
+                expected: "
+[[1.0, 3.0],
+ [2.0, 4.0]], shape=[2, 2], strides=[1, 2]"
+                    .trim(),
+            },
+            // Tensor with multiple outer dimensions
+            Case {
+                tensor: Tensor::arange(1., 9., None).into_shape([2, 2, 1, 2].as_slice()),
+                opts: FormatOptions::default(),
+                expected: "
+[[[[1.0, 2.0]],
+
+  [[3.0, 4.0]],
+
+  [[5.0, 6.0]],
+
+  [[7.0, 8.0]]]], shape=[2, 2, 1, 2], strides=[4, 2, 2, 1]"
                     .trim(),
             },
             // Matrix with elided rows
