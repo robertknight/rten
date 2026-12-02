@@ -2,6 +2,7 @@ use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 use rten_base::bit_set::BitSet;
+use rten_parallel::ErasedForEach;
 use rten_parallel::par_init_chunks;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
@@ -182,7 +183,7 @@ fn normalize_each_channel<'a>(
         .lanes_mut(1)
         .into_par_iter()
         .enumerate()
-        .for_each(|(batch_chan, mut chan)| {
+        .for_each_erased(|(batch_chan, mut chan)| {
             let chan_idx = batch_chan % chans;
             let chan_data = chan.as_slice_mut().unwrap();
             normalize_slice(chan_data.into(), chan_opts(chan_idx));
@@ -724,7 +725,7 @@ fn normalize_lanes<T: Clone + Send, F: Fn(&mut [T]) + Send + Sync>(
         let n_lanes_per_grain = grain_size.div_ceil(lane_size);
         out_data
             .par_chunks_mut(n_lanes_per_grain * lane_size)
-            .for_each(move |grain| {
+            .for_each_erased(move |grain| {
                 grain.chunks_mut(lane_size).for_each(&apply_op);
             });
     }

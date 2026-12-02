@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use rten_base::iter::range_chunks;
 use rten_base::num::div_ceil;
 use rten_gemm::{GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions};
+use rten_parallel::ErasedForEach;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView};
@@ -96,7 +97,7 @@ fn col2im(
         .axis_iter_mut(0)
         .into_par_iter()
         .enumerate()
-        .for_each(|(out_c, mut out_img)| {
+        .for_each_erased(|(out_c, mut out_img)| {
             // Initialize each output channel just before we accumulate into it.
             out_img.fill(MaybeUninit::new(bias.map(|b| b[[out_c]]).unwrap_or(0.)));
 

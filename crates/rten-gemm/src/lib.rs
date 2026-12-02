@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use rten_base::byte_cast::FromByteArray;
 use rten_base::iter::range_chunks;
 use rten_base::num::Identities;
+use rten_parallel::ErasedForEach;
 use rten_parallel::par_iter::MaybeParIter;
 use rten_tensor::layout::{MutLayout, OverlapPolicy};
 use rten_tensor::prelude::*;
@@ -755,7 +756,7 @@ fn gemv<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     out_data
         .par_chunks_mut(b_block_size)
         .enumerate()
-        .for_each(|(col_block_idx, out_chunk)| {
+        .for_each_erased(|(col_block_idx, out_chunk)| {
             let col_block =
                 (col_block_idx * b_block_size)..((col_block_idx + 1) * b_block_size).min(b_cols);
             let mut effective_beta = beta;

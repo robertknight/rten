@@ -1,6 +1,7 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
+use rten_parallel::ErasedForEach;
 use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
@@ -255,7 +256,7 @@ where
             .zip(input.axis_iter(axis))
             .zip(scale.iter())
             .zip(zero_point.iter())
-            .for_each(|(((mut out_slice, in_slice), &scale), &zero_point)| {
+            .for_each_erased(|(((mut out_slice, in_slice), &scale), &zero_point)| {
                 let inv_scale = 1. / scale;
                 for (y, &x) in out_slice.iter_mut().zip(in_slice.iter()) {
                     y.write(x.quantize(inv_scale, zero_point));

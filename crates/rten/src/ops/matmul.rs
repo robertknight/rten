@@ -6,6 +6,7 @@ use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOptions, GemmOutT,
     GemmUninitOptions, PackedBMatrix, QuantParams,
 };
+use rten_parallel::ErasedForEach;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{CowTensor, Matrix, NdTensorView, Tensor, TensorView};
@@ -789,17 +790,19 @@ pub fn cast_scale(
 
             // Convert i32 elements to f32 in-place and multiply by column scale.
             let output_data = data.data_mut().expect("should be contiguous");
-            output_data.par_chunks_mut(scale.len()).for_each(|chunk| {
-                for (el, scale) in chunk.iter_mut().zip(scale_data) {
-                    let scaled = *el as f32 * scale;
-                    *el = scaled.cast_bytes();
-                }
-            });
+            output_data
+                .par_chunks_mut(scale.len())
+                .for_each_erased(|chunk| {
+                    for (el, scale) in chunk.iter_mut().zip(scale_data) {
+                        let scaled = *el as f32 * scale;
+                        *el = scaled.cast_bytes();
+                    }
+                });
         }
         OutputScale::Scalar(scale) => {
             // Convert i32 elements to f32 in-place and multiply by column scale.
             let output_data = data.data_mut().expect("should be contiguous");
-            output_data.par_iter_mut().for_each(|el| {
+            output_data.par_iter_mut().for_each_erased(|el| {
                 let scaled = *el as f32 * scale;
                 *el = scaled.cast_bytes();
             });
