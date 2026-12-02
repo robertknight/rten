@@ -3,6 +3,7 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use rten_base::bit_set::BitSet;
 use rten_base::iter::range_chunks;
+use rten_parallel::ErasedForEach;
 use rten_parallel::par_iter::ParIter;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
@@ -189,7 +190,7 @@ fn bilinear_resize(
         .axis_chunks_mut(1, row_chunk)
         .into_par_iter()
         .zip(ParIter::from(range_chunks(0..rows, row_chunk)))
-        .map(|(mut out_row_chunk, out_row_range)| {
+        .map_sum_erased(|(mut out_row_chunk, out_row_range)| {
             for y in out_row_range.clone() {
                 let in_y = input_coord(y, inv_scale_y, coord_mode, in_rows, rows)
                     .clamp(0., in_rows as f32 - 1.);
@@ -241,8 +242,7 @@ fn bilinear_resize(
                 }
             }
             out_row_chunk.len()
-        })
-        .sum::<usize>();
+        });
     assert!(n_init == output.len());
 }
 
@@ -446,7 +446,7 @@ fn resize_4d(
             .axis_chunks_mut(0, CHAN_GROUP_SIZE)
             .into_par_iter()
             .zip(in_image.axis_chunks(0, CHAN_GROUP_SIZE))
-            .map(|(mut out_chans, in_chans)| {
+            .map_sum_erased(|(mut out_chans, in_chans)| {
                 match mode {
                     ResizeMode::Nearest => {
                         nearest_resize(
@@ -462,8 +462,7 @@ fn resize_4d(
                     }
                 };
                 out_chans.len()
-            })
-            .sum::<usize>();
+            });
     }
 
     assert!(n_init == output.len());
