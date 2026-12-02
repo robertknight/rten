@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use rten_parallel::ErasedForEach;
 use std::mem::MaybeUninit;
 
 use rten_shape_inference::UnaryOp;
@@ -258,7 +259,7 @@ pub fn gather_elements<T: Copy + Default + Send + Sync + std::fmt::Debug>(
             .par_chunks(input.size(axis))
             .zip(indices_data.par_chunks(idx_size))
             .zip(output.data_mut().unwrap().par_chunks_mut(idx_size))
-            .try_for_each(|((data_lane, index_lane), out_lane)| {
+            .try_for_each_erased(|((data_lane, index_lane), out_lane)| {
                 gather_lane(data_lane, index_lane.iter(), out_lane.iter_mut())
             })?;
     } else {
