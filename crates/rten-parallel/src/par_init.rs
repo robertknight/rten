@@ -2,6 +2,8 @@ use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 
+use crate::erased::ErasedForEach;
+
 /// Pointer wrapper which can be shared across threads.
 struct SendPtr<T>(*mut T);
 
@@ -17,10 +19,9 @@ unsafe impl<T: Send> Sync for SendPtr<T> {}
 
 /// Call `f` in parallel for each index in `0..n`.
 ///
-/// This is not generic so that Rayon's machinery is only instantiated once
-/// for all callers.
+/// This is not generic so that it is only instantiated once for all callers.
 pub fn par_for_each_index(n: usize, f: &(dyn Fn(usize) + Sync)) {
-    (0..n).into_par_iter().for_each(f);
+    (0..n).into_par_iter().for_each_erased(f);
 }
 
 /// Initialize chunks of a buffer in parallel.
