@@ -570,23 +570,43 @@ pub fn zero_point_to_vec<T>(
     }
 }
 
-/// Convert an int8 or uint8 tensor and its zero-point vector to `u8` by
-/// shifting the values using [`ShiftCast`].
+/// Variant of [`zero_point_to_vec`] which returns a vector of zeros if
+/// `zero_point` is `None`.
+fn zero_point_or_default<T: Copy + Default>(
+    zero_point: Option<TensorView<T>>,
+    len: usize,
+) -> Result<Vec<T>, OpError> {
+    Ok(zero_point_to_vec(zero_point, len)?
+        .map(|zp| zp.to_vec())
+        .unwrap_or_else(|| vec![T::default(); len]))
+}
+
+/// Convert an int8 or uint8 tensor and its zero point to `u8` by shifting the
+/// values using [`ShiftCast`].
+///
+/// The zero point may be a scalar or a vector of length `zero_len`, and
+/// defaults to zero. It is returned as a vector of length `zero_len`.
 ///
 /// This is a cheap no-op cast if the tensor is already `u8`.
 ///
 /// This is needed for preparing the LHS operand of an int8 matmul as the GEMM
 /// implementation currently only supports `u8 x i8 -> i32`.
+//
+// Not inlined so that callers which are generic over both operand types
+// instantiate this once per type, rather than once per pair of types.
+#[inline(never)]
 pub(crate) fn shift_cast_gemm_lhs_to_u8<'a, T>(
     pool: &BufferPool,
     tensor: TensorView<'a, T>,
-    zero_point: Vec<T>,
-) -> (CowTensor<'a, u8>, Vec<u8>)
+    zero_point: Option<TensorView<T>>,
+    zero_len: usize,
+) -> Result<(CowTensor<'a, u8>, Vec<u8>), OpError>
 where
     T: Copy + Default + Into<i16> + ShiftCast<u8> + 'static,
     TensorView<'a, T>: ShiftCast<CowTensor<'a, u8>>,
-    Vec<T>: ShiftCast<Vec<u8>>,
 {
+    let zero_point = zero_point_or_default(zero_point, zero_len)?;
+
     if TypeId::of::<T>() == TypeId::of::<i8>() {
         let gemm = GemmExecutor::<u8, i8, i32>::default();
         if gemm.may_saturate() {
@@ -612,11 +632,30 @@ where
                 .into_iter()
                 .map(|v| (v.into() + shift) as u8)
                 .collect();
-            return (cast.into_cow(), zero_cast);
+            return Ok((cast.into_cow(), zero_cast));
         }
     }
     // No-op cast when `T` is already `u8`, otherwise a regular sign flip.
-    (tensor.shift_cast_in(pool), zero_point.shift_cast())
+    Ok((tensor.shift_cast_in(pool), zero_point.shift_cast()))
+}
+
+/// Convert an int8 or uint8 tensor and its zero point to `i8` by shifting the
+/// values using [`ShiftCast`].
+///
+/// This is the RHS counterpart of [`shift_cast_gemm_lhs_to_u8`].
+#[inline(never)]
+fn shift_cast_gemm_rhs_to_i8<'a, T>(
+    pool: &BufferPool,
+    tensor: TensorView<'a, T>,
+    zero_point: Option<TensorView<T>>,
+    zero_len: usize,
+) -> Result<(CowTensor<'a, i8>, Vec<i8>), OpError>
+where
+    T: Copy + Default + ShiftCast<i8>,
+    TensorView<'a, T>: ShiftCast<CowTensor<'a, i8>>,
+{
+    let zero_point = zero_point_or_default(zero_point, zero_len)?;
+    Ok((tensor.shift_cast_in(pool), zero_point.shift_cast()))
 }
 
 pub fn matmul_integer<LhsT, RhsT>(
@@ -644,18 +683,27 @@ where
         1
     };
 
-    let a_zero = zero_point_to_vec(a_zero_point, a_rows)?
-        .map(|zp| zp.to_vec())
-        .unwrap_or_else(|| vec![LhsT::default(); a_rows]);
-    let b_zero = zero_point_to_vec(b_zero_point, b_cols)?
-        .map(|zp| zp.to_vec())
-        .unwrap_or_else(|| vec![RhsT::default(); b_cols]);
+    let (a_cast, a_zero_cast) = shift_cast_gemm_lhs_to_u8(pool, a, a_zero_point, a_rows)?;
+    let (b_cast, b_zero_cast) = shift_cast_gemm_rhs_to_i8(pool, b, b_zero_point, b_cols)?;
+    matmul_integer_u8_i8(pool, a_cast, a_zero_cast, b_cast, b_zero_cast, packed_b)
+}
 
-    let (a_cast, a_zero_cast) = shift_cast_gemm_lhs_to_u8(pool, a, a_zero);
+/// Variant of [`matmul_integer`] for operands that have already been converted
+/// to the types the GEMM supports.
+//
+// This is separate from `matmul_integer` so that it is compiled once, rather
+// than once per pair of operand types.
+#[inline(never)]
+fn matmul_integer_u8_i8(
+    pool: &BufferPool,
+    a_cast: CowTensor<u8>,
+    a_zero_cast: Vec<u8>,
+    b_cast: CowTensor<i8>,
+    b_zero_cast: Vec<i8>,
+    packed_b: Option<&PackedBMatrix<i8>>,
+) -> Result<Tensor<i32>, OpError> {
     let a_cast = a_cast.auto_return(pool);
-
-    let b_cast = b.shift_cast_in(pool).auto_return(pool);
-    let b_zero_cast: Vec<i8> = b_zero.shift_cast();
+    let b_cast = b_cast.auto_return(pool);
 
     let a_quant = QuantParams {
         zero_point: a_zero_cast.as_slice(),

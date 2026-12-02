@@ -9,14 +9,14 @@ use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{CowTensor, NdTensor, NdTensorView, Tensor, TensorView};
 
-use crate::buffer_pool::{AutoReturn, BufferPool, PoolRef};
+use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext, check_eq, static_dims,
 };
 use crate::ops::Padding;
-use crate::ops::matmul::{OutputScale, cast_scale, shift_cast_gemm_lhs_to_u8, zero_point_to_vec};
+use crate::ops::matmul::{OutputScale, cast_scale, shift_cast_gemm_lhs_to_u8};
 use crate::ops::pooling::{RoundMode, calc_output_size_and_padding};
 use crate::shift_cast::ShiftCast;
 use crate::value::{DataType, ValueType, ValueView};
@@ -460,14 +460,42 @@ where
     } else {
         X::default()
     };
-    let kernel_zero = zero_point_to_vec(kernel_zero, out_chans)?
-        .map(|zp| zp.to_vec())
-        .unwrap_or_else(|| vec![W::default(); out_chans]);
-
-    let input: PoolRef<CowTensor<i8>> = input.shift_cast_in(pool).auto_return(pool);
+    let input: CowTensor<i8> = input.shift_cast_in(pool);
     let input_zero: i8 = input_zero.shift_cast();
+    let (kernel, kernel_zero) = shift_cast_gemm_lhs_to_u8(pool, kernel, kernel_zero, out_chans)?;
 
-    let (kernel, kernel_zero) = shift_cast_gemm_lhs_to_u8(pool, kernel, kernel_zero);
+    conv_integer_i8_u8(
+        pool,
+        input,
+        input_zero,
+        kernel,
+        kernel_zero,
+        padding,
+        groups,
+        strides,
+        dilations,
+    )
+}
+
+/// Variant of [`conv_integer`] for operands that have already been converted
+/// to the types the GEMM supports.
+//
+// This is separate from `conv_integer` so that it is compiled once, rather
+// than once per pair of operand types.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn conv_integer_i8_u8(
+    pool: &BufferPool,
+    input: CowTensor<i8>,
+    input_zero: i8,
+    kernel: CowTensor<u8>,
+    kernel_zero: Vec<u8>,
+    padding: Padding,
+    groups: usize,
+    strides: &[usize],
+    dilations: &[usize],
+) -> Result<Tensor<i32>, OpError> {
+    let input = input.auto_return(pool);
     let kernel = kernel.auto_return(pool);
 
     conv_impl::<i8, u8, i32>(
