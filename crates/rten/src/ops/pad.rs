@@ -10,8 +10,8 @@ use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext,
 };
-use crate::ops::map_value_view;
-use crate::value::ValueView;
+use crate::ops::map_view_as_bits;
+use crate::value::{BitCastTo, DataType, Scalar, ValueType};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PadMode {
@@ -341,9 +341,29 @@ impl Operator for Pad {
             ));
         }
 
-        map_value_view!(input, x, {
-            let const_val = inputs.get_as(2)?.unwrap_or_default();
-            pad(ctx.pool(), x, &pads, self.mode, const_val).into_op_result()
+        let ValueType::Tensor(dtype) = input.dtype() else {
+            return Err(OpError::UnsupportedType);
+        };
+
+        let const_val = match dtype {
+            DataType::Float => Scalar::Float(inputs.get_as(2)?.unwrap_or_default()),
+            DataType::Int32 => Scalar::Int32(inputs.get_as(2)?.unwrap_or_default()),
+            DataType::Int8 => Scalar::Int8(inputs.get_as(2)?.unwrap_or_default()),
+            DataType::UInt8 => Scalar::UInt8(inputs.get_as(2)?.unwrap_or_default()),
+        };
+
+        map_view_as_bits!(input, x, dtype, {
+            pad(
+                ctx.pool(),
+                x,
+                &pads,
+                self.mode,
+                const_val
+                    .bit_cast()
+                    .expect("pad value size should match element size"),
+            )
+            .map(|out| out.bit_cast_to(dtype))
+            .into_op_result()
         })
     }
 
