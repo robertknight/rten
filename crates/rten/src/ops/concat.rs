@@ -13,8 +13,8 @@ use crate::operator::{
     InPlaceInputs, InputList, IntoOpResult, OpError, OpRunContext, Operator, OutputList,
     OutputType, OutputTypeList, OutputTypesContext,
 };
-use crate::ops::{map_value, map_value_as_bits, map_value_view, map_view_as_bits, resolve_axis};
-use crate::value::{BitCastTo, TryFromValueError, Value, ValueView};
+use crate::ops::{map_value_as_bits, map_view_as_bits, resolve_axis};
+use crate::value::{BitCastTo, BitsView, DataType};
 
 /// Return the shape formed by concatenating all tensors along a given axis.
 fn concatenated_shape<T: Copy>(
@@ -46,18 +46,27 @@ fn concatenated_shape<T: Copy>(
     Ok(out_shape)
 }
 
-fn typed_inputs<'a, T>(
+/// Return the inputs of an operator as tensors with elements of type `X`,
+/// skipping missing inputs.
+///
+/// Inputs must have type `dtype`, which has the same size as `X`. `_like` is
+/// used to infer `X`.
+fn bits_inputs<'a, X>(
     inputs: &InputList<'a>,
-    _: TensorView<T>,
-) -> Result<SmallVec<[TensorView<'a, T>; 4]>, OpError>
+    dtype: DataType,
+    _like: TensorView<X>,
+) -> Result<SmallVec<[TensorView<'a, X>; 4]>, OpError>
 where
-    TensorView<'a, T>: TryFrom<ValueView<'a>, Error = TryFromValueError>,
+    TensorView<'a, X>: TryFrom<BitsView<'a>>,
 {
-    let mut typed_inputs: SmallVec<_> = SmallVec::with_capacity(inputs.len());
+    let mut bits_inputs: SmallVec<_> = SmallVec::with_capacity(inputs.len());
     for input in inputs.iter().flatten() {
-        typed_inputs.push(input.try_into()?);
+        let input = input
+            .bits_as(dtype)
+            .map_err(|_| OpError::invalid_value("inputs must have the same type"))?;
+        bits_inputs.push(input);
     }
-    Ok(typed_inputs)
+    Ok(bits_inputs)
 }
 
 fn concat_impl<T: Copy>(
@@ -121,10 +130,11 @@ impl Operator for Concat {
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
         let first = inputs.require(0)?;
-        map_value_view!(first, first, [FloatTensor, Int32Tensor], {
-            let typed_inputs = typed_inputs(inputs, first)?;
-            concat(ctx.pool(), &typed_inputs, self.axis).into_op_result()
+        map_view_as_bits!(first, first, dtype, {
+            let inputs = bits_inputs(inputs, dtype, first)?;
+            concat(ctx.pool(), &inputs, self.axis).map(|out| out.bit_cast_to(dtype))
         })
+        .into_op_result()
     }
 
     fn in_place_inputs(&self) -> BitSet<u16> {
@@ -146,10 +156,11 @@ impl Operator for Concat {
         ctx: &OpRunContext,
     ) -> Result<OutputList, OpError> {
         let input = in_place.into_single();
-        map_value!(input, input, [FloatTensor, Int32Tensor], {
-            let typed_inputs = typed_inputs(ctx.inputs(), input.view())?;
-            concat_in_place(ctx.pool(), input, &typed_inputs, self.axis).into_op_result()
+        map_value_as_bits!(input, input, dtype, {
+            let inputs = bits_inputs(ctx.inputs(), dtype, input.view())?;
+            concat_in_place(ctx.pool(), input, &inputs, self.axis).map(|out| out.bit_cast_to(dtype))
         })
+        .into_op_result()
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -330,7 +341,7 @@ mod tests {
     use crate::ops::OpError;
     use crate::value::Value;
 
-    use super::{Tile, concat, concat_in_place, tile};
+    use super::{Concat, Tile, concat, concat_in_place, tile};
 
     fn from_slice<T: Clone>(data: &[T]) -> Tensor<T> {
         Tensor::from_data(&[data.len()], data.to_vec())
@@ -517,6 +528,60 @@ mod tests {
             let result = tile(&pool, input.view(), repeats.nd_view()).unwrap();
             expect_equal(&result, expected).unwrap();
         });
+    }
+
+    #[test]
+    fn test_concat_op_dtypes() {
+        #[derive(Debug)]
+        struct Case {
+            inputs: [Value; 2],
+            expected: Value,
+        }
+
+        let cases = [
+            Case {
+                inputs: [Tensor::from([1., 2.]).into(), Tensor::from([3.]).into()],
+                expected: Tensor::from([1., 2., 3.]).into(),
+            },
+            Case {
+                inputs: [Tensor::from([1, 2]).into(), Tensor::from([3]).into()],
+                expected: Tensor::from([1, 2, 3]).into(),
+            },
+            Case {
+                inputs: [Tensor::from([1i8, 2]).into(), Tensor::from([3i8]).into()],
+                expected: Tensor::from([1i8, 2, 3]).into(),
+            },
+            Case {
+                inputs: [Tensor::from([1u8, 2]).into(), Tensor::from([3u8]).into()],
+                expected: Tensor::from([1u8, 2, 3]).into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = Concat { axis: 0 };
+            let [a, b] = &case.inputs;
+
+            let result: Value = op.run_simple((a.as_view(), b.as_view())).unwrap();
+            assert_eq!(result, case.expected);
+
+            let result: Value = op.run_simple_in_place(a.clone(), b.as_view()).unwrap();
+            assert_eq!(result, case.expected);
+        })
+    }
+
+    #[test]
+    fn test_concat_op_mixed_types() {
+        // Use types with the same element width.
+        let a = Tensor::from([1., 2.]);
+        let b = Tensor::from([3]);
+        let op = Concat { axis: 0 };
+        let expected = || OpError::invalid_value("inputs must have the same type");
+
+        let result: Result<Value, _> = op.run_simple((a.view(), b.view()));
+        assert_eq!(result.err(), Some(expected()));
+
+        let result: Result<Value, _> = op.run_simple_in_place(a.clone(), b.view());
+        assert_eq!(result.err(), Some(expected()));
     }
 
     #[test]
