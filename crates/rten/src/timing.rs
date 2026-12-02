@@ -277,7 +277,7 @@ impl FormattedRunTiming<'_> {
     /// Create a table that breaks down execution times for all runs of `op_name`
     /// by input shape.
     fn timing_by_shape_table(&self, op_name: &str) -> impl Table {
-        let mut time_by_shape_rows: Vec<TimingByShapeRecord> = self
+        let time_by_shape_rows: Vec<TimingByShapeRecord> = self
             .timing
             .records
             .iter()
@@ -316,17 +316,24 @@ impl FormattedRunTiming<'_> {
             )
             .collect();
 
-        time_by_shape_rows.sort_by(|a, b| a.total_duration.cmp(&b.total_duration).reverse());
+        let keys: Vec<_> = time_by_shape_rows
+            .iter()
+            .map(|row| (row.shape.as_str(), row.total_duration))
+            .collect();
+        let order = display_order(&keys, &TimingSort::ByTime);
+        let mut rows: Vec<_> = time_by_shape_rows.into_iter().map(Some).collect();
+        let rows = order
+            .into_iter()
+            .map(|i| rows[i].take().expect("index should be unique"))
+            .collect();
 
-        TimingByShapeTable {
-            rows: time_by_shape_rows,
-        }
+        TimingByShapeTable { rows }
     }
 }
 
 impl fmt::Display for FormattedRunTiming<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> std::fmt::Result {
-        let mut op_timings: Vec<_> = self
+        let op_timings: Vec<_> = self
             .timing
             .records
             .iter()
@@ -338,14 +345,10 @@ impl fmt::Display for FormattedRunTiming<'_> {
             .into_iter()
             .collect();
 
-        op_timings.sort_by(|(a_name, a_time), (b_name, b_time)| match self.sort {
-            TimingSort::ByName => a_name.cmp(b_name),
-            TimingSort::ByTime => a_time.cmp(b_time).reverse(),
-        });
-
-        let rows: Vec<_> = op_timings
+        let rows: Vec<_> = display_order(&op_timings, &self.sort)
             .into_iter()
-            .map(|(op_name, op_total_time)| {
+            .map(|i| {
+                let (op_name, op_total_time) = op_timings[i];
                 let op_total_time_ms = op_total_time.as_secs_f64() * 1000.0;
                 let total_time_ms = self.timing.total_time.as_secs_f64() * 1000.0;
                 let run_percent = (op_total_time_ms / total_time_ms) * 100.;
@@ -379,6 +382,23 @@ impl fmt::Display for FormattedRunTiming<'_> {
 
         Ok(())
     }
+}
+
+/// Return the order in which to display rows with the given names and
+/// durations.
+///
+/// Rows with equal durations are ordered by name.
+fn display_order(rows: &[(&str, Duration)], sort: &TimingSort) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (a_name, a_time) = rows[a];
+        let (b_name, b_time) = rows[b];
+        match sort {
+            TimingSort::ByName => a_name.cmp(b_name),
+            TimingSort::ByTime => b_time.cmp(&a_time).then(a_name.cmp(b_name)),
+        }
+    });
+    order
 }
 
 /// Timing record for a single graph computation step.
