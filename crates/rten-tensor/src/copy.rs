@@ -4,10 +4,11 @@ use rten_base::iter::{range_chunks, range_chunks_exact};
 use smallvec::SmallVec;
 
 use crate::assume_init::AssumeInit;
+use crate::iterators::for_each_inner_4d;
 use crate::layout::MatrixLayout;
 use crate::slice_range::{IndexRange, SliceItem};
 use crate::storage::{Storage, StorageMut};
-use crate::{AsView, Layout};
+use crate::{AsView, Layout, TensorBase};
 use crate::{Matrix, MatrixMut, NdTensorView, NdTensorViewMut, TensorView, TensorViewMut};
 
 /// Tile size for blocked copy. A tile should fit in registers for 32-bit
@@ -442,7 +443,10 @@ pub fn map_into_slice<T, R, F: Fn(&T) -> R>(
     // duplicate code for each map function `F`.
 
     let mut out_offset = 0;
-    src.inner_iter::<4>().for_each(|src| {
+    let layout = src.layout().clone();
+    let data = src.storage();
+    for_each_inner_4d(&layout, &mut |inner_layout, range| {
+        let src = TensorBase::from_storage_and_layout(data.slice(range), *inner_layout);
         for i0 in 0..src.size(0) {
             for i1 in 0..src.size(1) {
                 for i2 in 0..src.size(2) {
