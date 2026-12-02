@@ -137,8 +137,53 @@ fn is_known_copy_type<T>() -> bool {
         typeid::of::<u16>(),
         typeid::of::<u8>(),
         typeid::of::<i8>(),
+        typeid::of::<i64>(),
+        typeid::of::<u64>(),
+        typeid::of::<f64>(),
+        typeid::of::<u32>(),
     ]
     .contains(&typeid::of::<T>())
+}
+
+/// Return true if `T` is a type that is known to be `Copy`, or `MaybeUninit`
+/// of such a type.
+fn is_known_copy_or_uninit_type<T>() -> bool {
+    is_known_copy_type::<T>()
+        || [
+            typeid::of::<MaybeUninit<f32>>(),
+            typeid::of::<MaybeUninit<i32>>(),
+            typeid::of::<MaybeUninit<u32>>(),
+            typeid::of::<MaybeUninit<i16>>(),
+            typeid::of::<MaybeUninit<u16>>(),
+            typeid::of::<MaybeUninit<i8>>(),
+            typeid::of::<MaybeUninit<u8>>(),
+            typeid::of::<MaybeUninit<i64>>(),
+            typeid::of::<MaybeUninit<u64>>(),
+            typeid::of::<MaybeUninit<f64>>(),
+        ]
+        .contains(&typeid::of::<T>())
+}
+
+/// Copy `src` into `dest` by reinterpreting elements as `MaybeUninit<U>`.
+///
+/// # Safety
+///
+/// `T` must be a type for which [`is_known_copy_or_uninit_type`] returns true,
+/// and `U` must be an unsigned integer with the same size and alignment as `T`.
+unsafe fn copy_into_slice_as<'a, T: Clone, U: Copy>(
+    src: TensorView<T>,
+    dest: &'a mut [MaybeUninit<T>],
+) -> &'a mut [T] {
+    let len = dest.len();
+    let dest_ptr = dest.as_mut_ptr();
+    let src = unsafe { src.cast_unchecked::<MaybeUninit<U>>() };
+    let dest = unsafe {
+        std::slice::from_raw_parts_mut(dest_ptr as *mut MaybeUninit<MaybeUninit<U>>, len)
+    };
+    copy_into_slice_impl(src, dest);
+
+    // Safety: `copy_into_slice_impl` initialized all elements of `dest`.
+    unsafe { std::slice::from_raw_parts_mut(dest_ptr as *mut T, len) }
 }
 
 /// Clone elements of `src` into a contiguous destination slice with the same
@@ -146,6 +191,30 @@ fn is_known_copy_type<T>() -> bool {
 ///
 /// Returns `dest` as an initialized slice.
 pub fn copy_into_slice<'a, T: Clone>(
+    src: TensorView<T>,
+    dest: &'a mut [MaybeUninit<T>],
+) -> &'a mut [T] {
+    assert!(dest.len() == src.len());
+
+    // Share instantiations between known copy types of the same size, since
+    // copying them only depends on the size.
+    if is_known_copy_or_uninit_type::<T>() {
+        // Safety: `T` is a known copy type and `U` has the same size and alignment.
+        unsafe {
+            match (size_of::<T>(), align_of::<T>()) {
+                (1, 1) => return copy_into_slice_as::<T, u8>(src, dest),
+                (2, 2) => return copy_into_slice_as::<T, u16>(src, dest),
+                (4, 4) => return copy_into_slice_as::<T, u32>(src, dest),
+                (8, 8) => return copy_into_slice_as::<T, u64>(src, dest),
+                _ => {}
+            }
+        }
+    }
+
+    copy_into_slice_impl(src, dest)
+}
+
+fn copy_into_slice_impl<'a, T: Clone>(
     mut src: TensorView<T>,
     dest: &'a mut [MaybeUninit<T>],
 ) -> &'a mut [T] {
@@ -164,7 +233,7 @@ pub fn copy_into_slice<'a, T: Clone>(
         let chunk_size = src.shape()[src.ndim() - 4..].iter().product();
         let mut n_init = 0;
         for (src, dest) in src.inner_iter::<4>().zip(dest.chunks_mut(chunk_size)) {
-            copy_into_slice(src.as_dyn(), dest);
+            copy_into_slice_impl(src.as_dyn(), dest);
             n_init += chunk_size;
         }
         assert!(n_init == dest.len());
@@ -208,6 +277,7 @@ pub fn copy_into_slice<'a, T: Clone>(
         let mut dest_chunks = dest.chunks_mut(inner_lane_size);
 
         let src_ptr = src.storage().as_ptr();
+        let is_copy_type = is_known_copy_or_uninit_type::<T>();
 
         for i0 in 0..src.size(0) {
             for i1 in 0..src.size(1) {
@@ -224,7 +294,7 @@ pub fn copy_into_slice<'a, T: Clone>(
 
                     // For known copy types, use a `memcpy` which is more efficient than the generic
                     // clone loop.
-                    if is_known_copy_type::<T>() {
+                    if is_copy_type {
                         // Safety: `T` is a copy type, `src_lane` and `dest_lane` have same length.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
@@ -557,6 +627,20 @@ mod tests {
             let expected = x.transposed().iter().copied().collect::<Vec<_>>();
             assert_eq!(transposed, expected);
         }
+    }
+
+    #[test]
+    fn test_copy_into_slice_element_sizes() {
+        fn check<T: Copy + std::fmt::Debug + PartialEq>(data: [T; 6]) {
+            let x = Tensor::from_data(&[2, 3], data.to_vec());
+            let expected: Vec<T> = x.transposed().iter().copied().collect();
+            assert_eq!(copy_into_vec(x.transposed()), expected);
+        }
+        check([1u8, 2, 3, 4, 5, 6]);
+        check([1i16, 2, 3, 4, 5, 6]);
+        check([1.0f32, 2., 3., 4., 5., 6.]);
+        check([1u64, 2, 3, 4, 5, 6]);
+        check([1.0f64, 2., 3., 4., 5., 6.]);
     }
 
     #[test]
