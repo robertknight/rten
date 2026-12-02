@@ -4,6 +4,8 @@ use rayon::prelude::*;
 
 use rten_base::iter::SplitIterator;
 
+use crate::erased::ErasedForEach;
+
 /// Wraps a splittable iterator to implement Rayon's parallel iterator traits.
 ///
 /// This type makes it easy to implement Rayon's parallel iterator traits
@@ -181,11 +183,11 @@ pub enum MaybeParallel<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> {
     Parallel(PI),
 }
 
-impl<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> MaybeParallel<PI, SI> {
+impl<PI: IndexedParallelIterator, SI: Iterator<Item = PI::Item>> MaybeParallel<PI, SI> {
     pub fn for_each<F: Fn(PI::Item) + Send + Sync>(self, f: F) {
         match self {
             MaybeParallel::Serial(iter) => iter.for_each(f),
-            MaybeParallel::Parallel(iter) => iter.for_each(f),
+            MaybeParallel::Parallel(iter) => iter.for_each_erased(f),
         }
     }
 }

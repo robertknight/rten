@@ -6,6 +6,7 @@ use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOptions, GemmOutT,
     GemmUninitOptions, PackedBMatrix, QuantParams,
 };
+use rten_parallel::ErasedForEach;
 use rten_parallel::slice::TryParChunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
@@ -801,7 +802,7 @@ pub fn cast_scale(
             // If the scale is empty, the output is also empty.
             let output_data = data.data_mut().expect("should be contiguous");
             if let Some(chunks) = output_data.try_par_chunks_mut(scale.len()) {
-                chunks.for_each(|chunk| {
+                chunks.for_each_erased(|chunk| {
                     for (el, scale) in chunk.iter_mut().zip(scale_data) {
                         let scaled = *el as f32 * scale;
                         *el = scaled.cast_bytes();
@@ -812,7 +813,7 @@ pub fn cast_scale(
         OutputScale::Scalar(scale) => {
             // Convert i32 elements to f32 in-place and multiply by column scale.
             let output_data = data.data_mut().expect("should be contiguous");
-            output_data.par_iter_mut().for_each(|el| {
+            output_data.par_iter_mut().for_each_erased(|el| {
                 let scaled = *el as f32 * scale;
                 *el = scaled.cast_bytes();
             });

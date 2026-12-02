@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use rten_parallel::ErasedForEach;
 
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
@@ -88,9 +89,11 @@ fn unary_op<T: Clone + Send + Sync>(
 
     let in_chunks = input.data().par_chunks(CHUNK_SIZE);
     let out_chunks = output.data_mut().unwrap().par_chunks_mut(CHUNK_SIZE);
-    in_chunks.zip(out_chunks).for_each(|(in_chunk, out_chunk)| {
-        op.map(in_chunk, out_chunk);
-    });
+    in_chunks
+        .zip(out_chunks)
+        .for_each_erased(|(in_chunk, out_chunk)| {
+            op.map(in_chunk, out_chunk);
+        });
 
     // Safety: `op` initialized each chunk of `out_chunks`.
     unsafe { output.assume_init() }
@@ -105,7 +108,7 @@ fn unary_op_in_place<T: Clone + Send + Sync>(
 ) -> Tensor<T> {
     if let Some(data) = input.data_mut() {
         data.par_chunks_mut(CHUNK_SIZE)
-            .for_each(|chunk| op.map_mut(chunk));
+            .for_each_erased(|chunk| op.map_mut(chunk));
         input
     } else {
         unary_op(pool, input.view(), op)

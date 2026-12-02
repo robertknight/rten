@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use rten_parallel::ErasedForEach;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
@@ -154,7 +155,7 @@ pub(crate) fn rotary_embedding(
         .into_par_iter()
         .zip(out_uninit.par_chunks_mut(head_size))
         .enumerate()
-        .for_each(|(row, (x, y))| {
+        .for_each_erased(|(row, (x, y))| {
             // OK because the lanes are contiguous.
             let x = x.as_slice().unwrap();
 

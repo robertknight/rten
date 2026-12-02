@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 use rten_gemm::{BiasVector, GemmExecutor, GemmInputA, GemmInputB, GemmOptions, GemmUninitOptions};
+use rten_parallel::ErasedForEach;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdUnaryOp;
 use rten_tensor::prelude::*;
@@ -248,7 +249,7 @@ pub fn gru(
         .into_par_iter()
         .zip(hidden_seq.axis_iter_mut(1))
         .enumerate()
-        .for_each(|(dir, (mut hidden, mut hidden_seq))| {
+        .for_each_erased(|(dir, (mut hidden, mut hidden_seq))| {
             let n_gates = 3;
             let input_bias = bias
                 .as_ref()
@@ -543,7 +544,7 @@ pub fn lstm(
         .zip(cell.axis_iter_mut(0))
         .zip(hidden_seq.axis_iter_mut(1))
         .enumerate()
-        .for_each(|(dir, ((mut hidden, mut cell), mut hidden_seq))| {
+        .for_each_erased(|(dir, ((mut hidden, mut cell), mut hidden_seq))| {
             let n_gates = LSTM_GATES;
             let input_bias = bias
                 .as_ref()
