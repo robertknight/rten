@@ -1152,6 +1152,28 @@ impl From<Tensor<i8>> for Bits {
     }
 }
 
+impl TryFrom<Bits> for Tensor<i32> {
+    type Error = Bits;
+
+    fn try_from(val: Bits) -> Result<Self, Bits> {
+        match val {
+            Bits::X32(t) => Ok(t),
+            other => Err(other),
+        }
+    }
+}
+
+impl TryFrom<Bits> for Tensor<i8> {
+    type Error = Bits;
+
+    fn try_from(val: Bits) -> Result<Self, Bits> {
+        match val {
+            Bits::X8(t) => Ok(t),
+            other => Err(other),
+        }
+    }
+}
+
 /// Reinterpret the elements of a tensor as a given data type.
 pub(crate) trait BitCastTo {
     /// Reinterpret the elements of this tensor as `dtype`.

@@ -9,10 +9,10 @@ use crate::operator::{
     OpError, OpRunContext, Operator, OutputList, OutputTypeList, OutputTypesContext,
     SubgraphOperator,
 };
-use crate::ops::{map_value, map_value_view, resolve_axis};
+use crate::ops::{map_value_view, resolve_axis};
 use crate::random_seed::RandomSeed;
 use crate::timing::Profiler;
-use crate::value::Value;
+use crate::value::{Bits, Value, ValueType};
 use crate::value::{ValueOrView, ValueView};
 use crate::weight_cache::WeightCache;
 
@@ -302,11 +302,9 @@ impl SubgraphOperator for Loop {
 
             // Stack outputs. This can fail if the outputs have different
             // shapes or the value is not a tensor.
-            map_value!(first, first, {
-                stack_scan_outputs(ctx.pool(), first, output_seq, 0)
-                    .map(|out| outputs.push(out.into()))
-            })
-            .map_err(make_run_error)?;
+            let output =
+                stack_scan_outputs(ctx.pool(), first, output_seq, 0).map_err(make_run_error)?;
+            outputs.push(output);
         }
 
         Ok(outputs.into())
@@ -559,11 +557,9 @@ impl SubgraphOperator for Scan {
             let output_ndim = first.ndim() + 1;
             let axis = resolve_axis(output_ndim, axis as isize).map_err(make_run_error)?;
 
-            map_value!(first, first, {
-                stack_scan_outputs(ctx.pool(), first, elements, axis)
-                    .map(|out| outputs.push(out.into()))
-            })
-            .map_err(make_run_error)?;
+            let output =
+                stack_scan_outputs(ctx.pool(), first, elements, axis).map_err(make_run_error)?;
+            outputs.push(output);
         }
 
         Ok(outputs.into())
@@ -601,14 +597,51 @@ fn index_axis(value: ValueView<'_>, axis: usize, index: usize) -> Result<ValueVi
 /// the result and hence in `[0, first.ndim()]`.
 ///
 /// Elements from every iteration must have the same type and shape.
-fn stack_scan_outputs<T: Copy>(
+fn stack_scan_outputs(
+    pool: &BufferPool,
+    first: Value,
+    rest: Vec<Value>,
+    axis: usize,
+) -> Result<Value, OpError> {
+    let ValueType::Tensor(dtype) = first.dtype() else {
+        return Err(OpError::UnsupportedType);
+    };
+
+    // Stacking only moves elements, so operate on bits to share code between
+    // types of the same width. Check types first since different types can
+    // have the same width.
+    let rest: Vec<Bits> = rest
+        .into_iter()
+        .map(|element| {
+            if element.dtype() != ValueType::Tensor(dtype) {
+                return Err(OpError::invalid_value(
+                    "scan output has different type across iterations",
+                ));
+            }
+            Ok(element.into_bits().expect("should be a tensor"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let output = match first.into_bits().expect("should be a tensor") {
+        Bits::X32(first) => Bits::X32(stack_tensors(pool, first, rest, axis)?),
+        Bits::X8(first) => Bits::X8(stack_tensors(pool, first, rest, axis)?),
+    };
+    Ok(output
+        .into_value(dtype)
+        .expect("dtype should match bit width"))
+}
+
+/// Stack tensors with the same element width along `axis`.
+///
+/// Panics if an element of `rest` has a different width than `first`.
+fn stack_tensors<T: Copy>(
     pool: &BufferPool,
     first: Tensor<T>,
-    rest: Vec<Value>,
+    rest: Vec<Bits>,
     axis: usize,
 ) -> Result<Tensor<T>, OpError>
 where
-    Tensor<T>: TryFrom<Value>,
+    Tensor<T>: TryFrom<Bits>,
 {
     fn append_element<T: Copy>(
         pool: &BufferPool,
@@ -638,9 +671,9 @@ where
 
     append_element(pool, &mut output, axis, first)?;
     for element in rest {
-        let element = element.try_into().map_err(|_| {
-            OpError::invalid_value("scan output has different type across iterations")
-        })?;
+        let Ok(element) = element.try_into() else {
+            panic!("element width should match");
+        };
         append_element(pool, &mut output, axis, element)?;
     }
 
@@ -658,7 +691,8 @@ mod tests {
     use crate::ops::{Identity, Range, Squeeze};
     use crate::value::{Scalar, Value, ValueView};
 
-    use super::{Loop, Scan, ScanDirection};
+    use super::{Loop, Scan, ScanDirection, stack_scan_outputs};
+    use crate::operator::OpError;
 
     /// Wraps a `Loop` operator to simplify running it.
     struct LoopRunner {
@@ -858,7 +892,6 @@ mod tests {
                 },
                 expected: "scan output has different shape across iterations",
             },
-            // TODO: Scan outputs with different types across iterations
         ];
 
         for Case { body, expected } in cases {
@@ -872,6 +905,19 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_stack_scan_outputs_type_mismatch() {
+        // Use types with the same element width.
+        let pool = BufferPool::new();
+        let first: Value = Tensor::from([1.0f32, 2.0]).into();
+        let rest: Vec<Value> = vec![Tensor::from([3i32, 4]).into()];
+        let err = stack_scan_outputs(&pool, first, rest, 0).err().unwrap();
+        assert_eq!(
+            err,
+            OpError::invalid_value("scan output has different type across iterations")
+        );
     }
 
     /// Wraps a `Scan` operator to simplify running it.
