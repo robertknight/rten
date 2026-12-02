@@ -1607,7 +1607,10 @@ pub(crate) fn for_each_mut<T, F: Fn(&mut T)>(mut view: TensorViewMut<T>, f: F) {
     // applied to the underlying data directly. Even if it isn't, this will
     // still make memory access as contiguous as possible.
 
-    view.inner_iter_mut::<4>().for_each(|mut src| {
+    let layout = view.layout().clone();
+    let mut data = view.into_storage();
+    for_each_inner_4d(&layout, &mut |inner_layout, range| {
+        let mut src = TensorBase::from_storage_and_layout(data.slice_mut(range), *inner_layout);
         for i0 in 0..src.size(0) {
             for i1 in 0..src.size(1) {
                 for i2 in 0..src.size(2) {
@@ -1620,6 +1623,18 @@ pub(crate) fn for_each_mut<T, F: Fn(&mut T)>(mut view: TensorViewMut<T>, f: F) {
             }
         }
     });
+}
+
+/// Call `f` with the layout and storage offset range of each view yielded by
+/// iterating over the innermost 4 dimensions of `layout`.
+///
+/// This is equivalent to iterating with [`InnerIter`] or [`InnerIterMut`],
+/// but it is not generic, which avoids duplicating the iteration code in
+/// generic callers.
+pub(crate) fn for_each_inner_4d(layout: &DynLayout, f: &mut dyn FnMut(&NdLayout<4>, Range<usize>)) {
+    let base = InnerIterBase::<NdLayout<4>>::new(layout);
+    let inner_layout = base.inner_layout;
+    base.for_each(|range| f(&inner_layout, range));
 }
 
 // Tests for iterator internals. Most tests of iterators are currently done via
