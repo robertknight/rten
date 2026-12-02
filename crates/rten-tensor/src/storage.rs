@@ -382,6 +382,20 @@ impl<'a, T> ViewData<'a, T> {
         *self
     }
 
+    /// Reinterpret the elements of this storage as type `U`.
+    ///
+    /// # Safety
+    ///
+    /// `T` and `U` must have the same size and alignment, and every value of
+    /// `T` must be a valid value of `U`.
+    pub(crate) unsafe fn cast_unchecked<U>(self) -> ViewData<'a, U> {
+        ViewData {
+            ptr: self.ptr as *const U,
+            len: self.len,
+            _marker: PhantomData,
+        }
+    }
+
     /// Return the contents of the storage as a slice.
     ///
     /// # Safety
@@ -414,13 +428,9 @@ where
     type Output = ViewData<'a, U>;
 
     fn bit_cast(self) -> Self::Output {
-        // Types T and U have the same size and alignment and any bit pattern
-        // is valid for both. Hence we can re-interpret `self.ptr as *const U`.
-        ViewData {
-            ptr: self.ptr as *const U,
-            len: self.len,
-            _marker: PhantomData,
-        }
+        // Safety: Types T and U have the same size and alignment and any bit
+        // pattern is valid for both.
+        unsafe { self.cast_unchecked() }
     }
 }
 

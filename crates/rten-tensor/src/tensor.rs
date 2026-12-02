@@ -1788,6 +1788,19 @@ impl<'a, T, L: Clone + Layout> TensorBase<ViewData<'a, T>, L> {
         self.data.view()
     }
 
+    /// Reinterpret the elements of this view as type `U`.
+    ///
+    /// # Safety
+    ///
+    /// See [`ViewData::cast_unchecked`].
+    pub(crate) unsafe fn cast_unchecked<U>(self) -> TensorBase<ViewData<'a, U>, L> {
+        let TensorBase { data, layout } = self;
+        TensorBase {
+            data: unsafe { data.cast_unchecked() },
+            layout,
+        }
+    }
+
     pub fn get<I: AsIndex<L>>(&self, index: I) -> Option<&'a T>
     where
         L: TrustedLayout,
