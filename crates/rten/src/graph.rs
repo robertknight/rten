@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rayon::prelude::*;
 use rten_base::num::AsUsize;
+use rten_parallel::ErasedForEach;
 use rten_tensor::prelude::*;
 
 // The std HashMap/HashSet provide DOS resistance. In this module hash keys are
@@ -593,17 +594,22 @@ impl Graph {
             SubgraphCache((NodeId, Vec<WeightCache>)),
         }
 
-        // Traverse operators and prepack in parallel.
-        let entries: Vec<Entry> = threading::thread_pool().run(|| {
-            self.nodes
-                .par_iter()
-                .filter_map(|(node_id, node)| match node {
-                    Node::Operator(op) => Some((*node_id, op)),
-                    _ => None,
-                })
-                .flat_map(|(op_node_id, op_node)| {
-                    let mut entries = Vec::new();
+        let op_nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(node_id, node)| match node {
+                Node::Operator(op) => Some((*node_id, op)),
+                _ => None,
+            })
+            .collect();
 
+        // Prepack inputs of each operator in parallel.
+        let mut op_entries: Vec<Vec<Entry>> = op_nodes.iter().map(|_| Vec::new()).collect();
+        threading::thread_pool().run(|| {
+            op_entries
+                .par_iter_mut()
+                .zip(op_nodes.par_iter())
+                .for_each_erased(|(op_entries, &(op_node_id, op_node))| {
                     for input_index in op_node.operator().prepack_inputs() {
                         let Some(key) = self.prepack_key(op_node, input_index) else {
                             // Input is missing.
@@ -637,7 +643,7 @@ impl Graph {
                             continue;
                         };
 
-                        entries.push(Entry::Cache((key, packed)));
+                        op_entries.push(Entry::Cache((key, packed)));
                     }
 
                     let mut subgraph_caches = Vec::new();
@@ -651,13 +657,11 @@ impl Graph {
                     }
 
                     if !subgraph_caches.is_empty() {
-                        entries.push(Entry::SubgraphCache((op_node_id, subgraph_caches)));
+                        op_entries.push(Entry::SubgraphCache((op_node_id, subgraph_caches)));
                     }
-
-                    entries
-                })
-                .collect()
+                });
         });
+        let entries = op_entries.into_iter().flatten();
 
         // Move the entries into the output cache in serial.
         for entry in entries {
