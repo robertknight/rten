@@ -102,8 +102,13 @@ pub(crate) fn rotary_embedding(
     // `position_ids` is provided the caches are gathered by position, otherwise
     // they are indexed by `(batch, seq_len)` directly.
     let (cos_cache, sin_cache) = if let Some(position_ids) = position_ids {
-        let cos = gather(pool, cos, 0, position_ids.as_dyn())?.into_cow();
-        let sin = gather(pool, sin, 0, position_ids.as_dyn())?.into_cow();
+        // Gather as `i32` to share the instantiation used by the Gather op.
+        let gather_f32 = |x: TensorView<f32>| {
+            gather(pool, x.bit_cast::<i32>(), 0, position_ids.as_dyn())
+                .map(|out| out.bit_cast::<f32>().into_cow())
+        };
+        let cos = gather_f32(cos)?;
+        let sin = gather_f32(sin)?;
         (cos, sin)
     } else {
         (cos.as_cow(), sin.as_cow())
