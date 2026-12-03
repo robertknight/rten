@@ -889,6 +889,41 @@ impl Scalar {
             Self::UInt8(_) => DataType::UInt8,
         }
     }
+
+    /// Reinterpret the bits of this value as a type of the same size.
+    ///
+    /// Returns `None` if the size of `T` does not match the size of this value.
+    pub(crate) fn bit_cast<T: FromScalarBits>(self) -> Option<T> {
+        T::from_scalar_bits(self)
+    }
+}
+
+/// Reinterpret the bits of a [`Scalar`] as a type of the same size.
+pub(crate) trait FromScalarBits: Sized {
+    /// Reinterpret the bits of `x` as `Self`.
+    ///
+    /// Returns `None` if the size of `x` does not match the size of `Self`.
+    fn from_scalar_bits(x: Scalar) -> Option<Self>;
+}
+
+impl FromScalarBits for i32 {
+    fn from_scalar_bits(x: Scalar) -> Option<Self> {
+        match x {
+            Scalar::Float(x) => Some(x.to_bits() as i32),
+            Scalar::Int32(x) => Some(x),
+            Scalar::Int8(_) | Scalar::UInt8(_) => None,
+        }
+    }
+}
+
+impl FromScalarBits for i8 {
+    fn from_scalar_bits(x: Scalar) -> Option<Self> {
+        match x {
+            Scalar::Int8(x) => Some(x),
+            Scalar::UInt8(x) => Some(x as i8),
+            Scalar::Float(_) | Scalar::Int32(_) => None,
+        }
+    }
 }
 
 /// Errors from operations on [`Sequence`] values.
