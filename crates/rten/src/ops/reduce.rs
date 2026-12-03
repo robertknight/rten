@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cmp::Ordering;
 
 use rten_base::num::{Identities, IsNaN, MinMax};
 use rten_shape_inference::ops as shape_ops;
@@ -1239,7 +1238,52 @@ impl Operator for ReduceSumSquare {
 
 impl_infer_shapes_for_reduce_op!(ReduceSumSquare);
 
-pub fn topk<T: Copy + Default + PartialOrd + IsNaN>(
+/// Map values to unsigned integers which compare in the same order.
+///
+/// NaN values are treated as greater than all other values and equal to each
+/// other. Values which compare as equal, such as `-0.0` and `0.0`, have the
+/// same key.
+pub trait OrderKey {
+    /// Return the key for this value.
+    fn order_key(self) -> u32;
+}
+
+impl OrderKey for f32 {
+    fn order_key(self) -> u32 {
+        if self.is_nan() {
+            return u32::MAX;
+        }
+        // Adding zero converts `-0.0` to `0.0`.
+        let bits = (self + 0.0).to_bits();
+        // Positive values sort above negative values. Negative values have
+        // their magnitude bits inverted so larger magnitudes sort lower.
+        if bits & 0x8000_0000 != 0 {
+            !bits
+        } else {
+            bits | 0x8000_0000
+        }
+    }
+}
+
+impl OrderKey for i32 {
+    fn order_key(self) -> u32 {
+        (self as u32) ^ 0x8000_0000
+    }
+}
+
+impl OrderKey for i8 {
+    fn order_key(self) -> u32 {
+        (self as u8 ^ 0x80) as u32
+    }
+}
+
+impl OrderKey for u8 {
+    fn order_key(self) -> u32 {
+        self as u32
+    }
+}
+
+pub fn topk<T: Copy + Default + OrderKey>(
     pool: &BufferPool,
     values: TensorView<T>,
     k: usize,
@@ -1266,49 +1310,67 @@ pub fn topk<T: Copy + Default + PartialOrd + IsNaN>(
     if k > axis_size {
         return Err(OpError::invalid_value("k > dimension size"));
     }
+    if axis_size > i32::MAX as usize {
+        return Err(OpError::unsupported_value(
+            "dimension size exceeds i32::MAX",
+        ));
+    }
 
-    let topk_cmp = |(a_val, a_idx): &(T, usize), (b_val, b_idx): &(T, usize)| -> Ordering {
-        // NaN values are treated as greater than other values, for consistency
-        // with PyTorch (`torch.topk`) and numpy (`np.partition`). See
-        // https://github.com/onnx/onnx/issues/4716. This applies regardless
-        // of sort order.
-        match cmp_nan_greater(*a_val, *b_val) {
-            // Per spec, if values are equal, the index is used as a tie
-            // breaker. Smaller indices win, regardless of value sort order.
-            Ordering::Equal => a_idx.cmp(b_idx),
-            order => {
-                if largest {
-                    order.reverse()
-                } else {
-                    order
-                }
-            }
-        }
-    };
+    // Temporary array of entries used to sort each lane.
+    //
+    // Each entry is a `(key, index)` tuple packed into a `u64`. The key is a
+    // `u32` that represents the value and sorts in the same order as the
+    // original value. If two entries have the same key, the index will be used
+    // as a tie-breaker. Smaller indices win, regardless of sort order.
+    //
+    // The `key` is computed using `OrderKey`. This treats NaN values as greater
+    // than other values, for consistency with PyTorch (`torch.topk`) and numpy
+    // (`np.partition`). See https://github.com/onnx/onnx/issues/4716.
+    //
+    // A common key representation for different element types allows a single
+    // sort algorithm instantiation to be used, reducing binary size. The values
+    // are packed into `u64` because sorting integers is faster than sorting
+    // tuples.
+    let mut tmp: Vec<u64> = Vec::with_capacity(axis_size);
 
-    // Temporary array of (value, index).
-    let mut tmp: Vec<(T, usize)> = Vec::with_capacity(axis_size);
+    // Mask which is XOR-ed with an order key to invert the sort order.
+    let key_mask = if largest { u32::MAX } else { 0 };
 
     for (values, (out_values, indices)) in values
         .lanes(axis)
         .zip(out_values.lanes_mut(axis).zip(indices.lanes_mut(axis)))
     {
+        // Compute the packed `(key, index)` entry for a value.
+        let entry = |(i, x): (usize, &T)| -> u64 {
+            let key = x.order_key() ^ key_mask;
+            ((key as u64) << 32) | i as u64
+        };
         tmp.clear();
-        tmp.extend(values.copied().zip(0..axis_size));
-        tmp.select_nth_unstable_by(k - 1, topk_cmp);
-        tmp.truncate(k);
-
-        if sorted {
-            tmp.sort_unstable_by(topk_cmp);
+        if let Some(slice) = values.as_slice() {
+            tmp.extend(slice.iter().enumerate().map(entry));
+        } else {
+            tmp.extend(values.clone().enumerate().map(entry));
         }
+        select_smallest(&mut tmp, k, sorted);
+        let values = values.as_view();
 
-        for ((out_val, out_idx), (val, idx)) in out_values.zip(indices).zip(tmp.iter()) {
-            *out_val = *val;
-            *out_idx = *idx as i32;
+        for ((out_val, out_idx), entry) in out_values.zip(indices).zip(tmp.iter()) {
+            let idx = *entry as u32 as usize;
+            *out_val = values[idx];
+            *out_idx = idx as i32;
         }
     }
 
     Ok((out_values, indices))
+}
+
+/// Move the `k` smallest entries to the start of `entries`, in ascending
+/// order if `sorted` is true.
+fn select_smallest(entries: &mut [u64], k: usize, sorted: bool) {
+    entries.select_nth_unstable(k - 1);
+    if sorted {
+        entries[..k].sort_unstable();
+    }
 }
 
 #[derive(Debug)]
@@ -1379,6 +1441,7 @@ mod tests {
     use rten_tensor::{NdTensor, SliceRange, Tensor};
     use rten_testing::TestCases;
 
+    use super::OrderKey;
     use crate::buffer_pool::BufferPool;
     use crate::operator::{Operator, OperatorExt};
     use crate::ops::{
@@ -2275,6 +2338,43 @@ mod tests {
 
         let cases = [
             // Simple case, largest=true
+            // Positive and negative zero are equal, so ties are broken by
+            // index and the original values are preserved.
+            Case {
+                input: [0., -0., 1.].into(),
+                k: 3,
+                largest: false,
+                expected: Ok(([0., -0., 1.].into(), [0, 1, 2].into())),
+                ..Default::default()
+            },
+            Case {
+                input: [-0., 0., -1.].into(),
+                k: 2,
+                expected: Ok(([-0., 0.].into(), [0, 1].into())),
+                ..Default::default()
+            },
+            // Multiple NaNs are ordered by index
+            Case {
+                input: [f32::NAN, 1., f32::NAN, -1.].into(),
+                k: 3,
+                expected: Ok(([f32::NAN, f32::NAN, 1.].into(), [0, 2, 1].into())),
+                ..Default::default()
+            },
+            Case {
+                input: [f32::NAN, 1., f32::NAN, -1.].into(),
+                k: 4,
+                largest: false,
+                expected: Ok(([-1., 1., f32::NAN, f32::NAN].into(), [3, 1, 0, 2].into())),
+                ..Default::default()
+            },
+            // Negative and infinite values
+            Case {
+                input: [-2., f32::NEG_INFINITY, -1., f32::INFINITY].into(),
+                k: 3,
+                largest: false,
+                expected: Ok(([f32::NEG_INFINITY, -2., -1.].into(), [1, 0, 2].into())),
+                ..Default::default()
+            },
             Case {
                 input: [0., 1., 2.].into(),
                 k: 2,
@@ -2396,5 +2496,58 @@ mod tests {
                 (result, expected) => assert_eq!(result, *expected),
             }
         })
+    }
+
+    #[test]
+    fn test_topk_int() {
+        let pool = BufferPool::new();
+        let input = Tensor::from([-3, i32::MAX, 0, i32::MIN, -3, 5]);
+
+        let (values, indices) = topk(&pool, input.view(), 4, None, true, true).unwrap();
+        assert_eq!(values, Tensor::from([i32::MAX, 5, 0, -3]));
+        assert_eq!(indices, Tensor::from([1, 5, 2, 0]));
+
+        let (values, indices) = topk(&pool, input.view(), 4, None, false, true).unwrap();
+        assert_eq!(values, Tensor::from([i32::MIN, -3, -3, 0]));
+        assert_eq!(indices, Tensor::from([3, 0, 4, 2]));
+    }
+
+    fn check_order_key<T: Copy + OrderKey + PartialOrd + std::fmt::Debug>(values: &[T]) {
+        for &a in values {
+            for &b in values {
+                let expected = a.partial_cmp(&b);
+                let actual = a.order_key().cmp(&b.order_key());
+                if let Some(expected) = expected {
+                    assert_eq!(actual, expected, "{:?} vs {:?}", a, b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_order_key() {
+        check_order_key(&[
+            f32::NEG_INFINITY,
+            f32::MIN,
+            -1.5,
+            -f32::MIN_POSITIVE,
+            -1e-45,
+            -0.0,
+            0.0,
+            1e-45,
+            1.0,
+            f32::MAX,
+            f32::INFINITY,
+        ]);
+        check_order_key(&[i32::MIN, -1, 0, 1, i32::MAX]);
+        check_order_key(&[i8::MIN, -1, 0, 1, i8::MAX]);
+        check_order_key(&[u8::MIN, 1, 127, 128, u8::MAX]);
+
+        // NaNs are greater than other values, and equal to each other.
+        let nans = [f32::NAN, -f32::NAN, f32::from_bits(0x7fc0_0001)];
+        for nan in nans {
+            assert_eq!(nan.order_key(), f32::NAN.order_key());
+            assert!(nan.order_key() > f32::INFINITY.order_key());
+        }
     }
 }
