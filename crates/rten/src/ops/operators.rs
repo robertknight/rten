@@ -6,6 +6,7 @@ use rten_tensor::{NdTensorView, Storage, Tensor, TensorBase, TensorView};
 
 use crate::buffer_pool::BufferPool;
 use crate::operator::OpError;
+use crate::ops::reduce::OrderKey;
 use crate::ops::{
     PadMode, arg_max, div, matmul, mul, norm::NanHandling, pad, reduce_l2, reduce_max, reduce_mean,
     reduce_min, reduce_sum, resize_image, softmax, topk,
@@ -85,7 +86,7 @@ pub trait Operators {
         sorted: bool,
     ) -> Result<(Tensor<Self::Elem>, Tensor<i32>), OpError>
     where
-        Self::Elem: Copy + Default + PartialOrd + IsNaN;
+        Self::Elem: Copy + Default + OrderKey;
 }
 
 /// Trait which exposes ONNX operators as methods of tensors.
@@ -203,7 +204,7 @@ impl<T: Send, S: Storage<Elem = T> + Sync, L: Layout + Clone + Sync> Operators
         sorted: bool,
     ) -> Result<(Tensor<Self::Elem>, Tensor<i32>), OpError>
     where
-        T: Copy + Default + PartialOrd + IsNaN,
+        T: Copy + Default + OrderKey,
     {
         run_operator(|pool| topk(pool, self.as_dyn(), k, axis, largest, sorted))
     }
