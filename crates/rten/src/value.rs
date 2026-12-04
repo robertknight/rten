@@ -376,6 +376,29 @@ impl<'a> ValueView<'a> {
             ValueView::Sequence(_) => None,
         }
     }
+
+    /// Bit-cast an input to a tensor view of type `X`.
+    ///
+    /// The input must have data type `dtype`.
+    ///
+    /// Panics if the element size of `dtype` does not match `X`.
+    pub(crate) fn bit_cast_as<X>(
+        self,
+        dtype: DataType,
+    ) -> Result<TensorView<'a, X>, TryFromValueError>
+    where
+        TensorView<'a, X>: TryFrom<BitsView<'a>>,
+    {
+        let actual = self.dtype();
+        let expected = ValueType::Tensor(dtype);
+        if actual != expected {
+            return Err(TryFromValueError::WrongType { actual, expected });
+        }
+        let Some(Ok(view)) = self.into_bits().map(TensorView::try_from) else {
+            panic!("element size of `dtype` should match `X`");
+        };
+        Ok(view)
+    }
 }
 
 impl Layout for ValueView<'_> {
@@ -1168,6 +1191,28 @@ where
         Bits::from(self)
             .into_value(dtype)
             .expect("dtype size should match element size")
+    }
+}
+
+impl<'a> TryFrom<BitsView<'a>> for TensorView<'a, i32> {
+    type Error = BitsView<'a>;
+
+    fn try_from(val: BitsView<'a>) -> Result<Self, BitsView<'a>> {
+        match val {
+            BitsView::X32(t) => Ok(t),
+            other => Err(other),
+        }
+    }
+}
+
+impl<'a> TryFrom<BitsView<'a>> for TensorView<'a, i8> {
+    type Error = BitsView<'a>;
+
+    fn try_from(val: BitsView<'a>) -> Result<Self, BitsView<'a>> {
+        match val {
+            BitsView::X8(t) => Ok(t),
+            other => Err(other),
+        }
     }
 }
 
