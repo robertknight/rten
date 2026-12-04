@@ -10,8 +10,8 @@ use crate::operator::{
 };
 use crate::ops::split::SplitSizes;
 use crate::ops::split::split;
-use crate::ops::{Concat, map_value_view, resolve_axis, resolve_index};
-use crate::value::{DataType, Sequence, Value, ValueType, ValueView};
+use crate::ops::{Concat, map_value_view, map_view_as_bits, resolve_axis, resolve_index};
+use crate::value::{BitCastToSequence, DataType, Sequence, Value, ValueType, ValueView};
 
 /// Resolve a sequence position in `[-len, len)` to an index in `[0, len)`.
 fn try_resolve_position(len: usize, pos: i32) -> Result<usize, OpError> {
@@ -103,16 +103,16 @@ impl Operator for SequenceConstruct {
         let first = ctx.inputs().require(0)?;
         let rest = ctx.inputs().iter().flatten().skip(1);
 
-        let sequence = map_value_view!(first, first, {
+        let sequence = map_view_as_bits!(first, first, dtype, {
             let mut items = Vec::with_capacity(ctx.inputs().len());
             items.push(first.to_tensor_in(ctx.pool()));
 
             for value in rest {
-                let tensor: TensorView<_> = value.try_into()?;
+                let tensor = value.bit_cast_as(dtype).map_err(OpError::CastFailed)?;
                 items.push(tensor.to_tensor_in(ctx.pool()));
             }
 
-            Ok(Sequence::from(items))
+            Ok::<_, OpError>(items.bit_cast_to_sequence(dtype))
         })?;
 
         Value::from(sequence).into_op_result()
@@ -401,14 +401,14 @@ impl Operator for SplitToSequence {
             true
         };
 
-        let sequence = map_value_view!(input, input, {
+        let sequence = map_view_as_bits!(input, input, dtype, {
             split(ctx.pool(), input, self.axis as isize, split_sizes).map(|mut pieces| {
                 if !keep_dim {
                     for item in &mut pieces {
                         item.remove_axis(axis);
                     }
                 }
-                Sequence::from(pieces)
+                pieces.bit_cast_to_sequence(dtype)
             })
         })?;
 
@@ -518,6 +518,33 @@ mod tests {
             Case {
                 values: [Tensor::from(1i32)].map(Value::from).into(),
                 expected: Ok(Sequence::from([Tensor::from(1i32)])),
+            },
+            Case {
+                values: [Tensor::from(1.0), Tensor::from([2.0, 3.0])]
+                    .map(Value::from)
+                    .into(),
+                expected: Ok(Sequence::from([
+                    Tensor::from(1.0),
+                    Tensor::from([2.0, 3.0]),
+                ])),
+            },
+            Case {
+                values: [Tensor::from(1u8), Tensor::from([2u8, 3])]
+                    .map(Value::from)
+                    .into(),
+                expected: Ok(Sequence::from([Tensor::from(1u8), Tensor::from([2u8, 3])])),
+            },
+            // Types with the same element size.
+            Case {
+                values: [
+                    Value::from(Tensor::from(1i8)),
+                    Value::from(Tensor::from(1u8)),
+                ]
+                .into(),
+                expected: Err(OpError::CastFailed(TryFromValueError::WrongType {
+                    actual: ValueType::Tensor(DataType::UInt8),
+                    expected: ValueType::Tensor(DataType::Int8),
+                })),
             },
             // We need at least one input to know what kind of sequence to
             // construct.
@@ -775,6 +802,22 @@ mod tests {
                     Tensor::from([5]),
                 ]
                 .into()),
+            },
+            // Float input
+            Case {
+                input: Tensor::from([1., 2., 3.]).into(),
+                splits: Some(Tensor::from(2)),
+                axis: 0,
+                keep_dims: true,
+                expected: Ok([Tensor::from([1., 2.]), Tensor::from([3.])].into()),
+            },
+            // UInt8 input
+            Case {
+                input: Tensor::from([1u8, 2, 3]).into(),
+                splits: None,
+                axis: 0,
+                keep_dims: false,
+                expected: Ok([1u8, 2, 3].map(Tensor::from).into()),
             },
             // No splits, keep_dims=true
             Case {

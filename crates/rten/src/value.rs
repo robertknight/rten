@@ -1122,6 +1122,44 @@ impl<'a> TryFrom<ValueView<'a>> for &'a Sequence {
     }
 }
 
+/// Reinterpret a list of tensors as a given data type and create a sequence
+/// from them.
+pub(crate) trait BitCastToSequence {
+    /// Reinterpret the elements of these tensors as `dtype` and create a
+    /// sequence from them.
+    ///
+    /// Panics if the size of `dtype` does not match the element size.
+    fn bit_cast_to_sequence(self, dtype: DataType) -> Sequence;
+}
+
+impl BitCastToSequence for Vec<Tensor<i32>> {
+    fn bit_cast_to_sequence(self, dtype: DataType) -> Sequence {
+        match dtype {
+            DataType::Int32 => self.into(),
+            DataType::Float => self
+                .into_iter()
+                .map(|t| t.bit_cast::<f32>())
+                .collect::<Vec<_>>()
+                .into(),
+            DataType::Int8 | DataType::UInt8 => panic!("dtype should have 32-bit elements"),
+        }
+    }
+}
+
+impl BitCastToSequence for Vec<Tensor<i8>> {
+    fn bit_cast_to_sequence(self, dtype: DataType) -> Sequence {
+        match dtype {
+            DataType::Int8 => self.into(),
+            DataType::UInt8 => self
+                .into_iter()
+                .map(|t| t.bit_cast::<u8>())
+                .collect::<Vec<_>>()
+                .into(),
+            DataType::Int32 | DataType::Float => panic!("dtype should have 8-bit elements"),
+        }
+    }
+}
+
 impl TryFrom<Value> for Sequence {
     type Error = TryFromValueError;
 
