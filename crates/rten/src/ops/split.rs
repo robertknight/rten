@@ -45,8 +45,10 @@ impl SplitSizes<'_> {
                 if split.iter().any(|size| *size < 0) {
                     return Err(OpError::invalid_value("Split sizes must be >= 0"));
                 }
-                let split_sum = split.iter().sum::<i32>() as usize;
-                if split_sum != input_shape[axis] {
+                let split_sum = split
+                    .iter()
+                    .try_fold(0i32, |sum, &size| sum.checked_add(size));
+                if split_sum.map(|sum| sum as usize) != Some(axis_size) {
                     return Err(OpError::invalid_value(
                         "Split sizes do not sum to dimension size",
                     ));
@@ -295,6 +297,13 @@ mod tests {
             Case {
                 axis: 1,
                 splits: [1, 2].as_slice().into(),
+                expected: OpError::invalid_value("Split sizes do not sum to dimension size"),
+            },
+            // Sum of split sizes overflows i32
+            Case {
+                axis: 1,
+                // Sum wraps to 2 in i32 arithmetic, equal to the dimension size.
+                splits: [i32::MAX, i32::MAX, 4].as_slice().into(),
                 expected: OpError::invalid_value("Split sizes do not sum to dimension size"),
             },
             Case {
