@@ -632,7 +632,7 @@ pub fn div<
         // Optimize division as multiplication-by-reciprocal.
         //
         // This loses some precision, so we might want to revisit this in future.
-        (false, Some(scalar)) => mul(pool, a, Tensor::from_scalar(T::one() / *scalar).view()),
+        (false, Some(scalar)) => mul(pool, a, Tensor::full(b.shape(), T::one() / *scalar).view()),
         _ => binary_op(pool, a, b, &|x, y| x / y),
     }
 }
@@ -1021,8 +1021,12 @@ pub fn pow<E: Copy, T: FastPow<E>>(
     base: TensorView<T>,
     exp: TensorView<E>,
 ) -> Result<Tensor<T>, OpError> {
-    if let Some(&exp) = exp.item() {
-        Ok(base.map_in(pool, |x| x.fast_pow(exp)))
+    if let Some(&exp_val) = exp.item() {
+        let mut output = base.map_in(pool, |x| x.fast_pow(exp_val));
+        if exp.ndim() > base.ndim() {
+            output.reshape(&broadcast_shapes(base.shape(), exp.shape()).unwrap());
+        }
+        Ok(output)
     } else {
         binary_op(pool, base, exp, &|b: T, e: E| b.fast_pow(e))
     }
@@ -1536,6 +1540,13 @@ mod tests {
         let result = div(&pool, a.view(), b.view()).unwrap();
         assert_eq!(&result, &expected);
 
+        // Single-element b with more dims than a
+        let a = Tensor::from([10., 20.]);
+        let b = Tensor::from([[10.]]);
+        let expected = Tensor::from([[1., 2.]]);
+        let result = div(&pool, a.view(), b.view()).unwrap();
+        expect_equal(&result, &expected)?;
+
         // Zero in divisor
         let a = Tensor::from([1, 2, 3, 4]);
         let b = Tensor::from([1, 0, 1, 1]);
@@ -1846,6 +1857,12 @@ mod tests {
                 b: Tensor::from([1., 2., 3.]).into(),
                 expected: Tensor::from([2., 9., 64.]).into(),
             },
+            // Single-element exponent with more dims than input
+            Case {
+                a: Tensor::from([2., 3., 4.]).into(),
+                b: Tensor::from([[2.]]).into(),
+                expected: Tensor::from([[4., 9., 16.]]).into(),
+            },
             // i32 input with f32 exponent
             scalar_case(16i32, 0.5f32, 4i32),
             // i32 input with i32 exponent of 2 or 3.
@@ -1886,9 +1903,11 @@ mod tests {
                     expect_equal(&result, $expected).unwrap();
 
                     // In-place variant
-                    let mut a = $a.clone();
-                    pow_in_place(a.view_mut(), $b.view());
-                    expect_equal(&a, $expected).unwrap();
+                    if $b.can_broadcast_to($a.shape()) {
+                        let mut a = $a.clone();
+                        pow_in_place(a.view_mut(), $b.view());
+                        expect_equal(&a, $expected).unwrap();
+                    }
                 };
             }
 
