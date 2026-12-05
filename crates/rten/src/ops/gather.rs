@@ -249,6 +249,7 @@ pub fn gather_elements<T: Copy + Default + Send + Sync + std::fmt::Debug>(
     // the 1D lanes by just splitting the data into chunks.
     if let Some(input_data) = input.data()
         && input.stride(axis) == 1
+        && input.size(axis) > 0
         && let Some(indices_data) = indices.data()
         && indices.stride(axis) == 1
     {
@@ -886,6 +887,24 @@ mod tests {
                 expected: OpError::incompatible_input_shapes(
                     "`indices` size must be <= input size in non-axis dimensions",
                 ),
+            },
+            // Empty axis, with contiguous input
+            Case {
+                input: Tensor::zeros(&[2, 0]),
+                indices: [[0], [0]].into(),
+                axis: 1,
+                expected: invalid_index_err(0, 0),
+            },
+            // Empty axis, with non-contiguous input
+            Case {
+                input: {
+                    let mut input = Tensor::zeros(&[0, 2]);
+                    input.transpose();
+                    input
+                },
+                indices: [[0], [0]].into(),
+                axis: 1,
+                expected: invalid_index_err(0, 0),
             },
         ];
 
