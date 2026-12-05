@@ -562,38 +562,32 @@ struct LaneRanges {
     /// Start offsets of each lane.
     offsets: Offsets,
 
-    // Number of elements in each lane and gap between them.
-    dim_size: usize,
-    dim_stride: usize,
+    /// Length of the range of storage offsets spanned by each lane.
+    span: usize,
 }
 
 impl LaneRanges {
     fn new<L: Layout + RemoveDim>(layout: &L, dim: usize) -> LaneRanges {
-        // If the layout is empty (has any zero-sized dims), we need to make
-        // sure that `offsets` is as well.
-        let offsets = if layout.is_empty() {
-            Offsets::new(layout)
+        let other_dims = layout.remove_dim(dim);
+        let size = layout.size(dim);
+
+        let (offsets, span) = if size == 0 {
+            // The start offsets of empty lanes may be out of bounds for the
+            // storage, so start each lane at offset zero instead.
+            let zero_offsets = NdLayout::from_shape_and_strides(
+                [other_dims.len()],
+                [0],
+                OverlapPolicy::AllowOverlap,
+            )
+            .unwrap();
+            (Offsets::new(&zero_offsets), 0)
         } else {
-            let other_dims = layout.remove_dim(dim);
-            Offsets::new(&other_dims)
+            let span = (size - 1) * layout.stride(dim) + 1;
+            (Offsets::new(&other_dims), span)
         };
 
-        LaneRanges {
-            offsets,
-            dim_size: layout.size(dim),
-            dim_stride: layout.stride(dim),
-        }
+        LaneRanges { offsets, span }
     }
-
-    /// Return the range of storage offsets for a 1D lane where the first
-    /// element is at `start_offset`.
-    fn lane_offset_range(&self, start_offset: usize) -> Range<usize> {
-        lane_offsets(start_offset, self.dim_size, self.dim_stride)
-    }
-}
-
-fn lane_offsets(start_offset: usize, size: usize, stride: usize) -> Range<usize> {
-    start_offset..start_offset + (size - 1) * stride + 1
 }
 
 impl Iterator for LaneRanges {
@@ -601,9 +595,7 @@ impl Iterator for LaneRanges {
 
     #[inline]
     fn next(&mut self) -> Option<Range<usize>> {
-        self.offsets
-            .next()
-            .map(|offset| self.lane_offset_range(offset))
+        self.offsets.next().map(|offset| offset..offset + self.span)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -615,15 +607,8 @@ impl Iterator for LaneRanges {
         Self: Sized,
         F: FnMut(B, Self::Item) -> B,
     {
-        let Self {
-            offsets,
-            dim_size,
-            dim_stride,
-        } = self;
-
-        offsets.fold(init, |acc, offset| {
-            f(acc, lane_offsets(offset, dim_size, dim_stride))
-        })
+        let Self { offsets, span } = self;
+        offsets.fold(init, |acc, offset| f(acc, offset..offset + span))
     }
 }
 
@@ -631,7 +616,7 @@ impl DoubleEndedIterator for LaneRanges {
     fn next_back(&mut self) -> Option<Range<usize>> {
         self.offsets
             .next_back()
-            .map(|offset| self.lane_offset_range(offset))
+            .map(|offset| offset..offset + self.span)
     }
 }
 
@@ -1873,8 +1858,22 @@ mod tests {
     #[test]
     fn test_lanes_empty() {
         let x = Tensor::<i32>::zeros(&[5, 0]);
-        assert!(Lanes::new(x.view().view_ref(), 0).next().is_none());
-        assert!(Lanes::new(x.view().view_ref(), 1).next().is_none());
+
+        // Lane dim is non-empty, but there are no lanes.
+        assert_eq!(Lanes::new(x.view().view_ref(), 0).len(), 0);
+
+        // Lane dim is empty, so each lane is empty.
+        let lanes: Vec<_> = Lanes::new(x.view().view_ref(), 1).collect();
+        assert_eq!(lanes.len(), 5);
+        assert!(lanes.iter().all(|lane| lane.len() == 0));
+
+        // Lane dim is empty, and start offsets of lanes are out of bounds for
+        // the storage.
+        let x = Tensor::<i32>::zeros(&[0, 5]);
+        let x = x.transposed();
+        let lanes: Vec<_> = x.lanes(1).collect();
+        assert_eq!(lanes.len(), 5);
+        assert!(lanes.iter().all(|lane| lane.len() == 0));
     }
 
     #[test]
@@ -1987,8 +1986,22 @@ mod tests {
     #[test]
     fn test_lanes_mut_empty() {
         let mut x = Tensor::<i32>::zeros(&[5, 0]);
-        assert!(LanesMut::new(x.mut_view_ref(), 0).next().is_none());
-        assert!(LanesMut::new(x.mut_view_ref(), 1).next().is_none());
+
+        // Lane dim is non-empty, but there are no lanes.
+        assert_eq!(LanesMut::new(x.mut_view_ref(), 0).len(), 0);
+
+        // Lane dim is empty, so each lane is empty.
+        let mut lanes = LanesMut::new(x.mut_view_ref(), 1);
+        assert_eq!(lanes.len(), 5);
+        assert!(lanes.all(|mut lane| lane.next().is_none()));
+
+        // Lane dim is empty, and start offsets of lanes are out of bounds for
+        // the storage.
+        let mut x = Tensor::<i32>::zeros(&[0, 5]);
+        x.transpose();
+        let mut lanes = x.lanes_mut(1);
+        assert_eq!(lanes.len(), 5);
+        assert!(lanes.all(|mut lane| lane.next().is_none()));
     }
 
     #[test]

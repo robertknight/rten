@@ -235,13 +235,11 @@ impl SplitIterator for LaneRanges {
         let (left_offsets, right_offsets) = self.offsets.split_at(index);
         let left = LaneRanges {
             offsets: left_offsets,
-            dim_size: self.dim_size,
-            dim_stride: self.dim_stride,
+            span: self.span,
         };
         let right = LaneRanges {
             offsets: right_offsets,
-            dim_size: self.dim_size,
-            dim_stride: self.dim_stride,
+            span: self.span,
         };
         (left, right)
     }
@@ -418,5 +416,19 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_lanes_mut_parallel() {
         test_parallel_iterator_mut!(x, x.lanes_mut(0), |x| x.map(|x| *x).sum::<i32>());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_lanes_parallel_empty_lane() {
+        let mut x = Tensor::<i32>::zeros(&[64, 0]);
+        let lane_lens: Vec<_> = x.lanes(1).into_par_iter().map(|lane| lane.len()).collect();
+        assert_eq!(lane_lens, [0; 64]);
+        let lane_lens: Vec<_> = x
+            .lanes_mut(1)
+            .into_par_iter()
+            .map(|lane| lane.len())
+            .collect();
+        assert_eq!(lane_lens, [0; 64]);
     }
 }
