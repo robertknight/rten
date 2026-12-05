@@ -264,9 +264,9 @@ where
         ));
     }
 
-    // Handle empty input channels separately, because the loop over groups
-    // below does not run if there are no input channels.
-    if in_c == 0 {
+    // Handle empty inputs separately. Every output value is then the bias,
+    // because output positions are computed only from padding, if any.
+    if input.is_empty() {
         let output = bias_only_output(pool, [batch, out_channels, out_h, out_w], bias);
         return Ok(output.into_dyn());
     }
@@ -1165,6 +1165,20 @@ mod tests {
                 kernel: [2, 0, 3, 3].into(),
                 padding: Padding::zero::<2>(),
                 output: [1, 2, 2, 2].into(),
+            },
+            // Empty spatial input with padding.
+            Case {
+                input: [1, 1, 0, 4].into(),
+                kernel: [2, 1, 1, 1].into(),
+                padding: Padding::Fixed([1, 0, 1, 0].into()),
+                output: [1, 2, 2, 4].into(),
+            },
+            // Empty spatial input with padding and non-pointwise kernel.
+            Case {
+                input: [1, 3, 0, 4].into(),
+                kernel: [2, 3, 3, 3].into(),
+                padding: Padding::Fixed([2, 1, 2, 1].into()),
+                output: [1, 2, 2, 4].into(),
             },
         ];
 
