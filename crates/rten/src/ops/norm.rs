@@ -166,6 +166,11 @@ fn normalize_each_channel<'a>(
     input: &mut Tensor,
     chan_opts: impl Fn(usize) -> NormalizeOptions<'a> + Send + Sync,
 ) {
+    // Exit early for empty input, so we can rely on N and C being > 0 below.
+    if input.is_empty() {
+        return;
+    }
+
     let batch = input.size(0);
 
     // Per BatchNormalization spec: "The op also accepts single dimension input
@@ -1025,6 +1030,48 @@ mod tests {
         expect_equal(&input, &expected)?;
 
         Ok(())
+    }
+
+    #[test]
+    fn test_batch_and_instance_norm_empty_input() {
+        #[derive(Debug)]
+        struct Case {
+            shape: Vec<usize>,
+        }
+
+        let cases = [
+            // Empty batch
+            Case {
+                shape: [0, 3, 4].into(),
+            },
+            // Empty channels
+            Case {
+                shape: [2, 0, 4].into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let pool = BufferPool::new();
+            let input = Tensor::<f32>::zeros(&case.shape);
+            let params = NdTensor::<f32, 1>::zeros([case.shape[1]]);
+            let params = params.view();
+
+            let result = batch_norm(
+                &pool,
+                input.as_cow(),
+                &params,
+                &params,
+                &params,
+                &params,
+                1e-5,
+            )
+            .unwrap();
+            assert_eq!(result.shape(), case.shape);
+
+            let result =
+                instance_normalization(&pool, input.as_cow(), params, params, None).unwrap();
+            assert_eq!(result.shape(), case.shape);
+        })
     }
 
     #[test]
