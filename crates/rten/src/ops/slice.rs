@@ -482,10 +482,9 @@ mod tests {
 
     #[test]
     fn test_slice_with_step() {
-        let input = from_slice(&[1, 2, 3, 4, 5]);
-
         #[derive(Debug)]
         struct Case<'a> {
+            input: &'a [i32],
             start: i32,
             end: i32,
             step: i32,
@@ -496,6 +495,7 @@ mod tests {
         let cases = [
             // Positive step > 1
             Case {
+                input: &[1, 2, 3, 4, 5],
                 start: 0,
                 end: 5,
                 step: 2,
@@ -504,6 +504,7 @@ mod tests {
             },
             // Negative step
             Case {
+                input: &[1, 2, 3, 4, 5],
                 start: 5,
                 end: -6,
                 step: -1,
@@ -512,6 +513,7 @@ mod tests {
             },
             // Negative step with clamped start
             Case {
+                input: &[1, 2, 3, 4, 5],
                 start: 100,
                 end: -6,
                 step: -1,
@@ -520,16 +522,27 @@ mod tests {
             },
             // Negative step with clamped end
             Case {
+                input: &[1, 2, 3, 4, 5],
                 start: 5,
                 end: -100,
                 step: -1,
                 expected_shape: &[5],
                 expected_elements: &[5, 4, 3, 2, 1],
             },
+            // Negative step with empty input
+            Case {
+                input: &[],
+                start: -1,
+                end: i32::MIN,
+                step: -1,
+                expected_shape: &[0],
+                expected_elements: &[],
+            },
         ];
 
         cases.test_each(|case| {
             let pool = BufferPool::new();
+            let input = from_slice(case.input);
             let starts = &[case.start];
             let ends = &[case.end];
             let axes = &[0];
