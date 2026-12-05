@@ -96,6 +96,8 @@ pub fn non_max_suppression(
     }
 
     for n in 0..batch {
+        let mut batch_selected = Vec::<NmsBox>::new();
+
         for b in 0..n_boxes {
             let (max_score_cls, max_score) = scores
                 .slice((n, .., b))
@@ -128,8 +130,8 @@ pub fn non_max_suppression(
 
             let mut keep_box = true;
             let mut i = 0;
-            while i < selected.len() {
-                let other = &selected[i];
+            while i < batch_selected.len() {
+                let other = &batch_selected[i];
 
                 // TODO - Clarify if IoU comparisons should only be done for
                 // boxes in the same class or for the whole box list. ONNX
@@ -139,7 +141,7 @@ pub fn non_max_suppression(
                 // boxes or call `nms` once per output class?
                 if nms_box.iou(other) >= iou_threshold {
                     if nms_box.score > other.score {
-                        selected.remove(i);
+                        batch_selected.remove(i);
                     } else {
                         keep_box = false;
                         break;
@@ -150,29 +152,31 @@ pub fn non_max_suppression(
             }
 
             if keep_box {
-                selected.push(nms_box);
+                batch_selected.push(nms_box);
             }
         }
-    }
 
-    // The ONNX spec does not specify whether outputs should be sorted by score
-    // (see https://github.com/onnx/onnx/issues/4414). However torchvision's
-    // `nms` op does. See
-    // https://pytorch.org/vision/main/generated/torchvision.ops.nms.html.
-    selected.sort_by(|box_a, box_b| box_a.score.total_cmp(&box_b.score).reverse());
+        // The ONNX spec does not specify whether outputs should be sorted by score
+        // (see https://github.com/onnx/onnx/issues/4414). However torchvision's
+        // `nms` op does. See
+        // https://pytorch.org/vision/main/generated/torchvision.ops.nms.html.
+        batch_selected.sort_by(|box_a, box_b| box_a.score.total_cmp(&box_b.score).reverse());
 
-    // Drop lowest scoring boxes in each class if `max_output_boxes_per_class`
-    // is set.
-    if let Some(max_output_boxes_per_class) = max_output_boxes_per_class {
-        let mut class_counts = vec![0; n_classes];
-        selected.retain_mut(|nms_box| {
-            if class_counts[nms_box.class] >= max_output_boxes_per_class {
-                false
-            } else {
-                class_counts[nms_box.class] += 1;
-                true
-            }
-        });
+        // Drop lowest scoring boxes in each class if `max_output_boxes_per_class`
+        // is set.
+        if let Some(max_output_boxes_per_class) = max_output_boxes_per_class {
+            let mut class_counts = vec![0; n_classes];
+            batch_selected.retain_mut(|nms_box| {
+                if class_counts[nms_box.class] >= max_output_boxes_per_class {
+                    false
+                } else {
+                    class_counts[nms_box.class] += 1;
+                    true
+                }
+            });
+        }
+
+        selected.extend(batch_selected);
     }
 
     let mut selected_indices = NdTensor::zeros_in(pool, [selected.len(), 3]);
@@ -238,6 +242,7 @@ impl_infer_shapes!(NonMaxSuppression, _op, shape_ops::NonMaxSuppression);
 mod tests {
     use rten_tensor::NdTensor;
     use rten_tensor::prelude::*;
+    use rten_testing::TestCases;
 
     use crate::buffer_pool::BufferPool;
     use crate::ops::{BoxOrder, OpError, non_max_suppression};
@@ -447,6 +452,45 @@ mod tests {
 
         let [batch, class, box_idx] = selected.slice(0).to_array();
         assert_eq!([batch, class, box_idx], [0, 0, 0]);
+    }
+
+    #[test]
+    fn test_non_max_suppression_batch() {
+        #[derive(Debug)]
+        struct Case {
+            boxes: NdTensor<f32, 3>,
+            max_output_boxes_per_class: Option<i32>,
+        }
+
+        let cases = [
+            // Identical boxes in different images should not suppress each
+            // other.
+            Case {
+                boxes: NdTensor::from([[[0., 0., 10., 10.]], [[0., 0., 10., 10.]]]),
+                max_output_boxes_per_class: None,
+            },
+            // Box limit should apply to each image separately.
+            Case {
+                boxes: NdTensor::from([[[0., 0., 10., 10.]], [[20., 20., 30., 30.]]]),
+                max_output_boxes_per_class: Some(1),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let pool = BufferPool::new();
+            let scores = NdTensor::from([[[0.9]], [[0.8]]]);
+            let selected = non_max_suppression(
+                &pool,
+                case.boxes.view(),
+                scores.view(),
+                BoxOrder::TopLeftBottomRight,
+                case.max_output_boxes_per_class,
+                0.5, /* iou_threshold */
+                0.,  /* score_threshold */
+            )
+            .unwrap();
+            assert_eq!(selected, NdTensor::from([[0, 0, 0], [1, 0, 0]]));
+        })
     }
 
     #[test]
