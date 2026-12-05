@@ -253,12 +253,16 @@ pub mod op_types {
 
     declare_op!(Abs);
     declare_op!(Acos);
+    declare_op!(Acosh);
     declare_op!(Add);
     declare_op!(And);
     declare_op!(ArgMax);
     declare_op!(ArgMin);
     declare_op!(Asin);
+    declare_op!(Asinh);
     declare_op!(Atan);
+    declare_op!(Atanh);
+    declare_op!(Attention);
     declare_op!(AveragePool);
     declare_op!(BatchNormalization);
     declare_op!(BitCast, onnx_only);
@@ -273,6 +277,7 @@ pub mod op_types {
     declare_op!(ConstantOfShape);
     declare_op!(ConvTranspose);
     declare_op!(Cos);
+    declare_op!(Cosh);
     declare_op!(CumSum);
     declare_op!(DFT, feature = "fft");
     declare_op!(DequantizeLinear);
@@ -295,6 +300,7 @@ pub mod op_types {
     declare_op!(Gelu);
     declare_op!(Gemm);
     declare_op!(GlobalAveragePool);
+    declare_op!(GlobalMaxPool);
     declare_op!(Greater);
     declare_op!(GreaterOrEqual);
     declare_op!(GridSample);
@@ -334,12 +340,14 @@ pub mod op_types {
     declare_op!(Pow);
     declare_op!(PRelu);
     declare_op!(QuantizeLinear);
+    declare_op!(RMSNormalization, onnx_only);
     declare_op!(RandomNormal, feature = "random");
     declare_op!(RandomNormalLike, feature = "random");
     declare_op!(RandomUniform, feature = "random");
     declare_op!(RandomUniformLike, feature = "random");
     declare_op!(Range);
     declare_op!(Reciprocal);
+    declare_op!(ReduceL1);
     declare_op!(ReduceL2);
     declare_op!(ReduceLogSum);
     declare_op!(ReduceLogSumExp);
@@ -369,6 +377,7 @@ pub mod op_types {
     declare_op!(Sigmoid);
     declare_op!(Sign);
     declare_op!(Sin);
+    declare_op!(Sinh);
     declare_op!(Size);
     declare_op!(Slice);
     declare_op!(Softmax);
@@ -381,6 +390,7 @@ pub mod op_types {
     declare_op!(STFT, feature = "fft");
     declare_op!(Sub);
     declare_op!(Sum);
+    declare_op!(Swish, onnx_only);
     declare_op!(Tan);
     declare_op!(Tanh);
     declare_op!(Tile);
