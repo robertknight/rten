@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use rten_base::bit_set::BitSet;
+use rten_tensor::layout::is_valid_permutation;
 use rten_tensor::prelude::*;
 
 use crate::infer_shapes::InferShapes;
@@ -24,6 +25,9 @@ impl TransformInput for PermuteInput {
     fn transform(&self, input: &mut ValueView) -> Result<(), OpError> {
         map_value_view!(input, tensor, {
             if let Some(perm) = self.perm.as_ref() {
+                if !is_valid_permutation(tensor.ndim(), perm) {
+                    return Err(OpError::invalid_value("Permutation is invalid"));
+                }
                 tensor.permute(perm);
             } else {
                 tensor.transpose();
@@ -175,7 +179,7 @@ mod tests {
     use rten_testing::TestCases;
 
     use super::TransformInputsBuilder;
-    use crate::operator::{InputList, Operator, OperatorExt};
+    use crate::operator::{InputList, OpError, Operator, OperatorExt};
     use crate::ops::Sub;
 
     #[test]
@@ -228,6 +232,22 @@ mod tests {
 
             assert_eq!(output, *expected);
         })
+    }
+
+    #[test]
+    fn test_fused_transpose_invalid_permutation() {
+        let fused_transpose = TransformInputsBuilder::new()
+            .permute(1, Some([1, 0].into()))
+            .build(Arc::new(Sub {}));
+        let a = Tensor::<i32>::zeros(&[2, 2, 2]);
+        let b = Tensor::<i32>::zeros(&[2, 2, 2]);
+
+        let result: Result<Tensor<i32>, _> = fused_transpose.run_simple((a.view(), b.view()));
+
+        assert_eq!(
+            result.err(),
+            Some(OpError::invalid_value("Permutation is invalid"))
+        );
     }
 
     #[test]
