@@ -1,4 +1,3 @@
-use rten_base::num::Identities;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::errors::DimensionError;
 use rten_tensor::prelude::*;
@@ -10,7 +9,7 @@ use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext, static_dims,
 };
-use crate::ops::{map_dtype, map_value_view, map_view_as_bits, resolve_axis, resolve_index};
+use crate::ops::{map_value_view, map_view_as_bits, resolve_axis, resolve_index};
 use crate::value::{BitCastTo, DataType, Scalar, ScalarBits, ValueType, ValueView};
 
 #[derive(Debug, PartialEq)]
@@ -278,17 +277,17 @@ impl Operator for Range {
     }
 }
 
-pub fn eye_like<T: Copy + Default + Identities>(
+pub fn eye_like<T: Copy + Default>(
     pool: &BufferPool,
     shape: [usize; 2],
     k: i32,
+    one: T,
 ) -> NdTensor<T, 2> {
     let mut output = NdTensor::zeros_in(pool, shape);
     if output.is_empty() {
         return output;
     }
 
-    let one = T::one();
     for y in 0..shape[0] {
         let x = y as i32 + k;
         if x < 0 || x >= shape[1] as i32 {
@@ -322,16 +321,30 @@ impl Operator for EyeLike {
         };
         let dtype = self.dtype.unwrap_or(input_dtype);
 
-        map_dtype!(dtype, T, {
-            let shape: [usize; 2] = input.shape().as_ref().try_into().map_err(|_| {
-                OpError::from(DimensionError {
-                    actual: input.ndim(),
-                    expected: 2,
-                })
-                .with_input_index(0)
-            })?;
-            eye_like::<T>(ctx.pool(), shape, self.k).into_op_result()
-        })
+        let shape: [usize; 2] = input.shape().as_ref().try_into().map_err(|_| {
+            OpError::from(DimensionError {
+                actual: input.ndim(),
+                expected: 2,
+            })
+            .with_input_index(0)
+        })?;
+
+        let one = match dtype {
+            DataType::Float => Scalar::Float(1.),
+            DataType::Int32 => Scalar::Int32(1),
+            DataType::Int8 => Scalar::Int8(1),
+            DataType::UInt8 => Scalar::UInt8(1),
+        };
+
+        match one.to_bits() {
+            ScalarBits::X32(one) => eye_like(ctx.pool(), shape, self.k, one)
+                .into_dyn()
+                .bit_cast_to(dtype),
+            ScalarBits::X8(one) => eye_like(ctx.pool(), shape, self.k, one)
+                .into_dyn()
+                .bit_cast_to(dtype),
+        }
+        .into_op_result()
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -446,6 +459,19 @@ mod tests {
                 k: 0,
                 dtype: Some(DataType::Int32),
                 expected: NdTensor::from([[1i32, 0], [0, 1]]).into(),
+            },
+            Case {
+                input: NdTensor::from([[1., 2.], [3., 4.]]).into(),
+                k: 0,
+                dtype: Some(DataType::Int8),
+                expected: NdTensor::from([[1i8, 0], [0, 1]]).into(),
+            },
+            // 8-bit input
+            Case {
+                input: NdTensor::<u8, 2>::zeros([2, 2]).into(),
+                k: 0,
+                dtype: None,
+                expected: NdTensor::from([[1u8, 0], [0, 1]]).into(),
             },
             // k < 0
             Case {

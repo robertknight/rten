@@ -16,7 +16,6 @@ use rten_shape_inference::ops as shape_ops;
 use smallvec::SmallVec;
 
 use crate::operator::OpError;
-use crate::value::DataType;
 
 mod attention;
 mod binary_elementwise;
@@ -327,37 +326,6 @@ macro_rules! map_value_view {
 }
 
 use map_value_view;
-
-/// Evaluate a block with a type alias defined that matches a [`DataType`].
-///
-/// For example if `$dtype` is [`DataType::Int32`] then the block will be
-/// evaluated with a type named `$type` in scope which is an alias for `i32`.
-macro_rules! map_dtype {
-    ($dtype:expr, $type:ident, $block:tt) => {{
-        use $crate::ops::DataType;
-
-        match $dtype {
-            DataType::Int32 => {
-                type $type = i32;
-                $block
-            }
-            DataType::Float => {
-                type $type = f32;
-                $block
-            }
-            DataType::UInt8 => {
-                type $type = u8;
-                $block
-            }
-            DataType::Int8 => {
-                type $type = i8;
-                $block
-            }
-        }
-    }};
-}
-
-use map_dtype;
 
 /// Extract a typed owned tensor from a [`Value`] and pass it to a block.
 ///
