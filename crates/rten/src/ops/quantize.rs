@@ -247,6 +247,11 @@ where
         } else {
             NdTensor::zeros(scale.shape()).into_cow()
         };
+        check_eq!(
+            zero_point.size(0),
+            input.size(axis),
+            "zero_point length does not match size of quantization axis"
+        )?;
 
         let mut output = Tensor::uninit_in(pool, input.shape());
         output
@@ -694,6 +699,44 @@ mod tests {
                 }
                 _ => panic!("unsupported quantized type"),
             };
+        })
+    }
+
+    #[test]
+    fn test_quantize_linear_invalid_zero_point() {
+        #[derive(Debug)]
+        struct Case {
+            zero_point: Tensor<u8>,
+        }
+
+        let cases = [
+            // Zero point shorter than the quantization axis
+            Case {
+                zero_point: Tensor::from([1u8, 2]),
+            },
+            // Zero point longer than the quantization axis
+            Case {
+                zero_point: Tensor::from([1u8, 2, 3, 4]),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let pool = BufferPool::new();
+            let input = Tensor::from([[1., 2., 3.], [4., 5., 6.]]);
+            let scale = Tensor::from([0.5, 1., 2.]);
+            let result = quantize_linear(
+                &pool,
+                input.view(),
+                scale.view(),
+                Some(case.zero_point.view()),
+                1,
+            );
+            assert_eq!(
+                result,
+                Err(OpError::incompatible_input_shapes(
+                    "zero_point length does not match size of quantization axis"
+                ))
+            );
         })
     }
 
