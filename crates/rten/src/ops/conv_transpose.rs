@@ -15,6 +15,7 @@ use crate::operator::{
     OutputTypesContext, check_eq, static_dims,
 };
 use crate::ops::Padding;
+use crate::ops::conv::bias_only_output;
 
 /// Compute the range of input positions along a spatial axis that result in
 /// valid output positions for a col2im operation.
@@ -342,6 +343,13 @@ pub fn conv_transpose(
     let [out_h, out_w] = out_shape;
     let [pad_top, pad_left, pad_bottom, pad_right] = fixed_padding;
     let out_c = out_chans_per_group * groups;
+
+    // Handle empty input channels separately, because the loop over groups
+    // below does not run if there are no input channels.
+    if in_c == 0 {
+        let output = bias_only_output(pool, [batch, out_c, out_h, out_w], bias);
+        return Ok(output.into_dyn());
+    }
 
     let mut output = NdTensor::uninit_in(pool, [batch, out_c, out_h, out_w]);
 
@@ -1084,6 +1092,26 @@ mod tests {
                 ..Default::default()
             },
         ]);
+    }
+
+    #[test]
+    fn test_conv_transpose_empty_input_channels() {
+        let input = Tensor::<f32>::zeros(&[1, 0, 2, 2]);
+        let kernel = Tensor::<f32>::zeros(&[0, 2, 3, 3]);
+        let bias = NdTensor::from([0.5, -1.0]);
+
+        let result = check_conv_transpose(
+            input.view(),
+            kernel.view(),
+            Some(bias.view()),
+            Padding::zero::<2>(),
+            1, /* groups */
+            [1, 1],
+            [1, 1],
+            [0, 0],
+        )
+        .unwrap();
+        assert_eq!(result.shape(), &[1, 2, 4, 4]);
     }
 
     #[test]

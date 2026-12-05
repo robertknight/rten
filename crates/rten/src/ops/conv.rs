@@ -84,6 +84,25 @@ where
     unsafe { output.assume_init().into_dyn() }
 }
 
+/// Return a convolution output where each channel is filled with the
+/// corresponding bias value, or zero if there is no bias.
+///
+/// This is the result of a convolution where every output position is computed
+/// from an empty set of input values.
+pub(crate) fn bias_only_output<Y: Copy + Default>(
+    pool: &BufferPool,
+    shape: [usize; 4],
+    bias: Option<NdTensorView<Y, 1>>,
+) -> NdTensor<Y, 4> {
+    let mut output = NdTensor::full_in(pool, shape, Y::default());
+    if let Some(bias) = bias {
+        for (mut chan, &chan_bias) in output.axis_iter_mut(1).zip(bias.iter()) {
+            chan.fill(chan_bias);
+        }
+    }
+    output
+}
+
 /// Perform a convolution of `input` with `kernel`.
 ///
 /// For a 2D convolution `input` has dimensions NCHW while `kernel` has OGHW
@@ -243,6 +262,13 @@ where
         return Err(OpError::invalid_value(
             "Output channel count not divisible by groups",
         ));
+    }
+
+    // Handle empty input channels separately, because the loop over groups
+    // below does not run if there are no input channels.
+    if in_c == 0 {
+        let output = bias_only_output(pool, [batch, out_channels, out_h, out_w], bias);
+        return Ok(output.into_dyn());
     }
 
     if k_h == 1
@@ -1109,6 +1135,52 @@ mod tests {
                 1, /* groups */
                 &case.strides,
                 &case.dilations,
+            )
+            .unwrap();
+            assert_eq!(result.shape(), &case.output);
+        })
+    }
+
+    #[test]
+    fn test_conv_empty_input() {
+        #[derive(Debug)]
+        struct Case {
+            input: Vec<usize>,
+            kernel: Vec<usize>,
+            padding: Padding,
+            output: Vec<usize>,
+        }
+
+        let cases = [
+            // No input channels, with pointwise kernel.
+            Case {
+                input: [1, 0, 4, 4].into(),
+                kernel: [2, 0, 1, 1].into(),
+                padding: Padding::zero::<2>(),
+                output: [1, 2, 4, 4].into(),
+            },
+            // No input channels, with non-pointwise kernel.
+            Case {
+                input: [1, 0, 4, 4].into(),
+                kernel: [2, 0, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [1, 2, 2, 2].into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let mut rng = XorShiftRng::new(1234);
+            let input = Tensor::rand(&case.input, &mut rng);
+            let kernel = Tensor::rand(&case.kernel, &mut rng);
+            let bias = NdTensor::from([0.5, -1.0]);
+            let result = check_conv(
+                input.view(),
+                kernel.view(),
+                Some(bias.view()),
+                case.padding.clone(),
+                1, /* groups */
+                &[1, 1],
+                &[1, 1],
             )
             .unwrap();
             assert_eq!(result.shape(), &case.output);
