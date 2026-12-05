@@ -294,13 +294,12 @@ pub fn dft(
         None if irfft => 2 * signal_len.saturating_sub(1),
         None => signal_len,
     };
+    if n_fft == 0 {
+        return Err(OpError::invalid_value("DFT signal length must be > 0"));
+    }
 
     // Number of output values along the DFT axis. RFFT returns only the unique
     // half of the conjugate-symmetric spectrum.
-    //
-    // If the signal is empty (`n_fft == 0`), the one-sided output has a single
-    // frequency bin filled with zeros. This matches ONNX Runtime, although
-    // NumPy raises an error.
     let out_len = if onesided && !inverse {
         n_fft / 2 + 1
     } else {
@@ -911,6 +910,28 @@ mod tests {
                     &[1, 3, 2, 2],
                     vec![10., 0., 10., 0., -2., 2., 2., -2., -2., 0., 2., 0.],
                 )),
+                ..Default::default()
+            },
+            // Two-sided transform of an empty signal.
+            Case {
+                input: Tensor::zeros(&[2, 0, 1]),
+                expected: Err(OpError::invalid_value("DFT signal length must be > 0")),
+                ..Default::default()
+            },
+            // One-sided transform of an empty signal.
+            Case {
+                input: Tensor::zeros(&[2, 0, 1]),
+                onesided: true,
+                expected: Err(OpError::invalid_value("DFT signal length must be > 0")),
+                ..Default::default()
+            },
+            // Inverse one-sided transform of a single-bin spectrum, which
+            // implies an empty output signal.
+            Case {
+                input: Tensor::zeros(&[2, 1, 2]),
+                inverse: true,
+                onesided: true,
+                expected: Err(OpError::invalid_value("DFT signal length must be > 0")),
                 ..Default::default()
             },
             // Invalid component count.
