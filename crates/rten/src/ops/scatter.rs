@@ -2,7 +2,7 @@ use rten_base::bit_set::BitSet;
 use rten_base::num::IsNaN;
 use rten_shape_inference::UnaryOp;
 use rten_tensor::prelude::*;
-use rten_tensor::{CowTensor, Tensor, TensorView};
+use rten_tensor::{CowTensor, SliceItem, Tensor, TensorView};
 use smallvec::SmallVec;
 
 use crate::buffer_pool::{AutoReturn, BufferPool};
@@ -79,10 +79,31 @@ pub fn scatter_elements<
     }
     let axis = resolve_axis(data.ndim(), axis)?;
 
+    for d in 0..data.ndim() {
+        if d != axis && indices.size(d) > data.size(d) {
+            return Err(OpError::incompatible_input_shapes(
+                "`indices` size must be <= `data` size in non-axis dimensions",
+            ));
+        }
+    }
+
     let axis_size = data.size(axis);
     let mut output = data.into_owned_in(pool);
 
+    // Trim the non-axis dimensions of the output to match indices, so that
+    // we iterate over matching 1D lanes.
+    let slice_ranges: SmallVec<[SliceItem; 4]> = (0..output.ndim())
+        .map(|d| {
+            if d == axis {
+                SliceItem::full_range()
+            } else {
+                SliceItem::range(0, Some(indices.size(d) as isize), 1)
+            }
+        })
+        .collect();
+
     for (output_lane, (update_lane, index_lane)) in output
+        .slice_mut(slice_ranges.as_slice())
         .lanes_mut(axis)
         .zip(updates.lanes(axis).zip(indices.lanes(axis)))
     {
@@ -394,6 +415,24 @@ mod tests {
                 axis: 0,
                 expected: Err(OpError::invalid_value(
                     "`data` and `indices` must have same rank",
+                )),
+            },
+            // `indices` smaller than `data` in non-axis dims
+            Case {
+                data: Tensor::zeros(&[2, 2, 2]),
+                indices: Tensor::from([[[0, 1]], [[0, 1]]]),
+                updates: Tensor::from([[[1., 2.]], [[3., 4.]]]),
+                axis: 2,
+                expected: Ok(Tensor::from([[[1., 2.], [0., 0.]], [[3., 4.], [0., 0.]]])),
+            },
+            // `indices` larger than `data` in non-axis dims
+            Case {
+                data: Tensor::zeros(&[2, 2]),
+                indices: Tensor::from([[0], [0], [0]]),
+                updates: Tensor::from([[1.], [1.], [1.]]),
+                axis: 1,
+                expected: Err(OpError::incompatible_input_shapes(
+                    "`indices` size must be <= `data` size in non-axis dimensions",
                 )),
             },
             // `indices` and `updates` shape mismatch
