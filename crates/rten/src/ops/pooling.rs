@@ -914,6 +914,24 @@ mod tests {
         Ok(())
     }
 
+    // Check behavior when spatial dims are empty. The ONNX spec does not
+    // specify the result. RTen's behavior is consistent with ReduceMean and
+    // ReduceMax, which is logical since global pooling is a reduction over the
+    // spatial dims. ONNX Runtime however returns an error.
+    #[test]
+    fn test_global_pool_empty_spatial_dims() {
+        let pool = BufferPool::new();
+        let input = Tensor::<f32>::zeros(&[1, 3, 0, 0]);
+
+        let result = global_max_pool(&pool, input.view()).unwrap();
+        assert_eq!(result.shape(), [1, 3, 1, 1]);
+        assert!(result.iter().all(|x| *x == f32::NEG_INFINITY));
+
+        let result = global_average_pool(&pool, input.view()).unwrap();
+        assert_eq!(result.shape(), [1, 3, 1, 1]);
+        assert!(result.iter().all(|x| x.is_nan()));
+    }
+
     #[test]
     fn test_global_pool_invalid_input() {
         let pool = BufferPool::new();
