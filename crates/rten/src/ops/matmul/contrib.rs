@@ -37,12 +37,18 @@ fn matmul_nbits(
     let rhs = rhs.to_contiguous_in(pool);
     let scales = scales.to_contiguous_in(pool);
 
-    let b_mat = BlockQuantizedMatrix::new(rhs.view(), scales.view(), bits).map_err(|err| {
-        OpError::unsupported_value(match err {
-            BlockQuantizedError::UnsupportedBlockSize => "Unsupported K block size",
-            BlockQuantizedError::UnsupportedElementSize => "Unsupported bits-per-element",
-        })
-    })?;
+    let b_mat =
+        BlockQuantizedMatrix::new(rhs.view(), scales.view(), bits).map_err(|err| match err {
+            BlockQuantizedError::UnsupportedBlockSize => {
+                OpError::unsupported_value("Unsupported K block size")
+            }
+            BlockQuantizedError::UnsupportedElementSize => {
+                OpError::unsupported_value("Unsupported bits-per-element")
+            }
+            BlockQuantizedError::ScalesShapeMismatch => {
+                OpError::incompatible_input_shapes("`scales` shape does not match `B` input")
+            }
+        })?;
 
     let batch_len = batch_dims.iter().product();
     let out_shape: SmallVec<[usize; 4]> = batch_dims
@@ -361,12 +367,32 @@ mod tests {
             expected: OpError,
         }
 
-        let cases = [Case {
-            lhs_shape: [1].into(),
-            rhs_shape: [1, 1, 16],
-            scales_shape: [1, 1].into(),
-            expected: OpError::invalid_value("A input must have at least 2 dims"),
-        }];
+        let cases = [
+            Case {
+                lhs_shape: [1].into(),
+                rhs_shape: [1, 1, 16],
+                scales_shape: [1, 1].into(),
+                expected: OpError::invalid_value("A input must have at least 2 dims"),
+            },
+            // Too few scales per column
+            Case {
+                lhs_shape: [2, 64].into(),
+                rhs_shape: [4, 2, 16],
+                scales_shape: [4, 1].into(),
+                expected: OpError::incompatible_input_shapes(
+                    "`scales` shape does not match `B` input",
+                ),
+            },
+            // Too few columns in scales
+            Case {
+                lhs_shape: [1, 64].into(),
+                rhs_shape: [4, 2, 16],
+                scales_shape: [2, 2].into(),
+                expected: OpError::incompatible_input_shapes(
+                    "`scales` shape does not match `B` input",
+                ),
+            },
+        ];
 
         cases.test_each(|case| {
             let op = MatMulNBits {

@@ -696,11 +696,15 @@ impl<'a, T: Copy> BlockQuantizedMatrix<'a, T> {
         }
         let n_elem = 8 / bits;
 
-        let [_batch, _k_blocks, block_bytes] = quant.shape();
+        let [cols, k_blocks, block_bytes] = quant.shape();
 
         let block_size = block_bytes * n_elem.as_usize();
         if !block_size.is_power_of_two() || block_size < Self::MIN_BLOCK_SIZE {
             return Err(BlockQuantizedError::UnsupportedBlockSize);
+        }
+
+        if scales.shape() != [cols, k_blocks] {
+            return Err(BlockQuantizedError::ScalesShapeMismatch);
         }
 
         Ok(Self {
@@ -814,8 +818,8 @@ mod tests {
     use rten_testing::TestCases;
 
     use super::{
-        BlockQuantizedGemm, BlockQuantizedMatrix, ComputeMode, nbit_zero_point, pack_4bit_elements,
-        quantize,
+        BlockQuantizedError, BlockQuantizedGemm, BlockQuantizedMatrix, ComputeMode,
+        nbit_zero_point, pack_4bit_elements, quantize,
     };
 
     fn reference_gemm_f32_with_block_quantized_rhs(
@@ -891,6 +895,20 @@ mod tests {
         assert_eq!(mat.column_data(4, 1, 1), None);
         // Out of bounds K block.
         assert_eq!(mat.column_data(3, 2, 1), None);
+    }
+
+    #[test]
+    fn test_block_quantized_matrix_invalid_scales() {
+        let quants = NdTensor::<u8, 3>::zeros([4, 2, 16]);
+        for scales_shape in [[4, 1], [2, 2]] {
+            let scales = NdTensor::<f32, 2>::zeros(scales_shape);
+            let result = BlockQuantizedMatrix::new(
+                Contiguous::new(quants.view()).unwrap(),
+                Contiguous::new(scales.view()).unwrap(),
+                4,
+            );
+            assert_eq!(result.err(), Some(BlockQuantizedError::ScalesShapeMismatch));
+        }
     }
 
     // The ONNX Runtime definition of MatMulNBits specifies that the block
