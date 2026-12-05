@@ -844,13 +844,19 @@ impl PatternFusion for MatMulAddFusion {
         graph: &Graph,
     ) -> Result<FusedMatMul, FusionError> {
         let bias_input = matmul_add_match.node_id("bias").unwrap();
-        let is_bias_a_vector = match graph.get_node(bias_input) {
-            Some(Node::Constant(const_node)) => const_node.shape().len() == 1,
-            _ => false,
+        let Some(Node::Constant(bias)) = graph.get_node(bias_input) else {
+            unreachable!("pattern matches only constant bias");
+        };
+        let &[bias_len] = bias.shape() else {
+            return Err(FusionError::CheckFailed("bias not a vector"));
         };
 
-        if !is_bias_a_vector {
-            return Err(FusionError::CheckFailed("bias not a vector"));
+        // Check the bias length matches the column count of the output.
+        let b_input = matmul_add_match.node_id("b").unwrap();
+        if matmul_output_cols(graph, b_input) != Some(Dimension::Fixed(bias_len)) {
+            return Err(FusionError::CheckFailed(
+                "bias length does not match matmul output columns",
+            ));
         }
 
         Ok(FusedMatMul { alpha: None })
