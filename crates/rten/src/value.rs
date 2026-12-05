@@ -895,7 +895,7 @@ impl ExtractBuffer for ValueOrView<'_> {
 }
 
 /// A scalar value with runtime-determined type.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     Float(f32),
     Int32(i32),
@@ -919,6 +919,27 @@ impl Scalar {
     pub(crate) fn bit_cast<T: FromScalarBits>(self) -> Option<T> {
         T::from_scalar_bits(self)
     }
+
+    /// Reinterpret the bits of this value as an integer of the same size.
+    pub(crate) fn to_bits(self) -> ScalarBits {
+        match self {
+            Self::Float(x) => ScalarBits::X32(x.to_bits() as i32),
+            Self::Int32(x) => ScalarBits::X32(x),
+            Self::Int8(x) => ScalarBits::X8(x),
+            Self::UInt8(x) => ScalarBits::X8(x as i8),
+        }
+    }
+}
+
+/// A scalar whose value is treated as opaque bits.
+///
+/// This is like [`Bits`] but for scalars rather than tensors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ScalarBits {
+    /// An 8-bit value.
+    X8(i8),
+    /// A 32-bit value.
+    X32(i32),
 }
 
 /// Reinterpret the bits of a [`Scalar`] as a type of the same size.

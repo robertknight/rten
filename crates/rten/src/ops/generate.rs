@@ -11,7 +11,7 @@ use crate::operator::{
     OutputTypesContext, static_dims,
 };
 use crate::ops::{map_dtype, map_value_view, map_view_as_bits, resolve_axis, resolve_index};
-use crate::value::{BitCastTo, DataType, Scalar, ValueType, ValueView};
+use crate::value::{BitCastTo, DataType, Scalar, ScalarBits, ValueType, ValueView};
 
 #[derive(Debug, PartialEq)]
 pub struct ConstantOfShape {
@@ -37,12 +37,12 @@ impl Operator for ConstantOfShape {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| OpError::invalid_value("Invalid shape"))?;
 
-        match self.value {
-            Scalar::Float(value) => Tensor::full_in(pool, &shape, value).into_op_result(),
-            Scalar::Int32(value) => Tensor::full_in(pool, &shape, value).into_op_result(),
-            Scalar::Int8(value) => Tensor::full_in(pool, &shape, value).into_op_result(),
-            Scalar::UInt8(value) => Tensor::full_in(pool, &shape, value).into_op_result(),
+        let dtype = self.value.dtype();
+        match self.value.to_bits() {
+            ScalarBits::X32(value) => Tensor::full_in(pool, &shape, value).bit_cast_to(dtype),
+            ScalarBits::X8(value) => Tensor::full_in(pool, &shape, value).bit_cast_to(dtype),
         }
+        .into_op_result()
     }
 
     fn as_infer_shapes(&self) -> Option<&dyn InferShapes> {
@@ -378,6 +378,41 @@ mod tests {
             result.err().unwrap(),
             OpError::invalid_value("Invalid shape")
         );
+    }
+
+    #[test]
+    fn test_constant_of_shape_dtypes() {
+        #[derive(Debug)]
+        struct Case {
+            value: Scalar,
+            expected: Value,
+        }
+
+        let cases = [
+            Case {
+                value: Scalar::Float(-1.5),
+                expected: Tensor::from([-1.5, -1.5]).into(),
+            },
+            Case {
+                value: Scalar::Int32(-3),
+                expected: Tensor::from([-3, -3]).into(),
+            },
+            Case {
+                value: Scalar::Int8(-4),
+                expected: Tensor::from([-4i8, -4]).into(),
+            },
+            Case {
+                value: Scalar::UInt8(200),
+                expected: Tensor::from([200u8, 200]).into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = ConstantOfShape { value: case.value };
+            let shape = Tensor::from([2]);
+            let result: Value = op.run_simple(&shape).unwrap();
+            assert_eq!(result, case.expected);
+        })
     }
 
     #[test]
