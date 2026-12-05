@@ -19,52 +19,38 @@ pub enum BoxOrder {
     CenterWidthHeight,
 }
 
-#[derive(Debug)]
-struct NmsBox {
-    /// Top, left, bottom, right coordinates of box.
-    tlbr: [f32; 4],
+/// Return the intersection-over-union of two boxes with `[top, left, bottom,
+/// right]` coordinates, or zero if they don't overlap.
+fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let area = |[t, l, b, r]: [f32; 4]| (b - t) * (r - l);
 
-    /// Index of the image in the batch which this box came from.
-    batch_index: usize,
-
-    /// Index of this box within the image.
-    box_index: usize,
-
-    /// Class with maximum probability score for this box.
-    class: usize,
-
-    /// Probability score for `class` for this box.
-    score: f32,
-}
-
-fn area(tlbr: [f32; 4]) -> f32 {
-    let [t, l, b, r] = tlbr;
-    let height = (b - t).max(0.);
-    let width = (r - l).max(0.);
-    height * width
-}
-
-impl NmsBox {
-    /// Return the Intersection-over-Union score of this box and `other`.
-    fn iou(&self, other: &NmsBox) -> f32 {
-        let [top, left, bottom, right] = self.tlbr;
-        let [other_top, other_left, other_bottom, other_right] = other.tlbr;
-        let union_tlbr = [
-            top.min(other_top),
-            left.min(other_left),
-            bottom.max(other_bottom),
-            right.max(other_right),
-        ];
-        let intersection_tlbr = [
-            top.max(other_top),
-            left.max(other_left),
-            bottom.min(other_bottom),
-            right.min(other_right),
-        ];
-        area(intersection_tlbr) / area(union_tlbr)
+    let [a_top, a_left, a_bottom, a_right] = a;
+    let [b_top, b_left, b_bottom, b_right] = b;
+    let intersection_height = a_bottom.min(b_bottom) - a_top.max(b_top);
+    let intersection_width = a_right.min(b_right) - a_left.max(b_left);
+    if intersection_height <= 0. || intersection_width <= 0. {
+        return 0.;
     }
+
+    let intersection = intersection_height * intersection_width;
+    let union = area(a) + area(b) - intersection;
+    intersection / union
 }
 
+/// Select boxes using greedy non-max suppression.
+///
+/// `boxes` has shape `[batch, n_boxes, 4]` and `scores` has shape `[batch,
+/// n_classes, n_boxes]`. For each batch item and class, boxes are visited in
+/// descending score order and a box is selected unless its IoU with an
+/// already-selected box exceeds `iou_threshold`.
+///
+/// Boxes are only considered for a class if their score exceeds
+/// `score_threshold`. If `max_output_boxes_per_class` is set, at most that
+/// many boxes are selected for each batch item and class.
+///
+/// Returns a `[n_selected, 3]` tensor of `[batch_index, class_index,
+/// box_index]` entries, ordered by batch index, then class index, then
+/// descending score.
 pub fn non_max_suppression(
     pool: &BufferPool,
     boxes: NdTensorView<f32, 3>,
@@ -72,9 +58,8 @@ pub fn non_max_suppression(
     box_order: BoxOrder,
     max_output_boxes_per_class: Option<i32>,
     iou_threshold: f32,
-    score_threshold: f32,
+    score_threshold: Option<f32>,
 ) -> Result<NdTensor<i32, 2>, OpError> {
-    let mut selected = Vec::<NmsBox>::new();
     let [batch, n_boxes, n_coords] = boxes.shape();
     let [scores_batch, n_classes, scores_n_boxes] = scores.shape();
 
@@ -90,102 +75,74 @@ pub fn non_max_suppression(
         ));
     }
 
-    // Early exit so we can assume `n_classes > 0` in the main loop.
-    if n_classes == 0 {
+    let max_boxes_per_class = max_output_boxes_per_class
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(usize::MAX);
+    if max_boxes_per_class == 0 {
         return Ok(NdTensor::zeros([0, 3]));
     }
 
+    let mut selected = Vec::<[i32; 3]>::new();
+    let mut batch_boxes = Vec::<[f32; 4]>::with_capacity(n_boxes);
+    let mut candidates = Vec::<(usize, f32)>::with_capacity(n_boxes);
+
     for n in 0..batch {
-        let mut batch_selected = Vec::<NmsBox>::new();
-
-        for b in 0..n_boxes {
-            let (max_score_cls, max_score) = scores
-                .slice((n, .., b))
-                .iter()
-                .copied()
-                .enumerate()
-                .max_by(|(_cls_a, score_a), (_cls_b, score_b)| score_a.total_cmp(score_b))
-                .unwrap();
-
-            if max_score < score_threshold {
-                continue;
-            }
-
+        batch_boxes.clear();
+        batch_boxes.extend((0..n_boxes).map(|b| {
             let [c0, c1, c2, c3] = boxes.slice((n, b)).to_array();
-            let [top, left, bottom, right] = match box_order {
-                BoxOrder::TopLeftBottomRight => [c0, c1, c2, c3],
+            match box_order {
+                BoxOrder::TopLeftBottomRight => [c0.min(c2), c1.min(c3), c0.max(c2), c1.max(c3)],
                 BoxOrder::CenterWidthHeight => {
                     let [x, y, w, h] = [c0, c1, c2, c3];
                     [y - h / 2., x - w / 2., y + h / 2., x + w / 2.]
                 }
-            };
-
-            let nms_box = NmsBox {
-                tlbr: [top, left, bottom, right],
-                batch_index: n,
-                box_index: b,
-                class: max_score_cls,
-                score: max_score,
-            };
-
-            let mut keep_box = true;
-            let mut i = 0;
-            while i < batch_selected.len() {
-                let other = &batch_selected[i];
-
-                // TODO - Clarify if IoU comparisons should only be done for
-                // boxes in the same class or for the whole box list. ONNX
-                // Runtime's CPU implementation of NonMaxSuppression looks
-                // like it does per-class. torchvision's `nms` op doesn't
-                // take class inputs. Are consumers expected to pass all
-                // boxes or call `nms` once per output class?
-                if nms_box.iou(other) >= iou_threshold {
-                    if nms_box.score > other.score {
-                        batch_selected.remove(i);
-                    } else {
-                        keep_box = false;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
             }
+        }));
 
-            if keep_box {
-                batch_selected.push(nms_box);
-            }
-        }
+        for class in 0..n_classes {
+            // Keep boxes with scores strictly greater than the threshold. The
+            // spec text suggests `>=`, but the ONNX reference implementation
+            // and ONNX Runtime use `>`.
+            candidates.clear();
+            candidates.extend(
+                scores
+                    .slice((n, class))
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, score)| score_threshold.is_none_or(|t| score > t)),
+            );
 
-        // The ONNX spec does not specify whether outputs should be sorted by score
-        // (see https://github.com/onnx/onnx/issues/4414). However torchvision's
-        // `nms` op does. See
-        // https://pytorch.org/vision/main/generated/torchvision.ops.nms.html.
-        batch_selected.sort_by(|box_a, box_b| box_a.score.total_cmp(&box_b.score).reverse());
-
-        // Drop lowest scoring boxes in each class if `max_output_boxes_per_class`
-        // is set.
-        if let Some(max_output_boxes_per_class) = max_output_boxes_per_class {
-            let mut class_counts = vec![0; n_classes];
-            batch_selected.retain_mut(|nms_box| {
-                if class_counts[nms_box.class] >= max_output_boxes_per_class {
-                    false
-                } else {
-                    class_counts[nms_box.class] += 1;
-                    true
-                }
+            // Sort by descending score, then ascending box index. This order
+            // determines both which boxes are selected and the output order.
+            //
+            // The ONNX spec does not specify the output order (see
+            // https://github.com/onnx/onnx/issues/4414). However the ONNX
+            // reference implementation and ONNX Runtime output each class's
+            // boxes in descending score order, as does torchvision's `nms` op. See
+            // https://pytorch.org/vision/main/generated/torchvision.ops.nms.html.
+            candidates.sort_unstable_by(|(idx_a, score_a), (idx_b, score_b)| {
+                score_b.total_cmp(score_a).then(idx_a.cmp(idx_b))
             });
-        }
 
-        selected.extend(batch_selected);
+            let class_start = selected.len();
+            for &(box_idx, _) in &candidates {
+                if selected.len() - class_start >= max_boxes_per_class {
+                    break;
+                }
+                let suppressed = selected[class_start..].iter().any(|&[_, _, other]| {
+                    iou(batch_boxes[box_idx], batch_boxes[other as usize]) > iou_threshold
+                });
+                if !suppressed {
+                    selected.push([n as i32, class as i32, box_idx as i32]);
+                }
+            }
+        }
     }
 
     let mut selected_indices = NdTensor::zeros_in(pool, [selected.len(), 3]);
-    for (i, nms_box) in selected.into_iter().enumerate() {
-        selected_indices.slice_mut(i).assign_array([
-            nms_box.batch_index as i32,
-            nms_box.class as i32,
-            nms_box.box_index as i32,
-        ]);
+    for (i, entry) in selected.into_iter().enumerate() {
+        selected_indices.slice_mut(i).assign_array(entry);
     }
 
     Ok(selected_indices)
@@ -219,9 +176,9 @@ impl Operator for NonMaxSuppression {
             boxes,
             scores,
             self.box_order,
-            max_output_boxes_per_class,
+            Some(max_output_boxes_per_class.unwrap_or(0)),
             iou_threshold.unwrap_or(0.),
-            score_threshold.unwrap_or(0.),
+            score_threshold,
         )?;
 
         selected_box_indices.into_op_result()
@@ -313,183 +270,122 @@ mod tests {
 
     #[test]
     fn test_non_max_suppression() {
-        let (boxes, scores) = example_boxes(BoxOrder::TopLeftBottomRight);
-        let iou_threshold = 0.5;
-        let score_threshold = 0.;
-
-        let pool = BufferPool::new();
-        let selected = non_max_suppression(
-            &pool,
-            boxes.view(),
-            scores.view(),
-            BoxOrder::TopLeftBottomRight,
-            None, // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        )
-        .unwrap();
-
-        assert_eq!(selected.size(0), 2);
-
-        let [batch, class, box_idx] = selected.slice(0).to_array();
-        assert_eq!([batch, class, box_idx], [0, 0, 0]);
-
-        let [batch, class, box_idx] = selected.slice(1).to_array();
-        assert_eq!([batch, class, box_idx], [0, 1, 2]);
-    }
-
-    #[test]
-    fn test_non_max_suppression_box_order() {
-        let pool = BufferPool::new();
-
-        let (boxes_tlbr, scores) = example_boxes(BoxOrder::TopLeftBottomRight);
-        let (boxes_chw, _) = example_boxes(BoxOrder::CenterWidthHeight);
-
-        let iou_threshold = 0.99;
-        let score_threshold = 0.;
-
-        let selected_tlbr = non_max_suppression(
-            &pool,
-            boxes_tlbr.view(),
-            scores.view(),
-            BoxOrder::TopLeftBottomRight,
-            None, // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        );
-        let selected_chw = non_max_suppression(
-            &pool,
-            boxes_chw.view(),
-            scores.view(),
-            BoxOrder::CenterWidthHeight,
-            None, // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        );
-
-        assert_eq!(selected_tlbr, selected_chw);
-    }
-
-    #[test]
-    fn test_non_max_suppression_iou_threshold() {
-        let pool = BufferPool::new();
-
-        let (boxes, scores) = example_boxes(BoxOrder::TopLeftBottomRight);
-        let iou_threshold = 0.99;
-        let score_threshold = 0.;
-
-        let selected = non_max_suppression(
-            &pool,
-            boxes.view(),
-            scores.view(),
-            BoxOrder::TopLeftBottomRight,
-            None, // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        )
-        .unwrap();
-
-        // Since we set a high IoU, the overlapping boxes for class 0 will be
-        // returned.
-        assert_eq!(selected.size(0), 3);
-
-        let [batch, class, box_idx] = selected.slice(0).to_array();
-        assert_eq!([batch, class, box_idx], [0, 0, 0]);
-
-        let [batch, class, box_idx] = selected.slice(1).to_array();
-        assert_eq!([batch, class, box_idx], [0, 0, 1]);
-    }
-
-    #[test]
-    fn test_non_max_suppression_max_outputs_per_class() {
-        let pool = BufferPool::new();
-        let (boxes, scores) = example_boxes(BoxOrder::TopLeftBottomRight);
-        let iou_threshold = 1.0;
-        let score_threshold = 0.;
-
-        let selected = non_max_suppression(
-            &pool,
-            boxes.view(),
-            scores.view(),
-            BoxOrder::TopLeftBottomRight,
-            Some(1), // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        )
-        .unwrap();
-
-        // Even though we requested all exactly overlapping boxes, only one will
-        // be returned from each class.
-        assert!(selected.size(0) == 2);
-
-        let [batch, class, box_idx] = selected.slice(0).to_array();
-        assert_eq!([batch, class, box_idx], [0, 0, 0]);
-
-        let [batch, class, box_idx] = selected.slice(1).to_array();
-        assert_eq!([batch, class, box_idx], [0, 1, 2]);
-    }
-
-    #[test]
-    fn test_non_max_suppression_score_threshold() {
-        let pool = BufferPool::new();
-        let (boxes, scores) = example_boxes(BoxOrder::TopLeftBottomRight);
-        let iou_threshold = 0.5;
-        let score_threshold = 0.8;
-
-        let selected = non_max_suppression(
-            &pool,
-            boxes.view(),
-            scores.view(),
-            BoxOrder::TopLeftBottomRight,
-            None, // max_output_boxes_per_class
-            iou_threshold,
-            score_threshold,
-        )
-        .unwrap();
-
-        // Only the box with score exceeding `score_threshold` will be returned.
-        assert!(selected.size(0) == 1);
-
-        let [batch, class, box_idx] = selected.slice(0).to_array();
-        assert_eq!([batch, class, box_idx], [0, 0, 0]);
-    }
-
-    #[test]
-    fn test_non_max_suppression_batch() {
         #[derive(Debug)]
         struct Case {
             boxes: NdTensor<f32, 3>,
+            scores: NdTensor<f32, 3>,
+            box_order: BoxOrder,
             max_output_boxes_per_class: Option<i32>,
+            iou_threshold: f32,
+            score_threshold: Option<f32>,
+            expected: NdTensor<i32, 2>,
         }
 
+        let example = |box_order| {
+            let (boxes, scores) = example_boxes(box_order);
+            Case {
+                boxes,
+                scores,
+                box_order,
+                max_output_boxes_per_class: None,
+                iou_threshold: 0.5,
+                score_threshold: Some(0.),
+                expected: NdTensor::zeros([0, 3]),
+            }
+        };
+        let tlbr = BoxOrder::TopLeftBottomRight;
+
         let cases = [
+            // Overlapping boxes in class 0 are suppressed.
+            Case {
+                expected: NdTensor::from([[0, 0, 0], [0, 1, 2]]),
+                ..example(tlbr)
+            },
+            // With a high IoU threshold, overlapping boxes are not suppressed.
+            Case {
+                iou_threshold: 0.99,
+                expected: NdTensor::from([[0, 0, 0], [0, 0, 1], [0, 1, 2]]),
+                ..example(tlbr)
+            },
+            // Same as above, with boxes in center-width-height format.
+            Case {
+                iou_threshold: 0.99,
+                expected: NdTensor::from([[0, 0, 0], [0, 0, 1], [0, 1, 2]]),
+                ..example(BoxOrder::CenterWidthHeight)
+            },
+            // Box limit applies to each class.
+            Case {
+                iou_threshold: 1.0,
+                max_output_boxes_per_class: Some(1),
+                expected: NdTensor::from([[0, 0, 0], [0, 1, 2]]),
+                ..example(tlbr)
+            },
+            // Only boxes with a score exceeding the threshold are selected.
+            Case {
+                score_threshold: Some(0.75),
+                expected: NdTensor::from([[0, 0, 0]]),
+                ..example(tlbr)
+            },
             // Identical boxes in different images should not suppress each
             // other.
             Case {
                 boxes: NdTensor::from([[[0., 0., 10., 10.]], [[0., 0., 10., 10.]]]),
-                max_output_boxes_per_class: None,
+                scores: NdTensor::from([[[0.9]], [[0.8]]]),
+                expected: NdTensor::from([[0, 0, 0], [1, 0, 0]]),
+                ..example(tlbr)
             },
             // Box limit should apply to each image separately.
             Case {
                 boxes: NdTensor::from([[[0., 0., 10., 10.]], [[20., 20., 30., 30.]]]),
+                scores: NdTensor::from([[[0.9]], [[0.8]]]),
                 max_output_boxes_per_class: Some(1),
+                expected: NdTensor::from([[0, 0, 0], [1, 0, 0]]),
+                ..example(tlbr)
+            },
+            // Boxes are visited in score order. Box 2 suppresses box 0, so box
+            // 1, which overlaps box 0 but not box 2, is kept.
+            Case {
+                boxes: NdTensor::from([[
+                    [0., 0., 10., 10.],
+                    [0., -5., 10., 5.],
+                    [0., 5., 10., 15.],
+                ]]),
+                scores: NdTensor::from([[[0.5, 0.4, 0.6]]]),
+                iou_threshold: 0.3,
+                expected: NdTensor::from([[0, 0, 2], [0, 0, 1]]),
+                ..example(tlbr)
+            },
+            // Each class is handled separately, so a box can be selected for
+            // multiple classes and boxes in different classes don't suppress
+            // each other.
+            Case {
+                boxes: NdTensor::from([[[0., 0., 10., 10.], [0., 0., 10., 10.]]]),
+                scores: NdTensor::from([[[0.9, 0.], [0., 0.8]]]),
+                expected: NdTensor::from([[0, 0, 0], [0, 1, 1]]),
+                ..example(tlbr)
+            },
+            // Box coordinates can be any pair of diagonally opposite corners.
+            Case {
+                boxes: NdTensor::from([[[0., 0., 10., 10.], [10., 10., 0., 0.]]]),
+                scores: NdTensor::from([[[0.9, 0.8]]]),
+                expected: NdTensor::from([[0, 0, 0]]),
+                ..example(tlbr)
             },
         ];
 
         cases.test_each(|case| {
             let pool = BufferPool::new();
-            let scores = NdTensor::from([[[0.9]], [[0.8]]]);
             let selected = non_max_suppression(
                 &pool,
                 case.boxes.view(),
-                scores.view(),
-                BoxOrder::TopLeftBottomRight,
+                case.scores.view(),
+                case.box_order,
                 case.max_output_boxes_per_class,
-                0.5, /* iou_threshold */
-                0.,  /* score_threshold */
+                case.iou_threshold,
+                case.score_threshold,
             )
             .unwrap();
-            assert_eq!(selected, NdTensor::from([[0, 0, 0], [1, 0, 0]]));
+            assert_eq!(selected, case.expected);
         })
     }
 
@@ -498,7 +394,7 @@ mod tests {
         let pool = BufferPool::new();
         let apply_nms = |boxes, scores| {
             let iou_threshold = 0.5;
-            let score_threshold = 0.;
+            let score_threshold = Some(0.);
             non_max_suppression(
                 &pool,
                 boxes,

@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         BoxOrder::CenterWidthHeight,
         None, /* max_output_boxes_per_class */
         iou_threshold,
-        score_threshold,
+        Some(score_threshold),
     )?;
     let [n_selected_boxes, _] = nms_boxes.shape();
 
