@@ -834,13 +834,28 @@ impl PatternFusion for MatMulAddFusion {
         graph: &Graph,
     ) -> Result<FusedMatMul, FusionError> {
         let bias_input = matmul_add_match.node_id("bias").unwrap();
-        let is_bias_a_vector = match graph.get_node(bias_input) {
-            Some(Node::Constant(const_node)) => const_node.shape().len() == 1,
-            _ => false,
+        let bias_len = match graph.get_node(bias_input) {
+            Some(Node::Constant(const_node)) => match const_node.shape() {
+                &[len] => len,
+                _ => return Err(FusionError::CheckFailed("bias not a vector")),
+            },
+            _ => return Err(FusionError::CheckFailed("bias not a constant")),
         };
 
-        if !is_bias_a_vector {
-            return Err(FusionError::CheckFailed("bias not a vector"));
+        // Check the bias length matches the column count of the output.
+        // Otherwise the `Add` will either fail or broadcast the output.
+        let b_input = matmul_add_match.node_id("b").unwrap();
+        let b_shape = graph
+            .get_node(b_input)
+            .and_then(|node| node.shape())
+            .ok_or(FusionError::CheckFailed("unknown matmul RHS shape"))?;
+        match b_shape.as_ref() {
+            [_, .., Dimension::Fixed(cols)] if *cols == bias_len => {}
+            _ => {
+                return Err(FusionError::CheckFailed(
+                    "bias length does not match matmul output columns",
+                ));
+            }
         }
 
         Ok(FusedMatMul { alpha: None })

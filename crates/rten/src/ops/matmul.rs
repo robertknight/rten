@@ -16,7 +16,7 @@ use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
-    OutputTypesContext, PrepackedInput, static_dims,
+    OutputTypesContext, PrepackedInput, check_eq, static_dims,
 };
 use crate::ops::binary_elementwise::broadcast_shapes;
 use crate::ops::layout::expand_to;
@@ -262,6 +262,14 @@ where
         return Err(OpError::incompatible_input_shapes(
             "Columns of first matrix does not match rows of second matrix",
         ));
+    }
+
+    if let Some(BiasVector::Row(bias)) = bias {
+        check_eq!(
+            bias.len(),
+            b_cols,
+            "Bias length does not match columns of second matrix"
+        )?;
     }
 
     let a_prefix = &a.shape()[..a.ndim() - 2];
@@ -1363,6 +1371,30 @@ mod tests {
             let result = matmul_fused(&pool, a.view(), b.view(), None, *bias, *alpha).unwrap();
             expect_equal(&result, &expected).unwrap();
         })
+    }
+
+    #[test]
+    fn test_matmul_fused_wrong_bias_len() {
+        let pool = BufferPool::new();
+        let a = Tensor::<f32>::zeros(&[2, 3]);
+        let b = Tensor::<f32>::zeros(&[3, 4]);
+        let bias = [1.];
+
+        let result = matmul_fused(
+            &pool,
+            a.view(),
+            b.view(),
+            None,
+            Some(BiasVector::Row(&bias)),
+            None,
+        );
+
+        assert_eq!(
+            result.err(),
+            Some(OpError::incompatible_input_shapes(
+                "Bias length does not match columns of second matrix"
+            ))
+        );
     }
 
     #[test]
