@@ -552,6 +552,28 @@ mod tests {
     }
 
     #[test]
+    fn test_slice_empty_axis_negative_step() {
+        let pool = BufferPool::new();
+        let input = Tensor::<i32>::zeros(&[2, 0]);
+        let starts = &[-1];
+        let ends = &[i32::MIN];
+        let axes = &[1];
+        let steps = &[-1];
+
+        let sliced = slice(
+            &pool,
+            input.view(),
+            &starts.into(),
+            &ends.into(),
+            Some(&axes.into()),
+            Some(&steps.into()),
+        )
+        .unwrap();
+
+        assert_eq!(sliced.shape(), &[2, 0]);
+    }
+
+    #[test]
     fn test_slice_invalid_lengths() {
         #[derive(Debug)]
         struct Case<'a> {
