@@ -273,7 +273,15 @@ where
     let out_prefix = broadcast_shapes(a_prefix, b_prefix).ok_or(
         OpError::incompatible_input_shapes("Cannot broadcast shapes"),
     )?;
-    let out_shape = &[out_prefix.as_slice(), &[a_rows, b_cols]].concat();
+
+    // Output shape, excluding the axes inserted for vector inputs.
+    let mut out_shape = out_prefix.clone();
+    if !a_is_vec {
+        out_shape.push(a_rows);
+    }
+    if !b_is_vec {
+        out_shape.push(b_cols);
+    }
 
     // A batched matrix multiplication with `[A, M, K] x [K, N]`, where `A` can
     // consist of multiple dimensions, can be converted to a non-batched matmul
@@ -311,14 +319,14 @@ where
             }),
             b_quant,
         )?;
-        output.reshape(out_shape);
+        output.reshape(&out_shape);
         return Ok(output);
     }
 
     // Early exit if the output is empty.
     if out_shape.iter().product::<usize>() == 0 {
         // Don't need to use the pool here since the buffer has zero size.
-        return Ok(Tensor::zeros(out_shape));
+        return Ok(Tensor::zeros(&out_shape));
     }
 
     let a_broadcast_shape = [out_prefix.as_slice(), &[a_rows, a_cols]].concat();
@@ -402,15 +410,7 @@ where
         .unwrap()
     });
 
-    let mut output = Tensor::from_data(out_shape, out_data);
-    if a_is_vec {
-        output.remove_axis(output.ndim() - 2);
-    }
-    if b_is_vec {
-        output.remove_axis(output.ndim() - 1);
-    }
-
-    Ok(output)
+    Ok(Tensor::from_data(&out_shape, out_data))
 }
 
 #[derive(Clone, Debug)]
@@ -1208,6 +1208,24 @@ mod tests {
                 a_shape: &[4],
                 b_shape: &[4],
                 out_shape: &[],
+            },
+            // LHS is a batch and RHS is a vector
+            Case {
+                a_shape: &[2, 3, 4],
+                b_shape: &[4],
+                out_shape: &[2, 3],
+            },
+            // LHS is a vector and output is empty
+            Case {
+                a_shape: &[3],
+                b_shape: &[3, 0],
+                out_shape: &[0],
+            },
+            // RHS is a vector and output is empty
+            Case {
+                a_shape: &[0, 3],
+                b_shape: &[3],
+                out_shape: &[0],
             },
         ];
 
