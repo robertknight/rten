@@ -642,23 +642,32 @@ impl Operator for Squeeze {
     }
 }
 
+/// Permute the axes of `view` in place.
+///
+/// If `permutation` is `None`, the axes are reversed.
+pub(crate) fn transpose_view<T>(
+    view: &mut TensorView<T>,
+    permutation: Option<&[usize]>,
+) -> Result<(), OpError> {
+    match permutation {
+        Some(order) => {
+            if !is_valid_permutation(view.ndim(), order) {
+                return Err(OpError::invalid_value("Permutation is invalid"));
+            }
+            view.permute(order);
+        }
+        None => view.transpose(),
+    }
+    Ok(())
+}
+
 pub fn transpose<T: Copy>(
     pool: &BufferPool,
     input: TensorView<T>,
     permutation: Option<&[usize]>,
 ) -> Result<Tensor<T>, OpError> {
     let mut transposed = input.view();
-    match permutation {
-        Some(order) => {
-            if !is_valid_permutation(input.ndim(), order) {
-                return Err(OpError::invalid_value("Permutation is invalid"));
-            }
-            transposed.permute(order)
-        }
-        None => {
-            transposed.transpose();
-        }
-    };
+    transpose_view(&mut transposed, permutation)?;
     let output = Tensor::uninit_in(pool, transposed.shape());
     Ok(output.init_from(&transposed))
 }
