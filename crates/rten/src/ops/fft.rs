@@ -364,8 +364,11 @@ pub fn dft(
     };
 
     let n_in = signal_len.min(n_fft);
+
+    // Skip the transform if its length is zero, as the output is then already
+    // filled with zeros.
     let mut lane = 0;
-    while lane < num_lanes {
+    while n_fft > 0 && lane < num_lanes {
         let group_size = if num_lanes - lane >= batch_size {
             batch_size
         } else {
@@ -911,6 +914,19 @@ mod tests {
                     &[1, 3, 2, 2],
                     vec![10., 0., 10., 0., -2., 2., 2., -2., -2., 0., 2., 0.],
                 )),
+                ..Default::default()
+            },
+            // One-sided transform of an empty signal.
+            Case {
+                input: Tensor::zeros(&[2, 0, 1]),
+                onesided: true,
+                expected: Ok(Tensor::zeros(&[2, 1, 2])),
+                ..Default::default()
+            },
+            // Two-sided transform of an empty signal.
+            Case {
+                input: Tensor::zeros(&[2, 0, 1]),
+                expected: Ok(Tensor::zeros(&[2, 0, 2])),
                 ..Default::default()
             },
             // Invalid component count.
