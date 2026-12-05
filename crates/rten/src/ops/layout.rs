@@ -102,6 +102,13 @@ impl_infer_shapes!(
     }
 );
 
+/// Return the product of `shape`, or `None` if it overflows.
+fn checked_product(shape: &[usize]) -> Option<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |len, &size| len.checked_mul(size))
+}
+
 /// Return the tensor shape resulting from broadcasting `input_shape` with `shape`.
 fn expand_output_shape(
     input_shape: &[usize],
@@ -112,9 +119,13 @@ fn expand_output_shape(
         .map(|el| usize::try_from(*el))
         .collect::<Result<_, _>>()
         .map_err(|_| OpError::invalid_value("Target shape contains negative values"))?;
-    broadcast_shapes(input_shape, &shape_vec).ok_or(OpError::incompatible_input_shapes(
-        "Cannot broadcast input with target shape",
-    ))
+    let out_shape = broadcast_shapes(input_shape, &shape_vec).ok_or(
+        OpError::incompatible_input_shapes("Cannot broadcast input with target shape"),
+    )?;
+    if checked_product(&out_shape).is_none() {
+        return Err(OpError::invalid_value("Output size is too large"));
+    }
+    Ok(out_shape)
 }
 
 /// Broadcast `input` to `out_shape`. This assumes that `out_shape` has already
@@ -124,7 +135,7 @@ pub(crate) fn expand_to<T: Copy>(
     input: TensorView<T>,
     out_shape: &[usize],
 ) -> Tensor<T> {
-    let out_len = out_shape.iter().product();
+    let out_len = checked_product(out_shape).expect("output length should not overflow");
 
     match (
         input.data(),
@@ -930,6 +941,12 @@ mod tests {
                 expected: Err(OpError::invalid_value(
                     "Target shape contains negative values",
                 )),
+            },
+            // Output size overflows usize
+            Case {
+                input: make_tensor([2, 1, 1]),
+                shape: vec![65536, 65536, 2, 65536, 65536],
+                expected: Err(OpError::invalid_value("Output size is too large")),
             },
         ];
 
