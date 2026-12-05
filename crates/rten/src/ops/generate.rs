@@ -10,8 +10,8 @@ use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext, static_dims,
 };
-use crate::ops::{map_dtype, map_value_view, resolve_axis, resolve_index};
-use crate::value::{DataType, Scalar, ValueType, ValueView};
+use crate::ops::{map_dtype, map_value_view, map_view_as_bits, resolve_axis, resolve_index};
+use crate::value::{BitCastTo, DataType, Scalar, ValueType, ValueView};
 
 #[derive(Debug, PartialEq)]
 pub struct ConstantOfShape {
@@ -134,11 +134,13 @@ impl Operator for OneHot {
             .ok_or(OpError::invalid_value("`depth` must be a positive scalar"))?;
         let values = inputs.require(2)?;
 
-        map_value_view!(values, values, [Int32Tensor, FloatTensor], {
+        map_view_as_bits!(values, values, dtype, {
             let values = static_dims!(values, 1)?;
             let (off_value, on_value) = extract_off_on_values(values)?;
-            onehot(ctx.pool(), indices, self.axis, depth, on_value, off_value).into_op_result()
+            onehot(ctx.pool(), indices, self.axis, depth, on_value, off_value)
+                .map(|out| out.bit_cast_to(dtype))
         })
+        .into_op_result()
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -531,6 +533,44 @@ mod tests {
             let values = Tensor::from([case.off_value, case.on_value]);
             let result: Result<Tensor<f32>, _> =
                 op.run_simple((case.classes.view(), depth.view(), values.view()));
+            assert_eq!(result, case.expected);
+        })
+    }
+
+    #[test]
+    fn test_onehot_dtypes() {
+        #[derive(Debug)]
+        struct Case {
+            values: Value,
+            expected: Value,
+        }
+
+        let cases = [
+            Case {
+                values: Tensor::from([0., 1.]).into(),
+                expected: Tensor::from([[1., 0.], [0., 1.]]).into(),
+            },
+            Case {
+                values: Tensor::from([0, 1]).into(),
+                expected: Tensor::from([[1, 0], [0, 1]]).into(),
+            },
+            Case {
+                values: Tensor::from([0i8, -1]).into(),
+                expected: Tensor::from([[-1i8, 0], [0, -1]]).into(),
+            },
+            Case {
+                values: Tensor::from([0u8, 255]).into(),
+                expected: Tensor::from([[255u8, 0], [0, 255]]).into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = OneHot { axis: -1 };
+            let classes = Tensor::from([0, 1]);
+            let depth = Tensor::from(2);
+            let result: Value = op
+                .run_simple((classes.view(), depth.view(), case.values.as_view()))
+                .unwrap();
             assert_eq!(result, case.expected);
         })
     }
