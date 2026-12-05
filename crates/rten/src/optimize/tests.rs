@@ -1285,42 +1285,96 @@ fn test_removing_unused_output_preserves_output_count() {
 
 #[test]
 fn test_fuse_matmulinteger_cast_scale() {
-    let graph = {
-        let x = Expr::value("x");
-        let weights = Expr::constant(Tensor::<i8>::zeros(&[4, 4]));
-        let weights_zero = Expr::constant(Tensor::<i8>::zeros(&[4]));
+    #[derive(Debug)]
+    struct Case {
+        weight_cols: usize,
+        scale: Tensor<f32>,
+        expect_fused: bool,
+    }
 
-        let quant = x.apply(
-            DynamicQuantizeLinear {},
-            &[],
-            &[
-                OutputMeta::NoMeta,
-                OutputMeta::Meta((DataType::Float, vec![])),
-                OutputMeta::NoMeta,
-            ],
-        );
-        let quant_x = quant.output(0);
-        let quant_scale = quant.output(1);
-        let quant_zero = quant.output(2);
-        let const_scale = Expr::constant(Tensor::from([0.1, 0.2, 0.3]));
+    let cases = [
+        // Scalar scale
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from(0.1),
+            expect_fused: true,
+        },
+        // Vector scale with one element
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1]),
+            expect_fused: true,
+        },
+        // Vector scale with one element per column
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1, 0.2, 0.3, 0.4]),
+            expect_fused: true,
+        },
+        // Vector scale whose length does not match the column count
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1, 0.2, 0.3]),
+            expect_fused: false,
+        },
+        // Vector scale which broadcasts a single column
+        Case {
+            weight_cols: 1,
+            scale: Tensor::from([0.1, 0.2, 0.3]),
+            expect_fused: false,
+        },
+        // Scale with rank > 1
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([[0.1, 0.2, 0.3, 0.4]]),
+            expect_fused: false,
+        },
+    ];
 
-        let expr = quant_x
-            .apply(
-                MatMulInteger {},
-                &[weights, quant_zero, weights_zero],
-                &[OutputMeta::NoMeta],
-            )
-            .unary(Cast {
-                to: DataType::Float,
-            })
-            * (quant_scale * const_scale);
-        expr.build_graph(["x"])
-    };
+    cases.test_each(|case| {
+        let graph = {
+            let x =
+                Expr::value_with_info("x", ValueType::Tensor(DataType::Float), &dims!("batch", 4));
+            let weights = Expr::constant(Tensor::<i8>::zeros(&[4, case.weight_cols]));
+            let weights_zero = Expr::constant(Tensor::<i8>::zeros(&[case.weight_cols]));
 
-    let graph = optimize_graph_infer_shapes(graph).unwrap();
-    let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+            let quant = x.apply(
+                DynamicQuantizeLinear {},
+                &[],
+                &[
+                    OutputMeta::NoMeta,
+                    OutputMeta::Meta((DataType::Float, vec![])),
+                    OutputMeta::NoMeta,
+                ],
+            );
+            let quant_x = quant.output(0);
+            let quant_scale = quant.output(1);
+            let quant_zero = quant.output(2);
+            let const_scale = Expr::constant(case.scale.clone());
 
-    assert_eq!(op.operator().name(), "MatMulIntegerToFloat");
+            let expr = quant_x
+                .apply(
+                    MatMulInteger {},
+                    &[weights, quant_zero, weights_zero],
+                    &[OutputMeta::NoMeta],
+                )
+                .unary(Cast {
+                    to: DataType::Float,
+                })
+                * (quant_scale * const_scale);
+            expr.build_graph(["x"])
+        };
+
+        let graph = optimize_graph_infer_shapes(graph).unwrap();
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+
+        let expected_op = if case.expect_fused {
+            "MatMulIntegerToFloat"
+        } else {
+            "Mul"
+        };
+        assert_eq!(op.operator().name(), expected_op);
+    })
 }
 
 #[test]

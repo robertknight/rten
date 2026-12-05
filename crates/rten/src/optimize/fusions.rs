@@ -803,6 +803,16 @@ impl PatternFusion for RMSNormalizationFusion {
     }
 }
 
+/// Return the column count of the output of `MatMul(a, b)`, from the shape of `b`.
+///
+/// Returns `None` if the shape of `b` is unknown or `b` is a vector.
+fn matmul_output_cols(graph: &Graph, b: NodeId) -> Option<Dimension> {
+    match graph.get_node(b)?.shape()?.as_ref() {
+        [_, .., cols] => Some(cols.clone()),
+        _ => None,
+    }
+}
+
 /// Fuse `Add(MatMul(a, b), bias)` into `FusedMatMul(a, b, bias)`.
 pub struct MatMulAddFusion {}
 
@@ -1002,8 +1012,17 @@ impl PatternFusion for MatMulIntegerToFloatFusion {
 
         // Fusion supports scalar or vector scale which can be broadcast to
         // MatMulInteger output shape.
-        if scale_shape.len() > 1 {
-            return Err(FusionError::NoMatch);
+        let out_cols = matmul_output_cols(graph, pat_match.node_id("b").unwrap());
+        let scale_supported = match scale_shape.as_ref() {
+            [] => true,
+            [Dimension::Fixed(1)] => out_cols.is_some(),
+            [len] => out_cols.as_ref() == Some(len),
+            _ => false,
+        };
+        if !scale_supported {
+            return Err(FusionError::CheckFailed(
+                "scale does not match MatMulInteger output columns",
+            ));
         }
 
         Ok(MatMulIntegerToFloat::default())

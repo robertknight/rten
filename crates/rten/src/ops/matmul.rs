@@ -6,6 +6,7 @@ use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOptions, GemmOutT,
     GemmUninitOptions, PackedBMatrix, QuantParams,
 };
+use rten_parallel::slice::TryParChunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{CowTensor, Matrix, NdTensorView, Tensor, TensorView};
@@ -778,7 +779,7 @@ pub fn cast_scale(
 ) -> Result<Tensor<f32>, OpError> {
     match scale {
         OutputScale::Vector(scale) => {
-            if data.size(data.ndim() - 1) != scale.size(0) {
+            if data.shape().last() != Some(&scale.size(0)) {
                 return Err(OpError::incompatible_input_shapes(
                     "Scale length does not match tensor columns",
                 ));
@@ -788,13 +789,17 @@ pub fn cast_scale(
             let scale_data = scale.data();
 
             // Convert i32 elements to f32 in-place and multiply by column scale.
+            //
+            // If the scale is empty, the output is also empty.
             let output_data = data.data_mut().expect("should be contiguous");
-            output_data.par_chunks_mut(scale.len()).for_each(|chunk| {
-                for (el, scale) in chunk.iter_mut().zip(scale_data) {
-                    let scaled = *el as f32 * scale;
-                    *el = scaled.cast_bytes();
-                }
-            });
+            if let Some(chunks) = output_data.try_par_chunks_mut(scale.len()) {
+                chunks.for_each(|chunk| {
+                    for (el, scale) in chunk.iter_mut().zip(scale_data) {
+                        let scaled = *el as f32 * scale;
+                        *el = scaled.cast_bytes();
+                    }
+                });
+            }
         }
         OutputScale::Scalar(scale) => {
             // Convert i32 elements to f32 in-place and multiply by column scale.
@@ -1017,6 +1022,20 @@ mod tests {
             Case {
                 input: [[1, 2], [3, 4]].into(),
                 scales: OutputScale::Vector(NdTensorView::from(&[2., 3., 4.])),
+                expected: Err(OpError::incompatible_input_shapes(
+                    "Scale length does not match tensor columns",
+                )),
+            },
+            // Input with no columns.
+            Case {
+                input: Tensor::zeros(&[2, 0]),
+                scales: OutputScale::Vector(NdTensorView::from(&[])),
+                expected: Ok(Tensor::zeros(&[2, 0])),
+            },
+            // Scalar input with vector scale.
+            Case {
+                input: Tensor::from(2),
+                scales: OutputScale::Vector(NdTensorView::from(&[2., 3.])),
                 expected: Err(OpError::incompatible_input_shapes(
                     "Scale length does not match tensor columns",
                 )),
