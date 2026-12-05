@@ -258,6 +258,11 @@ pub fn scatter_nd<
     // Per spec, the `indices` tensor is treated as a set of K-tuples where
     // `k <= data.ndim()`, specifying the indices of slices to update.
     let k = indices.size(indices.ndim() - 1);
+    if k > data.ndim() {
+        return Err(OpError::incompatible_input_shapes(
+            "last dimension of `indices` must be <= rank of `data`",
+        ));
+    }
 
     let expected_update_dim = data.ndim() + indices.ndim() - k - 1;
     if updates.ndim() != expected_update_dim {
@@ -276,18 +281,22 @@ pub fn scatter_nd<
     }
 
     // Assuming the updates and indices are likely already contiguous, we can
-    // optimize iterating over slices of the innermost dimensions using slice
-    // chunks.
+    // optimize iterating over slices of the innermost dimensions by slicing
+    // their data.
+    let n_slices: usize = indices.shape()[..indices.ndim() - 1].iter().product();
+
     let updates = updates.to_contiguous_in(pool).auto_return(pool);
     let update_slice_len: usize = updates.shape()[indices.ndim() - 1..].iter().product();
-    let update_slices = updates.data().chunks(update_slice_len);
+    let updates = updates.data();
 
     let indices = indices.to_contiguous_in(pool).auto_return(pool);
-    let index_slices = indices.data().chunks(indices.size(indices.ndim() - 1));
+    let indices = indices.data();
 
     let mut output = data.into_owned_in(pool).into_contiguous_in(pool);
 
-    for (index, update_slice) in index_slices.zip(update_slices) {
+    for slice_idx in 0..n_slices {
+        let index = &indices[slice_idx * k..][..k];
+        let update_slice = &updates[slice_idx * update_slice_len..][..update_slice_len];
         let mut output_slice_offset = 0;
         for (i, (size, stride)) in index
             .iter()
@@ -542,6 +551,20 @@ mod tests {
                 updates: [5, 6].into(),
                 expected: [[5, 6], [3, 4]].into(),
             },
+            // Empty update slices
+            Case {
+                data: Tensor::zeros(&[3, 0]),
+                indices: [[0]].into(),
+                updates: Tensor::zeros(&[1, 0]),
+                expected: Tensor::zeros(&[3, 0]),
+            },
+            // Empty index tuples. Each update slice replaces all of `data`.
+            Case {
+                data: [1, 2, 3].into(),
+                indices: Tensor::zeros(&[1, 0]),
+                updates: [[4, 5, 6]].into(),
+                expected: [4, 5, 6].into(),
+            },
         ];
 
         cases.test_each(|case| {
@@ -654,6 +677,14 @@ mod tests {
                 indices: [[0], [1], [2], [4]].into(),
                 updates: [1., 2., 3., 4.].into(),
                 expected: OpError::invalid_value("Index 4 is out of range. Must be in [-4, 4)"),
+            },
+            Case {
+                data: Tensor::arange(1., 5., None),
+                indices: [[0, 0]].into(),
+                updates: Tensor::from(0.),
+                expected: OpError::incompatible_input_shapes(
+                    "last dimension of `indices` must be <= rank of `data`",
+                ),
             },
         ];
 
