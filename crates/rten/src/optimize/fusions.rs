@@ -1000,10 +1000,32 @@ impl PatternFusion for MatMulIntegerToFloatFusion {
             .shape()
             .ok_or(FusionError::CheckFailed("unknown scale shape"))?;
 
-        // Fusion supports scalar or vector scale which can be broadcast to
-        // MatMulInteger output shape.
-        if scale_shape.len() > 1 {
-            return Err(FusionError::NoMatch);
+        let cast_id = pat_match.node_id("cast").unwrap();
+        let cast_op = graph
+            .get_node(cast_id)
+            .and_then(|n| n.as_operator())
+            .ok_or(FusionError::NoMatch)?;
+        let &[Some(cast_out)] = cast_op.output_ids() else {
+            return Err(FusionError::CheckFailed("wrong output count"));
+        };
+        let out_shape = graph
+            .get_node(cast_out)
+            .ok_or(FusionError::NoMatch)?
+            .shape();
+
+        // Fusion supports a scalar, or a vector which is broadcast against
+        // the columns of the MatMulInteger output without changing its shape.
+        let out_cols = out_shape.as_ref().and_then(|s| s.last());
+        let scale_supported = match (scale_shape.as_ref(), out_cols) {
+            ([], _) => true,
+            ([Dimension::Fixed(1)], Some(_)) => true,
+            ([Dimension::Fixed(len)], Some(Dimension::Fixed(cols))) => len == cols,
+            _ => false,
+        };
+        if !scale_supported {
+            return Err(FusionError::CheckFailed(
+                "scale does not match MatMulInteger output columns",
+            ));
         }
 
         Ok(MatMulIntegerToFloat::default())

@@ -778,10 +778,16 @@ pub fn cast_scale(
 ) -> Result<Tensor<f32>, OpError> {
     match scale {
         OutputScale::Vector(scale) => {
-            if data.size(data.ndim() - 1) != scale.size(0) {
+            if data.shape().last() != Some(&scale.size(0)) {
                 return Err(OpError::incompatible_input_shapes(
                     "Scale length does not match tensor columns",
                 ));
+            }
+
+            // Skip empty outputs, because the chunk size used below must be
+            // non-zero.
+            if data.is_empty() {
+                return Ok(data.bit_cast());
             }
 
             let scale = scale.to_contiguous_in(pool);
@@ -1017,6 +1023,20 @@ mod tests {
             Case {
                 input: [[1, 2], [3, 4]].into(),
                 scales: OutputScale::Vector(NdTensorView::from(&[2., 3., 4.])),
+                expected: Err(OpError::incompatible_input_shapes(
+                    "Scale length does not match tensor columns",
+                )),
+            },
+            // Input with no columns.
+            Case {
+                input: Tensor::zeros(&[2, 0]),
+                scales: OutputScale::Vector(NdTensorView::from(&[])),
+                expected: Ok(Tensor::zeros(&[2, 0])),
+            },
+            // Scalar input with vector scale.
+            Case {
+                input: Tensor::from(2),
+                scales: OutputScale::Vector(NdTensorView::from(&[2., 3.])),
                 expected: Err(OpError::incompatible_input_shapes(
                     "Scale length does not match tensor columns",
                 )),
