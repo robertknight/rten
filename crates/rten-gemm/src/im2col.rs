@@ -4,6 +4,7 @@ use std::ops::Range;
 use rten_base::byte_cast::{AsBytes, cast_uninit_mut_slice};
 use rten_simd::ops::{BitOps, MaskOps, NumOps};
 use rten_simd::{Isa, Mask, Simd};
+use rten_tensor::storage::IntoStorage;
 use rten_tensor::{NdTensorView, Storage};
 
 use super::packing::int8::{PackedBMeta, shift_cast_i8_u8};
@@ -130,12 +131,19 @@ impl<T: Copy + Default> Im2Col<'_, T> {
         let row_y_offsets = &self.row_offsets.y[rows.clone()];
         let row_x_offsets = &self.row_offsets.x[rows.clone()];
 
-        let img_data = self.image.storage();
+        // Substitute a single-element buffer if the image is empty. Every
+        // element is then padding, which reads from offset zero.
+        let empty_img = [T::default()];
+        let img_data = if self.image.storage().len() == 0 {
+            empty_img.as_slice().into_storage()
+        } else {
+            self.image.storage()
+        };
 
         // Compute max valid image buffer offset. Used to clamp generated offsets
         // as a form of bounds check.
-        let img_len = self.image.storage().len();
-        assert!(img_len > 0 && img_len <= i32::MAX as usize);
+        let img_len = img_data.len();
+        assert!(img_len <= i32::MAX as usize);
         let max_img_offset = ops.splat(img_len as i32 - 1);
 
         // Loop over column panels, then rows, then SIMD-wide column groups
@@ -301,7 +309,13 @@ impl Im2Col<'_, i8> {
         let row_chan_offsets = &self.row_offsets.chan;
         debug_assert_eq!(row_chan_offsets.len() % K_TILE, 0);
 
-        let img_data = self.image.storage();
+        // Substitute a single-element buffer if the image is empty. Every
+        // element is then padding, which reads from offset zero.
+        let img_data = if self.image.storage().len() == 0 {
+            [0i8].as_slice().into_storage()
+        } else {
+            self.image.storage()
+        };
 
         let mut out_offset = 0;
 

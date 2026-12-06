@@ -17,9 +17,6 @@ pub fn build_im2col<T>(
     col_count_step: usize,
     row_count_step: usize,
 ) -> Im2Col<T> {
-    // Ensure image has at least one cell.
-    assert!(image.len() > 0);
-
     let [chans, h, w] = image.shape();
     let [k_h, k_w] = kernel;
     let [stride_h, stride_w] = strides;
@@ -100,12 +97,17 @@ pub fn build_im2col<T>(
 
     // Compute max valid X / Y offsets for testing whether an element is in
     // the padding region or not.
-    let max_y_offset: i32 = ((image.size(1) - 1) * image.stride(1))
-        .try_into()
-        .expect("invalid im2col params");
-    let max_x_offset: i32 = ((image.size(2) - 1) * image.stride(2))
-        .try_into()
-        .expect("invalid im2col params");
+    let max_offset = |size: usize, stride: usize| -> i32 {
+        match size.checked_sub(1) {
+            Some(max_index) => (max_index * stride)
+                .try_into()
+                .expect("invalid im2col params"),
+            // Treat every position along an empty axis as padding.
+            None => -1,
+        }
+    };
+    let max_y_offset = max_offset(h, image.stride(1));
+    let max_x_offset = max_offset(w, image.stride(2));
 
     Im2Col {
         image,

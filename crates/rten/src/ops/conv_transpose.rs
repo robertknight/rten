@@ -1,7 +1,6 @@
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
-use rten_base::iter::range_chunks;
 use rten_base::num::div_ceil;
 use rten_gemm::{GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions};
 use rten_shape_inference::ops as shape_ops;
@@ -358,9 +357,9 @@ pub fn conv_transpose(
     // The implementation here is the inverse of the im2col-based convolution.
     let mut n_init = 0;
 
-    for (in_chans, out_chans) in
-        range_chunks(0..in_c, in_chans_per_group).zip(range_chunks(0..out_c, out_chans_per_group))
-    {
+    for group in 0..groups {
+        let in_chans = group * in_chans_per_group..(group + 1) * in_chans_per_group;
+        let out_chans = group * out_chans_per_group..(group + 1) * out_chans_per_group;
         let in_group = input.slice((.., in_chans.clone()));
         let mut out_group = output.slice_mut((.., out_chans.clone()));
         let kernel_mat = kernel_mat.slice((.., in_chans.clone()));
@@ -1084,6 +1083,26 @@ mod tests {
                 ..Default::default()
             },
         ]);
+    }
+
+    #[test]
+    fn test_conv_transpose_empty_input_channels() {
+        let input = Tensor::<f32>::zeros(&[1, 0, 2, 2]);
+        let kernel = Tensor::<f32>::zeros(&[0, 2, 3, 3]);
+        let bias = NdTensor::from([0.5, -1.0]);
+
+        let result = check_conv_transpose(
+            input.view(),
+            kernel.view(),
+            Some(bias.view()),
+            Padding::zero::<2>(),
+            1, /* groups */
+            [1, 1],
+            [1, 1],
+            [0, 0],
+        )
+        .unwrap();
+        assert_eq!(result.shape(), &[1, 2, 4, 4]);
     }
 
     #[test]

@@ -734,6 +734,10 @@ fn test_gemm_prepack() {
     let cases = [
         // Small input that uses one block along each dimension.
         Case { m: 10, n: 15, k: 5 },
+        // Empty row, column or depth dimension.
+        Case { m: 0, n: 15, k: 5 },
+        Case { m: 10, n: 0, k: 5 },
+        Case { m: 10, n: 15, k: 0 },
         // Inputs with one dimension large enough to require multiple blocks.
         Case {
             m: ROW_BLOCK_SIZE * 2 + ROW_BLOCK_SIZE / 2,
@@ -799,63 +803,76 @@ fn test_gemm_prepack() {
 
 #[test]
 fn test_gemm_prepack_int8_quant() {
-    let (m, n, k) = (10, 20, 30);
-    let mut rng = XorShiftRng::new(1234);
-    let a = NdTensor::<u8, 2>::rand([m, k], &mut rng);
-    let b = NdTensor::<i8, 2>::rand([k, n], &mut rng);
-    let a_zero: Vec<u8> = (0..m as u8).collect();
-    let b_zero: Vec<i8> = (0..n as i8).collect();
-    let a_quant = QuantParams {
-        zero_point: &a_zero,
-    };
-    let b_quant = QuantParams {
-        zero_point: &b_zero,
-    };
+    #[derive(Clone, Debug)]
+    struct Case {
+        k: usize,
+    }
 
-    let gemm = GemmExecutor::<u8, i8, i32>::default();
-    let packed_a = gemm.prepack_a_quantized(a.view(), a_quant).unwrap();
-    let packed_b = gemm.prepack_b_quantized(b.view(), b_quant).unwrap();
+    let cases = [
+        Case { k: 30 },
+        // Empty depth dimension.
+        Case { k: 0 },
+    ];
 
-    let run_gemm = |a: GemmInputA<u8>,
-                    b: GemmInputB<i8>,
-                    a_quant: Option<QuantParams<u8>>,
-                    b_quant: Option<QuantParams<i8>>| {
-        let mut result = NdTensor::zeros([m, n]);
-        gemm.gemm(
-            result.data_mut().unwrap(),
-            a,
-            b,
-            GemmOptions {
-                a_quant,
-                b_quant,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        result
-    };
+    cases.test_each_clone(|Case { k }| {
+        let (m, n) = (10, 20);
+        let mut rng = XorShiftRng::new(1234);
+        let a = NdTensor::<u8, 2>::rand([m, k], &mut rng);
+        let b = NdTensor::<i8, 2>::rand([k, n], &mut rng);
+        let a_zero: Vec<u8> = (0..m as u8).collect();
+        let b_zero: Vec<i8> = (0..n as i8).collect();
+        let a_quant = QuantParams {
+            zero_point: &a_zero,
+        };
+        let b_quant = QuantParams {
+            zero_point: &b_zero,
+        };
 
-    let expected = run_gemm(
-        GemmInputA::Unpacked(a.view()),
-        GemmInputB::Unpacked(b.view()),
-        Some(a_quant),
-        Some(b_quant),
-    );
-    let packed_a_result = run_gemm(
-        GemmInputA::Packed(&packed_a),
-        GemmInputB::Unpacked(b.view()),
-        None,
-        Some(b_quant),
-    );
-    let packed_b_result = run_gemm(
-        GemmInputA::Unpacked(a.view()),
-        GemmInputB::Packed(&packed_b),
-        Some(a_quant),
-        None,
-    );
+        let gemm = GemmExecutor::<u8, i8, i32>::default();
+        let packed_a = gemm.prepack_a_quantized(a.view(), a_quant).unwrap();
+        let packed_b = gemm.prepack_b_quantized(b.view(), b_quant).unwrap();
 
-    assert_eq!(packed_a_result, expected);
-    assert_eq!(packed_b_result, expected);
+        let run_gemm = |a: GemmInputA<u8>,
+                        b: GemmInputB<i8>,
+                        a_quant: Option<QuantParams<u8>>,
+                        b_quant: Option<QuantParams<i8>>| {
+            let mut result = NdTensor::zeros([m, n]);
+            gemm.gemm(
+                result.data_mut().unwrap(),
+                a,
+                b,
+                GemmOptions {
+                    a_quant,
+                    b_quant,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            result
+        };
+
+        let expected = run_gemm(
+            GemmInputA::Unpacked(a.view()),
+            GemmInputB::Unpacked(b.view()),
+            Some(a_quant),
+            Some(b_quant),
+        );
+        let packed_a_result = run_gemm(
+            GemmInputA::Packed(&packed_a),
+            GemmInputB::Unpacked(b.view()),
+            None,
+            Some(b_quant),
+        );
+        let packed_b_result = run_gemm(
+            GemmInputA::Unpacked(a.view()),
+            GemmInputB::Packed(&packed_b),
+            Some(a_quant),
+            None,
+        );
+
+        assert_eq!(packed_a_result, expected);
+        assert_eq!(packed_b_result, expected);
+    })
 }
 
 #[test]
