@@ -9,4 +9,5 @@ pub mod from;
 pub mod hint;
 pub mod iter;
 pub mod num;
+pub mod slice;
 pub mod unroll;
