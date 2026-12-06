@@ -1,5 +1,4 @@
 use rayon::prelude::*;
-use rten_base::iter::range_chunks;
 use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOutT, GemmUninitOptions,
     QuantParams,
@@ -291,9 +290,9 @@ where
 
     let mut n_init = 0;
 
-    for (in_chans, out_chans) in range_chunks(0..in_c, in_chans_per_group)
-        .zip(range_chunks(0..out_channels, out_chans_per_group))
-    {
+    for group in 0..groups {
+        let in_chans = group * in_chans_per_group..(group + 1) * in_chans_per_group;
+        let out_chans = group * out_chans_per_group..(group + 1) * out_chans_per_group;
         let in_group = input.slice((.., in_chans.clone()));
         let mut out_group = output.slice_mut((.., out_chans.clone()));
 
@@ -1126,6 +1125,34 @@ mod tests {
         }
 
         let cases = [
+            // No input channels, with pointwise kernel.
+            Case {
+                input: [1, 0, 4, 4].into(),
+                kernel: [2, 0, 1, 1].into(),
+                padding: Padding::zero::<2>(),
+                output: [1, 2, 4, 4].into(),
+            },
+            // No input channels, with non-pointwise kernel.
+            Case {
+                input: [1, 0, 4, 4].into(),
+                kernel: [2, 0, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [1, 2, 2, 2].into(),
+            },
+            // No input channels, with batch size > 1.
+            Case {
+                input: [2, 0, 4, 4].into(),
+                kernel: [2, 0, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [2, 2, 2, 2].into(),
+            },
+            // No output channels, with batch size > 1.
+            Case {
+                input: [2, 2, 4, 4].into(),
+                kernel: [0, 2, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [2, 0, 2, 2].into(),
+            },
             // Empty spatial input with padding.
             Case {
                 input: [1, 1, 0, 4].into(),
@@ -1146,7 +1173,7 @@ mod tests {
             let mut rng = XorShiftRng::new(1234);
             let input = Tensor::rand(&case.input, &mut rng);
             let kernel = Tensor::rand(&case.kernel, &mut rng);
-            let bias = NdTensor::from([0.5, -1.0]);
+            let bias = NdTensor::rand([case.kernel[0]], &mut rng);
             let result = check_conv(
                 input.view(),
                 kernel.view(),
@@ -1622,6 +1649,27 @@ mod tests {
         }
 
         let cases = [
+            // No input channels.
+            Case {
+                input: [1, 0, 4, 4].into(),
+                kernel: [3, 0, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [1, 3, 2, 2].into(),
+            },
+            // No input channels, with batch size > 1.
+            Case {
+                input: [2, 0, 4, 4].into(),
+                kernel: [3, 0, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [2, 3, 2, 2].into(),
+            },
+            // No output channels, with batch size > 1.
+            Case {
+                input: [2, 2, 4, 4].into(),
+                kernel: [0, 2, 3, 3].into(),
+                padding: Padding::zero::<2>(),
+                output: [2, 0, 2, 2].into(),
+            },
             // Empty spatial input with padding.
             Case {
                 input: [1, 2, 0, 5].into(),
