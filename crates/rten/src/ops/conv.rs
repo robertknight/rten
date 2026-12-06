@@ -1115,6 +1115,52 @@ mod tests {
         })
     }
 
+    #[test]
+    fn test_conv_empty_input() {
+        #[derive(Debug)]
+        struct Case {
+            input: Vec<usize>,
+            kernel: Vec<usize>,
+            padding: Padding,
+            output: Vec<usize>,
+        }
+
+        let cases = [
+            // Empty spatial input with padding.
+            Case {
+                input: [1, 1, 0, 4].into(),
+                kernel: [2, 1, 1, 1].into(),
+                padding: Padding::Fixed([1, 0, 1, 0].into()),
+                output: [1, 2, 2, 4].into(),
+            },
+            // Empty spatial input with padding and non-pointwise kernel.
+            Case {
+                input: [1, 3, 0, 4].into(),
+                kernel: [2, 3, 3, 3].into(),
+                padding: Padding::Fixed([2, 1, 2, 1].into()),
+                output: [1, 2, 2, 4].into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let mut rng = XorShiftRng::new(1234);
+            let input = Tensor::rand(&case.input, &mut rng);
+            let kernel = Tensor::rand(&case.kernel, &mut rng);
+            let bias = NdTensor::from([0.5, -1.0]);
+            let result = check_conv(
+                input.view(),
+                kernel.view(),
+                Some(bias.view()),
+                case.padding.clone(),
+                1, /* groups */
+                &[1, 1],
+                &[1, 1],
+            )
+            .unwrap();
+            assert_eq!(result.shape(), &case.output);
+        })
+    }
+
     // Tests for convolutions that are neither pointwise nor depthwise. In
     // other words, the kernel has a spatial size > 1x1 and a channel depth > 1.
     #[test]
@@ -1564,6 +1610,50 @@ mod tests {
     impl_conv_integer_test!(test_conv_integer_u8_i8, u8, i8);
     impl_conv_integer_test!(test_conv_integer_i8_u8, i8, u8);
     impl_conv_integer_test!(test_conv_integer_i8_i8, i8, i8);
+
+    #[test]
+    fn test_conv_integer_empty_input() {
+        #[derive(Debug)]
+        struct Case {
+            input: Vec<usize>,
+            kernel: Vec<usize>,
+            padding: Padding,
+            output: Vec<usize>,
+        }
+
+        let cases = [
+            // Empty spatial input with padding.
+            Case {
+                input: [1, 2, 0, 5].into(),
+                kernel: [3, 2, 1, 1].into(),
+                padding: Padding::Fixed([1, 0, 1, 0].into()),
+                output: [1, 3, 2, 5].into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let pool = BufferPool::new();
+            let input = Tensor::<u8>::zeros(&case.input);
+            let kernel = Tensor::<u8>::zeros(&case.kernel);
+            let input_zero = Tensor::from(12u8);
+            let kernel_zero = Tensor::full(&[case.kernel[0]], 3u8);
+
+            let result = conv_integer(
+                &pool,
+                input.view(),
+                kernel.view(),
+                case.padding.clone(),
+                1, /* groups */
+                &[1, 1],
+                &[1, 1],
+                Some(input_zero.view()),
+                Some(kernel_zero.view()),
+            )
+            .unwrap();
+
+            assert_eq!(result, Tensor::zeros(&case.output));
+        })
+    }
 
     #[test]
     fn test_conv_integer_to_float() {
