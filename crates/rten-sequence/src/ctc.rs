@@ -163,7 +163,12 @@ impl CtcDecoder {
     /// `prob_seq` is a `[sequence, n_labels]` matrix of log probabilities of
     /// labels at each time step, where the label value 0 is reserved for the
     /// CTC blank label.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n_labels` is zero.
     pub fn decode_greedy(&self, prob_seq: NdTensorView<f32, 2>) -> CtcHypothesis {
+        assert!(prob_seq.size(1) > 0, "label count should be non-zero");
         let label_seq = prob_seq.lanes(1).map(arg_max);
 
         let mut last_label = 0;
@@ -220,12 +225,17 @@ impl CtcDecoder {
     /// <https://gist.github.com/awni/56369a90d03953e370f3964c826ed4b0>. See also
     /// "Inference" section of <https://distill.pub/2017/ctc/> for an explanation
     /// of the algorithm.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n_labels` is zero.
     pub fn decode_beam(&self, prob_seq: NdTensorView<f32, 2>, beam_size: u32) -> CtcHypothesis {
         CtcHypothesis::from_beam_state(self.decode_beam_impl(prob_seq, beam_size).remove(0))
     }
 
     fn decode_beam_impl(&self, prob_seq: NdTensorView<f32, 2>, beam_size: u32) -> Vec<BeamState> {
         let [seq, n_labels] = prob_seq.shape();
+        assert!(n_labels > 0, "label count should be non-zero");
 
         // Current beam states and their log probabilities, sorted by descending
         // total probability.
