@@ -305,6 +305,16 @@ fn calc_output_size(
         return Err(OpError::invalid_value("scales/sizes must be positive"));
     }
 
+    if input_shape
+        .iter()
+        .zip(&sizes)
+        .any(|(&in_size, &out_size)| in_size == 0 && out_size > 0)
+    {
+        return Err(OpError::invalid_value(
+            "cannot resize an empty axis to a non-empty size",
+        ));
+    }
+
     Ok(ResizeGeometry {
         sizes: sizes.into_iter().map(|x| x as usize).collect(),
         inv_scales,
@@ -1144,6 +1154,22 @@ mod tests {
                 scales: Some(Tensor::from_data(&[1, 1, 2, 2], vec![1., 1., 3., 3.])),
                 sizes: None,
                 expected: CaseOutput::Error(OpError::invalid_value("scales must have 1 dims")),
+            },
+            // Empty input axis resized to a non-empty size
+            Case {
+                image: Tensor::zeros(&[1, 1, 0, 4]),
+                scales: None,
+                sizes: Some(Tensor::from([1, 1, 2, 4])),
+                expected: CaseOutput::Error(OpError::invalid_value(
+                    "cannot resize an empty axis to a non-empty size",
+                )),
+            },
+            // Empty input axis which remains empty
+            Case {
+                image: Tensor::zeros(&[1, 1, 0, 4]),
+                scales: None,
+                sizes: Some(Tensor::from([1, 1, 0, 8])),
+                expected: CaseOutput::Shape(vec![1, 1, 0, 8]),
             },
             // Values for scales/sizes and input shapes which are legal according to the spec,
             // but not currently supported in our implementation.

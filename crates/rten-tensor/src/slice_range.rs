@@ -340,6 +340,8 @@ impl SliceRange {
 
         if self.step > 0 {
             IndexRange::new(resolved.start, resolved.end as isize, self.step)
+        } else if resolved.is_empty() {
+            IndexRange::new(0, 0, self.step)
         } else {
             IndexRange::new(
                 dim_size - 1 - resolved.start,
@@ -635,6 +637,29 @@ mod tests {
             // Empty range, -ve step
             Case {
                 range: SliceItem::range(0, Some(0), -1),
+                dim_size: 4,
+                indices: vec![],
+            },
+            // Empty dimension, +ve step
+            Case {
+                range: SliceItem::range(0, None, 1),
+                dim_size: 0,
+                indices: vec![],
+            },
+            // Empty dimension, -ve step
+            Case {
+                range: SliceItem::range(-1, None, -1),
+                dim_size: 0,
+                indices: vec![],
+            },
+            Case {
+                range: SliceItem::range(0, Some(-1), -2),
+                dim_size: 0,
+                indices: vec![],
+            },
+            // -ve step, start before the first index
+            Case {
+                range: SliceItem::range(-5, Some(-128), -1),
                 dim_size: 4,
                 indices: vec![],
             },
