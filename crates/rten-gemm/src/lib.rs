@@ -689,7 +689,12 @@ impl Default for GemmExecutor<u8, i8, i32> {
 /// On AVX2 with f32 GEMM for example, NR=16 so `256 * 16 * 4 = 16KB`.
 fn depth_block_size<RhsT>(a_cols: usize, min_size: Option<usize>) -> usize {
     let max = 1024 / size_of::<RhsT>();
-    max.min(a_cols).max(min_size.unwrap_or(0))
+
+    // Ensure block size is > 0. This avoids callers needing to avoid division
+    // by zero.
+    let min_block_size = 1;
+
+    max.min(a_cols).max(min_size.unwrap_or(min_block_size))
 }
 
 /// Return the block size for the N / column dimension of a GEMM operation.

@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use rten_base::iter::range_chunks;
+use rten_base::slice::TryChunks;
 use rten_tensor::storage::Alloc;
 use rten_tensor::{Matrix, MatrixLayout};
 
@@ -202,10 +203,11 @@ pub fn prepack_a<A: Alloc, LhsT, RhsT, OutT>(
     let mut data = PackingBuffer::new();
     let uninit_data = data.alloc_in(alloc, total_size, layout.align());
 
-    for (col_block, block_data) in
-        range_chunks(0..a.cols(), depth_block).zip(uninit_data.chunks_mut(layout.size()))
-    {
-        kernel.pack_a_block(block_data, a, 0..a.rows(), col_block, quant);
+    // Pack each block. `layout.size()` may be zero if `a` has no rows.
+    if let Some(out_blocks) = uninit_data.try_chunks_mut(layout.size()) {
+        for (col_block, block_data) in range_chunks(0..a.cols(), depth_block).zip(out_blocks) {
+            kernel.pack_a_block(block_data, a, 0..a.rows(), col_block, quant);
+        }
     }
 
     // Safety: We used `pack_a_block` to initialize `total_size` bytes
@@ -264,13 +266,14 @@ pub fn prepack_b<A: Alloc, LhsT, RhsT, OutT>(
     let mut data = PackingBuffer::new();
     let uninit_data = data.alloc_in(alloc, total_size, layout.align());
 
-    for (row_block, block_data) in
-        range_chunks(0..b.rows(), depth_block).zip(uninit_data.chunks_mut(layout.size()))
-    {
-        kernel.pack_b_block(block_data, b, row_block, 0..b.cols(), quant);
+    // Pack each block. `layout.size()` may be zero if `b` has no columns.
+    if let Some(out_blocks) = uninit_data.try_chunks_mut(layout.size()) {
+        for (row_block, block_data) in range_chunks(0..b.rows(), depth_block).zip(out_blocks) {
+            kernel.pack_b_block(block_data, b, row_block, 0..b.cols(), quant);
+        }
     }
 
-    // Safety: We used `pack_b_block` to initialize `layout.size` bytes.
+    // Safety: We used `pack_b_block` to initialize `total_size` bytes.
     unsafe {
         data.set_len(total_size);
     }
