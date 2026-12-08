@@ -5,7 +5,7 @@ use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
-use rten_tensor::{AssumeInit, NdTensor, Scalar, Tensor, TensorView};
+use rten_tensor::{NdTensor, Scalar, Tensor, TensorView, uninit};
 use rten_vecmath as vecmath;
 
 use crate::buffer_pool::BufferPool;
@@ -161,11 +161,7 @@ pub trait Quantize<To> {
         Self: Copy + Sized,
         To: Copy,
     {
-        assert_eq!(src.len(), dest.len());
-        for (x, y) in src.iter().zip(dest.iter_mut()) {
-            y.write(x.quantize(inv_scale, zero_point));
-        }
-        unsafe { dest.assume_init() }
+        uninit::init_from_map(dest, src, |x| x.quantize(inv_scale, zero_point))
     }
 }
 

@@ -5,11 +5,12 @@ use std::mem::MaybeUninit;
 
 use rten_base::bit_set::BitSet;
 use rten_base::num::AsBool;
+use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdUnaryOp;
 use rten_simd::ops::{GetNumOps, GetSimd};
 use rten_tensor::prelude::*;
-use rten_tensor::{AssumeInit, Tensor, TensorView, TensorViewMut};
+use rten_tensor::{Tensor, TensorView, TensorViewMut, uninit};
 use rten_vecmath as vecmath;
 
 use crate::buffer_pool::{AutoReturn, BufferPool};
@@ -32,10 +33,7 @@ trait UnaryKernel<T> {
 
 impl<T: Copy, Op: Fn(T) -> T> UnaryKernel<T> for Op {
     fn map<'dst>(&self, src: &[T], dst: &'dst mut [MaybeUninit<T>]) -> &'dst mut [T] {
-        src.iter().zip(dst.iter_mut()).for_each(|(x, y)| {
-            y.write(self(*x));
-        });
-        unsafe { dst.assume_init() }
+        uninit::init_from_map(dst, src, |x| self(*x))
     }
 
     fn map_mut(&self, src: &mut [T]) {
@@ -84,16 +82,18 @@ fn unary_op<T: Clone + Send + Sync>(
     op: &(dyn UnaryKernel<T> + Send + Sync),
 ) -> Tensor<T> {
     let input = input.to_contiguous_in(pool).auto_return(pool);
-    let mut output = Tensor::uninit_in(pool, input.shape());
+    let in_data = input.data();
 
-    let in_chunks = input.data().par_chunks(CHUNK_SIZE);
-    let out_chunks = output.data_mut().unwrap().par_chunks_mut(CHUNK_SIZE);
-    in_chunks.zip(out_chunks).for_each(|(in_chunk, out_chunk)| {
-        op.map(in_chunk, out_chunk);
-    });
-
-    // Safety: `op` initialized each chunk of `out_chunks`.
-    unsafe { output.assume_init() }
+    let out_data = par_init_chunks(
+        pool.alloc(in_data.len()),
+        in_data.len(),
+        CHUNK_SIZE,
+        |i, out_chunk| {
+            let in_chunk = &in_data[i * CHUNK_SIZE..][..out_chunk.len()];
+            op.map(in_chunk, out_chunk)
+        },
+    );
+    Tensor::from_data(input.shape(), out_data)
 }
 
 /// Apply a unary operation in parallel to contiguous slices of `input`,

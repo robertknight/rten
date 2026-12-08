@@ -4,7 +4,7 @@ use std::ops::Range;
 use rayon::prelude::*;
 use rten_base::unroll::unroll_loop;
 use rten_tensor::prelude::*;
-use rten_tensor::{AssumeInit, NdTensor, NdTensorView, NdTensorViewMut};
+use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, uninit};
 use smallvec::SmallVec;
 
 use crate::buffer_pool::{AutoReturn, BufferPool};
@@ -100,11 +100,7 @@ impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
     ) {
         let kernel_view = kernel_chan.weakly_checked_view();
 
-        // Initialize output row.
-        for x in out_row.iter_mut() {
-            x.write(out_init);
-        }
-        let out_row: &mut [f32] = unsafe { out_row.assume_init() };
+        let out_row = uninit::fill(out_row, out_init);
 
         for k_y in 0..params.kernel_h {
             let in_y = out_y * params.stride_h + k_y * params.dilation_y;
@@ -150,11 +146,7 @@ impl DepthwiseConvKernel<i8, u8, i32> for GenericDepthwiseConvKernel {
         let input_zero = input_zero as i32;
         let kernel_zero = kernel_zero as i32;
 
-        // Initialize output row.
-        for x in out_row.iter_mut() {
-            x.write(out_init);
-        }
-        let out_row: &mut [i32] = unsafe { out_row.assume_init() };
+        let out_row = uninit::fill(out_row, out_init);
 
         for k_y in 0..params.kernel_h {
             let in_y = out_y * params.stride_h + k_y * params.dilation_y;
