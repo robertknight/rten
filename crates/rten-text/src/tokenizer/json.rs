@@ -28,6 +28,11 @@ pub mod normalizers {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct Prepend {
+        pub prepend: String,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct Replace {
         pub pattern: Pattern,
         pub content: String,
@@ -53,6 +58,7 @@ pub(crate) enum Normalizer {
     Nfkc,
     #[serde(rename = "NFKD")]
     Nfkd,
+    Prepend(normalizers::Prepend),
     Replace(normalizers::Replace),
     Sequence(normalizers::Sequence),
 }

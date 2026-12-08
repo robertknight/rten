@@ -320,6 +320,9 @@ impl Tokenizer {
                 json::Normalizer::Nfd => Box::new(normalizers::Unicode::Nfd),
                 json::Normalizer::Nfkc => Box::new(normalizers::Unicode::Nfkc),
                 json::Normalizer::Nfkd => Box::new(normalizers::Unicode::Nfkd),
+                json::Normalizer::Prepend(prepend) => {
+                    Box::new(normalizers::Prepend::new(prepend.prepend))
+                }
                 json::Normalizer::Replace(replace) => {
                     let pattern = regex_pattern(&replace.pattern);
                     Box::new(normalizers::Replace::new(&pattern, replace.content)?)

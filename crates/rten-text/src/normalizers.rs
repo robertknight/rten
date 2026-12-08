@@ -176,6 +176,39 @@ impl Normalizer for Bert {
     }
 }
 
+/// Prepends a string to non-empty text.
+///
+/// This is used by tokenizers converted from SentencePiece models to add a
+/// word-start marker (`"▁"`) before the first word.
+#[derive(Clone, Debug)]
+pub struct Prepend {
+    prefix: String,
+}
+
+impl Prepend {
+    pub fn new(prefix: String) -> Prepend {
+        Prepend { prefix }
+    }
+}
+
+impl Normalizer for Prepend {
+    fn normalize(&self, text: &str) -> Result<(String, Vec<usize>), NormalizeError> {
+        if text.is_empty() {
+            return Ok((String::new(), Vec::new()));
+        }
+
+        let mut normalized = String::with_capacity(self.prefix.len() + text.len());
+        normalized.push_str(&self.prefix);
+        normalized.push_str(text);
+
+        let offsets = std::iter::repeat_n(0, self.prefix.len())
+            .chain(0..text.len())
+            .collect();
+
+        Ok((normalized, offsets))
+    }
+}
+
 /// Replaces occurrences of a pattern with a given string.
 #[derive(Clone, Debug)]
 pub struct Replace {
@@ -361,7 +394,7 @@ impl Normalizer for Unicode {
 mod tests {
     use rten_testing::TestCases;
 
-    use super::{Bert, BertOptions, Normalizer, Replace, Sequence, Unicode};
+    use super::{Bert, BertOptions, Normalizer, Prepend, Replace, Sequence, Unicode};
 
     #[test]
     fn test_bert_noop() {
@@ -527,6 +560,38 @@ mod tests {
             assert_eq!(offsets.len(), normalized.len());
             assert_eq!(normalized, *expected);
             assert_eq!(offsets, *expected_offsets);
+        })
+    }
+
+    #[test]
+    fn test_prepend() {
+        #[derive(Debug)]
+        struct Case<'a> {
+            input: &'a str,
+            expected: &'a str,
+            expected_offsets: Vec<usize>,
+        }
+
+        let cases = [
+            // Each byte of the prefix maps to the start of the input.
+            Case {
+                input: "ab",
+                expected: "▁ab",
+                expected_offsets: [0, 0, 0, 0, 1].into(),
+            },
+            // Empty input is left unchanged.
+            Case {
+                input: "",
+                expected: "",
+                expected_offsets: [].into(),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let normalizer = Prepend::new("▁".to_string());
+            let (normalized, offsets) = normalizer.normalize(case.input).unwrap();
+            assert_eq!(normalized, case.expected);
+            assert_eq!(offsets, case.expected_offsets);
         })
     }
 
