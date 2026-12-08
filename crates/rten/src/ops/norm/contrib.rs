@@ -8,7 +8,7 @@ use crate::buffer_pool::AutoReturn;
 use crate::infer_shapes::{InferShapes, UnaryOp};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
-    OutputTypesContext,
+    OutputTypesContext, check_eq,
 };
 use crate::ops::binary_elementwise::{add, add_in_place};
 
@@ -50,6 +50,14 @@ fn skip_layer_normalization(
         return Err(OpError::incompatible_input_shapes(
             "skip must broadcast to input over the batch dimension",
         ));
+    }
+
+    if let Some(bias) = bias {
+        check_eq!(
+            bias.size(0),
+            input.size(input.ndim() - 1),
+            "bias length must match last dimension of input"
+        )?;
     }
 
     // TODO: Fuse the addition of `skip` and `bias` with normalization.
@@ -513,6 +521,7 @@ mod tests {
             input: Tensor,
             skip: Tensor,
             gamma: Tensor,
+            bias: Option<Tensor>,
             expected: OpError,
         }
 
@@ -525,6 +534,7 @@ mod tests {
                     input: Tensor::zeros(&[2, 4]),
                     skip: Tensor::zeros(&[2, 3]),
                     gamma: Tensor::zeros(&[4]),
+                    bias: None,
                     expected: OpError::incompatible_input_shapes(
                         "skip must broadcast to input over the batch dimension",
                     ),
@@ -535,6 +545,7 @@ mod tests {
                     input: Tensor::zeros(&[4]),
                     skip: Tensor::zeros(&[4]),
                     gamma: Tensor::zeros(&[4]),
+                    bias: None,
                     expected: OpError::invalid_value("input must be 2 or 3 dimensioned"),
                 },
                 // 4D input is unsupported
@@ -543,7 +554,19 @@ mod tests {
                     input: Tensor::zeros(&[1, 1, 2, 4]),
                     skip: Tensor::zeros(&[1, 1, 2, 4]),
                     gamma: Tensor::zeros(&[4]),
+                    bias: None,
                     expected: OpError::invalid_value("input must be 2 or 3 dimensioned"),
+                },
+                // Bias length does not match input
+                Case {
+                    op,
+                    input: Tensor::zeros(&[2, 4]),
+                    skip: Tensor::zeros(&[2, 4]),
+                    gamma: Tensor::zeros(&[4]),
+                    bias: Some(Tensor::zeros(&[3])),
+                    expected: OpError::incompatible_input_shapes(
+                        "bias length must match last dimension of input",
+                    ),
                 },
             ]);
         }
@@ -554,7 +577,7 @@ mod tests {
                 case.skip.view(),
                 case.gamma.view(),
                 None,
-                None,
+                case.bias.as_ref().map(|b| b.view()),
                 1e-5,
                 OutputMask::new(BitSet::from_indices([0]), 4),
             );
