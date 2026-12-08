@@ -388,17 +388,68 @@ trait ReduceKernel<T> {
     fn reduce_slice(&self, slice: &[T]) -> T;
 }
 
-/// Cast a kernel to another type, if `T` and `U` are the same types.
-fn cast_kernel<T: 'static, U>(kernel: &dyn ReduceKernel<T>) -> Option<&dyn ReduceKernel<U>> {
-    if typeid::of::<T>() == typeid::of::<U>() {
-        // Safety: T is a 'static type and U has the same typeid, so T and U
-        // are the same types.
-        //
-        // See https://docs.rs/typeid/latest/typeid/#non-static-typeid.
-        type RK<'a, T> = &'a dyn ReduceKernel<T>;
-        Some(unsafe { std::mem::transmute::<RK<'_, T>, RK<'_, U>>(kernel) })
-    } else {
-        None
+/// Reductions of a contiguous slice of values to a single value.
+///
+/// This is implemented for element types supported by reduction operators.
+/// Implementations can use kernels optimized for the element type.
+pub trait ReduceSlice: Sized {
+    /// Return the sum of the elements of `slice`.
+    fn sum(slice: &[Self]) -> Self;
+
+    /// Return the sum of the absolute values of the elements of `slice`.
+    fn sum_abs(slice: &[Self]) -> Self;
+
+    /// Return the sum of the squares of the elements of `slice`.
+    fn sum_square(slice: &[Self]) -> Self;
+
+    /// Return the minimum of the elements of `slice`, ignoring NaNs.
+    fn min_num(slice: &[Self]) -> Self;
+
+    /// Return the maximum of the elements of `slice`, ignoring NaNs.
+    fn max_num(slice: &[Self]) -> Self;
+}
+
+impl ReduceSlice for f32 {
+    fn sum(slice: &[f32]) -> f32 {
+        vecmath::Sum::new(slice).dispatch()
+    }
+
+    fn sum_abs(slice: &[f32]) -> f32 {
+        vecmath::SumAbs::new(slice).dispatch()
+    }
+
+    fn sum_square(slice: &[f32]) -> f32 {
+        vecmath::SumSquare::new(slice).dispatch()
+    }
+
+    fn min_num(slice: &[f32]) -> f32 {
+        vecmath::MinNum::new(slice).dispatch()
+    }
+
+    fn max_num(slice: &[f32]) -> f32 {
+        vecmath::MaxNum::new(slice).dispatch()
+    }
+}
+
+impl ReduceSlice for i32 {
+    fn sum(slice: &[i32]) -> i32 {
+        slice_sum(slice)
+    }
+
+    fn sum_abs(slice: &[i32]) -> i32 {
+        slice.iter().map(|x| x.abs()).sum()
+    }
+
+    fn sum_square(slice: &[i32]) -> i32 {
+        slice.iter().map(|x| x * x).sum()
+    }
+
+    fn min_num(slice: &[i32]) -> i32 {
+        slice_fold_assoc(slice, i32::max_val(), minimum_num)
+    }
+
+    fn max_num(slice: &[i32]) -> i32 {
+        slice_fold_assoc(slice, i32::min_val(), maximum_num)
     }
 }
 
@@ -777,35 +828,20 @@ impl Operator for ReduceLogSumExp {
 
 impl_infer_shapes_for_reduce_op!(ReduceLogSumExp);
 
-struct OptimizedL1ReduceKernel;
-impl ReduceKernel<f32> for OptimizedL1ReduceKernel {
-    fn reduce_slice(&self, slice: &[f32]) -> f32 {
-        vecmath::SumAbs::new(slice).dispatch()
-    }
-}
-
-struct GenericL1ReduceKernel;
-impl<T: Copy + std::ops::Neg<Output = T> + PartialOrd + Default + std::iter::Sum> ReduceKernel<T>
-    for GenericL1ReduceKernel
-{
+struct L1ReduceKernel;
+impl<T: ReduceSlice> ReduceKernel<T> for L1ReduceKernel {
     fn reduce_slice(&self, slice: &[T]) -> T {
-        let zero = T::default();
-        slice
-            .iter()
-            .copied()
-            .map(|x| if x < zero { -x } else { x })
-            .sum()
+        T::sum_abs(slice)
     }
 }
 
-pub fn reduce_l1<T: Copy + std::ops::Neg<Output = T> + PartialOrd + Default + std::iter::Sum>(
+pub fn reduce_l1<T: Copy + ReduceSlice>(
     pool: &BufferPool,
     input: TensorView<T>,
     axes: Option<&[i32]>,
     keep_dims: bool,
 ) -> Result<Tensor<T>, OpError> {
-    let kernel = cast_kernel::<f32, T>(&OptimizedL1ReduceKernel).unwrap_or(&GenericL1ReduceKernel);
-    reduce(pool, input, axes, keep_dims, kernel)
+    reduce(pool, input, axes, keep_dims, &L1ReduceKernel)
 }
 
 #[derive(Debug)]
@@ -914,28 +950,20 @@ fn get_axes<'a>(
     Ok(axes)
 }
 
-struct GenericMinKernel;
-impl<T: Copy + IsNaN + MinMax> ReduceKernel<T> for GenericMinKernel {
+struct MinKernel;
+impl<T: ReduceSlice> ReduceKernel<T> for MinKernel {
     fn reduce_slice(&self, slice: &[T]) -> T {
-        slice_fold_assoc(slice, T::max_val(), minimum_num)
+        T::min_num(slice)
     }
 }
 
-struct OptimizedMinKernel;
-impl ReduceKernel<f32> for OptimizedMinKernel {
-    fn reduce_slice(&self, slice: &[f32]) -> f32 {
-        vecmath::MinNum::new(slice).dispatch()
-    }
-}
-
-pub fn reduce_min<T: Copy + IsNaN + MinMax>(
+pub fn reduce_min<T: Copy + ReduceSlice>(
     pool: &BufferPool,
     input: TensorView<T>,
     axes: Option<&[i32]>,
     keep_dims: bool,
 ) -> Result<Tensor<T>, OpError> {
-    let kernel = cast_kernel::<f32, T>(&OptimizedMinKernel).unwrap_or(&GenericMinKernel);
-    reduce(pool, input, axes, keep_dims, kernel)
+    reduce(pool, input, axes, keep_dims, &MinKernel)
 }
 
 fn is_none_or_empty<T>(x: Option<&[T]>) -> bool {
@@ -983,28 +1011,20 @@ impl Operator for ReduceMin {
 
 impl_infer_shapes_for_reduce_op!(ReduceMin);
 
-struct GenericMaxKernel;
-impl<T: Copy + IsNaN + MinMax> ReduceKernel<T> for GenericMaxKernel {
+struct MaxKernel;
+impl<T: ReduceSlice> ReduceKernel<T> for MaxKernel {
     fn reduce_slice(&self, slice: &[T]) -> T {
-        slice_fold_assoc(slice, T::min_val(), maximum_num)
+        T::max_num(slice)
     }
 }
 
-struct OptimizedMaxKernel;
-impl ReduceKernel<f32> for OptimizedMaxKernel {
-    fn reduce_slice(&self, slice: &[f32]) -> f32 {
-        vecmath::MaxNum::new(slice).dispatch()
-    }
-}
-
-pub fn reduce_max<T: Copy + IsNaN + MinMax>(
+pub fn reduce_max<T: Copy + ReduceSlice>(
     pool: &BufferPool,
     input: TensorView<T>,
     axes: Option<&[i32]>,
     keep_dims: bool,
 ) -> Result<Tensor<T>, OpError> {
-    let kernel = cast_kernel::<f32, T>(&OptimizedMaxKernel).unwrap_or(&GenericMaxKernel);
-    reduce(pool, input, axes, keep_dims, kernel)
+    reduce(pool, input, axes, keep_dims, &MaxKernel)
 }
 
 #[derive(Debug)]
@@ -1104,28 +1124,20 @@ impl Operator for ReduceProd {
 
 impl_infer_shapes_for_reduce_op!(ReduceProd);
 
-struct OptimizedSumKernel;
-impl ReduceKernel<f32> for OptimizedSumKernel {
-    fn reduce_slice(&self, slice: &[f32]) -> f32 {
-        vecmath::Sum::new(slice).dispatch()
-    }
-}
-
-struct GenericSumKernel;
-impl<T: Copy + Default + std::ops::Add<T, Output = T>> ReduceKernel<T> for GenericSumKernel {
+struct SumKernel;
+impl<T: ReduceSlice> ReduceKernel<T> for SumKernel {
     fn reduce_slice(&self, slice: &[T]) -> T {
-        slice_sum(slice)
+        T::sum(slice)
     }
 }
 
-pub fn reduce_sum<T: Copy + Default + std::ops::Add<T, Output = T>>(
+pub fn reduce_sum<T: Copy + ReduceSlice>(
     pool: &BufferPool,
     input: TensorView<T>,
     axes: Option<&[i32]>,
     keep_dims: bool,
 ) -> Result<Tensor<T>, OpError> {
-    let kernel = cast_kernel::<f32, T>(&OptimizedSumKernel).unwrap_or(&GenericSumKernel);
-    reduce(pool, input, axes, keep_dims, kernel)
+    reduce(pool, input, axes, keep_dims, &SumKernel)
 }
 
 #[derive(Debug)]
@@ -1169,31 +1181,20 @@ impl Operator for ReduceSum {
 
 impl_infer_shapes_for_reduce_op!(ReduceSum);
 
-struct OptimizedSumSquareKernel;
-impl ReduceKernel<f32> for OptimizedSumSquareKernel {
-    fn reduce_slice(&self, slice: &[f32]) -> f32 {
-        vecmath::SumSquare::new(slice).dispatch()
-    }
-}
-
-struct GenericSumSquareKernel;
-impl<T: Copy + std::iter::Sum + std::ops::Mul<Output = T>> ReduceKernel<T>
-    for GenericSumSquareKernel
-{
+struct SumSquareKernel;
+impl<T: ReduceSlice> ReduceKernel<T> for SumSquareKernel {
     fn reduce_slice(&self, slice: &[T]) -> T {
-        slice.iter().copied().map(|x| x * x).sum()
+        T::sum_square(slice)
     }
 }
 
-pub fn reduce_sum_square<T: Copy + std::ops::Mul<T, Output = T> + std::iter::Sum>(
+pub fn reduce_sum_square<T: Copy + ReduceSlice>(
     pool: &BufferPool,
     input: TensorView<T>,
     axes: Option<&[i32]>,
     keep_dims: bool,
 ) -> Result<Tensor<T>, OpError> {
-    let kernel =
-        cast_kernel::<f32, T>(&OptimizedSumSquareKernel).unwrap_or(&GenericSumSquareKernel);
-    reduce(pool, input, axes, keep_dims, kernel)
+    reduce(pool, input, axes, keep_dims, &SumSquareKernel)
 }
 
 #[derive(Debug)]

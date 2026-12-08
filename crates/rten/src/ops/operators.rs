@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use rten_base::num::{Identities, IsInt, IsNaN, MinMax};
+use rten_base::num::{Identities, IsInt, IsNaN};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Storage, Tensor, TensorBase, TensorView};
 
@@ -8,8 +8,8 @@ use crate::buffer_pool::BufferPool;
 use crate::operator::OpError;
 use crate::ops::reduce::OrderKey;
 use crate::ops::{
-    PadMode, arg_max, div, matmul, mul, norm::NanHandling, pad, reduce_l2, reduce_max, reduce_mean,
-    reduce_min, reduce_sum, resize_image, softmax, topk,
+    PadMode, ReduceSlice, arg_max, div, matmul, mul, norm::NanHandling, pad, reduce_l2, reduce_max,
+    reduce_mean, reduce_min, reduce_sum, resize_image, softmax, topk,
 };
 use crate::threading::thread_pool;
 
@@ -52,7 +52,7 @@ pub trait Operators {
         keep_dims: bool,
     ) -> Result<Tensor<Self::Elem>, OpError>
     where
-        Self::Elem: Copy + PartialOrd + IsNaN + MinMax;
+        Self::Elem: Copy + ReduceSlice;
 
     fn reduce_min(
         &self,
@@ -60,7 +60,7 @@ pub trait Operators {
         keep_dims: bool,
     ) -> Result<Tensor<Self::Elem>, OpError>
     where
-        Self::Elem: Copy + PartialOrd + IsNaN + MinMax;
+        Self::Elem: Copy + ReduceSlice;
 
     fn reduce_sum(
         &self,
@@ -68,7 +68,7 @@ pub trait Operators {
         keep_dims: bool,
     ) -> Result<Tensor<Self::Elem>, OpError>
     where
-        Self::Elem: Copy + Default + std::ops::Add<Self::Elem, Output = Self::Elem>;
+        Self::Elem: Copy + ReduceSlice;
 
     fn pad(
         &self,
@@ -166,14 +166,14 @@ impl<T: Send, S: Storage<Elem = T> + Sync, L: Layout + Clone + Sync> Operators
 
     fn reduce_max(&self, axes: Option<&[i32]>, keep_dims: bool) -> Result<Tensor<T>, OpError>
     where
-        T: Copy + PartialOrd + IsNaN + MinMax,
+        T: Copy + ReduceSlice,
     {
         run_operator(|pool| reduce_max(pool, self.as_dyn(), axes, keep_dims))
     }
 
     fn reduce_min(&self, axes: Option<&[i32]>, keep_dims: bool) -> Result<Tensor<T>, OpError>
     where
-        T: Copy + PartialOrd + IsNaN + MinMax,
+        T: Copy + ReduceSlice,
     {
         run_operator(|pool| reduce_min(pool, self.as_dyn(), axes, keep_dims))
     }
@@ -184,7 +184,7 @@ impl<T: Send, S: Storage<Elem = T> + Sync, L: Layout + Clone + Sync> Operators
         keep_dims: bool,
     ) -> Result<Tensor<Self::Elem>, OpError>
     where
-        Self::Elem: Copy + Default + std::ops::Add<Self::Elem, Output = Self::Elem>,
+        Self::Elem: Copy + ReduceSlice,
     {
         run_operator(|pool| reduce_sum(pool, self.as_dyn(), axes, keep_dims))
     }

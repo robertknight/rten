@@ -166,8 +166,9 @@ pub use scatter::{scatter_elements, scatter_nd};
 pub use fft::{dft, stft};
 
 pub use reduce::{
-    arg_max, arg_min, cum_sum, nonzero, reduce_l1, reduce_l2, reduce_log_sum, reduce_log_sum_exp,
-    reduce_max, reduce_mean, reduce_min, reduce_prod, reduce_sum, reduce_sum_square, topk,
+    ReduceSlice, arg_max, arg_min, cum_sum, nonzero, reduce_l1, reduce_l2, reduce_log_sum,
+    reduce_log_sum_exp, reduce_max, reduce_mean, reduce_min, reduce_prod, reduce_sum,
+    reduce_sum_square, topk,
 };
 pub use resize::{CoordTransformMode, NearestMode, ResizeMode, ResizeTarget, resize, resize_image};
 pub use rnn::{Direction, gru, lstm};
