@@ -2,9 +2,9 @@ use std::mem::MaybeUninit;
 
 use rten_shape_inference::{InferShapes, UnaryOp};
 use rten_tensor::prelude::*;
-use rten_tensor::{NdTensorView, NdTensorViewMut, Tensor, TensorView};
+use rten_tensor::{Tensor, TensorView, uninit};
 
-use crate::buffer_pool::BufferPool;
+use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
     OutputTypesContext,
@@ -12,29 +12,19 @@ use crate::operator::{
 use crate::ops::map_view_as_bits;
 use crate::value::BitCastTo;
 
-fn trilu_kernel<T: Copy + Default, const UPPER: bool>(
-    mut out_mat: NdTensorViewMut<MaybeUninit<T>, 2>,
-    in_mat: NdTensorView<T, 2>,
-    k: i32,
-) {
-    assert_eq!(out_mat.shape(), in_mat.shape());
-    let [rows, cols] = out_mat.shape();
-
-    for y in 0..rows {
-        for x in 0..cols {
-            let delta = y as i32 + k - x as i32;
-            let copy = if UPPER { delta <= 0 } else { delta >= 0 };
-
-            // Safety: y and x are in-bounds for the output, and also the input
-            // since it has the same shape.
-            let value = unsafe { *in_mat.get_unchecked([y, x]) };
-            unsafe { out_mat.get_unchecked_mut([y, x]) }.write(if copy {
-                value
-            } else {
-                T::default()
-            });
-        }
-    }
+/// Copy a row of a matrix from `in_row` to `out_row`, zeroing elements on one
+/// side of the column `diag`.
+fn trilu_row<'a, T: Copy + Default, const UPPER: bool>(
+    out_row: &'a mut [MaybeUninit<T>],
+    in_row: &[T],
+    diag: i32,
+) -> &'a mut [T] {
+    let mut x = 0;
+    uninit::init_from_map(out_row, in_row, |&value| {
+        let keep = if UPPER { x >= diag } else { x <= diag };
+        x += 1;
+        if keep { value } else { T::default() }
+    })
 }
 
 pub fn trilu<T: Copy + Default>(
@@ -47,18 +37,30 @@ pub fn trilu<T: Copy + Default>(
         return Err(OpError::invalid_value("Input must have >= 2 dims"));
     }
 
-    let mut output = Tensor::uninit_in(pool, input.shape());
+    let rows = input.size(input.ndim() - 2);
+    let cols = input.size(input.ndim() - 1);
 
-    for (out_mat, in_mat) in output.inner_iter_mut::<2>().zip(input.inner_iter::<2>()) {
-        if upper {
-            trilu_kernel::<_, true>(out_mat, in_mat, k)
-        } else {
-            trilu_kernel::<_, false>(out_mat, in_mat, k)
-        }
-    }
+    let input = input.to_contiguous_in(pool).auto_return(pool);
+    let in_data = input.data();
 
-    // Safety: All inner matrices were initialized by `trilu_kernel`.
-    let output = unsafe { output.assume_init() };
+    // `max(1)` handles the case where the input is empty.
+    let row_len = cols.max(1);
+
+    let output = Tensor::uninit_in(pool, input.shape()).init_with(|out_data| {
+        uninit::init_chunks(out_data, row_len, |i, out_row| {
+            let in_row = &in_data[i * row_len..][..row_len];
+
+            // Offset of the diagonal `x = y + k` from the start of this row.
+            let y = i % rows;
+            let diag = (y as i32).saturating_add(k);
+
+            if upper {
+                trilu_row::<_, true>(out_row, in_row, diag)
+            } else {
+                trilu_row::<_, false>(out_row, in_row, diag)
+            }
+        })
+    });
 
     Ok(output)
 }
