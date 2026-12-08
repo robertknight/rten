@@ -8,7 +8,7 @@ use rten_base::num::{AsBool, Identities, IsInt};
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{AssumeInit, NdTensorView, NdTensorViewMut};
-use rten_tensor::{Tensor, TensorView, TensorViewMut};
+use rten_tensor::{Tensor, TensorView, TensorViewMut, uninit};
 
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{BinaryOp, InferShapes};
@@ -189,32 +189,30 @@ impl<T: Copy, U: Copy, R, F: Fn(T, U) -> R> BinaryKernel<T, U, R> for F {
         assert_eq!(a.len(), out.len());
         assert_eq!(a.len(), b.len() * cycles * repeats);
 
-        let mut i = 0;
-        for _ in 0..cycles {
+        // `max(1)` handles the case where the inputs are empty.
+        let cycle_len = (b.len() * repeats).max(1);
+
+        let a_cycles = a.chunks_exact(cycle_len);
+        let out_cycles = out.chunks_exact_mut(cycle_len);
+        for (out, a) in out_cycles.zip(a_cycles) {
             if repeats == 1 {
-                for b_elt in b {
-                    // Safety: We checked the total loop count is in `[0,
-                    // out.len())` above, which is the same as
-                    // `a.len().
-                    let (a_elt, out_elt) =
-                        unsafe { (*a.get_unchecked(i), out.get_unchecked_mut(i)) };
-                    out_elt.write(self(a_elt, *b_elt));
-                    i += 1;
+                for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
+                    out.write(self(*a, *b));
                 }
             } else {
-                for b_elt in b {
-                    for _ in 0..repeats {
-                        // Safety: We checked the total loop count is in `[0,
-                        // out.len())` above, which is the same as
-                        // `a.len().
-                        let (a_elt, out_elt) =
-                            unsafe { (*a.get_unchecked(i), out.get_unchecked_mut(i)) };
-                        out_elt.write(self(a_elt, *b_elt));
-                        i += 1;
+                let a_runs = a.chunks_exact(repeats);
+                let out_runs = out.chunks_exact_mut(repeats);
+                for ((out, a), b) in out_runs.zip(a_runs).zip(b) {
+                    for (out, a) in out.iter_mut().zip(a) {
+                        out.write(self(*a, *b));
                     }
                 }
             }
         }
+
+        // Safety: `out` and `a` have the same length, which is a multiple of
+        // `cycle_len`. Each cycle consists of `b.len()` runs of `repeats`
+        // elements, so the loop above initialized every element.
         unsafe { out.assume_init() }
     }
 
@@ -271,20 +269,13 @@ pub fn binary_op<T: Copy, U: Copy, R>(
     {
         assert!(cycles * b_data.len() * repeats == a.len());
 
-        let mut output = Tensor::uninit_in(pool, &out_shape);
-        let out_init = op.apply_fast(a_data, b_data, output.data_mut().unwrap(), cycles, repeats);
-
-        // Safety: We initialized all output elements.
-        assert!(out_init.len() == output.len());
-        let output = unsafe { output.assume_init() };
+        let output = Tensor::uninit_in(pool, &out_shape)
+            .init_with(|out_data| op.apply_fast(a_data, b_data, out_data, cycles, repeats));
         return Ok(output);
     }
 
     let mut a = a.broadcast(out_shape.as_slice());
     let mut b = b.broadcast(out_shape.as_slice());
-    let mut out_data = pool.alloc(a.len());
-    let out_uninit = &mut out_data.spare_capacity_mut()[..a.len()];
-    let mut out_offset = 0;
 
     // Loop over a statically known number of inner dims for efficiency.
     while a.ndim() <= 4 {
@@ -292,19 +283,17 @@ pub fn binary_op<T: Copy, U: Copy, R>(
         b.insert_axis(0);
     }
 
-    a.inner_iter::<4>()
-        .zip(b.inner_iter::<4>())
-        .for_each(|(a, b)| {
-            let len = a.len();
-            let out_init = op.apply_indexed(a, b, &mut out_uninit[out_offset..out_offset + len]);
-            out_offset += out_init.len();
-        });
+    // `max(1)` handles the case where the output is empty.
+    let inner_len = a.shape()[a.ndim() - 4..].iter().product::<usize>().max(1);
+    let mut inner_views = a.inner_iter::<4>().zip(b.inner_iter::<4>());
 
-    // Safety: We initialized `out_offset` elements.
-    unsafe {
-        out_data.set_len(out_offset);
-    }
-    Ok(Tensor::from_data(&out_shape, out_data))
+    let output = Tensor::uninit_in(pool, &out_shape).init_with(|out_data| {
+        uninit::init_chunks(out_data, inner_len, |_, out_chunk| {
+            let (a, b) = inner_views.next().unwrap();
+            op.apply_indexed(a, b, out_chunk)
+        })
+    });
+    Ok(output)
 }
 
 /// Kernel for a binary operator that modifies the LHS input in-place.
@@ -323,22 +312,19 @@ impl<T: Copy, U: Copy, F: Fn(T, U) -> T> BinaryMutKernel<T, U> for F {
     /// `cycles` times.
     fn apply_fast(&self, a: &mut [T], b: &[U], cycles: usize, repeats: usize) {
         assert!(cycles * b.len() * repeats == a.len());
-        let mut i = 0;
-        for _ in 0..cycles {
+
+        // `max(1)` handles the case where the inputs are empty.
+        let cycle_len = (b.len() * repeats).max(1);
+
+        for a in a.chunks_exact_mut(cycle_len) {
             if repeats == 1 {
-                for b_elt in b {
-                    // Safety: We checked the total loop count is in `[0, a.len())` above.
-                    let a_elt = unsafe { a.get_unchecked_mut(i) };
-                    *a_elt = self(*a_elt, *b_elt);
-                    i += 1;
+                for (a, b) in a.iter_mut().zip(b) {
+                    *a = self(*a, *b);
                 }
             } else {
-                for b_elt in b {
-                    for _ in 0..repeats {
-                        // Safety: We checked the total loop count is in `[0, a.len())` above.
-                        let a_elt = unsafe { a.get_unchecked_mut(i) };
-                        *a_elt = self(*a_elt, *b_elt);
-                        i += 1;
+                for (a, b) in a.chunks_exact_mut(repeats).zip(b) {
+                    for a in a {
+                        *a = self(*a, *b);
                     }
                 }
             }
