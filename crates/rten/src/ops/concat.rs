@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use rten_base::bit_set::BitSet;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
-use rten_tensor::{InitEmpty, NdTensorView, Tensor, TensorView};
+use rten_tensor::{InitEmpty, NdTensorView, Tensor, TensorView, uninit};
 
 use smallvec::SmallVec;
 
@@ -184,26 +184,24 @@ impl_infer_shapes!(
 /// `input_shape` and `repeats` are equal-length slices specifying the size
 /// of each dimension and the number of times to repeat that dim. All input
 /// dim sizes and repeats must be >= 1 (ie. input and output must be non-empty).
-fn tile_inner<T: Copy>(
+fn tile_inner<'a, T: Copy>(
     input: &[T],
-    output: &mut [MaybeUninit<T>],
+    output: &'a mut [MaybeUninit<T>],
     input_shape: &[usize],
     repeats: &[usize],
-) {
+) -> &'a mut [T] {
     // Fast path for when remaining dimensions are not repeated.
     if repeats.iter().all(|n| *n == 1) {
-        output.write_copy_of_slice(input);
-        return;
+        return output.write_copy_of_slice(input);
     }
 
-    let mut n_init = 0;
     match (input_shape, repeats) {
         ([size], [repeats]) => {
             assert!(input.len() == *size);
             assert!(input.len() * repeats == output.len());
-            for out_chunk in output.chunks_mut(input.len()) {
-                n_init += out_chunk.write_copy_of_slice(input).len();
-            }
+            uninit::init_chunks(output, input.len(), |_, out_chunk| {
+                out_chunk.write_copy_of_slice(input)
+            })
         }
         ([size, inner_size @ ..], [repeats, inner_repeats @ ..]) => {
             assert!(output.len().is_multiple_of(*repeats));
@@ -212,24 +210,20 @@ fn tile_inner<T: Copy>(
             let inner_output_len = out_chunk_len / size;
 
             // Tile the current dimension.
-            for out_chunk in output.chunks_mut(out_chunk_len) {
+            uninit::init_chunks(output, out_chunk_len, |_, out_chunk| {
                 // Tile the inner dimensions.
-                for (inner_input, inner_output) in input
-                    .chunks(inner_input_len)
-                    .zip(out_chunk.chunks_mut(inner_output_len))
-                {
-                    tile_inner(inner_input, inner_output, inner_size, inner_repeats);
-                    n_init += inner_output.len();
-                }
-            }
+                uninit::init_chunks(out_chunk, inner_output_len, |i, inner_output| {
+                    let inner_input = &input[i * inner_input_len..][..inner_input_len];
+                    tile_inner(inner_input, inner_output, inner_size, inner_repeats)
+                })
+            })
         }
         ([], []) => {
             // Input is a scalar.
-            n_init += output.write_copy_of_slice(input).len();
+            output.write_copy_of_slice(input)
         }
         _ => panic!("input_shape.len() != repeats.len()"),
     }
-    assert!(n_init == output.len());
 }
 
 pub fn tile<T: Copy>(
@@ -249,20 +243,14 @@ pub fn tile<T: Copy>(
         .map(|(size, repeat)| size * repeat)
         .collect();
     let output = Tensor::uninit_in(pool, &out_shape);
-    let mut output = match output.init_if_empty() {
+    let output = match output.init_if_empty() {
         InitEmpty::Empty(e) => return Ok(e),
         InitEmpty::NotEmpty(ne) => ne,
     };
 
-    tile_inner(
-        input.to_contiguous_in(pool).auto_return(pool).data(),
-        output.data_mut().unwrap(),
-        input.shape(),
-        &repeats,
-    );
-
-    // Safety - `tile_inner` initialized all output elements.
-    let output = unsafe { output.assume_init() };
+    let input_contig = input.to_contiguous_in(pool).auto_return(pool);
+    let output = output
+        .init_with(|out_data| tile_inner(input_contig.data(), out_data, input.shape(), &repeats));
 
     Ok(output)
 }

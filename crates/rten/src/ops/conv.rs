@@ -5,7 +5,7 @@ use rten_gemm::{
 };
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
-use rten_tensor::{CowTensor, NdTensor, NdTensorView, Tensor, TensorView};
+use rten_tensor::{CowTensor, NdTensor, NdTensorView, Tensor, TensorView, uninit};
 
 use crate::buffer_pool::{AutoReturn, BufferPool, PoolRef};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
@@ -40,8 +40,6 @@ where
 {
     let [batch, _, in_h, in_w]: [usize; 4] = input.shape();
     let [out_c, in_c, _, _]: [usize; 4] = kernel.shape();
-    let mut output = NdTensor::uninit_in(pool, [batch, out_c, in_h * in_w]);
-
     let kernel_mat = kernel.reshaped_in(pool, [out_c, in_c]).auto_return(pool);
     let kernel_quant = kernel_zero.map(|zero_point| QuantParams { zero_point });
 
@@ -50,19 +48,19 @@ where
     let bias_vec = bias.as_ref().map(|b| BiasVector::Column(b.data()));
 
     let gemm = GemmExecutor::<W, X, Y>::default();
-    let mut n_init = 0;
 
-    for n in 0..batch {
-        let mut out_item = output.slice_mut([n]);
+    // `max(1)` handles the case where the output is empty.
+    let out_item_len = (out_c * in_h * in_w).max(1);
 
-        let in_mat = input
-            .slice([n])
-            .reshaped_in(pool, [in_c, in_h * in_w])
-            .auto_return(pool);
+    let output = NdTensor::uninit_in(pool, [batch, out_c, in_h, in_w]).init_with(|out_data| {
+        uninit::init_chunks(out_data, out_item_len, |n, out_item| {
+            let in_mat = input
+                .slice([n])
+                .reshaped_in(pool, [in_c, in_h * in_w])
+                .auto_return(pool);
 
-        let out_item = gemm
-            .gemm_uninit(
-                out_item.data_mut().unwrap(),
+            gemm.gemm_uninit(
+                out_item,
                 GemmInputA::Unpacked(kernel_mat.view()),
                 GemmInputB::Unpacked(in_mat.view()),
                 GemmUninitOptions {
@@ -72,15 +70,10 @@ where
                     ..Default::default()
                 },
             )
-            .unwrap();
-        n_init += out_item.len();
-    }
-
-    let output = output.into_shape([batch, out_c, in_h, in_w]);
-
-    // Safety: We used `gemm_uninit_bias` to initialize all elements.
-    assert!(n_init == output.len());
-    unsafe { output.assume_init().into_dyn() }
+            .unwrap()
+        })
+    });
+    output.into_dyn()
 }
 
 /// Perform a convolution of `input` with `kernel`.
