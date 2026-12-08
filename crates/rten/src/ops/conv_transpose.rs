@@ -73,6 +73,8 @@ fn col2im_input_range(
 ///
 /// `bias` is a vector of per-channel biases.
 ///
+/// `output` and `columns` must be contiguous.
+///
 /// Each channel of the output image is initialized with the corresponding bias
 /// or zero, and then the unpacked columns for that channel are accumulated into
 /// it.
@@ -95,39 +97,34 @@ fn col2im(
         .axis_iter_mut(0)
         .into_par_iter()
         .enumerate()
-        .for_each(|(out_c, mut out_img)| {
+        .for_each(|(out_c, out_img)| {
             // Initialize each output channel just before we accumulate into it.
-            out_img.fill(MaybeUninit::new(bias.map(|b| b[[out_c]]).unwrap_or(0.)));
-
-            // Safety: We just initialized all elements of `out_img`.
-            let mut out_img = unsafe { out_img.assume_init() };
+            let mut out_img = out_img.init_fill(bias.map(|b| b[[out_c]]).unwrap_or(0.));
+            let out_data = out_img.data_mut().expect("output should be contiguous");
 
             for k_y in 0..kernel_h {
                 for k_x in 0..kernel_w {
                     let in_img = columns.slice([out_c, k_y, k_x]);
                     let [img_h, img_w] = in_img.shape();
+                    let in_data = in_img.data().expect("columns should be contiguous");
 
                     let y_range =
                         col2im_input_range(img_h, out_h, pad_top, k_y * dilation_h, stride_h);
                     let x_range =
                         col2im_input_range(img_w, out_w, pad_left, k_x * dilation_w, stride_w);
+                    if x_range.is_empty() {
+                        continue;
+                    }
+                    let out_x_start = x_range.start * stride_w + k_x * dilation_w - pad_left;
 
                     for y in y_range {
-                        let out_y = y * stride_h + k_y * dilation_h;
-                        debug_assert!(out_y >= pad_top);
-                        debug_assert!(out_y < out_h + pad_top);
+                        let out_y = y * stride_h + k_y * dilation_h - pad_top;
+                        let out_row = &mut out_data[out_y * out_w..][..out_w];
+                        let in_row = &in_data[y * img_w..][..img_w];
 
-                        for x in x_range.clone() {
-                            let out_x = x * stride_w + k_x * dilation_w;
-                            debug_assert!(out_x >= pad_left);
-                            debug_assert!(out_x < out_w + pad_left);
-
-                            // Safety: We computed x, y, out_x and out_y such that they are
-                            // in-bounds for out_img and in_img.
-                            unsafe {
-                                *out_img.get_unchecked_mut([out_y - pad_top, out_x - pad_left]) +=
-                                    in_img.get_unchecked([y, x]);
-                            }
+                        let out_els = out_row[out_x_start..].iter_mut().step_by(stride_w);
+                        for (out, x) in out_els.zip(&in_row[x_range.clone()]) {
+                            *out += x;
                         }
                     }
                 }
@@ -1204,8 +1201,9 @@ mod tests {
 
         let mut rng = XorShiftRng::new(1234);
         let mut output = NdTensor::uninit([out_chans, out_height, out_width]);
+        let mut padded_output = NdTensor::uninit([out_chans, out_height - 2, out_width - 2]);
         let columns = NdTensor::rand(
-            [in_height, in_width, out_chans, kernel_height, kernel_width],
+            [out_chans, kernel_height, kernel_width, in_height, in_width],
             &mut rng,
         );
 
@@ -1224,7 +1222,7 @@ mod tests {
         // With padding.
         run_bench(100, Some("col2im"), || {
             col2im(
-                &mut output.slice_mut((.., 2.., 2..)),
+                &mut padded_output.view_mut(),
                 &columns.view(),
                 [1, 1, 1, 1], // Padding
                 [stride_y, stride_x],
