@@ -2,9 +2,9 @@ use std::mem::MaybeUninit;
 
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
-use rten_tensor::{NdTensorView, NdTensorViewMut, SliceItem, Tensor, TensorView};
+use rten_tensor::{NdTensorView, SliceItem, Tensor, TensorView, uninit};
 
-use crate::buffer_pool::BufferPool;
+use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
 use crate::operator::{
     IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
@@ -163,90 +163,87 @@ pub fn pad<T: Copy + Default + PartialEq>(
                 )
             };
 
-            let mut input = input.view();
-            let mut output = Tensor::uninit_in(pool, &out_shape);
+            let geom = PadGeometry {
+                in_rows: if pad_dims == 1 {
+                    1
+                } else {
+                    input.size(batch_dims)
+                },
+                in_cols: input.size(input.ndim() - 1),
+                out_rows: if pad_dims == 1 {
+                    1
+                } else {
+                    out_shape[batch_dims]
+                },
+                out_cols: out_shape[out_shape.len() - 1],
+                pad_top,
+                pad_left,
+            };
 
-            // For inputs with fewer dims than the padding inner loop, insert
-            // extra 1-sized dims at the start.
-            while input.ndim() < PAD_DIMS {
-                input.insert_axis(0);
-                output.insert_axis(0);
-            }
+            let input = input.to_contiguous_in(pool).auto_return(pool);
+            let in_data = input.data();
 
-            for (out_img, in_img) in output
-                .inner_iter_mut::<PAD_DIMS>()
-                .zip(input.inner_iter::<PAD_DIMS>())
-            {
-                match mode {
-                    PadMode::Reflect => {
-                        fill_pad(out_img, in_img, pad_top, pad_left, ReflectPad);
-                    }
-                    PadMode::Edge => {
-                        fill_pad(out_img, in_img, pad_top, pad_left, EdgePad);
-                    }
-                    PadMode::Wrap => {
-                        fill_pad(out_img, in_img, pad_top, pad_left, WrapPad);
-                    }
-                    // Constant padding is handled separately.
-                    PadMode::Constant => unreachable!(),
-                }
-            }
-
-            while output.ndim() > out_shape.len() {
-                output.remove_axis(0);
-            }
-
-            // Safety: We filled all elements of output.
-            unsafe { output.assume_init() }
+            Tensor::uninit_in(pool, &out_shape).init_with(|out_data| match mode {
+                PadMode::Reflect => fill_pad(out_data, in_data, &geom, ReflectPad),
+                PadMode::Edge => fill_pad(out_data, in_data, &geom, EdgePad),
+                PadMode::Wrap => fill_pad(out_data, in_data, &geom, WrapPad),
+                // Constant padding is handled separately.
+                PadMode::Constant => unreachable!(),
+            })
         }
     };
 
     Ok(output)
 }
 
-/// Fill `dest` using elements from `src`.
-///
-/// For each output position, source element coordinates are generated using
-/// `src_index` and copied to the output.
-fn fill_pad<T: Copy, P: PadSource>(
-    mut dest: NdTensorViewMut<MaybeUninit<T>, 2>,
-    src: NdTensorView<T, 2>,
+/// Sizes of the padded dimensions in a non-constant [`pad`] operation.
+struct PadGeometry {
+    in_rows: usize,
+    in_cols: usize,
+    out_rows: usize,
+    out_cols: usize,
     pad_top: usize,
     pad_left: usize,
+}
+
+/// Fill `dest` using elements from `src`.
+///
+/// `src` and `dest` contain a sequence of images with sizes given by `geom`.
+/// For each output position in the padding region, source element coordinates
+/// are generated using `src_index` and copied to the output.
+fn fill_pad<'a, T: Copy, P: PadSource>(
+    dest: &'a mut [MaybeUninit<T>],
+    src: &[T],
+    geom: &PadGeometry,
     src_index: P,
-) {
-    let out_rows = dest.size(0);
-    let out_cols = dest.size(1);
+) -> &'a mut [T] {
+    let &PadGeometry {
+        in_rows,
+        in_cols,
+        out_rows,
+        out_cols,
+        pad_top,
+        pad_left,
+    } = geom;
 
-    let src_rows = src.size(0);
-    let src_cols = src.size(1);
+    uninit::init_chunks(dest, out_cols, |i, dest_row| {
+        let img = i / out_rows;
+        let y = i % out_rows;
 
-    for y in 0..out_rows {
-        let src_y = src_index.src_index(y, src_rows, pad_top);
-        debug_assert!(src_y < src_rows);
+        let src_y = src_index.src_index(y, in_rows, pad_top);
+        let src_row = &src[(img * in_rows + src_y) * in_cols..][..in_cols];
+        let src_elem = |x| src_row[src_index.src_index(x, in_cols, pad_left)];
 
-        for x in 0..out_cols {
-            let src_x = src_index.src_index(x, src_cols, pad_left);
-            debug_assert!(src_x < src_cols);
-
-            // Safety:
-            //  - y and x are valid coords.
-            //  - src_y and src_x are valid coords since `src_index` returns
-            //    values in [0, len).
-            unsafe {
-                dest.get_unchecked_mut([y, x])
-                    .write(*src.get_unchecked([src_y, src_x]));
-            }
-        }
-    }
+        let mut writer = uninit::Writer::new(dest_row);
+        writer.extend((0..pad_left).map(src_elem));
+        writer.copy_from_slice(src_row);
+        writer.extend((pad_left + in_cols..out_cols).map(src_elem));
+        writer.finish()
+    })
 }
 
 /// Computes the source elements to use when filling a tensor with padding.
-///
-/// # Safety
-///
-/// The `src_index` method must return indexes in `[0, len)`.
-unsafe trait PadSource {
+trait PadSource {
     /// Compute the coordinate of the source element to copy when filling a
     /// tensor with padding.
     ///
@@ -261,8 +258,7 @@ unsafe trait PadSource {
 // Fill the padding region by reflecting the start or end of the source axis.
 struct ReflectPad;
 
-// Safety: `src_index` result is in [0, len).
-unsafe impl PadSource for ReflectPad {
+impl PadSource for ReflectPad {
     fn src_index(&self, dest: usize, len: usize, pad_start: usize) -> usize {
         let x = dest as isize;
         let len = len as isize;
@@ -291,8 +287,7 @@ unsafe impl PadSource for ReflectPad {
 /// source axis.
 struct EdgePad;
 
-// Safety: `src_index` result is in [0, len).
-unsafe impl PadSource for EdgePad {
+impl PadSource for EdgePad {
     fn src_index(&self, dest: usize, len: usize, pad_start: usize) -> usize {
         let len = len as isize;
         let dest = dest as isize;
@@ -305,8 +300,7 @@ unsafe impl PadSource for EdgePad {
 /// of the source axis.
 struct WrapPad;
 
-// Safety: `src_index` result is in [0, len).
-unsafe impl PadSource for WrapPad {
+impl PadSource for WrapPad {
     fn src_index(&self, dest: usize, len: usize, pad_start: usize) -> usize {
         let len = len as isize;
         let dest = dest as isize;
