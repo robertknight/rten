@@ -114,20 +114,18 @@ fn input_projection(
     seq_len: usize,
     batch: usize,
 ) -> NdTensor<f32, 3> {
-    let mut output = NdTensor::uninit_in(pool, [seq_len, batch, input_weights.size(1)]);
-    gemm.gemm_uninit(
-        output.data_mut().unwrap(),
-        GemmInputA::Unpacked(input_mat),
-        GemmInputB::Unpacked(input_weights),
-        GemmUninitOptions {
-            bias: input_bias.map(BiasVector::Row),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Safety: `gemm_uninit` initialized every element of `output`.
-    unsafe { output.assume_init() }
+    NdTensor::uninit_in(pool, [seq_len, batch, input_weights.size(1)]).init_with(|out_data| {
+        gemm.gemm_uninit(
+            out_data,
+            GemmInputA::Unpacked(input_mat),
+            GemmInputB::Unpacked(input_weights),
+            GemmUninitOptions {
+                bias: input_bias.map(BiasVector::Row),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    })
 }
 
 /// Sequence length threshold for prepacking weights.

@@ -6,10 +6,11 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 use rten_base::bit_set::BitSet;
 use rten_gemm::{GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions};
+use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
-use rten_tensor::{CowNdTensor, NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView};
+use rten_tensor::{CowNdTensor, NdTensor, NdTensorView, Tensor, TensorView, uninit};
 use rten_vecmath::Softmax;
 
 use crate::buffer_pool::{AutoReturn, BufferPool, PoolRef};
@@ -363,21 +364,19 @@ fn concat_kv_cache(
     let [batch, kv_heads, past_seq, head_size] = past.shape();
     let total_seq = past_seq + current.size(2);
 
-    let mut out = NdTensor::uninit_in(pool, [batch, kv_heads, total_seq, head_size]);
-    out.inner_iter_mut::<2>()
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(i, mut block)| {
-            let b = i / kv_heads;
-            let h = i % kv_heads;
-            block.slice_mut(..past_seq).init_from(&past.slice([b, h]));
-            block
-                .slice_mut(past_seq..)
-                .init_from(&current.slice([b, h]));
-        });
+    let out_shape = [batch, kv_heads, total_seq, head_size];
+    let out_len = out_shape.iter().product();
+    let block_len = total_seq * head_size;
 
-    // Safety: every (total_seq, head_size) block was fully initialized above.
-    unsafe { out.assume_init() }
+    let out_data = par_init_chunks(pool.alloc(out_len), out_len, block_len, |i, block| {
+        let b = i / kv_heads;
+        let h = i % kv_heads;
+        let mut writer = uninit::Writer::new(block);
+        writer.copy_from_view(&past.slice([b, h]));
+        writer.copy_from_view(&current.slice([b, h]));
+        writer.finish()
+    });
+    NdTensor::from_data(out_shape, out_data)
 }
 
 /// Extend an owned past KV cache with the current key or value along the
@@ -512,36 +511,37 @@ fn concat_past_kv<'a, 'b>(
 /// `out = softmax(score_mod(scale · Q Kᵀ)) · V`
 ///
 /// `query` is `[q_seq, head_size]`, `key` is `[kv_seq, head_size]`, `value`
-/// is `[kv_seq, v_head_size]` and `out` is `[q_seq, v_head_size]`.
-/// `score_mod(row, query_index)` modifies a single score row (of length
-/// `kv_seq`).
-pub fn sdpa_head(
+/// is `[kv_seq, v_head_size]` and `out` is the data for a `[q_seq,
+/// v_head_size]` matrix. `score_mod(row, query_index)` modifies a single score
+/// row (of length `kv_seq`).
+///
+/// Returns the initialized output.
+pub fn sdpa_head<'a>(
     pool: &BufferPool,
     gemm: &GemmExecutor<f32>,
     scale: f32,
     query: NdTensorView<f32, 2>,
     key: NdTensorView<f32, 2>,
     value: NdTensorView<f32, 2>,
-    mut out: NdTensorViewMut<MaybeUninit<f32>, 2>,
+    out: &'a mut [MaybeUninit<f32>],
     score_mod: impl Fn(&mut [f32], usize),
-) {
+) -> &'a mut [f32] {
     let q_seq = query.size(0);
     let kv_seq = key.size(0);
 
     // scores = scale · Q Kᵀ
-    let mut scores = NdTensor::uninit_in(pool, [q_seq, kv_seq]);
-    gemm.gemm_uninit(
-        scores.data_mut().unwrap(),
-        GemmInputA::Unpacked(query),
-        GemmInputB::Unpacked(key.transposed()),
-        GemmUninitOptions {
-            alpha: scale,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // Safety: `gemm_uninit` initializes every element.
-    let mut scores = unsafe { scores.assume_init() };
+    let mut scores = NdTensor::uninit_in(pool, [q_seq, kv_seq]).init_with(|scores| {
+        gemm.gemm_uninit(
+            scores,
+            GemmInputA::Unpacked(query),
+            GemmInputB::Unpacked(key.transposed()),
+            GemmUninitOptions {
+                alpha: scale,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    });
 
     for (s, mut row) in scores.lanes_mut(1).enumerate() {
         let row = row.as_slice_mut().unwrap();
@@ -553,12 +553,12 @@ pub fn sdpa_head(
 
     // out = scores · V
     gemm.gemm_uninit(
-        out.data_mut().unwrap(),
+        out,
         GemmInputA::Unpacked(scores.view()),
         GemmInputB::Unpacked(value),
         GemmUninitOptions::default(),
     )
-    .unwrap();
+    .unwrap()
 }
 
 /// Softcap a row of attention scores in place via `softcap · tanh(x / softcap)`.
@@ -599,30 +599,27 @@ fn sdpa_multi_head(
     let kv_factor = q_heads / key.size(1);
     let v_head_size = value.size(3);
 
-    let mut attn_out = NdTensor::uninit_in(pool, [batch, q_heads, q_seq, v_head_size]);
-    attn_out
-        .inner_iter_mut::<2>()
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(i, out)| {
-            let b = i / q_heads;
-            let h = i % q_heads;
-            let kv_head = h / kv_factor;
+    let out_shape = [batch, q_heads, q_seq, v_head_size];
+    let out_len = out_shape.iter().product();
+    let head_len = q_seq * v_head_size;
 
-            sdpa_head(
-                pool,
-                gemm,
-                scale,
-                query.slice([b, h]),
-                key.slice([b, kv_head]),
-                value.slice([b, kv_head]),
-                out,
-                |row, q_idx| score_mod(b, h, row, q_idx),
-            );
-        });
+    let out_data = par_init_chunks(pool.alloc(out_len), out_len, head_len, |i, out| {
+        let b = i / q_heads;
+        let h = i % q_heads;
+        let kv_head = h / kv_factor;
 
-    // Safety: every (q_seq, v_head_size) block was written by `sdpa_head`.
-    unsafe { attn_out.assume_init() }
+        sdpa_head(
+            pool,
+            gemm,
+            scale,
+            query.slice([b, h]),
+            key.slice([b, kv_head]),
+            value.slice([b, kv_head]),
+            out,
+            |row, q_idx| score_mod(b, h, row, q_idx),
+        )
+    });
+    NdTensor::from_data(out_shape, out_data)
 }
 
 /// Attention mask, broadcast to (batch, q_heads, q_seq, total_seq).
@@ -1163,24 +1160,23 @@ mod tests {
         let key = NdTensor::<f32, 2>::rand([kv_seq, head_size], &mut rng);
         let value = NdTensor::<f32, 2>::rand([kv_seq, head_size], &mut rng);
 
-        let mut out = NdTensor::<f32, 2>::uninit_in(&pool, [q_seq, head_size]);
-        sdpa_head(
-            &pool,
-            &gemm,
-            1.0 / (head_size as f32).sqrt(),
-            query.view(),
-            key.view(),
-            value.view(),
-            out.view_mut(),
-            // Fully mask query row 1: every key position is disallowed.
-            |row, q_idx| {
-                if q_idx == 1 {
-                    row.fill(f32::NEG_INFINITY);
-                }
-            },
-        );
-        // Safety: `sdpa_head` initializes every element of `out`.
-        let out = unsafe { out.assume_init() };
+        let out = NdTensor::<f32, 2>::uninit_in(&pool, [q_seq, head_size]).init_with(|out| {
+            sdpa_head(
+                &pool,
+                &gemm,
+                1.0 / (head_size as f32).sqrt(),
+                query.view(),
+                key.view(),
+                value.view(),
+                out,
+                // Fully mask query row 1: every key position is disallowed.
+                |row, q_idx| {
+                    if q_idx == 1 {
+                        row.fill(f32::NEG_INFINITY);
+                    }
+                },
+            )
+        });
 
         assert_eq!(out.size(0), 3);
         // The fully-masked row is all-zeros (not NaNs).

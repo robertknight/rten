@@ -1,9 +1,8 @@
 //! ONNX Runtime contrib attention operators.
 
-use rayon::prelude::*;
-
 use rten_base::bit_set::BitSet;
 use rten_gemm::GemmExecutor;
+use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView, TensorView};
@@ -745,63 +744,59 @@ impl GroupQueryAttention {
 
         // Compute attention output
         let kv_factor = num_heads / kv_num_heads;
-        let mut attn_out = NdTensor::uninit_in(ctx.pool(), [batch, num_heads, seq, head_size]);
         let attention_bias = attention_bias.map(|b| b.to_contiguous_in(ctx.pool()));
 
         let gemm = GemmExecutor::<f32>::new();
         let pool = ctx.pool();
-        attn_out
-            .inner_iter_mut::<2>()
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(i, out)| {
-                let b = i / num_heads;
-                let h = i % num_heads;
-                let kv_head = h / kv_factor;
-                let kv_len = (seqlens_k[b] + 1) as usize;
-                let causal_past = past_len(b);
+        let out_shape = [batch, num_heads, seq, head_size];
+        let out_len = out_shape.iter().product();
+        let head_len = seq * head_size;
+        let attn_out_data = par_init_chunks(pool.alloc(out_len), out_len, head_len, |i, out| {
+            let b = i / num_heads;
+            let h = i % num_heads;
+            let kv_head = h / kv_factor;
+            let kv_len = (seqlens_k[b] + 1) as usize;
+            let causal_past = past_len(b);
 
-                let q_head = query.slice([b, h]);
-                let k_head = present_key.slice((b, kv_head, ..kv_len));
-                let v_head = present_value.slice((b, kv_head, ..kv_len));
-                let head_bias = attention_bias.as_ref().map(|bias| {
-                    let bb = if bias.size(0) == 1 { 0 } else { b };
-                    let hh = if bias.size(1) == 1 { 0 } else { h };
-                    bias.slice([bb, hh])
-                });
-
-                sdpa_head(pool, &gemm, scale, q_head, k_head, v_head, out, |row, s| {
-                    let bias = head_bias.as_ref().map(|bs| bs.slice(s).data().unwrap());
-                    let seq_causal = causal_past + s + 1;
-                    let (start, window) = match self.local_window_size {
-                        Some(local) if seq_causal > local as usize => {
-                            let local = local as usize;
-                            (seq_causal - local, local)
-                        }
-                        _ => (0, seq_causal),
-                    };
-
-                    let attended = &mut row[start..start + window];
-
-                    apply_softcap(attended, self.softcap);
-
-                    if let Some(bias) = bias {
-                        for (x, b) in attended.iter_mut().zip(&bias[start..start + window]) {
-                            *x += b;
-                        }
-                    }
-
-                    for x in &mut row[..start] {
-                        *x = f32::NEG_INFINITY;
-                    }
-                    for x in &mut row[seq_causal..] {
-                        *x = f32::NEG_INFINITY;
-                    }
-                });
+            let q_head = query.slice([b, h]);
+            let k_head = present_key.slice((b, kv_head, ..kv_len));
+            let v_head = present_value.slice((b, kv_head, ..kv_len));
+            let head_bias = attention_bias.as_ref().map(|bias| {
+                let bb = if bias.size(0) == 1 { 0 } else { b };
+                let hh = if bias.size(1) == 1 { 0 } else { h };
+                bias.slice([bb, hh])
             });
 
-        // Safety: every (seq, head_size) block was written by the GEMM above.
-        let attn_out = unsafe { attn_out.assume_init() };
+            sdpa_head(pool, &gemm, scale, q_head, k_head, v_head, out, |row, s| {
+                let bias = head_bias.as_ref().map(|bs| bs.slice(s).data().unwrap());
+                let seq_causal = causal_past + s + 1;
+                let (start, window) = match self.local_window_size {
+                    Some(local) if seq_causal > local as usize => {
+                        let local = local as usize;
+                        (seq_causal - local, local)
+                    }
+                    _ => (0, seq_causal),
+                };
+
+                let attended = &mut row[start..start + window];
+
+                apply_softcap(attended, self.softcap);
+
+                if let Some(bias) = bias {
+                    for (x, b) in attended.iter_mut().zip(&bias[start..start + window]) {
+                        *x += b;
+                    }
+                }
+
+                for x in &mut row[..start] {
+                    *x = f32::NEG_INFINITY;
+                }
+                for x in &mut row[seq_causal..] {
+                    *x = f32::NEG_INFINITY;
+                }
+            })
+        });
+        let attn_out = NdTensor::from_data(out_shape, attn_out_data);
 
         // (batch, num_heads, seq, head_size) -> (batch, seq, num_heads * head_size).
         let output = merge_attention_heads(ctx.pool(), attn_out);
