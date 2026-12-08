@@ -2,7 +2,6 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use rayon::prelude::*;
-use rten_base::unroll::unroll_loop;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, uninit};
 use smallvec::SmallVec;
@@ -84,6 +83,35 @@ trait DepthwiseConvKernel<X, W, Y> {
     );
 }
 
+/// Call `f` with each element of `dest` and the corresponding element of
+/// `src`, where the elements of `src` are `stride` elements apart.
+#[inline(always)]
+fn zip_strided<D, S: Copy>(dest: &mut [D], src: &[S], stride: usize, mut f: impl FnMut(&mut D, S)) {
+    match stride {
+        1 => {
+            for (dest, src) in dest.iter_mut().zip(src) {
+                f(dest, *src);
+            }
+        }
+        // Use fixed-size chunks so the compiler can vectorize the loop.
+        2 => {
+            let (src_pairs, src_tail) = src.as_chunks::<2>();
+            let (dest_head, dest_tail) = dest.split_at_mut(src_pairs.len().min(dest.len()));
+            for (dest, src) in dest_head.iter_mut().zip(src_pairs) {
+                f(dest, src[0]);
+            }
+            for (dest, src) in dest_tail.iter_mut().zip(src_tail) {
+                f(dest, *src);
+            }
+        }
+        _ => {
+            for (dest, src) in dest.iter_mut().zip(src.iter().step_by(stride)) {
+                f(dest, *src);
+            }
+        }
+    }
+}
+
 struct GenericDepthwiseConvKernel {}
 
 impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
@@ -116,14 +144,10 @@ impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
                 let src = &in_row[in_range.clone()];
                 let scale = kernel_view[[k_y, k_x]];
 
-                let src_els = src.len().div_ceil(params.stride_w);
-                debug_assert!(src_els == dest.len());
+                debug_assert!(src.len().div_ceil(params.stride_w) == dest.len());
 
-                unroll_loop!(0..src_els, i, 4, {
-                    unsafe {
-                        *dest.get_unchecked_mut(i) +=
-                            *src.get_unchecked(i * params.stride_w) * scale;
-                    }
+                zip_strided(dest, src, params.stride_w, |dest, src| {
+                    *dest += src * scale;
                 });
             }
         }
@@ -162,14 +186,10 @@ impl DepthwiseConvKernel<i8, u8, i32> for GenericDepthwiseConvKernel {
                 let src = &in_row[in_range.clone()];
                 let scale = kernel_view[[k_y, k_x]] as i32 - kernel_zero;
 
-                let src_els = src.len().div_ceil(params.stride_w);
-                debug_assert!(src_els == dest.len());
+                debug_assert!(src.len().div_ceil(params.stride_w) == dest.len());
 
-                unroll_loop!(0..src_els, i, 4, {
-                    unsafe {
-                        *dest.get_unchecked_mut(i) +=
-                            (*src.get_unchecked(i * params.stride_w) as i32 - input_zero) * scale;
-                    }
+                zip_strided(dest, src, params.stride_w, |dest, src| {
+                    *dest += (src as i32 - input_zero) * scale;
                 });
             }
         }
