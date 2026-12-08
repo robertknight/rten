@@ -6,6 +6,7 @@ use std::fmt;
 use fancy_regex::Regex;
 use unicode_categories::UnicodeCategories;
 use unicode_normalization::char::{compose, decompose_canonical, decompose_compatible};
+use unicode_segmentation::UnicodeSegmentation;
 
 struct CharNormalizer {
     normalized: Vec<char>,
@@ -69,12 +70,17 @@ impl CharNormalizer {
 #[derive(Clone, Debug)]
 pub enum NormalizeError {
     RegexError(Box<fancy_regex::Error>),
+
+    /// The SentencePiece character map for a [`Precompiled`] normalizer is
+    /// invalid.
+    InvalidCharsMap(&'static str),
 }
 
 impl fmt::Display for NormalizeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RegexError(err) => write!(f, "regex failed {}", err),
+            Self::InvalidCharsMap(msg) => write!(f, "invalid character map: {}", msg),
         }
     }
 }
@@ -83,6 +89,7 @@ impl Error for NormalizeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::RegexError(err) => Some(err),
+            Self::InvalidCharsMap(_) => None,
         }
     }
 }
@@ -204,6 +211,136 @@ impl Normalizer for Prepend {
         let offsets = std::iter::repeat_n(0, self.prefix.len())
             .chain(0..text.len())
             .collect();
+
+        Ok((normalized, offsets))
+    }
+}
+
+/// Applies a SentencePiece character map.
+///
+/// Tokenizers converted from SentencePiece models use this to apply the
+/// model's normalization rules, which are usually NFKC normalization plus
+/// rules for whitespace and control characters. The character map is a
+/// double-array trie [^1] which maps UTF-8 sequences to replacement strings.
+///
+/// This matches the `Precompiled` normalizer from Hugging Face Tokenizers,
+/// which looks up replacements for each grapheme cluster rather than
+/// searching the whole input for the longest match as SentencePiece does.
+///
+/// [^1]: <https://github.com/s-yata/darts-clone>
+#[derive(Clone, Debug)]
+pub struct Precompiled {
+    /// Units of a double-array trie that maps UTF-8 sequences to offsets in
+    /// `replacements`.
+    trie: Vec<u32>,
+
+    /// NUL-terminated replacement strings.
+    replacements: String,
+}
+
+impl Precompiled {
+    /// Create a normalizer from a serialized SentencePiece character map.
+    ///
+    /// This is the `precompiled_charsmap` field of a SentencePiece model's
+    /// normalizer spec. In `tokenizer.json` files it is base64-encoded.
+    ///
+    /// The map consists of the size of the trie in bytes as a little-endian
+    /// `u32`, the trie as little-endian `u32` units, then the replacement
+    /// strings.
+    pub fn new(charsmap: &[u8]) -> Result<Precompiled, NormalizeError> {
+        let (trie_size, rest) = charsmap
+            .split_first_chunk::<4>()
+            .ok_or(NormalizeError::InvalidCharsMap("missing trie size"))?;
+        let trie_size = u32::from_le_bytes(*trie_size) as usize;
+        if !trie_size.is_multiple_of(4) || trie_size > rest.len() {
+            return Err(NormalizeError::InvalidCharsMap("invalid trie size"));
+        }
+        let (trie, replacements) = rest.split_at(trie_size);
+
+        let trie = trie
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|unit| u32::from_le_bytes(*unit))
+            .collect();
+        let replacements = String::from_utf8(replacements.to_vec())
+            .map_err(|_| NormalizeError::InvalidCharsMap("replacements are not valid UTF-8"))?;
+
+        Ok(Precompiled { trie, replacements })
+    }
+
+    /// Return the replacement for the shortest prefix of `key` that is in
+    /// the character map.
+    fn lookup(&self, key: &str) -> Option<&str> {
+        // Fields of a trie unit. See `DoubleArrayUnit` in darts-clone.
+        let has_leaf = |unit: u32| (unit >> 8) & 1 == 1;
+        let value = |unit: u32| (unit & ((1 << 31) - 1)) as usize;
+        let label = |unit: u32| unit & ((1 << 31) | 0xFF);
+        let offset = |unit: u32| ((unit >> 10) << ((unit & (1 << 9)) >> 6)) as usize;
+
+        let mut pos = offset(*self.trie.first()?);
+        for &byte in key.as_bytes() {
+            if byte == 0 {
+                return None;
+            }
+            pos ^= byte as usize;
+            let unit = *self.trie.get(pos)?;
+            if label(unit) != byte as u32 {
+                return None;
+            }
+            pos ^= offset(unit);
+            if has_leaf(unit) {
+                let start = value(*self.trie.get(pos)?);
+                let len = self
+                    .replacements
+                    .as_bytes()
+                    .get(start..)?
+                    .iter()
+                    .position(|&b| b == 0)?;
+                return self.replacements.get(start..start + len);
+            }
+        }
+        None
+    }
+}
+
+impl Normalizer for Precompiled {
+    fn normalize(&self, text: &str) -> Result<(String, Vec<usize>), NormalizeError> {
+        let mut normalized = String::with_capacity(text.len());
+        let mut offsets = Vec::with_capacity(text.len());
+
+        for (start, grapheme) in text.grapheme_indices(true) {
+            // Look up short grapheme clusters as a whole, then fall back to
+            // looking up individual characters. A match for a prefix of the
+            // cluster or character replaces all of it, as in Hugging Face
+            // Tokenizers.
+            let lookup_whole = grapheme.len() < 6;
+            if lookup_whole && let Some(replacement) = self.lookup(grapheme) {
+                normalized.push_str(replacement);
+                offsets.extend(std::iter::repeat_n(start, replacement.len()));
+                continue;
+            }
+
+            for (char_offset, ch) in grapheme.char_indices() {
+                let offset = start + char_offset;
+                let ch_str = &grapheme[char_offset..char_offset + ch.len_utf8()];
+
+                // Skip the first character if the whole cluster was looked up,
+                // since the lookup would have matched a prefix of it.
+                let replacement = if char_offset == 0 && lookup_whole {
+                    None
+                } else {
+                    self.lookup(ch_str)
+                };
+                if let Some(replacement) = replacement {
+                    normalized.push_str(replacement);
+                    offsets.extend(std::iter::repeat_n(offset, replacement.len()));
+                } else {
+                    normalized.push_str(ch_str);
+                    offsets.extend(offset..offset + ch_str.len());
+                }
+            }
+        }
 
         Ok((normalized, offsets))
     }
@@ -394,7 +531,12 @@ impl Normalizer for Unicode {
 mod tests {
     use rten_testing::TestCases;
 
-    use super::{Bert, BertOptions, Normalizer, Prepend, Replace, Sequence, Unicode};
+    use super::{
+        Bert, BertOptions, NormalizeError, Normalizer, Precompiled, Prepend, Replace, Sequence,
+        Unicode,
+    };
+    use crate::serde::decode_base64;
+    use crate::test_util::read_test_charsmap_base64;
 
     #[test]
     fn test_bert_noop() {
@@ -592,6 +734,117 @@ mod tests {
             let (normalized, offsets) = normalizer.normalize(case.input).unwrap();
             assert_eq!(normalized, case.expected);
             assert_eq!(offsets, case.expected_offsets);
+        })
+    }
+
+    /// Read and decode the test SentencePiece character map.
+    fn read_test_charsmap() -> Vec<u8> {
+        decode_base64(read_test_charsmap_base64().trim()).unwrap()
+    }
+
+    #[test]
+    fn test_precompiled() {
+        #[derive(Debug)]
+        struct Case<'a> {
+            input: &'a str,
+            expected: &'a str,
+            expected_offsets: Vec<usize>,
+        }
+
+        let cases = [
+            // Single-character rules.
+            Case {
+                input: "ﬁne",
+                expected: "fine",
+                expected_offsets: [0, 0, 3, 4].into(),
+            },
+            Case {
+                input: "a\tb",
+                expected: "a b",
+                expected_offsets: [0, 1, 2].into(),
+            },
+            Case {
+                input: "ＡＢ",
+                expected: "AＢ",
+                expected_offsets: [0, 3, 4, 5].into(),
+            },
+            // Multi-character rule matching a whole grapheme cluster.
+            Case {
+                input: "e\u{301}",
+                expected: "é",
+                expected_offsets: [0, 0].into(),
+            },
+            // Precomposed character which is not in the map.
+            Case {
+                input: "café",
+                expected: "café",
+                expected_offsets: [0, 1, 2, 3, 4].into(),
+            },
+            // Grapheme cluster with no matching prefix.
+            Case {
+                input: "x\u{301}",
+                expected: "x\u{301}",
+                expected_offsets: [0, 1, 2].into(),
+            },
+            // A match for a prefix of a grapheme cluster replaces all of it.
+            Case {
+                input: "e\u{301}\u{301}",
+                expected: "é",
+                expected_offsets: [0, 0].into(),
+            },
+            Case {
+                input: "ﬁ\u{301}",
+                expected: "fi",
+                expected_offsets: [0, 0].into(),
+            },
+            Case {
+                input: "",
+                expected: "",
+                expected_offsets: [].into(),
+            },
+        ];
+
+        let charsmap = read_test_charsmap();
+        cases.test_each(|case| {
+            let normalizer = Precompiled::new(&charsmap).unwrap();
+            let (normalized, offsets) = normalizer.normalize(case.input).unwrap();
+            assert_eq!(normalized, case.expected);
+            assert_eq!(offsets, case.expected_offsets);
+        })
+    }
+
+    #[test]
+    fn test_precompiled_invalid() {
+        #[derive(Debug)]
+        struct Case {
+            charsmap: Vec<u8>,
+            expected: &'static str,
+        }
+
+        let cases = [
+            Case {
+                charsmap: [0, 0].into(),
+                expected: "missing trie size",
+            },
+            // Trie size larger than the data.
+            Case {
+                charsmap: [8, 0, 0, 0, 1, 2, 3, 4].into(),
+                expected: "invalid trie size",
+            },
+            // Trie size not a multiple of the unit size.
+            Case {
+                charsmap: [3, 0, 0, 0, 1, 2, 3, 4].into(),
+                expected: "invalid trie size",
+            },
+            Case {
+                charsmap: [0, 0, 0, 0, 0xff].into(),
+                expected: "replacements are not valid UTF-8",
+            },
+        ];
+
+        cases.test_each(|case| {
+            let err = Precompiled::new(&case.charsmap).unwrap_err();
+            assert!(matches!(err, NormalizeError::InvalidCharsMap(msg) if msg == case.expected));
         })
     }
 

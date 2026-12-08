@@ -28,6 +28,12 @@ pub mod normalizers {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct Precompiled {
+        /// Base64-encoded SentencePiece character map.
+        pub precompiled_charsmap: String,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct Prepend {
         pub prepend: String,
     }
@@ -58,6 +64,7 @@ pub(crate) enum Normalizer {
     Nfkc,
     #[serde(rename = "NFKD")]
     Nfkd,
+    Precompiled(normalizers::Precompiled),
     Prepend(normalizers::Prepend),
     Replace(normalizers::Replace),
     Sequence(normalizers::Sequence),

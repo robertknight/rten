@@ -24,6 +24,7 @@ use crate::models::{
 };
 use crate::normalizers::{NormalizeError, Normalizer};
 use crate::pre_tokenizers::{PreTokenizeError, PreTokenizer};
+use crate::serde::decode_base64;
 use crate::split::SliceExt;
 use crate::{normalizers, pre_tokenizers};
 
@@ -320,6 +321,11 @@ impl Tokenizer {
                 json::Normalizer::Nfd => Box::new(normalizers::Unicode::Nfd),
                 json::Normalizer::Nfkc => Box::new(normalizers::Unicode::Nfkc),
                 json::Normalizer::Nfkd => Box::new(normalizers::Unicode::Nfkd),
+                json::Normalizer::Precompiled(precompiled) => {
+                    let charsmap = decode_base64(&precompiled.precompiled_charsmap)
+                        .ok_or(NormalizeError::InvalidCharsMap("map is not valid base64"))?;
+                    Box::new(normalizers::Precompiled::new(&charsmap)?)
+                }
                 json::Normalizer::Prepend(prepend) => {
                     Box::new(normalizers::Prepend::new(prepend.prepend))
                 }
@@ -838,6 +844,7 @@ mod tests {
 
     use super::{EncodeOptions, EncoderInput, TokenId, Tokenizer, TokenizerOptions, WordPiece};
     use crate::normalizers::Normalizer;
+    use crate::test_util::read_test_charsmap_base64;
     use crate::{normalizers, pre_tokenizers};
     use serde_derive::Deserialize;
 
@@ -1374,5 +1381,24 @@ mod tests {
                 assert_eq!(encoded.token_ids(), case.token_ids);
             }
         }
+    }
+
+    #[test]
+    fn test_from_json_precompiled_normalizer() {
+        // See `read_test_charsmap_base64` for the rules in this character map.
+        let charsmap = read_test_charsmap_base64();
+
+        let json = serde_json::json!({
+            "normalizer": {"type": "Precompiled", "precompiled_charsmap": charsmap},
+            "model": {
+                "type": "WordPiece",
+                "vocab": {"[CLS]": 0, "[SEP]": 1, "fine": 2}
+            }
+        })
+        .to_string();
+        let tokenizer = Tokenizer::from_json(&json).unwrap();
+
+        let encoded = tokenizer.encode("ﬁne", None).unwrap();
+        assert_eq!(encoded.token_ids(), [0, 2, 1]);
     }
 }

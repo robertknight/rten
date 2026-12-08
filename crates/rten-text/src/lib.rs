@@ -77,4 +77,7 @@ pub mod tokenizer;
 mod serde;
 mod split;
 
+#[cfg(test)]
+mod test_util;
+
 pub use tokenizer::{TokenId, Tokenizer, TokenizerError};
