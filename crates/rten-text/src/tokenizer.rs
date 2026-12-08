@@ -253,6 +253,9 @@ pub struct Tokenizer {
 
     /// Token added after end of each sequence.
     sep_token: Option<String>,
+
+    /// `(pattern, replacement)` pairs applied in order to decoded text.
+    decode_replacements: Vec<(String, String)>,
 }
 
 impl Tokenizer {
@@ -264,6 +267,7 @@ impl Tokenizer {
             normalizer: None,
             cls_token: options.cls_token.map(|t| t.to_string()),
             sep_token: options.sep_token.map(|t| t.to_string()),
+            decode_replacements: Vec::new(),
         }
     }
 
@@ -457,6 +461,31 @@ impl Tokenizer {
 
         if let Some(pre_tokenizer) = pre_tokenizer {
             tokenizer = tokenizer.with_pre_tokenizer(pre_tokenizer);
+        }
+
+        // Collect the replacements performed by the decoder.
+        //
+        // Other decoder steps are either performed by the model (eg.
+        // `ByteLevel`, `ByteFallback` and `Fuse`) or are not supported. In
+        // particular `Strip`, used to remove the leading space from text
+        // decoded with SentencePiece-style tokenizers, is not applied because
+        // `decode` is also used to decode token sequences incrementally.
+        fn collect_replacements(decoder: json::Decoder, replacements: &mut Vec<(String, String)>) {
+            match decoder {
+                json::Decoder::Replace(replace) => {
+                    let json::decoders::ReplacePattern::String(pattern) = replace.pattern;
+                    replacements.push((pattern, replace.content));
+                }
+                json::Decoder::Sequence(seq) => {
+                    for decoder in seq.decoders {
+                        collect_replacements(decoder, replacements);
+                    }
+                }
+                json::Decoder::Other => {}
+            }
+        }
+        if let Some(decoder) = json.decoder {
+            collect_replacements(decoder, &mut tokenizer.decode_replacements);
         }
 
         Ok(tokenizer)
@@ -779,8 +808,23 @@ impl Tokenizer {
     ///
     /// Special tokens are decoded into their canonical string representations
     /// as returned by [`Model::get_token_str`].
+    ///
+    /// For tokenizers converted from SentencePiece models, the word-start
+    /// markers (`"▁"`) are replaced with spaces, so the text may start with a
+    /// space. Unlike Hugging Face Tokenizers, this space is not removed. This
+    /// allows token sequences to be decoded incrementally and the results
+    /// concatenated.
     pub fn decode(&self, ids: &[TokenId]) -> Result<String, TokenizerError> {
-        self.model.decode(ids).map_err(TokenizerError::DecodeError)
+        let mut text = self
+            .model
+            .decode(ids)
+            .map_err(TokenizerError::DecodeError)?;
+        for (pattern, replacement) in &self.decode_replacements {
+            if text.contains(pattern.as_str()) {
+                text = text.replace(pattern.as_str(), replacement);
+            }
+        }
+        Ok(text)
     }
 }
 
@@ -1401,5 +1445,78 @@ mod tests {
 
         let encoded = tokenizer.encode("ﬁne", None).unwrap();
         assert_eq!(encoded.token_ids(), [0, 2, 1]);
+    }
+
+    #[test]
+    fn test_from_json_sentencepiece_bpe() {
+        let mut vocab: serde_json::Map<String, serde_json::Value> = (0..=255u32)
+            .map(|b| (format!("<0x{:02X}>", b), b.into()))
+            .collect();
+        let tokens = [
+            "▁", "h", "e", "l", "o", "w", "r", "d", "he", "ll", "hell", "hello", "▁hello", "▁w",
+            "or", "▁wor", "ld", "▁world",
+        ];
+        for token in tokens {
+            vocab.insert(token.to_string(), vocab.len().into());
+        }
+        let merges = [
+            "h e",
+            "l l",
+            "he ll",
+            "hell o",
+            "▁ hello",
+            "▁ w",
+            "o r",
+            "▁w or",
+            "l d",
+            "▁wor ld",
+        ];
+
+        let charsmap = read_test_charsmap_base64();
+
+        let json = serde_json::json!({
+            "added_tokens": [{"id": 1000, "content": "</s>"}],
+            "normalizer": {
+                "type": "Sequence",
+                "normalizers": [
+                    {"type": "Precompiled", "precompiled_charsmap": charsmap},
+                    {"type": "Prepend", "prepend": "▁"},
+                    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+                ]
+            },
+            "pre_tokenizer": null,
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": merges,
+                "ignore_merges": false,
+                "byte_fallback": true
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            }
+        })
+        .to_string();
+        let tokenizer = Tokenizer::from_json(&json).unwrap();
+
+        // The character map replaces the tab with a space.
+        let encoded = tokenizer.encode("hello\tworld!", None).unwrap();
+        assert_eq!(
+            tokenizer.model().get_tokens(encoded.token_ids()).unwrap(),
+            ["▁hello", "▁world", "<0x21>"]
+        );
+
+        let mut token_ids = encoded.token_ids().to_vec();
+        token_ids.push(tokenizer.get_token_id("</s>").unwrap());
+
+        // The leading space is retained, unlike Hugging Face Tokenizers.
+        let decoded = tokenizer.decode(&token_ids).unwrap();
+        assert_eq!(decoded, " hello world!</s>");
     }
 }
