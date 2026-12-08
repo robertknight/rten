@@ -6,7 +6,7 @@ use rten_base::num::AsUsize;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::layout::is_valid_permutation;
 use rten_tensor::prelude::*;
-use rten_tensor::{CowTensor, NdTensorView, Tensor, TensorView};
+use rten_tensor::{CowTensor, NdTensorView, Tensor, TensorView, uninit};
 use smallvec::SmallVec;
 
 use crate::buffer_pool::{AutoReturn, BufferPool};
@@ -146,30 +146,20 @@ pub(crate) fn expand_to<T: Copy>(
         (Some(in_data), Some((cycles, repeats))) => {
             assert!(out_len == input.len() * cycles * repeats);
 
-            let mut out_data: Vec<T> = pool.alloc(out_len);
-            let mut out_ptr = out_data.as_mut_ptr();
-            for _ in 0..cycles {
-                if repeats == 1 {
-                    // Super-fast path for cycling only.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(in_data.as_ptr(), out_ptr, in_data.len());
-                        out_ptr = out_ptr.add(in_data.len());
-                    }
-                } else {
-                    for el in in_data.iter() {
-                        for _ in 0..repeats {
-                            unsafe {
-                                *out_ptr = *el;
-                                out_ptr = out_ptr.add(1);
-                            }
-                        }
-                    }
-                }
-            }
-            // Safety: We have initialized all output elements.
-            unsafe { out_data.set_len(out_len) };
+            // Each cycle fills one chunk of the output. `max(1)` handles the
+            // case where the output is empty.
+            let cycle_len = (in_data.len() * repeats).max(1);
 
-            Tensor::from_data(out_shape, out_data)
+            Tensor::uninit_in(pool, out_shape).init_with(|out_data| {
+                uninit::init_chunks(out_data, cycle_len, |_, chunk| {
+                    if repeats == 1 {
+                        // Super-fast path for cycling only.
+                        chunk.write_copy_of_slice(in_data)
+                    } else {
+                        uninit::init_from_repeated(chunk, in_data, repeats)
+                    }
+                })
+            })
         }
         _ => input.broadcast(out_shape).to_tensor_in(pool),
     }
