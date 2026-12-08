@@ -26,6 +26,7 @@ use crate::storage::{
     ViewMutData,
 };
 use crate::type_num::IndexCount;
+use crate::uninit::is_init_of;
 use crate::{Contiguous, RandomSource};
 
 /// The base type for multi-dimensional arrays. This consists of storage for
@@ -1664,6 +1665,27 @@ where
         }
     }
 
+    /// Initialize the elements of this tensor using `init`.
+    ///
+    /// `init` receives the tensor's elements in logical order and must return
+    /// the same slice with all elements initialized. The functions in the
+    /// [`uninit`](crate::uninit) module can be used to do this.
+    ///
+    /// Panics if the tensor is not contiguous or `init` returns a slice other
+    /// than the one it was given.
+    pub fn init_with<F>(mut self, init: F) -> TensorBase<<S as AssumeInit>::Output, L>
+    where
+        S: StorageMut,
+        F: for<'a> FnOnce(&'a mut [MaybeUninit<T>]) -> &'a mut [T],
+    {
+        let data = self.data_mut().expect("tensor should be contiguous");
+        let (ptr, len) = (data.as_ptr(), data.len());
+        let data = init(data);
+        assert!(is_init_of(data, ptr, len), "tensor was not initialized");
+        // Safety: `init` returned the initialized version of the tensor's data.
+        unsafe { self.assume_init() }
+    }
+
     /// Convert `self` to an initialized tensor, if it has no elements.
     pub fn init_if_empty(self) -> InitEmpty<<S as AssumeInit>::Output, S, L> {
         if self.is_empty() {
@@ -1672,6 +1694,17 @@ where
         } else {
             InitEmpty::NotEmpty(self)
         }
+    }
+
+    /// Initialize all elements of this tensor with `value`.
+    pub fn init_fill(mut self, value: T) -> TensorBase<<S as AssumeInit>::Output, L>
+    where
+        T: Copy,
+        S: StorageMut<Elem = MaybeUninit<T>>,
+    {
+        self.fill(MaybeUninit::new(value));
+        // Safety: `fill` initialized all elements.
+        unsafe { self.assume_init() }
     }
 
     /// Initialize this tensor with data from another view.

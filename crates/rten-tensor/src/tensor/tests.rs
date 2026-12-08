@@ -11,7 +11,7 @@ use crate::layout::{DynLayout, FromShape, MatrixLayout};
 use crate::prelude::*;
 use crate::rng::XorShiftRng;
 use crate::storage::{Alloc, IntoStorage};
-use crate::{ArcTensor, NdLayout, SliceItem, SliceRange, Storage};
+use crate::{ArcTensor, NdLayout, SliceItem, SliceRange, Storage, uninit};
 
 struct FakeAlloc {
     count: RefCell<usize>,
@@ -870,6 +870,18 @@ fn test_init_if_empty() {
 }
 
 #[test]
+fn test_init_fill() {
+    let dest = NdTensor::uninit([2, 2]);
+    let dest = dest.init_fill(3);
+    assert_eq!(dest, NdTensor::from([[3, 3], [3, 3]]));
+
+    // Non-contiguous
+    let mut dest = NdTensor::uninit([2, 2]);
+    let col = dest.slice_mut((.., 0)).init_fill(5);
+    assert_eq!(col.to_vec(), [5, 5]);
+}
+
+#[test]
 fn test_init_from() {
     // Contiguous case
     let src = NdTensor::arange(0, 4, None).into_shape([2, 2]);
@@ -890,6 +902,28 @@ fn test_init_from_shape_mismatch() {
     let dest = NdTensor::uninit([2, 3]);
     let dest = dest.init_from(&src);
     assert_eq!(dest.to_vec(), &[0, 1, 2, 3]);
+}
+
+#[test]
+fn test_init_with() {
+    let dest = NdTensor::uninit([2, 2]);
+    let dest = dest.init_with(|data| uninit::init_from_map(data, &[0, 1, 2, 3], |x| *x));
+    assert_eq!(dest, NdTensor::from([[0, 1], [2, 3]]));
+}
+
+#[test]
+#[should_panic(expected = "tensor was not initialized")]
+fn test_init_with_partial_init() {
+    let dest = NdTensor::uninit([2, 2]);
+    dest.init_with(|data| uninit::fill(&mut data[..2], 0));
+}
+
+#[test]
+#[should_panic(expected = "tensor should be contiguous")]
+fn test_init_with_non_contiguous() {
+    let mut dest = NdTensor::uninit([2, 2]);
+    dest.transpose();
+    dest.init_with(|data| uninit::fill(data, 0));
 }
 
 #[test]
