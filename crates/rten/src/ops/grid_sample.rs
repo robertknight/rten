@@ -1,6 +1,6 @@
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
-use rten_tensor::{NdTensor, NdTensorView};
+use rten_tensor::{NdTensor, NdTensorView, uninit};
 
 use crate::buffer_pool::BufferPool;
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
@@ -12,6 +12,59 @@ use crate::operator::{
 /// Interpolate between `x0` and `x1` according to the `factor` in range [0, 1].
 fn lerp(x0: f32, x1: f32, factor: f32) -> f32 {
     x0 + (x1 - x0) * factor
+}
+
+/// Position in the input image of an output pixel.
+struct SamplePoint {
+    /// Coordinates of the top-left of the 4 pixels to sample.
+    x: i32,
+    y: i32,
+
+    /// Interpolation factors along each axis.
+    x_lerp: f32,
+    y_lerp: f32,
+}
+
+impl SamplePoint {
+    /// Compute the sample position for grid coordinates in the range [-1, 1].
+    fn new(grid_x: f32, grid_y: f32, in_h: usize, in_w: usize, align_corners: bool) -> Self {
+        // Scale sample coordinates to [0, 1]
+        let grid_x = (grid_x + 1.) * 0.5;
+        let grid_y = (grid_y + 1.) * 0.5;
+
+        // For `align_corners=false`, the extrema coordinates (-1, 1)
+        // refer to the corners of the input (eg. 0, in_w on the X
+        // axis). If true, they refer to the pixel centers (0.5, in_w -
+        // 0.5)
+        //
+        // For the default case of `align_corners=false`, scale sample
+        // coordinates to image size and subtract 0.5 so that a grid
+        // coordinate of -1 maps to -0.5. The sampled pixels would have
+        // coordinates of -1 and 0 with an interpolation factor of 0.5.
+        // A grid coordinate of 1 maps to `in_w - 0.5` and the sampled
+        // pixels would have coordinates of `in_w - 1` and `in_w` with
+        // an interpolation factor of 0.5.
+        //
+        // For `align_corners=true`, the sample coordinates are shifted
+        // by +0.5 at the start of the axis and -0.5 at the end.
+        let scaled_x = if align_corners {
+            (in_w as f32 - 1.0) * grid_x
+        } else {
+            in_w as f32 * grid_x - 0.5
+        };
+        let scaled_y = if align_corners {
+            (in_h as f32 - 1.0) * grid_y
+        } else {
+            in_h as f32 * grid_y - 0.5
+        };
+
+        SamplePoint {
+            x: scaled_x.floor() as i32,
+            y: scaled_y.floor() as i32,
+            x_lerp: scaled_x - scaled_x.floor(),
+            y_lerp: scaled_y - scaled_y.floor(),
+        }
+    }
 }
 
 fn grid_sample(
@@ -42,86 +95,54 @@ fn grid_sample(
         return Ok(NdTensor::zeros(out_shape));
     }
 
-    let mut output = NdTensor::uninit_in(pool, out_shape);
+    // Sample positions for one batch item.
+    let mut points = Vec::with_capacity(h_out * w_out);
 
-    for n in 0..batch {
-        let grid = grid.slice(n);
-        let input = input.slice(n);
-        let mut output = output.slice_mut(n);
+    // Each chunk of the output is one channel of one batch item. `max(1)`
+    // handles the case where the output is empty.
+    let chan_len = (h_out * w_out).max(1);
 
-        for y in 0..h_out {
-            for x in 0..w_out {
-                // Get sample coordinates in the range [-1, 1].
-                let grid_x = grid[[y, x, 0]];
-                let grid_y = grid[[y, x, 1]];
+    let output = NdTensor::uninit_in(pool, out_shape).init_with(|out_data| {
+        uninit::init_chunks(out_data, chan_len, |i, out_chan| {
+            let n = i / in_c;
+            let c = i % in_c;
 
-                // Scale sample coordinates to [0, 1]
-                let grid_x = (grid_x + 1.) * 0.5;
-                let grid_y = (grid_y + 1.) * 0.5;
-
-                // For `align_corners=false`, the extrema coordinates (-1, 1)
-                // refer to the corners of the input (eg. 0, in_w on the X
-                // axis). If true, they refer to the pixel centers (0.5, in_w -
-                // 0.5)
-                //
-                // For the default case of `align_corners=false`, scale sample
-                // coordinates to image size and subtract 0.5 so that a grid
-                // coordinate of -1 maps to -0.5. The sampled pixels would have
-                // coordinates of -1 and 0 with an interpolation factor of 0.5.
-                // A grid coordinate of 1 maps to `in_w - 0.5` and the sampled
-                // pixels would have coordinates of `in_w - 1` and `in_w` with
-                // an interpolation factor of 0.5.
-                //
-                // For `align_corners=true`, the sample coordinates are shifted
-                // by +0.5 at the start of the axis and -0.5 at the end.
-                let scaled_x = if align_corners {
-                    (in_w as f32 - 1.0) * grid_x
-                } else {
-                    in_w as f32 * grid_x - 0.5
-                };
-                let scaled_y = if align_corners {
-                    (in_h as f32 - 1.0) * grid_y
-                } else {
-                    in_h as f32 * grid_y - 0.5
-                };
-
-                // Compute coordinates of the 4 pixels to sample and the
-                // interpolation factor along each axis.
-                let x_lerp = scaled_x - scaled_x.floor();
-                let in_x = scaled_x.floor() as i32;
-                let y_lerp = scaled_y - scaled_y.floor();
-                let in_y = scaled_y.floor() as i32;
-
-                for c in 0..in_c {
-                    let get_pixel = |y: i32, x: i32| {
-                        if y < 0 || y >= in_h as i32 || x < 0 || x >= in_w as i32 {
-                            // Out of bounds coordinates are sampled as zero.
-                            0.
-                        } else {
-                            // Safety: c, y and x are all in-bounds here.
-                            unsafe { *input.get_unchecked([c, y as usize, x as usize]) }
-                        }
-                    };
-
-                    let y0x0 = get_pixel(in_y, in_x);
-                    let y0x1 = get_pixel(in_y, in_x + 1);
-                    let y1x0 = get_pixel(in_y + 1, in_x);
-                    let y1x1 = get_pixel(in_y + 1, in_x + 1);
-                    let y0 = lerp(y0x0, y0x1, x_lerp);
-                    let y1 = lerp(y1x0, y1x1, x_lerp);
-                    let val = lerp(y0, y1, y_lerp);
-
-                    // Safety: [c, y, x] coordinates are all in bounds.
-                    unsafe {
-                        output.get_unchecked_mut([c, y, x]).write(val);
-                    }
-                }
+            if c == 0 {
+                let grid = grid.slice(n);
+                points.clear();
+                points.extend((0..h_out).flat_map(|y| {
+                    (0..w_out).map(move |x| {
+                        SamplePoint::new(
+                            grid[[y, x, 0]],
+                            grid[[y, x, 1]],
+                            in_h,
+                            in_w,
+                            align_corners,
+                        )
+                    })
+                }));
             }
-        }
-    }
 
-    // Safety: We initialized all output values.
-    Ok(unsafe { output.assume_init() })
+            let in_chan = input.slice([n, c]);
+
+            // Out of bounds coordinates are sampled as zero. Negative
+            // coordinates become out of bounds when converted to `usize`.
+            let get_pixel =
+                |y: i32, x: i32| in_chan.get([y as usize, x as usize]).copied().unwrap_or(0.);
+
+            uninit::init_from_map(out_chan, &points, |pt| {
+                let y0x0 = get_pixel(pt.y, pt.x);
+                let y0x1 = get_pixel(pt.y, pt.x + 1);
+                let y1x0 = get_pixel(pt.y + 1, pt.x);
+                let y1x1 = get_pixel(pt.y + 1, pt.x + 1);
+                let y0 = lerp(y0x0, y0x1, pt.x_lerp);
+                let y1 = lerp(y1x0, y1x1, pt.x_lerp);
+                lerp(y0, y1, pt.y_lerp)
+            })
+        })
+    });
+
+    Ok(output)
 }
 
 #[derive(Debug)]
