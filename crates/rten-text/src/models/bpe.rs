@@ -26,6 +26,9 @@ pub enum BpeError {
 
     /// An entry was not found in the vocabulary.
     MissingVocabEntry(String),
+
+    /// The combination of options is not supported.
+    UnsupportedOptions(String),
 }
 
 impl Display for BpeError {
@@ -34,6 +37,7 @@ impl Display for BpeError {
             BpeError::InvalidMergeEntry(entry) => write!(fmt, "invalid merge entry: {}", entry),
             BpeError::InvalidVocabEntry(entry) => write!(fmt, "invalid vocab entry: {}", entry),
             BpeError::MissingVocabEntry(entry) => write!(fmt, "missing vocab entry: {}", entry),
+            BpeError::UnsupportedOptions(msg) => write!(fmt, "unsupported options: {}", msg),
         }
     }
 }
@@ -103,6 +107,22 @@ pub fn char_to_byte() -> HashMap<char, u8> {
         .enumerate()
         .map(|(byte, ch)| (ch, byte as u8))
         .collect()
+}
+
+/// Return the string representation of byte tokens used when
+/// [`BpeOptions::byte_fallback`] is enabled.
+fn byte_token_str(byte: u8) -> String {
+    format!("<0x{:02X}>", byte)
+}
+
+/// Parse a byte token string (eg. `<0x0A>`) used when
+/// [`BpeOptions::byte_fallback`] is enabled.
+fn parse_byte_token(token: &str) -> Option<u8> {
+    let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
 }
 
 /// Iteratively merge pairs of tokens in `tokens`, using the mappings in `ranks`,
@@ -289,6 +309,15 @@ pub struct BpeOptions<'a> {
     /// When encoding a string piece, match the entire piece against the
     /// vocabulary before applying merge rules.
     pub ignore_merges: bool,
+
+    /// Use the variant of BPE where tokens are text strings and characters
+    /// not in the vocabulary are encoded as byte tokens (`<0x00>` to
+    /// `<0xFF>`).
+    ///
+    /// This is used by tokenizers converted from SentencePiece models. When
+    /// enabled, `vocab` must be provided and contain all 256 byte tokens, and
+    /// `end_of_word_suffix` is not supported.
+    pub byte_fallback: bool,
 }
 
 /// Byte Pair Encoding tokenizer used by GPT-2 [^1] and subsequently used by
@@ -297,7 +326,9 @@ pub struct BpeOptions<'a> {
 /// Byte Pair Encoding was introduced by [^2]. Despite the name, the original
 /// version operated on characters. The variant used by GPT-2 and other OpenAI
 /// models operates on bytes instead. This avoids needing a huge base vocabulary
-/// to support Unicode.
+/// to support Unicode. Models converted from SentencePiece operate on
+/// characters, with a fallback to bytes for characters that are not in the
+/// vocabulary. See [`BpeOptions::byte_fallback`].
 ///
 /// [^1]: Radford, Alec, et al. (2019) "Language models are unsupervised multitask learners."
 ///       <https://openai.com/research/better-language-models>
@@ -309,14 +340,23 @@ pub struct Bpe {
     merges: MergeMap,
 
     /// Map from byte values to token IDs.
+    ///
+    /// When `byte_fallback` is enabled, these are the IDs of the `<0xXX>`
+    /// byte tokens.
     byte_to_token_id: [TokenId; 256],
 
     /// Map from byte values to printable character representation used in
     /// vocabulary.
     byte_to_char: [char; 256],
 
+    /// Map from token ID to the token's string in the vocabulary.
+    ///
+    /// When `byte_fallback` is disabled, this is the GPT-2 style encoding of
+    /// the token's bytes. Otherwise it is the token's text.
     token_id_to_encoded_bytes: FxHashMap<TokenId, EncodedBytes>,
 
+    /// Map from token string to ID. Present if `ignore_merges` or
+    /// `byte_fallback` is enabled.
     vocab: Option<FxHashMap<EncodedBytes, TokenId>>,
 
     /// Map from token ID to content for special tokens (eg. end-of-string).
@@ -332,6 +372,9 @@ pub struct Bpe {
     /// When encoding a string piece, match the entire piece against the
     /// vocabulary before applying merge rules.
     ignore_merges: bool,
+
+    /// See [`BpeOptions::byte_fallback`].
+    byte_fallback: bool,
 }
 
 impl Bpe {
@@ -343,10 +386,17 @@ impl Bpe {
             added_tokens,
             mut end_of_word_suffix,
             ignore_merges,
+            byte_fallback,
         } = config;
 
         // Normalize empty end-of-word suffix to `None`.
         end_of_word_suffix.take_if(|suffix| suffix.is_empty());
+
+        if byte_fallback && end_of_word_suffix.is_some() {
+            return Err(BpeError::UnsupportedOptions(
+                "`end_of_word_suffix` cannot be used with `byte_fallback`".to_string(),
+            ));
+        }
 
         let vocab = vocab.unwrap_or_else(|| build_vocab(merges, end_of_word_suffix.as_deref()));
 
@@ -355,21 +405,24 @@ impl Bpe {
         // Build byte -> token ID mapping for encoding.
         let mut byte_to_token_id = [0; 256];
         for (i, ch) in byte_to_char().into_iter().enumerate() {
-            let mut ch_buf = [0u8; 4];
-            let ch_str = ch.encode_utf8(&mut ch_buf);
-            if let Some(id) = vocab.get(ch_str).copied() {
+            let byte_token = if byte_fallback {
+                byte_token_str(i as u8)
+            } else {
+                ch.to_string()
+            };
+            if let Some(id) = vocab.get(&byte_token).copied() {
                 byte_to_token_id[i] = id;
             } else {
-                return Err(BpeError::MissingVocabEntry(ch_str.to_string()));
+                return Err(BpeError::MissingVocabEntry(byte_token));
             }
         }
 
-        // If the `ignore_merges` flag is set for this tokenizer, we'll need
-        // to use the vocabulary during encoding.
+        // If the `ignore_merges` or `byte_fallback` flags are set for this
+        // tokenizer, we'll need to use the vocabulary during encoding.
         //
         // Otherwise we can re-use the hash/string allocations for
         // `token_id_to_encoded_bytes`.
-        let (vocab, token_id_to_encoded_bytes) = if ignore_merges {
+        let (vocab, token_id_to_encoded_bytes) = if ignore_merges || byte_fallback {
             let token_id_to_encoded_bytes = vocab
                 .iter()
                 .map(|(token, id)| (*id, token.clone()))
@@ -383,6 +436,7 @@ impl Bpe {
 
         Ok(Bpe {
             added_tokens,
+            byte_fallback,
             byte_to_char: byte_to_char(),
             byte_to_token_id,
             end_of_word_suffix,
@@ -403,22 +457,50 @@ impl Bpe {
         if self.ignore_merges
             && let Some(vocab) = self.vocab.as_ref()
         {
-            let encoded: EncodedBytes = piece
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_to_char[b.as_usize()])
-                .collect();
-            if let Some(&id) = vocab.get(&encoded) {
+            let encoded: Cow<str> = if self.byte_fallback {
+                Cow::Borrowed(piece)
+            } else {
+                piece
+                    .as_bytes()
+                    .iter()
+                    .map(|&b| self.byte_to_char[b.as_usize()])
+                    .collect::<String>()
+                    .into()
+            };
+            if let Some(&id) = vocab.get(encoded.as_ref()) {
                 return [id].into();
             }
         }
 
-        // Start with one token per byte.
-        let mut tokens: Vec<TokenId> = piece
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_token_id[b.as_usize()])
-            .collect();
+        let mut tokens: Vec<TokenId> = if let Some(vocab) = self.vocab.as_ref()
+            && self.byte_fallback
+        {
+            // Start with one token per character, or one token per byte for
+            // characters that are not in the vocabulary.
+            let mut tokens = Vec::with_capacity(piece.len());
+            let mut ch_buf = [0u8; 4];
+            for ch in piece.chars() {
+                let ch_str = ch.encode_utf8(&mut ch_buf);
+                if let Some(&id) = vocab.get(ch_str as &str) {
+                    tokens.push(id);
+                } else {
+                    tokens.extend(
+                        ch_str
+                            .as_bytes()
+                            .iter()
+                            .map(|&b| self.byte_to_token_id[b.as_usize()]),
+                    );
+                }
+            }
+            tokens
+        } else {
+            // Start with one token per byte.
+            piece
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_to_token_id[b.as_usize()])
+                .collect()
+        };
 
         // If the end-of-word suffix is enabled, replace the last byte's token
         // with the one that corresponds to "{byte}{end_of_word_suffix}".
@@ -447,6 +529,14 @@ impl Model for Bpe {
     fn get_token_id(&self, mut text: &str) -> Option<TokenId> {
         if let Some((&id, _str)) = self.added_tokens.iter().find(|(_id, str)| *str == text) {
             return Some(id);
+        }
+
+        // When using byte fallback, token strings are the text of the token,
+        // so they can be looked up in the vocabulary directly.
+        if let Some(vocab) = self.vocab.as_ref()
+            && self.byte_fallback
+        {
+            return vocab.get(text).copied();
         }
 
         // Determine the end-of-word context. eg. In CLIP's tokenizer, the
@@ -483,18 +573,28 @@ impl Model for Bpe {
     }
 
     fn decode(&self, ids: &[TokenId]) -> Result<String, DecodeError> {
-        let char_to_byte = char_to_byte();
+        let char_to_byte = if self.byte_fallback {
+            HashMap::new()
+        } else {
+            char_to_byte()
+        };
 
         let mut bytes = Vec::new();
         for &id in ids {
             if let Some(tok_str) = self.added_tokens.get(&id) {
                 bytes.extend(tok_str.as_bytes());
-            } else if let Some(encoded_bytes) = self.token_id_to_encoded_bytes.get(&id) {
-                bytes.extend(
-                    encoded_bytes
-                        .chars()
-                        .map(|ch| char_to_byte.get(&ch).copied().unwrap()),
-                );
+            } else if let Some(token_str) = self.token_id_to_encoded_bytes.get(&id) {
+                if !self.byte_fallback {
+                    bytes.extend(
+                        token_str
+                            .chars()
+                            .map(|ch| char_to_byte.get(&ch).copied().unwrap()),
+                    );
+                } else if let Some(byte) = parse_byte_token(token_str) {
+                    bytes.push(byte);
+                } else {
+                    bytes.extend(token_str.as_bytes());
+                }
             } else {
                 return Err(DecodeError::InvalidTokenId(id));
             }
@@ -509,7 +609,7 @@ mod tests {
     use rten_testing::TestCases;
     use rustc_hash::FxHashMap;
 
-    use super::{Bpe, BpeOptions, EncodedBytes, merge_pairs_from_lines};
+    use super::{Bpe, BpeError, BpeOptions, EncodedBytes, byte_token_str, merge_pairs_from_lines};
     use crate::pre_tokenizers::Split;
     use crate::tokenizer::{TokenId, Tokenizer};
 
@@ -668,6 +768,7 @@ ba r",
                 end_of_word_suffix: end_of_word_suffix.clone(),
                 ignore_merges: *ignore_merges,
                 added_tokens: Default::default(),
+                byte_fallback: false,
             };
             let model = Bpe::new(bpe_opts).unwrap();
             let tokenizer = Tokenizer::new(model, Default::default())
@@ -794,5 +895,90 @@ ba r",
             let decoded = tokenizer.decode(&token_ids).unwrap();
             assert_eq!(decoded, *expected);
         })
+    }
+
+    /// Create a BPE model in the style used by tokenizers converted from
+    /// SentencePiece, where the vocabulary consists of text strings plus
+    /// 256 byte tokens.
+    fn byte_fallback_bpe() -> Bpe {
+        let merges = merge_pairs_from_lines(&["h e", "l l", "he ll", "hell o", "▁ hello"]);
+        let mut vocab: FxHashMap<EncodedBytes, TokenId> = (0..=255u8)
+            .map(|b| (byte_token_str(b), b as TokenId))
+            .collect();
+        for token in [
+            "▁", "h", "e", "l", "o", "he", "ll", "hell", "hello", "▁hello",
+        ] {
+            vocab.insert(token.to_string(), vocab.len() as TokenId);
+        }
+        Bpe::new(BpeOptions {
+            merges: &merges,
+            vocab: Some(vocab),
+            added_tokens: added_tokens(),
+            byte_fallback: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_byte_fallback_encode() {
+        #[derive(Debug)]
+        struct Case<'a> {
+            text: &'a str,
+            expected_tokens: &'a [&'a str],
+        }
+
+        let cases = [
+            // Characters in the vocabulary are merged.
+            Case {
+                text: "▁hello",
+                expected_tokens: &["▁hello"],
+            },
+            // Characters not in the vocabulary are encoded as UTF-8 bytes.
+            Case {
+                text: "▁hello é",
+                expected_tokens: &["▁hello", "<0x20>", "<0xC3>", "<0xA9>"],
+            },
+        ];
+
+        cases.test_each(|case| {
+            let tokenizer = Tokenizer::new(byte_fallback_bpe(), Default::default());
+            let encoded = tokenizer.encode(case.text, None).unwrap();
+            assert_eq!(
+                tokenizer.model().get_tokens(encoded.token_ids()).unwrap(),
+                case.expected_tokens
+            );
+        })
+    }
+
+    #[test]
+    fn test_byte_fallback_decode() {
+        let tokenizer = Tokenizer::new(byte_fallback_bpe(), Default::default());
+        let model = tokenizer.model();
+        let token_ids: Vec<TokenId> = ["▁hello", "<0x20>", "<0xC3>", "<0xA9>", "<|endoftext|>"]
+            .into_iter()
+            .map(|tok| model.get_token_id(tok).unwrap())
+            .collect();
+        let decoded = tokenizer.decode(&token_ids).unwrap();
+        assert_eq!(decoded, "▁hello é<|endoftext|>");
+    }
+
+    #[test]
+    fn test_byte_fallback_missing_byte_token() {
+        let merges = merge_pairs_from_lines(&["a b"]);
+        let vocab = [("a", 0), ("b", 1), ("ab", 2)]
+            .into_iter()
+            .map(|(tok, id)| (tok.to_string(), id))
+            .collect();
+        let result = Bpe::new(BpeOptions {
+            merges: &merges,
+            vocab: Some(vocab),
+            byte_fallback: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            result,
+            Err(BpeError::MissingVocabEntry(entry)) if entry == "<0x00>"
+        ));
     }
 }

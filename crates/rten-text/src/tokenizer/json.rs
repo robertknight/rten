@@ -163,6 +163,11 @@ pub mod models {
         /// When encoding a string piece, look up the piece in the vocabulary
         /// before applying merge rules.
         pub ignore_merges: bool,
+
+        /// Encode characters that are not in the vocabulary as byte tokens
+        /// (`<0x00>` etc.).
+        #[serde(default)]
+        pub byte_fallback: bool,
     }
 }
 

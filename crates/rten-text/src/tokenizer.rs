@@ -423,6 +423,7 @@ impl Tokenizer {
                     added_tokens,
                     end_of_word_suffix: model.end_of_word_suffix,
                     ignore_merges: model.ignore_merges,
+                    byte_fallback: model.byte_fallback,
                 };
                 let model = Bpe::new(bpe_opts).map_err(FromJsonError::BpeError)?;
 
