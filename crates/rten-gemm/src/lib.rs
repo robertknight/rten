@@ -130,13 +130,18 @@ impl<T: Copy + Default> GemmInputB<'_, T> {
 }
 
 /// A bias to add to the output of a matrix multiplication.
+///
+/// The bias is added after the `alpha` and `beta` scaling, so the output is
+/// `C = alpha * AB + beta * C + bias`.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum BiasVector<'a, T> {
-    /// Slice of values treated as a column vector. The length must match the
-    /// number of rows in the LHS / A input.
+    /// Slice of values treated as a column vector. Each value is added to
+    /// every element of the corresponding output row. The length must match
+    /// the number of rows in the LHS / A input.
     Column(&'a [T]),
 
-    /// Slice of values treated as a column vector. The length must match the
+    /// Slice of values treated as a row vector. Each value is added to every
+    /// element of the corresponding output column. The length must match the
     /// number of columns in the RHS / B input.
     Row(&'a [T]),
 }
