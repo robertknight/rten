@@ -1482,9 +1482,10 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
     {
         let len = shape.iter().product();
         let mut data = alloc.alloc(len);
+        assert!(data.capacity() >= len);
 
-        // Safety: Since the contents of the `Vec` are `MaybeUninit`, we don't
-        // need to initialize them.
+        // Safety: The capacity is at least `len`, and since the contents of the
+        // `Vec` are `MaybeUninit`, we don't need to initialize them.
         unsafe { data.set_len(len) }
 
         TensorBase::from_data(shape, data)
