@@ -331,7 +331,7 @@ fn test_fuse_op_with_duplicate_inputs() {
     // We use MatMul + Add fusion for this test, but any fused op that
     // takes multiple non-constant inputs would work.
     let graph = {
-        let x = Expr::value("x");
+        let x = Expr::value_with_info("x", ValueType::Tensor(DataType::Float), &dims!(3, 3));
         let bias = Tensor::from([1., 2., 3.]);
         let expr = x.matmul(x.clone()) + bias;
         expr.build_graph(["x"])
@@ -422,18 +422,64 @@ fn test_fuse_swish() {
 
 #[test]
 fn test_fuse_matmul_add() {
-    let graph = {
-        let a = Expr::value("a");
-        let b = Expr::value("b");
-        let bias = Tensor::from([1., 2., 3.]);
-        let expr = a.matmul(b) + bias;
-        expr.build_graph(["a", "b"])
-    };
+    #[derive(Debug)]
+    struct Case {
+        b_shape: Vec<Dimension>,
+        bias: Tensor<f32>,
+        expect_fused: bool,
+    }
 
-    let graph = optimize_graph(graph).unwrap();
+    let cases = [
+        // Bias length matches output columns.
+        Case {
+            b_shape: dims!(4, 3).into(),
+            bias: Tensor::from([1., 2., 3.]),
+            expect_fused: true,
+        },
+        // Bias which broadcasts against every column.
+        Case {
+            b_shape: dims!(4, 3).into(),
+            bias: Tensor::from([1.]),
+            expect_fused: false,
+        },
+        // Bias which broadcasts a single output column.
+        Case {
+            b_shape: dims!(4, 1).into(),
+            bias: Tensor::from([1., 2., 3.]),
+            expect_fused: false,
+        },
+        // Output column count is unknown.
+        Case {
+            b_shape: dims!(4, "n").into(),
+            bias: Tensor::from([1., 2., 3.]),
+            expect_fused: false,
+        },
+        // Vector RHS.
+        Case {
+            b_shape: dims!(3).into(),
+            bias: Tensor::from([1., 2., 3.]),
+            expect_fused: false,
+        },
+    ];
 
-    let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
-    assert_eq!(op.operator().name(), "FusedMatMul");
+    cases.test_each(|case| {
+        let graph = {
+            let a = Expr::value("a");
+            let b = Expr::value_with_info("b", ValueType::Tensor(DataType::Float), &case.b_shape);
+            let expr = a.matmul(b) + case.bias.clone();
+            expr.build_graph(["a", "b"])
+        };
+
+        let graph = optimize_graph(graph).unwrap();
+
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+        let expected_op = if case.expect_fused {
+            "FusedMatMul"
+        } else {
+            "Add"
+        };
+        assert_eq!(op.operator().name(), expected_op);
+    })
 }
 
 #[test]
@@ -1285,42 +1331,96 @@ fn test_removing_unused_output_preserves_output_count() {
 
 #[test]
 fn test_fuse_matmulinteger_cast_scale() {
-    let graph = {
-        let x = Expr::value("x");
-        let weights = Expr::constant(Tensor::<i8>::zeros(&[4, 4]));
-        let weights_zero = Expr::constant(Tensor::<i8>::zeros(&[4]));
+    #[derive(Debug)]
+    struct Case {
+        weight_cols: usize,
+        scale: Tensor<f32>,
+        expect_fused: bool,
+    }
 
-        let quant = x.apply(
-            DynamicQuantizeLinear {},
-            &[],
-            &[
-                OutputMeta::NoMeta,
-                OutputMeta::Meta((DataType::Float, vec![])),
-                OutputMeta::NoMeta,
-            ],
-        );
-        let quant_x = quant.output(0);
-        let quant_scale = quant.output(1);
-        let quant_zero = quant.output(2);
-        let const_scale = Expr::constant(Tensor::from([0.1, 0.2, 0.3]));
+    let cases = [
+        // Scalar scale
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from(0.1),
+            expect_fused: true,
+        },
+        // Vector scale with one element
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1]),
+            expect_fused: true,
+        },
+        // Vector scale with one element per column
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1, 0.2, 0.3, 0.4]),
+            expect_fused: true,
+        },
+        // Vector scale whose length does not match the column count
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([0.1, 0.2, 0.3]),
+            expect_fused: false,
+        },
+        // Vector scale which broadcasts a single column
+        Case {
+            weight_cols: 1,
+            scale: Tensor::from([0.1, 0.2, 0.3]),
+            expect_fused: false,
+        },
+        // Scale with rank > 1
+        Case {
+            weight_cols: 4,
+            scale: Tensor::from([[0.1, 0.2, 0.3, 0.4]]),
+            expect_fused: false,
+        },
+    ];
 
-        let expr = quant_x
-            .apply(
-                MatMulInteger {},
-                &[weights, quant_zero, weights_zero],
-                &[OutputMeta::NoMeta],
-            )
-            .unary(Cast {
-                to: DataType::Float,
-            })
-            * (quant_scale * const_scale);
-        expr.build_graph(["x"])
-    };
+    cases.test_each(|case| {
+        let graph = {
+            let x =
+                Expr::value_with_info("x", ValueType::Tensor(DataType::Float), &dims!("batch", 4));
+            let weights = Expr::constant(Tensor::<i8>::zeros(&[4, case.weight_cols]));
+            let weights_zero = Expr::constant(Tensor::<i8>::zeros(&[case.weight_cols]));
 
-    let graph = optimize_graph_infer_shapes(graph).unwrap();
-    let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+            let quant = x.apply(
+                DynamicQuantizeLinear {},
+                &[],
+                &[
+                    OutputMeta::NoMeta,
+                    OutputMeta::Meta((DataType::Float, vec![])),
+                    OutputMeta::NoMeta,
+                ],
+            );
+            let quant_x = quant.output(0);
+            let quant_scale = quant.output(1);
+            let quant_zero = quant.output(2);
+            let const_scale = Expr::constant(case.scale.clone());
 
-    assert_eq!(op.operator().name(), "MatMulIntegerToFloat");
+            let expr = quant_x
+                .apply(
+                    MatMulInteger {},
+                    &[weights, quant_zero, weights_zero],
+                    &[OutputMeta::NoMeta],
+                )
+                .unary(Cast {
+                    to: DataType::Float,
+                })
+                * (quant_scale * const_scale);
+            expr.build_graph(["x"])
+        };
+
+        let graph = optimize_graph_infer_shapes(graph).unwrap();
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+
+        let expected_op = if case.expect_fused {
+            "MatMulIntegerToFloat"
+        } else {
+            "Mul"
+        };
+        assert_eq!(op.operator().name(), expected_op);
+    })
 }
 
 #[test]
