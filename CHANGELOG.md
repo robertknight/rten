@@ -50,6 +50,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now removed, reducing peak memory usage
   (https://github.com/robertknight/rten/pull/1570)
 
+- Added int8 / uint8 support to `Concat` and `Where`
+  (https://github.com/robertknight/rten/pull/1576,
+  https://github.com/robertknight/rten/pull/1577)
+
+- Optimized `TopK` and reduced its binary size
+  (https://github.com/robertknight/rten/pull/1575)
+
+- Reduced binary size by storing operator deserializers as `fn` pointers
+  instead of `dyn Fn` (https://github.com/robertknight/rten/pull/1571)
+
+- Reduced binary size by sharing operator code between element types of the
+  same size (https://github.com/robertknight/rten/pull/1572,
+  https://github.com/robertknight/rten/pull/1573,
+  https://github.com/robertknight/rten/pull/1574,
+  https://github.com/robertknight/rten/pull/1576,
+  https://github.com/robertknight/rten/pull/1577,
+  https://github.com/robertknight/rten/pull/1578,
+  https://github.com/robertknight/rten/pull/1579)
+
+- Added missing operators to the `op_types` module, for use with
+  `ModelOptions::with_ops` (https://github.com/robertknight/rten/pull/1593)
+
 - Fixed a panic in `STFT` when the window is longer than the signal
   (https://github.com/robertknight/rten/pull/1550)
 
@@ -60,6 +82,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed issues caused by graphs containing multiple nodes with the same name.
   Adding a node with a duplicate name is now an error
   (https://github.com/robertknight/rten/pull/1557)
+
+- Fixed `NonMaxSuppression` to match the ONNX reference implementation. It
+  was previously incorrect for batch sizes > 1
+  (https://github.com/robertknight/rten/pull/1592)
+
+- Fixed out-of-bounds reads or uninitialized output in `MatMulNBits` if the
+  `scales` shape does not match `B`
+  (https://github.com/robertknight/rten/pull/1588)
+
+- Fixed an out-of-bounds write in `Expand` if the output size overflows
+  (https://github.com/robertknight/rten/pull/1586)
+
+- Fixed uninitialized output in `QuantizeLinear` if the zero point is shorter
+  than the quantization axis (https://github.com/robertknight/rten/pull/1587)
+
+- Fixed `ScatterElements` writing to the wrong positions if `indices` is
+  smaller than `data` in non-axis dimensions
+  (https://github.com/robertknight/rten/pull/1582)
+
+- Fixed incorrect output shapes in `MatMul` and `MatMulInteger` when an input
+  is a vector (https://github.com/robertknight/rten/pull/1591)
+
+- Fixed incorrect output rank in `Div` and `Pow` when the RHS has a single
+  element and a higher rank than the LHS
+  (https://github.com/robertknight/rten/pull/1589)
+
+- Fixed validation of `split` sizes that overflow `i32` in `Split` and
+  `SplitToSequence` (https://github.com/robertknight/rten/pull/1599)
+
+- Fixed panics with empty inputs in `BatchNormalization`,
+  `InstanceNormalization`, `GatherElements`, `GlobalAveragePool`,
+  `GlobalMaxPool`, `ScatterND`, convolution operators, `DFT`, `Slice` and
+  `Resize` (https://github.com/robertknight/rten/pull/1580,
+  https://github.com/robertknight/rten/pull/1583,
+  https://github.com/robertknight/rten/pull/1584,
+  https://github.com/robertknight/rten/pull/1585,
+  https://github.com/robertknight/rten/pull/1594,
+  https://github.com/robertknight/rten/pull/1596)
+
+- Fixed a panic in `SkipLayerNormalization` if the bias length is incorrect
+  (https://github.com/robertknight/rten/pull/1598)
+
+- Fixed a panic in fused `Transpose` operations if the permutation does not
+  match the input rank (https://github.com/robertknight/rten/pull/1600)
 
 ### rten-cli
 
@@ -74,6 +140,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New crate providing FFT implementations built on rten-simd, used by the
   `DFT` and `STFT` operators (https://github.com/robertknight/rten/pull/1518)
+
+### rten-sequence
+
+- `CtcDecoder` now panics with a clear message if the label count is zero
+  (https://github.com/robertknight/rten/pull/1595)
 
 ### rten-simd
 
@@ -94,6 +165,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Optimized `Tensor::from_simple_fn_in`
   (https://github.com/robertknight/rten/pull/1560)
+
+- `Tensor::lanes` and `Tensor::lanes_mut` now yield the same number of lanes
+  when the lane dimension is empty as when it is non-empty
+  (https://github.com/robertknight/rten/pull/1580)
 
 ### rten-vecmath
 
