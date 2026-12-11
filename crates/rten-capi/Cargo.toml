@@ -6,7 +6,7 @@ authors = ["Robert Knight"]
 description = "C API for the RTen machine learning runtime"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
-rust-version = "1.94.0"
+rust-version = "1.98.0"
 publish = false
 
 [lib]
