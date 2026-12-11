@@ -105,6 +105,7 @@ impl<Index: IndexArray> Iterator for Indices<Index> {
     /// have been returned.
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next.clone()?;
+        self.steps -= 1;
 
         let mut next = current.clone();
         let mut has_next = false;
@@ -133,6 +134,55 @@ impl<Index: IndexArray> Iterator for Indices<Index> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.steps, Some(self.steps))
+    }
+
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let Some(mut index) = self.next else {
+            return init;
+        };
+        let start = self.start.as_ref();
+        let end = self.end.as_ref();
+
+        let Some(inner_dim) = start.len().checked_sub(1) else {
+            return f(init, index);
+        };
+        let (inner_start, inner_end) = (start[inner_dim], end[inner_dim]);
+
+        let mut acc = init;
+        loop {
+            // Step through the innermost dimension. The first row may start
+            // part-way through if `next` was called before `fold`.
+            let row_start = index.as_ref()[inner_dim];
+            for i in row_start..inner_end {
+                index.as_mut()[inner_dim] = i;
+                acc = f(acc, index.clone());
+            }
+            index.as_mut()[inner_dim] = inner_start;
+
+            // Advance the outer dimensions.
+            let mut has_next = false;
+            for ((&dim_end, &dim_start), idx) in end[..inner_dim]
+                .iter()
+                .zip(&start[..inner_dim])
+                .zip(&mut index.as_mut()[..inner_dim])
+                .rev()
+            {
+                *idx += 1;
+                if *idx == dim_end {
+                    *idx = dim_start;
+                } else {
+                    has_next = true;
+                    break;
+                }
+            }
+            if !has_next {
+                break;
+            }
+        }
+        acc
     }
 }
 
@@ -169,6 +219,13 @@ impl<const N: usize> Iterator for NdIndices<N> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
+    }
+
+    fn fold<B, F>(self, init: B, f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        self.inner.fold(init, f)
     }
 }
 
@@ -271,6 +328,18 @@ impl Iterator for DynIndices {
             DynIndicesInner::Large(ref inner) => inner.size_hint(),
         }
     }
+
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self.inner {
+            DynIndicesInner::Small { iter, pad } => {
+                iter.fold(init, |acc, idx| f(acc, SmallVec::from_slice(&idx[pad..])))
+            }
+            DynIndicesInner::Large(inner) => inner.fold(init, f),
+        }
+    }
 }
 
 impl ExactSizeIterator for DynIndices {}
@@ -279,6 +348,8 @@ impl FusedIterator for DynIndices {}
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    use std::ops::Range;
+
     use super::{DynIndices, NdIndices};
 
     #[test]
@@ -349,6 +420,89 @@ mod tests {
                 vec![1, 0, 0, 1, 1],
             ]
         );
+    }
+
+    #[test]
+    fn test_indices_fold() {
+        #[derive(Debug)]
+        struct Case {
+            ranges: Vec<Range<usize>>,
+            // Number of steps to take with `next` before calling `fold`.
+            skip: usize,
+        }
+
+        let cases = [
+            // Scalar
+            Case {
+                ranges: vec![],
+                skip: 0,
+            },
+            Case {
+                ranges: vec![],
+                skip: 1,
+            },
+            // Empty
+            Case {
+                ranges: vec![0..3, 0..0],
+                skip: 0,
+            },
+            // 1D
+            Case {
+                ranges: vec![0..5],
+                skip: 0,
+            },
+            Case {
+                ranges: vec![1..5],
+                skip: 2,
+            },
+            // 3D, non-zero starts, fold starting part-way through a row
+            Case {
+                ranges: vec![1..3, 2..5, 3..6],
+                skip: 4,
+            },
+            // 4D, all of the iterator consumed before `fold`
+            Case {
+                ranges: vec![0..2, 0..2, 0..1, 0..2],
+                skip: 8,
+            },
+            // 5D (exceeds `DYN_SMALL_LEN`)
+            Case {
+                ranges: vec![0..2, 1..3, 0..1, 0..2, 1..4],
+                skip: 5,
+            },
+        ];
+
+        for Case { ranges, skip } in cases {
+            let expected: Vec<Vec<usize>> = DynIndices::from_ranges(&ranges)
+                .skip(skip)
+                .map(|ix| ix.to_vec())
+                .collect();
+
+            let mut iter = DynIndices::from_ranges(&ranges);
+            for _ in 0..skip {
+                iter.next();
+            }
+            assert_eq!(iter.len(), expected.len());
+            let folded = iter.fold(Vec::new(), |mut acc, ix| {
+                acc.push(ix.to_vec());
+                acc
+            });
+            assert_eq!(folded, expected);
+
+            if ranges.len() == 3 {
+                let nd_ranges: [Range<usize>; 3] = ranges.clone().try_into().unwrap();
+                let mut iter = NdIndices::from_ranges(nd_ranges);
+                for _ in 0..skip {
+                    iter.next();
+                }
+                assert_eq!(iter.len(), expected.len());
+                let folded = iter.fold(Vec::new(), |mut acc, ix| {
+                    acc.push(ix.to_vec());
+                    acc
+                });
+                assert_eq!(folded, expected);
+            }
+        }
     }
 
     #[test]
