@@ -105,6 +105,7 @@ impl<Index: IndexArray> Iterator for Indices<Index> {
     /// have been returned.
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next.clone()?;
+        self.steps -= 1;
 
         let mut next = current.clone();
         let mut has_next = false;
@@ -481,6 +482,7 @@ mod tests {
             for _ in 0..skip {
                 iter.next();
             }
+            assert_eq!(iter.len(), expected.len());
             let folded = iter.fold(Vec::new(), |mut acc, ix| {
                 acc.push(ix.to_vec());
                 acc
@@ -493,6 +495,7 @@ mod tests {
                 for _ in 0..skip {
                     iter.next();
                 }
+                assert_eq!(iter.len(), expected.len());
                 let folded = iter.fold(Vec::new(), |mut acc, ix| {
                     acc.push(ix.to_vec());
                     acc
