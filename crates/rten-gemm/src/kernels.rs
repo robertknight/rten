@@ -422,7 +422,7 @@ unsafe trait Int8DotProduct {
     /// and then compute the dot product as with
     /// [`dot_product`](Int8DotProduct::dot_product).
     #[allow(unused_variables)]
-    fn indexed_dot_product<const IDX: u32>(
+    fn indexed_dot_product<const IDX: i32>(
         self,
         a: Self::X8,
         b: Self::X8,

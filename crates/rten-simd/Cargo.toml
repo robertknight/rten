@@ -7,7 +7,7 @@ description = "Portable SIMD for stable Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 include = ["/src", "/README.md"]
-rust-version = "1.94.0"
+rust-version = "1.98.0"
 
 [lib]
 crate-type = ["lib"]

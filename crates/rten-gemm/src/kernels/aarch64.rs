@@ -682,33 +682,19 @@ unsafe impl Int8DotProduct for NeonNativeDotProd {
         #[inline]
         unsafe fn dot_product(a: int8x16_t, b: int8x16_t, c: int32x4_t) -> int32x4_t {
             use core::arch::aarch64::{
-                vreinterpretq_s32_u32, vreinterpretq_u8_s8, vreinterpretq_u32_s32,
+                vdotq_u32, vreinterpretq_s32_u32, vreinterpretq_u8_s8, vreinterpretq_u32_s32,
             };
-            use core::arch::asm;
 
             let a = vreinterpretq_u8_s8(a);
             let b = vreinterpretq_u8_s8(b);
-            let mut c = vreinterpretq_u32_s32(c);
-
-            // Use inline asm here because the `vdotq_u32` intrinsic is not
-            // stabilized yet.
-            unsafe {
-                asm! {
-                    "udot {result:v}.4s, {a:v}.16b, {b:v}.16b",
-                    result = inout(vreg) c,
-                    a = in(vreg) a,
-                    b = in(vreg) b,
-                    options(nostack)
-                }
-            }
-
-            vreinterpretq_s32_u32(c)
+            let c = vreinterpretq_u32_s32(c);
+            vreinterpretq_s32_u32(vdotq_u32(c, a, b))
         }
         unsafe { dot_product(a, b, c) }
     }
 
     #[inline]
-    fn indexed_dot_product<const IDX: u32>(
+    fn indexed_dot_product<const IDX: i32>(
         self,
         a: Self::X8,
         b: Self::X8,
@@ -716,34 +702,19 @@ unsafe impl Int8DotProduct for NeonNativeDotProd {
     ) -> Self::I32 {
         #[target_feature(enable = "dotprod")]
         #[inline]
-        unsafe fn dot_product<const IDX: u32>(
+        unsafe fn dot_product<const IDX: i32>(
             a: int8x16_t,
             b: int8x16_t,
             c: int32x4_t,
         ) -> int32x4_t {
             use core::arch::aarch64::{
-                vreinterpretq_s32_u32, vreinterpretq_u8_s8, vreinterpretq_u32_s32,
+                vdotq_laneq_u32, vreinterpretq_s32_u32, vreinterpretq_u8_s8, vreinterpretq_u32_s32,
             };
-            use core::arch::asm;
 
             let a = vreinterpretq_u8_s8(a);
             let b = vreinterpretq_u8_s8(b);
-            let mut c = vreinterpretq_u32_s32(c);
-
-            // Use inline asm here because the `vdotq_laneq_u32` intrinsic is not
-            // stabilized yet.
-            unsafe {
-                asm! {
-                    "udot {result:v}.4s, {a:v}.16b, {b:v}.4B[{idx}]",
-                    result = inout(vreg) c,
-                    a = in(vreg) a,
-                    b = in(vreg) b,
-                    idx = const IDX,
-                    options(nostack)
-                }
-            }
-
-            vreinterpretq_s32_u32(c)
+            let c = vreinterpretq_u32_s32(c);
+            vreinterpretq_s32_u32(vdotq_laneq_u32::<IDX>(c, a, b))
         }
         unsafe { dot_product::<IDX>(a, b, c) }
     }
