@@ -26,6 +26,7 @@ use crate::storage::{
     ViewMutData,
 };
 use crate::type_num::IndexCount;
+use crate::vec_util::push_within_capacity;
 use crate::{Contiguous, RandomSource};
 
 /// The base type for multi-dimensional arrays. This consists of storage for
@@ -1307,8 +1308,17 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: FromShape,
     {
         let layout = L::from_shape(shape);
-        let mut data = alloc.alloc(layout.len());
-        data.extend(layout.indices().map(|idx| f(idx.as_index())));
+        let len = layout.len();
+        let mut data = alloc.alloc(len);
+
+        // Iterate over indices using `for_each` as this is faster than `next`.
+        // Use `push_within_capacity` as this optimizes better than `push`.
+        layout.indices().for_each(|idx| {
+            push_within_capacity(&mut data, f(idx.as_index()))
+                .ok()
+                .expect("tensor buffer capacity exceeded");
+        });
+
         TensorBase { data, layout }
     }
 

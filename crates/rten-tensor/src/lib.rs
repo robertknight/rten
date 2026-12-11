@@ -70,6 +70,7 @@ mod overlap;
 pub mod slice_range;
 pub mod storage;
 pub mod type_num;
+mod vec_util;
 
 mod impl_debug;
 #[cfg(feature = "serde")]
