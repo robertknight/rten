@@ -2,6 +2,8 @@ use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 
+use crate::ErasedForEach;
+
 /// Initialize chunks of a buffer in parallel.
 ///
 /// The buffer is divided into chunks of size `chunk_size` and each is
@@ -10,9 +12,6 @@ use rayon::prelude::*;
 /// must return the initialized chunk. `chunk_size` must be non-zero. If `len`
 /// is not a multiple of `chunk_size`, the final chunk passed to `init_chunk`
 /// will be shorter.
-///
-/// For use cases where the chunk size is 1, you can use Rayon's
-/// [`ParallelExtend`] instead.
 ///
 /// Returns the initialized vec with length `len`.
 pub fn par_init_chunks<T: Send>(
@@ -32,7 +31,7 @@ pub fn par_init_chunks<T: Send>(
     let buf = &mut vec.spare_capacity_mut()[..len];
     buf.par_chunks_mut(chunk_size)
         .enumerate()
-        .for_each(|(idx, chunk)| {
+        .for_each_erased(|(idx, chunk)| {
             let ptr = chunk.as_ptr();
             let len = chunk.len();
 
