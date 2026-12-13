@@ -72,7 +72,7 @@ impl<'a, T, L: MutLayout + Send + Sync> SplitIterator for InnerIter<'a, T, L> {
     }
 }
 
-impl<'a, T, L: MutLayout + Send + Sync> IntoParallelIterator for InnerIter<'a, T, L> {
+impl<'a, T: Sync, L: MutLayout + Send + Sync> IntoParallelIterator for InnerIter<'a, T, L> {
     impl_parallel_iterator!();
 }
 
@@ -98,7 +98,7 @@ impl<'a, T, L: MutLayout + Send + Sync> SplitIterator for InnerIterMut<'a, T, L>
     }
 }
 
-impl<'a, T, L: MutLayout + Send + Sync> IntoParallelIterator for InnerIterMut<'a, T, L> {
+impl<'a, T: Send, L: MutLayout + Send + Sync> IntoParallelIterator for InnerIterMut<'a, T, L> {
     impl_parallel_iterator!();
 }
 
@@ -111,7 +111,7 @@ impl<'a, T, L: MutLayout + RemoveDim> SplitIterator for AxisIter<'a, T, L> {
     }
 }
 
-impl<'a, T, L: MutLayout + RemoveDim + Send> IntoParallelIterator for AxisIter<'a, T, L>
+impl<'a, T: Sync, L: MutLayout + RemoveDim + Send> IntoParallelIterator for AxisIter<'a, T, L>
 where
     <L as RemoveDim>::Output: Send,
 {
@@ -127,7 +127,7 @@ impl<'a, T, L: MutLayout + RemoveDim> SplitIterator for AxisIterMut<'a, T, L> {
     }
 }
 
-impl<'a, T, L: MutLayout + RemoveDim + Send> IntoParallelIterator for AxisIterMut<'a, T, L>
+impl<'a, T: Send, L: MutLayout + RemoveDim + Send> IntoParallelIterator for AxisIterMut<'a, T, L>
 where
     <L as RemoveDim>::Output: Send,
 {
@@ -158,7 +158,7 @@ impl<'a, T, L: MutLayout> SplitIterator for AxisChunks<'a, T, L> {
     }
 }
 
-impl<'a, T, L: MutLayout + Send> IntoParallelIterator for AxisChunks<'a, T, L> {
+impl<'a, T: Sync, L: MutLayout + Send> IntoParallelIterator for AxisChunks<'a, T, L> {
     impl_parallel_iterator!();
 }
 
@@ -186,7 +186,7 @@ impl<'a, T, L: MutLayout> SplitIterator for AxisChunksMut<'a, T, L> {
     }
 }
 
-impl<'a, T, L: MutLayout + Send> IntoParallelIterator for AxisChunksMut<'a, T, L> {
+impl<'a, T: Send, L: MutLayout + Send> IntoParallelIterator for AxisChunksMut<'a, T, L> {
     impl_parallel_iterator!();
 }
 

@@ -131,7 +131,7 @@ fn run_operator<R: Send, F: Send + FnOnce(&BufferPool) -> R>(op: F) -> R {
     thread_pool().run(|| op(&pool))
 }
 
-impl<T: Send, S: Storage<Elem = T> + Sync, L: Layout + Clone + Sync> Operators
+impl<T: Send + Sync, S: Storage<Elem = T> + Sync, L: Layout + Clone + Sync> Operators
     for TensorBase<S, L>
 {
     type Elem = T;

@@ -5,7 +5,7 @@ use rten_base::num::div_ceil;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
-use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView, TensorViewMut};
+use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView};
 use smallvec::SmallVec;
 
 use crate::buffer_pool::BufferPool;
@@ -197,7 +197,7 @@ struct WindowSize {
 /// - Folding the values using `fold`, starting with `fold_init`
 /// - Computing an average of the accumulated value using `average(accum,
 ///   window_size)`
-fn pool_impl<T: Copy + Send, F: Fn(T, T) -> T + Sync, A: Fn(T, WindowSize) -> T + Sync>(
+fn pool_impl<T: Copy + Send + Sync, F: Fn(T, T) -> T + Sync, A: Fn(T, WindowSize) -> T + Sync>(
     pool: &BufferPool,
     input: TensorView<T>,
     kernel_size: &[usize],
@@ -207,12 +207,7 @@ fn pool_impl<T: Copy + Send, F: Fn(T, T) -> T + Sync, A: Fn(T, WindowSize) -> T 
     fold: &F,
     average: &A,
     round_mode: RoundMode,
-) -> Result<Tensor<T>, OpError>
-where
-    for<'a> TensorViewMut<'a, T>: Send,
-    for<'a> TensorView<'a, T>: Send,
-    for<'a> &'a T: Sync,
-{
+) -> Result<Tensor<T>, OpError> {
     let spatial_dims = input.ndim().saturating_sub(2);
     if kernel_size.len() != spatial_dims {
         return Err(OpError::invalid_value(

@@ -329,10 +329,10 @@ pub struct ViewData<'a, T> {
     _marker: PhantomData<&'a T>,
 }
 
-// Safety: `ViewData` does not provide mutable access to its elements, so it
-// is `Send` and `Sync`.
-unsafe impl<T> Send for ViewData<'_, T> {}
-unsafe impl<T> Sync for ViewData<'_, T> {}
+// Safety: `ViewData` provides the same access to its elements as `&[T]`, so
+// it is `Send` and `Sync` under the same conditions.
+unsafe impl<T: Sync> Send for ViewData<'_, T> {}
+unsafe impl<T: Sync> Sync for ViewData<'_, T> {}
 
 impl<T> Clone for ViewData<'_, T> {
     fn clone(&self) -> Self {
@@ -444,7 +444,10 @@ pub struct ViewMutData<'a, T> {
     len: usize,
     _marker: PhantomData<&'a mut T>,
 }
-unsafe impl<T> Send for ViewMutData<'_, T> {}
+
+// Safety: `ViewMutData` provides the same access to its elements as
+// `&mut [T]`, so it is `Send` under the same conditions.
+unsafe impl<T: Send> Send for ViewMutData<'_, T> {}
 
 impl<'a, T> ViewMutData<'a, T> {
     /// Variant of [`StorageMut::as_slice_mut`] which preserves the underlying
