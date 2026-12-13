@@ -1,12 +1,11 @@
 use std::any::TypeId;
 
-use rayon::prelude::*;
 use rten_base::byte_cast::FromByteArray;
 use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOptions, GemmOutT,
     GemmUninitOptions, PackedBMatrix, QuantParams,
 };
-use rten_parallel::slice::TryParChunks;
+use rten_parallel::iter::{ParallelIterator, ParallelSliceMut};
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{CowTensor, Matrix, NdTensorView, Tensor, TensorView};

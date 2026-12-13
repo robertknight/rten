@@ -7,6 +7,5 @@
 pub mod iter;
 pub mod par_init;
 pub mod par_iter;
-pub mod slice;
 
 pub use par_init::par_init_chunks;

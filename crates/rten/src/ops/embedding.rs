@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator, ParallelSliceMut};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 

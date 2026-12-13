@@ -1489,8 +1489,7 @@ where
         let duration = start.elapsed();
 
         // Calculate throughput. For comparison, the theoretical maximum
-        // GFLOPS for a single core (`RAYON_NUM_THREADS=1`) can be computed
-        // as:
+        // GFLOPS for a single core can be computed as:
         //
         //     frequency * simd_width * fma_throughput * fma_units
         //

@@ -6,10 +6,10 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Add, Mul, Range};
 
-use rayon::prelude::*;
 use rten_base::byte_cast::FromByteArray;
 use rten_base::iter::range_chunks;
 use rten_base::num::Identities;
+use rten_parallel::iter::{ParallelIterator, ParallelSlice, ParallelSliceMut};
 use rten_parallel::par_iter::MaybeParIter;
 use rten_tensor::layout::{MutLayout, OverlapPolicy};
 use rten_tensor::prelude::*;
@@ -714,7 +714,7 @@ fn depth_block_size<RhsT>(a_cols: usize, min_size: Option<usize>) -> usize {
 /// parallelism. In a multi-threaded context, all column blocks that exist
 /// concurrently need to fit in the L3 cache.
 fn col_block_size(b_cols: usize, nr: usize) -> usize {
-    let parallelism = rayon::current_num_threads();
+    let parallelism = rayon_core::current_num_threads();
     let lower_bound = 128.min(b_cols);
     let unrounded = (b_cols / parallelism).max(lower_bound).min(1024);
     unrounded.next_multiple_of(nr)
@@ -759,7 +759,7 @@ fn gemv<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     // The kernel internally divides the row blocks into column tiles. The
     // kernel prefers tall row blocks if B has unit row stride, or short row
     // blocks if it has unit column stride.
-    let b_block_size = b_cols.div_ceil(rayon::current_num_threads()).max(128);
+    let b_block_size = b_cols.div_ceil(rayon_core::current_num_threads()).max(128);
     let k_block_size = if b.row_stride() == 1 { 512 } else { 8 };
 
     out_data
@@ -1010,9 +1010,9 @@ fn gemm_impl<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     let n_col_blocks = b.cols().div_ceil(nc);
     let n_row_blocks = a.rows().div_ceil(mc);
 
-    // In a single-threaded context we get better performance by avoiding Rayon
-    // overhead altogether.
-    let parallel = rayon::current_num_threads() > 1;
+    // In a single-threaded context we get better performance by avoiding
+    // parallel iteration overhead altogether.
+    let parallel = rayon_core::current_num_threads() > 1;
 
     let (mr, nr) = (kernel.mr(), kernel.nr());
 

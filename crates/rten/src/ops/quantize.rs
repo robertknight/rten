@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator, ParallelSlice};
 use rten_parallel::par_init_chunks;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
@@ -398,17 +398,7 @@ where
 
     let input = input.to_contiguous_in(pool);
 
-    let chunk_size = 4096;
-    let (x_min, x_max) = input
-        .data()
-        .par_chunks(chunk_size)
-        .map(|chunk| vecmath::MinMax::new(chunk).dispatch())
-        .reduce(
-            || (f32::MAX, f32::MIN),
-            |(prev_min, prev_max), (chunk_min, chunk_max)| {
-                (chunk_min.min(prev_min), chunk_max.max(prev_max))
-            },
-        );
+    let (x_min, x_max) = par_min_max(input.data());
 
     let x_min_adjusted = x_min.min(q_min);
     let x_max_adjusted = x_max.max(q_min);
@@ -435,6 +425,21 @@ where
         scale: scale_tensor,
         zero_point: zero_point_tensor,
     })
+}
+
+/// Return the minimum and maximum values in `data`, computed in parallel.
+fn par_min_max(data: &[f32]) -> (f32, f32) {
+    let merge = |(min_a, max_a): (f32, f32), (min_b, max_b): (f32, f32)| {
+        (min_a.min(min_b), max_a.max(max_b))
+    };
+    data.par_chunks(4096).fold_reduce(
+        |chunks| {
+            chunks
+                .map(|chunk| vecmath::MinMax::new(chunk).dispatch())
+                .fold((f32::MAX, f32::MIN), merge)
+        },
+        merge,
+    )
 }
 
 #[derive(Debug)]

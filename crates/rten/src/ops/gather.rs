@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+use rten_parallel::iter::{ParallelIterator, ParallelSlice, ParallelSliceMut};
 use std::mem::MaybeUninit;
 
 use rten_shape_inference::UnaryOp;

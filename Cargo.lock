@@ -155,12 +155,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 
 [[package]]
-name = "either"
-version = "1.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -610,16 +604,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
 name = "rayon-core"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -654,7 +638,7 @@ dependencies = [
  "libm",
  "memmap2",
  "num_cpus",
- "rayon",
+ "rayon-core",
  "rten-base",
  "rten-bench",
  "rten-fft",
@@ -745,7 +729,7 @@ dependencies = [
 name = "rten-gemm"
 version = "0.28.0"
 dependencies = [
- "rayon",
+ "rayon-core",
  "rten-base",
  "rten-bench",
  "rten-parallel",
@@ -806,7 +790,6 @@ version = "0.28.0"
 name = "rten-parallel"
 version = "0.28.0"
 dependencies = [
- "rayon",
  "rayon-core",
  "rten-base",
 ]
@@ -859,7 +842,6 @@ dependencies = [
 name = "rten-tensor"
 version = "0.28.0"
 dependencies = [
- "rayon",
  "rten-base",
  "rten-bench",
  "rten-parallel",

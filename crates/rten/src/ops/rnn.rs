@@ -2,8 +2,8 @@ use std::iter::Rev;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
-use rayon::prelude::*;
 use rten_gemm::{BiasVector, GemmExecutor, GemmInputA, GemmInputB, GemmOptions, GemmUninitOptions};
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator};
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdUnaryOp;
 use rten_tensor::prelude::*;

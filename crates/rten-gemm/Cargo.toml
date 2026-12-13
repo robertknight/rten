@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 
 [dependencies]
-rayon = { workspace = true }
+rayon-core = { workspace = true }
 rten-base = { path = "../rten-base", version = "0.28.0" }
 rten-parallel = { path = "../rten-parallel", version = "0.28.0" }
 rten-simd = { path = "../rten-simd", version = "0.28.0" }

@@ -123,9 +123,6 @@ pub trait FloatOperators {
 ///
 /// Ideally this would run the task on the current thread, but cause any
 /// parallel tasks to be spawned in the thread pool.
-/// `rayon::ThreadPool::in_place_scope` looks like the ideal API for this, but
-/// it does not change which thread pool is used by parallel iterators. See
-/// https://github.com/rayon-rs/rayon/issues/1165.
 fn run_operator<R: Send, F: Send + FnOnce(&BufferPool) -> R>(op: F) -> R {
     let pool = BufferPool::new();
     thread_pool().run(|| op(&pool))

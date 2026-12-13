@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+use rten_parallel::iter::{ParallelIterator, ParallelSlice, ParallelSliceMut};
 
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
