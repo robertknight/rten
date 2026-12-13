@@ -6,11 +6,12 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Add, Mul, Range};
 
-use rayon::prelude::*;
 use rten_base::byte_cast::FromByteArray;
 use rten_base::iter::range_chunks;
 use rten_base::num::Identities;
-use rten_parallel::par_iter::MaybeParIter;
+use rten_parallel::iter::{
+    IntoParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut,
+};
 use rten_tensor::layout::{MutLayout, OverlapPolicy};
 use rten_tensor::prelude::*;
 use rten_tensor::storage::{Alloc, GlobalAlloc};
@@ -714,7 +715,7 @@ fn depth_block_size<RhsT>(a_cols: usize, min_size: Option<usize>) -> usize {
 /// parallelism. In a multi-threaded context, all column blocks that exist
 /// concurrently need to fit in the L3 cache.
 fn col_block_size(b_cols: usize, nr: usize) -> usize {
-    let parallelism = rayon::current_num_threads();
+    let parallelism = rayon_core::current_num_threads();
     let lower_bound = 128.min(b_cols);
     let unrounded = (b_cols / parallelism).max(lower_bound).min(1024);
     unrounded.next_multiple_of(nr)
@@ -759,7 +760,7 @@ fn gemv<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     // The kernel internally divides the row blocks into column tiles. The
     // kernel prefers tall row blocks if B has unit row stride, or short row
     // blocks if it has unit column stride.
-    let b_block_size = b_cols.div_ceil(rayon::current_num_threads()).max(128);
+    let b_block_size = b_cols.div_ceil(rayon_core::current_num_threads()).max(128);
     let k_block_size = if b.row_stride() == 1 { 512 } else { 8 };
 
     out_data
@@ -1010,31 +1011,24 @@ fn gemm_impl<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     let n_col_blocks = b.cols().div_ceil(nc);
     let n_row_blocks = a.rows().div_ceil(mc);
 
-    // In a single-threaded context we get better performance by avoiding Rayon
-    // overhead altogether.
-    let parallel = rayon::current_num_threads() > 1;
-
     let (mr, nr) = (kernel.mr(), kernel.nr());
 
     // Loop over column blocks.
-    (0..n_col_blocks)
-        .maybe_par_iter(parallel)
-        .for_each(|col_idx| {
-            let col_start = col_idx * nc;
-            let col_end = (col_start + nc).min(b.cols());
-            let col_range = col_start..col_end;
+    (0..n_col_blocks).into_par_iter().for_each(|col_idx| {
+        let col_start = col_idx * nc;
+        let col_end = (col_start + nc).min(b.cols());
+        let col_range = col_start..col_end;
 
-            // Loop over depth blocks. This is not parallelized because output
-            // tiles are shared across iterations.
-            for (depth_block_idx, depth_range) in range_chunks(0..a.cols(), kc).enumerate() {
-                // Borrowed packing buffer for current thread. Returned after
-                // the GEMM block is computed.
-                let mut thread_local_packed_b: Option<PackingBuffer> = None;
+        // Loop over depth blocks. This is not parallelized because output
+        // tiles are shared across iterations.
+        for (depth_block_idx, depth_range) in range_chunks(0..a.cols(), kc).enumerate() {
+            // Borrowed packing buffer for current thread. Returned after
+            // the GEMM block is computed.
+            let mut thread_local_packed_b: Option<PackingBuffer> = None;
 
-                let rhs_block = match b {
-                    GemmInputB::Unpacked(_)
-                    | GemmInputB::Im2Col(_)
-                    | GemmInputB::BlockQuantized(_) => PACKED_B.with(|cell| {
+            let rhs_block = match b {
+                GemmInputB::Unpacked(_) | GemmInputB::Im2Col(_) | GemmInputB::BlockQuantized(_) => {
+                    PACKED_B.with(|cell| {
                         let mut packed_b = cell.take();
 
                         let layout =
@@ -1076,89 +1070,88 @@ fn gemm_impl<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
                             panel_stride: layout.panel_stride(),
                             _marker: PhantomData,
                         }
-                    }),
-                    GemmInputB::Packed(pm) => pm.block(col_range.clone(), depth_block_idx),
-                };
+                    })
+                }
+                GemmInputB::Packed(pm) => pm.block(col_range.clone(), depth_block_idx),
+            };
 
-                // Only use provided `beta` on the first write to this output
-                // tile. For subsequent updates accumulate.
-                let effective_beta = if depth_range.start == 0 {
-                    beta
-                } else {
-                    OutT::one()
-                };
+            // Only use provided `beta` on the first write to this output
+            // tile. For subsequent updates accumulate.
+            let effective_beta = if depth_range.start == 0 {
+                beta
+            } else {
+                OutT::one()
+            };
 
-                // Loop over row blocks.
-                (0..n_row_blocks)
-                    .maybe_par_iter(parallel)
-                    .for_each(|row_idx| {
-                        let row_start = row_idx * mc;
-                        let row_end = (row_start + mc).min(a.rows());
-                        let row_range = row_start..row_end;
+            // Loop over row blocks.
+            (0..n_row_blocks).into_par_iter().for_each(|row_idx| {
+                let row_start = row_idx * mc;
+                let row_end = (row_start + mc).min(a.rows());
+                let row_range = row_start..row_end;
 
-                        // Borrowed packing buffer for current thread. Returned after
-                        // the GEMM block is computed.
-                        let mut thread_local_packed_a: Option<PackingBuffer> = None;
+                // Borrowed packing buffer for current thread. Returned after
+                // the GEMM block is computed.
+                let mut thread_local_packed_a: Option<PackingBuffer> = None;
 
-                        let lhs_block = match a {
-                            GemmInputA::Unpacked(a) => PACKED_A.with(|cell| {
-                                let layout = kernel.packed_a_layout(
-                                    a,
-                                    row_end - row_start,
-                                    depth_range.len(),
-                                    a_quant,
-                                );
-                                if !layout.must_pack {
-                                    return LhsBlock::Unpacked(a);
-                                };
-
-                                let mut packed_a = cell.take();
-                                let packed_uninit = packed_a.alloc(layout.size(), layout.align());
-
-                                kernel.pack_a_block(
-                                    packed_uninit,
-                                    a,
-                                    row_start..row_end,
-                                    depth_range.clone(),
-                                    a_quant,
-                                );
-
-                                // Safety: We initialized `layout.size` bytes.
-                                unsafe {
-                                    packed_a.set_len(layout.size());
-                                }
-                                thread_local_packed_a = Some(packed_a);
-                                LhsBlock::Packed {
-                                    data: thread_local_packed_a.as_ref().unwrap().as_bytes(),
-                                    panel_stride: layout.panel_stride(),
-                                }
-                            }),
-                            GemmInputA::Packed(pm) => pm.block(row_range.clone(), depth_block_idx),
+                let lhs_block = match a {
+                    GemmInputA::Unpacked(a) => PACKED_A.with(|cell| {
+                        let layout = kernel.packed_a_layout(
+                            a,
+                            row_end - row_start,
+                            depth_range.len(),
+                            a_quant,
+                        );
+                        if !layout.must_pack {
+                            return LhsBlock::Unpacked(a);
                         };
 
-                        gemm_block(
-                            kernel,
-                            &output_tiles,
-                            col_start / nr..col_end.div_ceil(nr),
-                            row_start / mr..row_end.div_ceil(mr),
+                        let mut packed_a = cell.take();
+                        let packed_uninit = packed_a.alloc(layout.size(), layout.align());
+
+                        kernel.pack_a_block(
+                            packed_uninit,
+                            a,
+                            row_start..row_end,
                             depth_range.clone(),
-                            lhs_block,
-                            rhs_block,
-                            alpha,
-                            effective_beta,
-                            bias,
+                            a_quant,
                         );
 
-                        if let Some(packed_a) = thread_local_packed_a {
-                            PACKED_A.with(|cell| cell.replace(packed_a));
+                        // Safety: We initialized `layout.size` bytes.
+                        unsafe {
+                            packed_a.set_len(layout.size());
                         }
-                    });
+                        thread_local_packed_a = Some(packed_a);
+                        LhsBlock::Packed {
+                            data: thread_local_packed_a.as_ref().unwrap().as_bytes(),
+                            panel_stride: layout.panel_stride(),
+                        }
+                    }),
+                    GemmInputA::Packed(pm) => pm.block(row_range.clone(), depth_block_idx),
+                };
 
-                if let Some(packed_b) = thread_local_packed_b {
-                    PACKED_B.with(|cell| cell.replace(packed_b));
+                gemm_block(
+                    kernel,
+                    &output_tiles,
+                    col_start / nr..col_end.div_ceil(nr),
+                    row_start / mr..row_end.div_ceil(mr),
+                    depth_range.clone(),
+                    lhs_block,
+                    rhs_block,
+                    alpha,
+                    effective_beta,
+                    bias,
+                );
+
+                if let Some(packed_a) = thread_local_packed_a {
+                    PACKED_A.with(|cell| cell.replace(packed_a));
                 }
+            });
+
+            if let Some(packed_b) = thread_local_packed_b {
+                PACKED_B.with(|cell| cell.replace(packed_b));
             }
-        });
+        }
+    });
 
     // Safety: All elements of output matrix have been initialized.
     let output = unsafe { output_mat.assume_init() };

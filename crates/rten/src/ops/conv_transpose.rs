@@ -1,8 +1,8 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use rten_base::num::div_ceil;
 use rten_gemm::{GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions};
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator};
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView};

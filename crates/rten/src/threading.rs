@@ -10,13 +10,13 @@ use rten_base::num::AsUsize;
 #[derive(Debug)]
 pub struct ThreadPool {
     /// The wrapped thread pool, or None if we failed to construct one.
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<rayon_core::ThreadPool>,
 }
 
 impl ThreadPool {
     /// Run a function in the thread pool.
     ///
-    /// This corresponds to [`rayon::ThreadPool::install`], except on platforms
+    /// This corresponds to [`rayon_core::ThreadPool::install`], except on platforms
     /// where threading is not supported, where it just runs `op` directly.
     pub fn run<R: Send, Op: FnOnce() -> R + Send>(&self, op: Op) -> R {
         if let Some(pool) = self.pool.as_ref() {
@@ -28,7 +28,7 @@ impl ThreadPool {
 
     /// Create a thread pool with a given number of threads.
     pub fn with_num_threads(num_threads: usize) -> ThreadPool {
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = rayon_core::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .thread_name(|index| format!("rten-{}", index))
             .build();

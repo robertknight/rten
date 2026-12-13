@@ -1,6 +1,5 @@
-use rayon::prelude::*;
 use rten_base::iter::SplitIterator;
-use rten_parallel::par_iter::ParIter;
+use rten_parallel::iter::{IntoParallelIterator, ParIter};
 
 use super::{
     AxisChunks, AxisChunksMut, AxisIter, AxisIterMut, InnerIter, InnerIterBase, InnerIterMut, Iter,
@@ -298,7 +297,7 @@ impl<T: Sync + Send> IntoParallelIterator for LanesMut<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use rayon::prelude::*;
+    use rten_parallel::iter::{IntoParallelIterator, ParallelIterator};
 
     use crate::rng::XorShiftRng;
     use crate::{AsView, Tensor};
@@ -314,7 +313,7 @@ mod tests {
             let mut rng = XorShiftRng::new(1234);
             let $x = Tensor::<f32>::rand(&[4, 8, 16, 32], &mut rng);
             let serial: Vec<_> = $iter.collect();
-            let parallel: Vec<_> = $iter.into_par_iter().collect();
+            let parallel: Vec<_> = $iter.into_par_iter().collect_vec();
             assert_eq!(serial, parallel);
         };
     }
@@ -331,7 +330,12 @@ mod tests {
             let mut $x =
                 Tensor::<i32>::from_simple_fn(&[4, 8, 16, 32], || (rng.next_f32() * 100.) as i32);
             let serial: i32 = $iter.map($item_sum).sum();
-            let parallel: i32 = $iter.into_par_iter().map($item_sum).sum();
+            let parallel: i32 = $iter
+                .into_par_iter()
+                .map($item_sum)
+                .collect_vec()
+                .into_iter()
+                .sum();
 
             assert_eq!(serial, parallel);
         };
@@ -347,7 +351,7 @@ mod tests {
             let $x = Tensor::<f32>::rand(&[4, 8, 16, 32], &mut rng);
 
             let serial: Vec<_> = $iter.collect();
-            let parallel: Vec<_> = $iter.into_par_iter().collect();
+            let parallel: Vec<_> = $iter.into_par_iter().collect_vec();
 
             let serial_items: Vec<f32> = serial.into_iter().flatten().copied().collect();
             let parallel_items: Vec<f32> = parallel.into_iter().flatten().copied().collect();
@@ -422,13 +426,17 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_lanes_parallel_empty_lane() {
         let mut x = Tensor::<i32>::zeros(&[64, 0]);
-        let lane_lens: Vec<_> = x.lanes(1).into_par_iter().map(|lane| lane.len()).collect();
+        let lane_lens = x
+            .lanes(1)
+            .into_par_iter()
+            .map(|lane| lane.len())
+            .collect_vec();
         assert_eq!(lane_lens, [0; 64]);
-        let lane_lens: Vec<_> = x
+        let lane_lens = x
             .lanes_mut(1)
             .into_par_iter()
             .map(|lane| lane.len())
-            .collect();
+            .collect_vec();
         assert_eq!(lane_lens, [0; 64]);
     }
 }

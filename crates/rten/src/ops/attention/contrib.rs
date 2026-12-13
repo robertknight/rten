@@ -1,6 +1,6 @@
 //! ONNX Runtime contrib attention operators.
 
-use rayon::prelude::*;
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator};
 
 use rten_base::bit_set::BitSet;
 use rten_gemm::GemmExecutor;

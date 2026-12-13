@@ -4,8 +4,8 @@ use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rayon::prelude::*;
 use rten_base::num::AsUsize;
+use rten_parallel::iter::{ParallelIterator, ParallelSlice};
 use rten_tensor::prelude::*;
 
 // The std HashMap/HashSet provide DOS resistance. In this module hash keys are
@@ -593,15 +593,20 @@ impl Graph {
             SubgraphCache((NodeId, Vec<WeightCache>)),
         }
 
-        // Traverse operators and prepack in parallel.
-        let entries: Vec<Entry> = threading::thread_pool().run(|| {
-            self.nodes
+        let op_nodes: Vec<(NodeId, &OperatorNode)> = self
+            .nodes
+            .iter()
+            .filter_map(|(node_id, node)| match node {
+                Node::Operator(op) => Some((*node_id, op)),
+                _ => None,
+            })
+            .collect();
+
+        // Prepack inputs of each operator in parallel.
+        let entries = threading::thread_pool().run(|| {
+            op_nodes
                 .par_iter()
-                .filter_map(|(node_id, node)| match node {
-                    Node::Operator(op) => Some((*node_id, op)),
-                    _ => None,
-                })
-                .flat_map(|(op_node_id, op_node)| {
+                .map(|&(op_node_id, op_node)| {
                     let mut entries = Vec::new();
 
                     for input_index in op_node.operator().prepack_inputs() {
@@ -656,11 +661,11 @@ impl Graph {
 
                     entries
                 })
-                .collect()
+                .collect_vec()
         });
 
         // Move the entries into the output cache in serial.
-        for entry in entries {
+        for entry in entries.into_iter().flatten() {
             match entry {
                 Entry::Cache((key, packed)) => cache.insert(key, packed),
                 Entry::SubgraphCache((op_id, subgraph_cache)) => {

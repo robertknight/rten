@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
+use crate::iter::{ParallelIterator, ParallelSliceMut};
 
 /// Initialize chunks of a buffer in parallel.
 ///
@@ -11,10 +11,10 @@ use rayon::prelude::*;
 /// is not a multiple of `chunk_size`, the final chunk passed to `init_chunk`
 /// will be shorter.
 ///
-/// For use cases where the chunk size is 1, you can use Rayon's
-/// [`ParallelExtend`] instead.
-///
 /// Returns the initialized vec with length `len`.
+///
+/// To initialize one element at a time, use
+/// [`collect_into_vec`](ParallelIterator::collect_into_vec) instead.
 pub fn par_init_chunks<T: Send>(
     mut vec: Vec<T>,
     len: usize,

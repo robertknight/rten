@@ -1,7 +1,7 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use rten_base::bit_set::BitSet;
+use rten_parallel::iter::{IntoParallelIterator, ParallelIterator, ParallelSliceMut};
 use rten_parallel::par_init_chunks;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
