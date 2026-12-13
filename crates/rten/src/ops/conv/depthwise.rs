@@ -196,7 +196,7 @@ pub struct DepthwiseConvExecutor<X: Copy, W, Y: Copy + Default> {
     kernel: Box<dyn DepthwiseConvKernel<X, W, Y> + Sync>,
 }
 
-impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default>
+impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default + Send + Sync>
     DepthwiseConvExecutor<X, W, Y>
 {
     /// Compute depthwise convolution for the block of channels from `input`
