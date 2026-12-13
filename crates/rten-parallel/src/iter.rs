@@ -122,15 +122,20 @@ pub trait ParallelIterator: Sized + Send {
         let len = self.len();
         vec.clear();
         vec.reserve(len);
-        vec.spare_capacity_mut()[..len]
+        let written = vec.spare_capacity_mut()[..len]
             .par_iter_mut()
             .zip(self)
-            .for_each(|(out, item)| {
+            .map_sum(|(out, item)| {
                 out.write(item);
+                1
             });
 
-        // Safety: The loop above initialized `len` elements. If it panicked,
-        // the initialized items are leaked.
+        // Iterator lengths are reported by safe trait methods, so check that
+        // the iterator yielded as many items as it claimed.
+        assert_eq!(written, len, "iterator yielded fewer items than its length");
+
+        // Safety: The loop above initialized `len` elements, as each wrote a
+        // different element. If it panicked, the initialized items are leaked.
         unsafe { vec.set_len(len) };
 
         vec
@@ -508,7 +513,10 @@ impl<T: Send> ParallelSliceMut<T> for [T] {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use rten_base::iter::SplitIterator;
+
     use super::{IntoParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut};
+    use crate::par_iter::ParIter;
 
     #[test]
     fn test_for_each() {
@@ -588,6 +596,38 @@ mod tests {
             let items = (0..len).into_par_iter().collect_vec();
             assert_eq!(items, (0..len).collect::<Vec<_>>());
         }
+    }
+
+    // An iterator whose reported length is longer than the number of items
+    // it yields.
+    struct WrongLen(std::ops::Range<usize>);
+
+    impl Iterator for WrongLen {
+        type Item = usize;
+
+        fn next(&mut self) -> Option<usize> {
+            self.0.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let len = self.0.len() + 2;
+            (len, Some(len))
+        }
+    }
+
+    impl ExactSizeIterator for WrongLen {}
+
+    impl SplitIterator for WrongLen {
+        fn split_at(self, index: usize) -> (Self, Self) {
+            let mid = (self.0.start + index).min(self.0.end);
+            (WrongLen(self.0.start..mid), WrongLen(mid..self.0.end))
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "iterator yielded fewer items than its length")]
+    fn test_collect_vec_wrong_len() {
+        ParIter::from(WrongLen(0..8)).collect_vec();
     }
 
     #[test]
