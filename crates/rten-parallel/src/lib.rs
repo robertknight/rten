@@ -6,7 +6,11 @@
 pub mod erased;
 pub mod par_init;
 pub mod par_iter;
+pub mod pool;
 pub mod slice;
 
 pub use erased::ErasedForEach;
 pub use par_init::par_init_chunks;
+pub use pool::{
+    FnContext, ThreadPool, ThreadPoolBuildError, current_num_threads, join, join_context,
+};
