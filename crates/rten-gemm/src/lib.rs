@@ -1012,8 +1012,8 @@ fn gemm_impl<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
     let n_col_blocks = b.cols().div_ceil(nc);
     let n_row_blocks = a.rows().div_ceil(mc);
 
-    // In a single-threaded context we get better performance by avoiding Rayon
-    // overhead altogether.
+    // In a single-threaded context we get better performance by avoiding
+    // parallel iteration overhead altogether.
     let parallel = rten_parallel::current_num_threads() > 1;
 
     let (mr, nr) = (kernel.mr(), kernel.nr());

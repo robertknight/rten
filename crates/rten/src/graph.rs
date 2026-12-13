@@ -593,21 +593,22 @@ impl Graph {
             SubgraphCache((NodeId, Vec<WeightCache>)),
         }
 
-        // Operator nodes and the cache entries produced for each.
-        let mut op_nodes: Vec<(NodeId, &OperatorNode, Vec<Entry>)> = self
+        let op_nodes: Vec<(NodeId, &OperatorNode)> = self
             .nodes
             .iter()
             .filter_map(|(node_id, node)| match node {
-                Node::Operator(op) => Some((*node_id, op, Vec::new())),
+                Node::Operator(op) => Some((*node_id, op)),
                 _ => None,
             })
             .collect();
 
         // Prepack inputs of each operator in parallel.
-        threading::thread_pool().run(|| {
+        let entries = threading::thread_pool().run(|| {
             op_nodes
-                .par_iter_mut()
-                .for_each(|&mut (op_node_id, op_node, ref mut op_entries)| {
+                .par_iter()
+                .map(|&(op_node_id, op_node)| {
+                    let mut entries = Vec::new();
+
                     for input_index in op_node.operator().prepack_inputs() {
                         let Some(key) = self.prepack_key(op_node, input_index) else {
                             // Input is missing.
@@ -641,7 +642,7 @@ impl Graph {
                             continue;
                         };
 
-                        op_entries.push(Entry::Cache((key, packed)));
+                        entries.push(Entry::Cache((key, packed)));
                     }
 
                     let mut subgraph_caches = Vec::new();
@@ -655,12 +656,16 @@ impl Graph {
                     }
 
                     if !subgraph_caches.is_empty() {
-                        op_entries.push(Entry::SubgraphCache((op_node_id, subgraph_caches)));
+                        entries.push(Entry::SubgraphCache((op_node_id, subgraph_caches)));
                     }
-                });
+
+                    entries
+                })
+                .collect_vec()
         });
+
         // Move the entries into the output cache in serial.
-        for entry in op_nodes.into_iter().flat_map(|(_, _, entries)| entries) {
+        for entry in entries.into_iter().flatten() {
             match entry {
                 Entry::Cache((key, packed)) => cache.insert(key, packed),
                 Entry::SubgraphCache((op_id, subgraph_cache)) => {

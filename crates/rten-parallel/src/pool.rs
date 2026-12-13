@@ -46,10 +46,10 @@ impl<F: FnOnce(bool) -> R + Send, R: Send> StackJob<F, R> {
         }
     }
 
-    /// Run the job on the current thread, for when it was not stolen.
-    fn run_inline(self, migrated: bool) -> R {
+    /// Run the job on the thread that created it, for when it was not stolen.
+    fn run_inline(self) -> R {
         let func = self.func.into_inner().unwrap().unwrap();
-        func(migrated)
+        func(false)
     }
 
     /// Return the job's result, resuming the panic if it panicked.
@@ -83,39 +83,42 @@ impl<F: FnOnce(bool) -> R + Send, R: Send> Job for StackJob<F, R> {
 /// The guard ensures that the job outlives its [`JobRef`]. When dropped, it
 /// removes the job from the queue or, if another thread has already taken
 /// it, waits for the job to complete.
-struct QueuedJob<'a, W: Fn(&AtomicBool)> {
+struct QueuedJob<'a, F: FnOnce(bool) -> R + Send, R: Send> {
     queue: &'a JobQueue,
-    job: &'a dyn Job,
-    done: &'a AtomicBool,
+    job: &'a StackJob<F, R>,
 
-    /// Function which waits until the flag passed to it is set.
-    wait: W,
+    /// The worker that pushed the job, or `None` if it was pushed by a thread
+    /// outside the pool.
+    worker: Option<&'a WorkerThread>,
 
     /// True once the job has been removed from the queue or completed.
     settled: bool,
 }
 
-impl<'a, W: Fn(&AtomicBool)> QueuedJob<'a, W> {
+impl<'a, F: FnOnce(bool) -> R + Send, R: Send> QueuedJob<'a, F, R> {
     /// Push `job` onto `queue` and return a guard for it.
     ///
-    /// `waiter` is the thread to wake when the job completes, and `wait` is a
-    /// function which blocks the current thread until it is woken and the
-    /// flag passed to `wait` is set.
-    fn push<F: FnOnce(bool) -> R + Send, R: Send>(
+    /// `worker` is the current thread's worker state, or `None` if the
+    /// current thread is not a pool worker.
+    fn push(
         queue: &'a JobQueue,
         job: &'a StackJob<F, R>,
-        waiter: Waiter,
-        wait: W,
+        worker: Option<&'a WorkerThread>,
     ) -> Self {
+        let waiter = match worker {
+            Some(worker) => Waiter::Worker(worker.index),
+            None => Waiter::Thread(thread::current()),
+        };
+
         // Safety: The returned guard borrows `job` and does not finish
         // dropping until the reference has been removed from the queue or
         // `job.done` has been set. The guard is never leaked.
         queue.push_back(unsafe { JobRef::new(job, &job.done, waiter) });
+
         QueuedJob {
             queue,
             job,
-            done: &job.done,
-            wait,
+            worker,
             settled: false,
         }
     }
@@ -133,7 +136,7 @@ impl<'a, W: Fn(&AtomicBool)> QueuedJob<'a, W> {
 
     /// Wait for the job to complete.
     fn wait(mut self) {
-        (self.wait)(self.done);
+        self.wait_inner();
         self.settled = true;
     }
 
@@ -141,12 +144,25 @@ impl<'a, W: Fn(&AtomicBool)> QueuedJob<'a, W> {
         if self.queue.remove(self.job) {
             return true;
         }
-        (self.wait)(self.done);
+        self.wait_inner();
         false
+    }
+
+    fn wait_inner(&self) {
+        let done = &self.job.done;
+        match self.worker {
+            // Execute other jobs while waiting.
+            Some(worker) => worker.wait_until(done),
+            None => {
+                while !done.load(Ordering::Acquire) {
+                    thread::park();
+                }
+            }
+        }
     }
 }
 
-impl<W: Fn(&AtomicBool)> Drop for QueuedJob<'_, W> {
+impl<F: FnOnce(bool) -> R + Send, R: Send> Drop for QueuedJob<'_, F, R> {
     fn drop(&mut self) {
         if !self.settled {
             self.reclaim_or_wait_inner();
@@ -174,6 +190,11 @@ impl JobQueue {
     fn push_back(&self, job: JobRef) {
         let mut jobs = self.jobs.lock().unwrap();
         jobs.push_back(job);
+
+        // This store pairs with the load of `num_sleeping` in
+        // `Registry::notify_new_job` to avoid lost wakeups. Stores which
+        // shrink the length can be relaxed, as a stale non-zero length only
+        // causes a wasted check for work.
         self.len.store(jobs.len(), Ordering::SeqCst);
     }
 
@@ -195,7 +216,7 @@ impl JobQueue {
         }
         let mut jobs = self.jobs.try_lock().ok()?;
         let job = jobs.pop_front();
-        self.len.store(jobs.len(), Ordering::SeqCst);
+        self.len.store(jobs.len(), Ordering::Relaxed);
         job
     }
 
@@ -205,7 +226,7 @@ impl JobQueue {
         }
         let mut jobs = self.jobs.lock().unwrap();
         let job = pop(&mut jobs);
-        self.len.store(jobs.len(), Ordering::SeqCst);
+        self.len.store(jobs.len(), Ordering::Relaxed);
         job
     }
 
@@ -216,7 +237,7 @@ impl JobQueue {
             return false;
         };
         jobs.remove(index);
-        self.len.store(jobs.len(), Ordering::SeqCst);
+        self.len.store(jobs.len(), Ordering::Relaxed);
         true
     }
 
@@ -230,11 +251,12 @@ struct WorkerInfo {
     deque: JobQueue,
 
     /// True if the worker is asleep and waiting to be woken.
-    asleep: Mutex<bool>,
+    ///
+    /// This is only modified while holding `sleep_lock`, but can be read
+    /// without it.
+    asleep: AtomicBool,
+    sleep_lock: Mutex<()>,
     wake: Condvar,
-
-    /// Copy of `asleep` which can be checked without taking the lock.
-    maybe_asleep: AtomicBool,
 }
 
 /// State shared by all threads in a pool.
@@ -253,9 +275,9 @@ impl Registry {
         let workers = (0..num_threads)
             .map(|_| WorkerInfo {
                 deque: JobQueue::new(),
-                asleep: Mutex::new(false),
+                asleep: AtomicBool::new(false),
+                sleep_lock: Mutex::new(()),
                 wake: Condvar::new(),
-                maybe_asleep: AtomicBool::new(false),
             })
             .collect();
         Registry {
@@ -305,18 +327,26 @@ impl Registry {
     /// Wake worker `index` if it is asleep. Returns true if it was asleep.
     fn wake_worker(&self, index: usize) -> bool {
         let worker = &self.workers[index];
-        if !worker.maybe_asleep.load(Ordering::SeqCst) {
+        if !worker.asleep.load(Ordering::SeqCst) {
             return false;
         }
-        let mut asleep = worker.asleep.lock().unwrap();
-        if !*asleep {
+        let guard = worker.sleep_lock.lock().unwrap();
+        if !worker.asleep.load(Ordering::SeqCst) {
             return false;
         }
-        *asleep = false;
-        worker.maybe_asleep.store(false, Ordering::SeqCst);
-        self.num_sleeping.fetch_sub(1, Ordering::SeqCst);
+        self.clear_asleep(worker);
+        drop(guard);
+
+        // Notify after releasing the lock, so the woken thread doesn't
+        // immediately block on it.
         worker.wake.notify_one();
         true
+    }
+
+    /// Mark `worker` as awake. Must be called while holding its sleep lock.
+    fn clear_asleep(&self, worker: &WorkerInfo) {
+        worker.asleep.store(false, Ordering::SeqCst);
+        self.num_sleeping.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn terminate(&self) {
@@ -333,16 +363,7 @@ impl Registry {
         let job = StackJob::new(|_migrated| {
             with_current_worker(|worker| op(worker.expect("job should run on a worker")))
         });
-        let queued = QueuedJob::push(
-            &self.injector,
-            &job,
-            Waiter::Thread(thread::current()),
-            |done| {
-                while !done.load(Ordering::Acquire) {
-                    thread::park();
-                }
-            },
-        );
+        let queued = QueuedJob::push(&self.injector, &job, None);
         self.notify_new_job();
         queued.wait();
         job.into_result()
@@ -459,23 +480,20 @@ impl WorkerThread {
         let info = self.info();
         let registry = &self.registry;
 
-        let mut asleep = info.asleep.lock().unwrap();
-        *asleep = true;
-        info.maybe_asleep.store(true, Ordering::SeqCst);
+        let mut guard = info.sleep_lock.lock().unwrap();
+        info.asleep.store(true, Ordering::SeqCst);
         registry.num_sleeping.fetch_add(1, Ordering::SeqCst);
 
         // Re-check for work after announcing that we are asleep. A thread
         // which pushes work or sets `done` after this check will see that we
         // are asleep and wake us.
         if done.load(Ordering::SeqCst) || registry.has_work() {
-            *asleep = false;
-            info.maybe_asleep.store(false, Ordering::SeqCst);
-            registry.num_sleeping.fetch_sub(1, Ordering::SeqCst);
+            registry.clear_asleep(info);
             return;
         }
 
-        while *asleep {
-            asleep = info.wake.wait(asleep).unwrap();
+        while info.asleep.load(Ordering::SeqCst) {
+            guard = info.wake.wait(guard).unwrap();
         }
     }
 }
@@ -541,12 +559,7 @@ where
     RB: Send,
 {
     let job_b = StackJob::new(|migrated| b(FnContext { migrated }));
-    let queued_b = QueuedJob::push(
-        &worker.info().deque,
-        &job_b,
-        Waiter::Worker(worker.index),
-        |done| worker.wait_until(done),
-    );
+    let queued_b = QueuedJob::push(&worker.info().deque, &job_b, Some(worker));
     worker.registry.notify_new_job();
 
     // If `a` panics, dropping `queued_b` removes `job_b` from the deque or
@@ -556,7 +569,7 @@ where
     // While waiting for a stolen `job_b`, `wait_until` runs other jobs from
     // the local deque or steals them.
     let result_b = if queued_b.reclaim_or_wait() {
-        job_b.run_inline(false)
+        job_b.run_inline()
     } else {
         job_b.into_result()
     };

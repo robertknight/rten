@@ -333,9 +333,9 @@ mod tests {
             let serial: i32 = $iter.map($item_sum).sum();
             let parallel: i32 = $iter
                 .into_par_iter()
+                .map($item_sum)
                 .collect_vec()
                 .into_iter()
-                .map($item_sum)
                 .sum();
 
             assert_eq!(serial, parallel);
@@ -413,21 +413,17 @@ mod tests {
     #[test]
     fn test_lanes_parallel_empty_lane() {
         let mut x = Tensor::<i32>::zeros(&[64, 0]);
-        let lane_lens: Vec<_> = x
+        let lane_lens = x
             .lanes(1)
             .into_par_iter()
-            .collect_vec()
-            .into_iter()
             .map(|lane| lane.len())
-            .collect();
+            .collect_vec();
         assert_eq!(lane_lens, [0; 64]);
-        let lane_lens: Vec<_> = x
+        let lane_lens = x
             .lanes_mut(1)
             .into_par_iter()
-            .collect_vec()
-            .into_iter()
             .map(|lane| lane.len())
-            .collect();
+            .collect_vec();
         assert_eq!(lane_lens, [0; 64]);
     }
 }

@@ -51,9 +51,9 @@
 //! ## Threading
 //!
 //! RTen automatically executes models using multiple threads. For this purpose
-//! it creates its own [`ThreadPool`] which is sized to match the number of physical cores. You can access this
-//! pool using [threading::thread_pool] if you want to run your own tasks in
-//! this pool.
+//! it creates its own [`ThreadPool`] which is sized to match the number of
+//! physical cores. You can access this pool using [threading::thread_pool] if
+//! you want to run your own tasks in this pool.
 //!
 //! # Supported models and hardware
 //!

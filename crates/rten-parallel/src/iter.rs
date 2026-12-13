@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::par_iter::ParIter;
 use crate::pool::{current_num_threads, join_context};
 
 /// An iterator which can be split and processed in parallel.
@@ -38,16 +39,6 @@ pub trait ParallelIterator: Sized + Send {
     /// Convert this into a serial iterator.
     fn into_serial(self) -> Self::Serial;
 
-    /// Return the minimum number of items to process in each piece.
-    fn min_len(&self) -> usize {
-        1
-    }
-
-    /// Return the maximum number of items to process in each piece.
-    fn max_len(&self) -> usize {
-        usize::MAX
-    }
-
     /// Iterate over pairs of items from `self` and `other`.
     ///
     /// The length is the minimum of the two lengths.
@@ -66,9 +57,9 @@ pub trait ParallelIterator: Sized + Send {
         }
     }
 
-    /// Set the minimum number of items to process in each piece.
-    fn with_min_len(self, min: usize) -> MinLen<Self> {
-        MinLen { base: self, min }
+    /// Map each item using `f`.
+    fn map<T, F: Fn(Self::Item) -> T + Clone + Send + Sync>(self, f: F) -> Map<Self, F> {
+        Map { base: self, f }
     }
 
     /// Call `f` for each item in parallel.
@@ -106,10 +97,11 @@ pub trait ParallelIterator: Sized + Send {
 
     /// Call `f` for each item in parallel and return the sum of the results.
     fn map_sum<F: Fn(Self::Item) -> usize + Sync>(self, f: F) -> usize {
-        let len = self.len();
-        let splitter = Splitter::new(len, self.min_len(), self.max_len());
-        let mut producer = ErasedProducer::new(self, &f);
-        drive(&mut producer, splitter, false)
+        let mut producer = ErasedProducer {
+            iter: Some(self),
+            f: &f,
+        };
+        drive(&mut producer, Splitter::new(), false)
     }
 
     /// Collect the items into a vector, preserving their order.
@@ -117,8 +109,19 @@ pub trait ParallelIterator: Sized + Send {
     where
         Self::Item: Send,
     {
+        self.collect_into_vec(Vec::new())
+    }
+
+    /// Collect the items into `vec`, replacing its contents, and return it.
+    ///
+    /// This allows reusing an existing allocation.
+    fn collect_into_vec(self, mut vec: Vec<Self::Item>) -> Vec<Self::Item>
+    where
+        Self::Item: Send,
+    {
         let len = self.len();
-        let mut vec = Vec::with_capacity(len);
+        vec.clear();
+        vec.reserve(len);
         vec.spare_capacity_mut()[..len]
             .par_iter_mut()
             .zip(self)
@@ -174,18 +177,7 @@ struct ErasedProducer<'a, P, F> {
     // This is an `Option` so that it can be taken by value by methods which
     // receive `&mut self`. It is `None` only after being taken.
     iter: Option<P>,
-    len: usize,
     f: &'a F,
-}
-
-impl<'a, P: ParallelIterator, F> ErasedProducer<'a, P, F> {
-    fn new(iter: P, f: &'a F) -> Self {
-        Self {
-            len: iter.len(),
-            iter: Some(iter),
-            f,
-        }
-    }
 }
 
 impl<P, F> DynProducer for ErasedProducer<'_, P, F>
@@ -194,13 +186,19 @@ where
     F: Fn(P::Item) -> usize + Sync,
 {
     fn len(&self) -> usize {
-        self.len
+        self.iter.as_ref().map_or(0, |iter| iter.len())
     }
 
     fn split_and_join(&mut self, index: usize, splitter: Splitter) -> usize {
         let (left, right) = self.iter.take().unwrap().split_at(index);
-        let mut left = ErasedProducer::new(left, self.f);
-        let mut right = ErasedProducer::new(right, self.f);
+        let mut left = ErasedProducer {
+            iter: Some(left),
+            f: self.f,
+        };
+        let mut right = ErasedProducer {
+            iter: Some(right),
+            f: self.f,
+        };
         join(&mut left, &mut right, splitter)
     }
 
@@ -209,24 +207,24 @@ where
     }
 }
 
-/// Splitting heuristic matching Rayon's `LengthSplitter`.
+/// Splitting heuristic based on Rayon's `LengthSplitter`.
 #[derive(Clone, Copy)]
 struct Splitter {
     splits: usize,
-    min: usize,
 }
 
 impl Splitter {
-    fn new(len: usize, min: usize, max: usize) -> Self {
-        let splits = current_num_threads().max(len / max.max(1));
-        Splitter {
-            splits,
-            min: min.max(1),
-        }
+    fn new() -> Self {
+        // With a single thread there is nothing to gain from splitting.
+        let splits = match current_num_threads() {
+            1 => 0,
+            n => n,
+        };
+        Splitter { splits }
     }
 
     fn try_split(&mut self, len: usize, migrated: bool) -> bool {
-        if len / 2 < self.min {
+        if len < 2 {
             return false;
         }
         if migrated {
@@ -290,14 +288,6 @@ impl<A: ParallelIterator, B: ParallelIterator> ParallelIterator for Zip<A, B> {
     fn into_serial(self) -> Self::Serial {
         self.a.into_serial().zip(self.b.into_serial())
     }
-
-    fn min_len(&self) -> usize {
-        self.a.min_len().max(self.b.min_len())
-    }
-
-    fn max_len(&self) -> usize {
-        self.a.max_len().min(self.b.max_len())
-    }
 }
 
 /// Iterator returned by [`ParallelIterator::enumerate`].
@@ -332,25 +322,19 @@ impl<P: ParallelIterator> ParallelIterator for Enumerate<P> {
         let len = self.base.len();
         (self.offset..self.offset + len).zip(self.base.into_serial())
     }
-
-    fn min_len(&self) -> usize {
-        self.base.min_len()
-    }
-
-    fn max_len(&self) -> usize {
-        self.base.max_len()
-    }
 }
 
-/// Iterator returned by [`ParallelIterator::with_min_len`].
-pub struct MinLen<P> {
+/// Iterator returned by [`ParallelIterator::map`].
+pub struct Map<P, F> {
     base: P,
-    min: usize,
+    f: F,
 }
 
-impl<P: ParallelIterator> ParallelIterator for MinLen<P> {
-    type Item = P::Item;
-    type Serial = P::Serial;
+impl<T, P: ParallelIterator, F: Fn(P::Item) -> T + Clone + Send + Sync> ParallelIterator
+    for Map<P, F>
+{
+    type Item = T;
+    type Serial = std::iter::Map<P::Serial, F>;
 
     fn len(&self) -> usize {
         self.base.len()
@@ -359,99 +343,28 @@ impl<P: ParallelIterator> ParallelIterator for MinLen<P> {
     fn split_at(self, index: usize) -> (Self, Self) {
         let (left, right) = self.base.split_at(index);
         (
-            MinLen {
+            Map {
                 base: left,
-                min: self.min,
+                f: self.f.clone(),
             },
-            MinLen {
+            Map {
                 base: right,
-                min: self.min,
+                f: self.f,
             },
         )
     }
 
     fn into_serial(self) -> Self::Serial {
-        self.base.into_serial()
-    }
-
-    fn min_len(&self) -> usize {
-        self.base.min_len().max(self.min)
-    }
-
-    fn max_len(&self) -> usize {
-        self.base.max_len()
-    }
-}
-
-/// Parallel iterator over a range of `usize` values.
-pub struct RangeIter(Range<usize>);
-
-impl ParallelIterator for RangeIter {
-    type Item = usize;
-    type Serial = Range<usize>;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn split_at(self, index: usize) -> (Self, Self) {
-        let mid = self.0.start + index;
-        (RangeIter(self.0.start..mid), RangeIter(mid..self.0.end))
-    }
-
-    fn into_serial(self) -> Range<usize> {
-        self.0
+        self.base.into_serial().map(self.f)
     }
 }
 
 impl IntoParallelIterator for Range<usize> {
     type Item = usize;
-    type Iter = RangeIter;
+    type Iter = ParIter<Range<usize>>;
 
-    fn into_par_iter(self) -> RangeIter {
-        RangeIter(self)
-    }
-}
-
-/// Parallel iterator over references to slice elements.
-pub struct SliceIter<'a, T>(&'a [T]);
-
-impl<'a, T: Sync> ParallelIterator for SliceIter<'a, T> {
-    type Item = &'a T;
-    type Serial = std::slice::Iter<'a, T>;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn split_at(self, index: usize) -> (Self, Self) {
-        let (left, right) = self.0.split_at(index);
-        (SliceIter(left), SliceIter(right))
-    }
-
-    fn into_serial(self) -> Self::Serial {
-        self.0.iter()
-    }
-}
-
-/// Parallel iterator over mutable references to slice elements.
-pub struct SliceIterMut<'a, T>(&'a mut [T]);
-
-impl<'a, T: Send> ParallelIterator for SliceIterMut<'a, T> {
-    type Item = &'a mut T;
-    type Serial = std::slice::IterMut<'a, T>;
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn split_at(self, index: usize) -> (Self, Self) {
-        let (left, right) = self.0.split_at_mut(index);
-        (SliceIterMut(left), SliceIterMut(right))
-    }
-
-    fn into_serial(self) -> Self::Serial {
-        self.0.iter_mut()
+    fn into_par_iter(self) -> Self::Iter {
+        self.into()
     }
 }
 
@@ -525,26 +438,26 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
 
 impl<'a, T: Sync> IntoParallelIterator for &'a [T] {
     type Item = &'a T;
-    type Iter = SliceIter<'a, T>;
+    type Iter = ParIter<std::slice::Iter<'a, T>>;
 
     fn into_par_iter(self) -> Self::Iter {
-        SliceIter(self)
+        self.iter().into()
     }
 }
 
 impl<'a, T: Send> IntoParallelIterator for &'a mut [T] {
     type Item = &'a mut T;
-    type Iter = SliceIterMut<'a, T>;
+    type Iter = ParIter<std::slice::IterMut<'a, T>>;
 
     fn into_par_iter(self) -> Self::Iter {
-        SliceIterMut(self)
+        self.iter_mut().into()
     }
 }
 
 /// Parallel iteration over shared slices.
 pub trait ParallelSlice<T: Sync> {
     /// Return a parallel iterator over references to elements.
-    fn par_iter(&self) -> SliceIter<'_, T>;
+    fn par_iter(&self) -> ParIter<std::slice::Iter<'_, T>>;
 
     /// Return a parallel iterator over `chunk_size` elements at a time.
     ///
@@ -553,8 +466,8 @@ pub trait ParallelSlice<T: Sync> {
 }
 
 impl<T: Sync> ParallelSlice<T> for [T] {
-    fn par_iter(&self) -> SliceIter<'_, T> {
-        SliceIter(self)
+    fn par_iter(&self) -> ParIter<std::slice::Iter<'_, T>> {
+        self.iter().into()
     }
 
     fn par_chunks(&self, chunk_size: usize) -> Chunks<'_, T> {
@@ -569,7 +482,7 @@ impl<T: Sync> ParallelSlice<T> for [T] {
 /// Parallel iteration over mutable slices.
 pub trait ParallelSliceMut<T: Send> {
     /// Return a parallel iterator over mutable references to elements.
-    fn par_iter_mut(&mut self) -> SliceIterMut<'_, T>;
+    fn par_iter_mut(&mut self) -> ParIter<std::slice::IterMut<'_, T>>;
 
     /// Return a parallel iterator over `chunk_size` elements at a time.
     ///
@@ -578,8 +491,8 @@ pub trait ParallelSliceMut<T: Send> {
 }
 
 impl<T: Send> ParallelSliceMut<T> for [T] {
-    fn par_iter_mut(&mut self) -> SliceIterMut<'_, T> {
-        SliceIterMut(self)
+    fn par_iter_mut(&mut self) -> ParIter<std::slice::IterMut<'_, T>> {
+        self.iter_mut().into()
     }
 
     fn par_chunks_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T> {
@@ -640,12 +553,11 @@ mod tests {
     }
 
     #[test]
-    fn test_with_min_len() {
-        let count = AtomicUsize::new(0);
-        (0..1000).into_par_iter().with_min_len(100).for_each(|_| {
-            count.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(count.load(Ordering::SeqCst), 1000);
+    fn test_map() {
+        for len in [0, 1, 1000] {
+            let items = (0..len).into_par_iter().map(|x| x * 2).collect_vec();
+            assert_eq!(items, (0..len).map(|x| x * 2).collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -676,5 +588,12 @@ mod tests {
             let items = (0..len).into_par_iter().collect_vec();
             assert_eq!(items, (0..len).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn test_collect_into_vec() {
+        let vec = vec![42; 5];
+        let items = (0..3).into_par_iter().collect_into_vec(vec);
+        assert_eq!(items, [0, 1, 2]);
     }
 }

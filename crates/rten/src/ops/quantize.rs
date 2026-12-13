@@ -429,26 +429,16 @@ where
 
 /// Return the minimum and maximum values in `data`, computed in parallel.
 fn par_min_max(data: &[f32]) -> (f32, f32) {
-    let chunk_size = 4096;
-
-    // Skip parallel dispatch for inputs that fit in one chunk.
-    if data.len() <= chunk_size {
-        return vecmath::MinMax::new(data).dispatch();
-    }
-
-    let mut chunk_min_max = vec![(f32::MAX, f32::MIN); data.len().div_ceil(chunk_size)];
-    chunk_min_max
-        .par_iter_mut()
-        .zip(data.par_chunks(chunk_size))
-        .for_each(|(min_max, chunk)| {
-            *min_max = vecmath::MinMax::new(chunk).dispatch();
-        });
-    chunk_min_max.into_iter().fold(
-        (f32::MAX, f32::MIN),
-        |(prev_min, prev_max), (chunk_min, chunk_max)| {
-            (chunk_min.min(prev_min), chunk_max.max(prev_max))
-        },
-    )
+    data.par_chunks(4096)
+        .map(|chunk| vecmath::MinMax::new(chunk).dispatch())
+        .collect_vec()
+        .into_iter()
+        .fold(
+            (f32::MAX, f32::MIN),
+            |(prev_min, prev_max), (chunk_min, chunk_max)| {
+                (chunk_min.min(prev_min), chunk_max.max(prev_max))
+            },
+        )
 }
 
 #[derive(Debug)]

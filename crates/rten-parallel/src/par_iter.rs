@@ -104,7 +104,7 @@ pub enum MaybeParallel<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> {
 }
 
 impl<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> MaybeParallel<PI, SI> {
-    pub fn for_each<F: Fn(PI::Item) + Send + Sync>(self, f: F) {
+    pub fn for_each<F: Fn(PI::Item) + Sync>(self, f: F) {
         match self {
             MaybeParallel::Serial(iter) => iter.for_each(f),
             MaybeParallel::Parallel(iter) => iter.for_each(f),
