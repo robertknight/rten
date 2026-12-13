@@ -807,6 +807,7 @@ name = "rten-parallel"
 version = "0.28.0"
 dependencies = [
  "rayon",
+ "rayon-core",
  "rten-base",
 ]
 

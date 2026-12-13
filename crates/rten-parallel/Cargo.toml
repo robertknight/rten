@@ -9,6 +9,7 @@ repository = "https://github.com/robertknight/rten"
 
 [dependencies]
 rayon = { workspace = true }
+rayon-core = { workspace = true }
 rten-base = { version = "0.28.0", path = "../rten-base" }
 
 [lib]
