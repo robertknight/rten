@@ -6,18 +6,21 @@
 //!
 //! The design follows Rayon's: each worker has a deque of jobs. `join` pushes
 //! its second closure onto the current worker's deque, runs the first closure
-//! and then either pops the second closure back and runs it, or, if another
+//! and then either takes the second closure back and runs it, or, if another
 //! worker stole it, executes other jobs until the stolen job completes.
 //! Threads outside the pool submit work via a shared injector queue.
 
-use std::any::Any;
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+
+mod job;
+
+use job::{Job, JobRef, Waiter};
 
 /// Number of rounds an idle worker searches for work before going to sleep.
 const SPIN_ROUNDS: u32 = 64;
@@ -26,175 +29,127 @@ const SPIN_ROUNDS: u32 = 64;
 /// yielding the thread.
 const BUSY_SPIN_ROUNDS: u32 = 16;
 
-/// Type-erased reference to a job.
-struct JobRef {
-    data: *const (),
-    execute_fn: unsafe fn(*const ()),
-}
-
-// Safety: Jobs are only created from `Send` closures.
-unsafe impl Send for JobRef {}
-
-impl JobRef {
-    /// Run the job.
-    ///
-    /// # Safety
-    ///
-    /// The job's data must still be alive, and the job must be executed at
-    /// most once.
-    unsafe fn execute(self) {
-        unsafe { (self.execute_fn)(self.data) }
-    }
-
-    fn id(&self) -> *const () {
-        self.data
-    }
-}
-
-/// Signal used to notify a waiting thread that a job has completed.
-trait Latch {
-    /// Set the latch.
-    ///
-    /// # Safety
-    ///
-    /// `this` may be invalidated as soon as the waiting thread observes that
-    /// the latch is set, so implementations must not access `this` after the
-    /// point where that happens.
-    unsafe fn set(this: *const Self);
-}
-
-/// Latch used by a worker thread waiting for a job it pushed onto its deque.
-///
-/// The waiting worker keeps executing other jobs while waiting, and may go to
-/// sleep if there are none, in which case setting the latch wakes it.
-struct SpinLatch<'r> {
-    done: AtomicBool,
-    registry: &'r Registry,
-    owner: usize,
-}
-
-impl<'r> SpinLatch<'r> {
-    fn new(worker: &'r WorkerThread) -> Self {
-        SpinLatch {
-            done: AtomicBool::new(false),
-            registry: &worker.registry,
-            owner: worker.index,
-        }
-    }
-
-    fn probe(&self) -> bool {
-        self.done.load(Ordering::Acquire)
-    }
-}
-
-impl Latch for SpinLatch<'_> {
-    unsafe fn set(this: *const Self) {
-        // Copy fields out before setting the flag, as the latch may be freed
-        // immediately after. The registry outlives the latch because the
-        // owning worker, which holds a reference to it, is waiting.
-        let (registry, owner) = unsafe { ((*this).registry as *const Registry, (*this).owner) };
-        unsafe { (*this).done.store(true, Ordering::SeqCst) };
-        unsafe { (*registry).wake_worker(owner) };
-    }
-}
-
-/// Latch used by a thread outside the pool to block until a job completes.
-struct LockLatch {
-    done: Mutex<bool>,
-    cond: Condvar,
-}
-
-impl LockLatch {
-    const fn new() -> Self {
-        LockLatch {
-            done: Mutex::new(false),
-            cond: Condvar::new(),
-        }
-    }
-
-    /// Block until the latch is set, then reset it.
-    fn wait_and_reset(&self) {
-        let mut done = self.done.lock().unwrap();
-        while !*done {
-            done = self.cond.wait(done).unwrap();
-        }
-        *done = false;
-    }
-}
-
-impl Latch for &LockLatch {
-    unsafe fn set(this: *const Self) {
-        // The `LockLatch` is thread-local storage of the waiting thread, so it
-        // outlives this call.
-        let latch: &LockLatch = unsafe { *this };
-        let mut done = latch.done.lock().unwrap();
-        *done = true;
-        latch.cond.notify_all();
-    }
-}
-
-enum JobResult<R> {
-    Pending,
-    Ok(R),
-    Panic(Box<dyn Any + Send>),
-}
-
 /// Job whose closure and result are stored on the stack of the thread that
 /// waits for it.
-struct StackJob<L, F, R> {
-    latch: L,
-    func: UnsafeCell<Option<F>>,
-    result: UnsafeCell<JobResult<R>>,
+struct StackJob<F, R> {
+    func: Mutex<Option<F>>,
+    result: Mutex<Option<thread::Result<R>>>,
+    done: AtomicBool,
 }
 
-impl<L: Latch, F: FnOnce(bool) -> R + Send, R: Send> StackJob<L, F, R> {
-    fn new(func: F, latch: L) -> Self {
+impl<F: FnOnce(bool) -> R + Send, R: Send> StackJob<F, R> {
+    fn new(func: F) -> Self {
         StackJob {
-            latch,
-            func: UnsafeCell::new(Some(func)),
-            result: UnsafeCell::new(JobResult::Pending),
+            func: Mutex::new(Some(func)),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
         }
-    }
-
-    /// Return a reference to this job which can be queued for execution.
-    ///
-    /// # Safety
-    ///
-    /// The job must stay alive until it has been executed, or until the
-    /// reference has been removed from the queue it was pushed onto.
-    unsafe fn as_job_ref(&self) -> JobRef {
-        JobRef {
-            data: self as *const Self as *const (),
-            execute_fn: Self::execute,
-        }
-    }
-
-    unsafe fn execute(this: *const ()) {
-        let this = this as *const Self;
-        let func = unsafe { (*(*this).func.get()).take().unwrap() };
-
-        // Jobs executed via a `JobRef` have been queued, so the `migrated`
-        // flag passed to the closure is true.
-        let result = match catch_unwind(AssertUnwindSafe(|| func(true))) {
-            Ok(r) => JobResult::Ok(r),
-            Err(payload) => JobResult::Panic(payload),
-        };
-        unsafe { *(*this).result.get() = result };
-        unsafe { Latch::set(&(*this).latch) };
     }
 
     /// Run the job on the current thread, for when it was not stolen.
     fn run_inline(self, migrated: bool) -> R {
-        let func = self.func.into_inner().unwrap();
+        let func = self.func.into_inner().unwrap().unwrap();
         func(migrated)
     }
 
     /// Return the job's result, resuming the panic if it panicked.
     fn into_result(self) -> R {
-        match self.result.into_inner() {
-            JobResult::Ok(r) => r,
-            JobResult::Panic(payload) => resume_unwind(payload),
-            JobResult::Pending => unreachable!("job was not executed"),
+        match self.result.into_inner().unwrap() {
+            Some(Ok(result)) => result,
+            Some(Err(payload)) => resume_unwind(payload),
+            None => unreachable!("job was not executed"),
+        }
+    }
+}
+
+impl<F: FnOnce(bool) -> R + Send, R: Send> Job for StackJob<F, R> {
+    fn run(&self) {
+        let func = self
+            .func
+            .lock()
+            .unwrap()
+            .take()
+            .expect("job should only be executed once");
+
+        // Jobs executed via a `JobRef` have been queued, so the `migrated`
+        // flag passed to the closure is true.
+        let result = catch_unwind(AssertUnwindSafe(|| func(true)));
+        *self.result.lock().unwrap() = Some(result);
+    }
+}
+
+/// Guard for a job pushed onto a queue.
+///
+/// The guard ensures that the job outlives its [`JobRef`]. When dropped, it
+/// removes the job from the queue or, if another thread has already taken
+/// it, waits for the job to complete.
+struct QueuedJob<'a, W: Fn(&AtomicBool)> {
+    queue: &'a JobQueue,
+    job: &'a dyn Job,
+    done: &'a AtomicBool,
+
+    /// Function which waits until the flag passed to it is set.
+    wait: W,
+
+    /// True once the job has been removed from the queue or completed.
+    settled: bool,
+}
+
+impl<'a, W: Fn(&AtomicBool)> QueuedJob<'a, W> {
+    /// Push `job` onto `queue` and return a guard for it.
+    ///
+    /// `waiter` is the thread to wake when the job completes, and `wait` is a
+    /// function which blocks the current thread until it is woken and the
+    /// flag passed to `wait` is set.
+    fn push<F: FnOnce(bool) -> R + Send, R: Send>(
+        queue: &'a JobQueue,
+        job: &'a StackJob<F, R>,
+        waiter: Waiter,
+        wait: W,
+    ) -> Self {
+        // Safety: The returned guard borrows `job` and does not finish
+        // dropping until the reference has been removed from the queue or
+        // `job.done` has been set. The guard is never leaked.
+        queue.push_back(unsafe { JobRef::new(job, &job.done, waiter) });
+        QueuedJob {
+            queue,
+            job,
+            done: &job.done,
+            wait,
+            settled: false,
+        }
+    }
+
+    /// Remove the job from the queue if no other thread has taken it, or
+    /// otherwise wait for it to complete.
+    ///
+    /// Returns true if the job was removed from the queue without being
+    /// executed.
+    fn reclaim_or_wait(mut self) -> bool {
+        let reclaimed = self.reclaim_or_wait_inner();
+        self.settled = true;
+        reclaimed
+    }
+
+    /// Wait for the job to complete.
+    fn wait(mut self) {
+        (self.wait)(self.done);
+        self.settled = true;
+    }
+
+    fn reclaim_or_wait_inner(&self) -> bool {
+        if self.queue.remove(self.job) {
+            return true;
+        }
+        (self.wait)(self.done);
+        false
+    }
+}
+
+impl<W: Fn(&AtomicBool)> Drop for QueuedJob<'_, W> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.reclaim_or_wait_inner();
         }
     }
 }
@@ -252,6 +207,17 @@ impl JobQueue {
         let job = pop(&mut jobs);
         self.len.store(jobs.len(), Ordering::SeqCst);
         job
+    }
+
+    /// Remove `job` from the queue. Returns false if it was not found.
+    fn remove(&self, job: &dyn Job) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(index) = jobs.iter().rposition(|queued| queued.is(job)) else {
+            return false;
+        };
+        jobs.remove(index);
+        self.len.store(jobs.len(), Ordering::SeqCst);
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -364,26 +330,32 @@ impl Registry {
     ///
     /// The current thread must not be a worker in this pool.
     fn run_cold<R: Send, F: FnOnce(&WorkerThread) -> R + Send>(&self, op: F) -> R {
-        thread_local! {
-            static LATCH: LockLatch = const { LockLatch::new() };
+        let job = StackJob::new(|_migrated| {
+            with_current_worker(|worker| op(worker.expect("job should run on a worker")))
+        });
+        let queued = QueuedJob::push(
+            &self.injector,
+            &job,
+            Waiter::Thread(thread::current()),
+            |done| {
+                while !done.load(Ordering::Acquire) {
+                    thread::park();
+                }
+            },
+        );
+        self.notify_new_job();
+        queued.wait();
+        job.into_result()
+    }
+
+    /// Wake the thread waiting for a job which has just been executed.
+    fn wake(&self, waiter: Waiter) {
+        match waiter {
+            Waiter::Worker(index) => {
+                self.wake_worker(index);
+            }
+            Waiter::Thread(thread) => thread.unpark(),
         }
-
-        LATCH.with(|latch| {
-            let job = StackJob::new(
-                |_migrated| {
-                    let worker = WorkerThread::current().expect("job should run on a worker");
-                    op(worker)
-                },
-                latch,
-            );
-
-            // Safety: We wait below for the job to complete before it is
-            // dropped.
-            self.injector.push_back(unsafe { job.as_job_ref() });
-            self.notify_new_job();
-            latch.wait_and_reset();
-            job.into_result()
-        })
     }
 }
 
@@ -397,37 +369,35 @@ struct WorkerThread {
 }
 
 thread_local! {
-    static CURRENT_WORKER: Cell<*const WorkerThread> = const { Cell::new(std::ptr::null()) };
+    static CURRENT_WORKER: OnceCell<WorkerThread> = const { OnceCell::new() };
+}
+
+/// Call `f` with the worker state for the current thread, or `None` if the
+/// current thread is not a pool worker.
+fn with_current_worker<R>(f: impl FnOnce(Option<&WorkerThread>) -> R) -> R {
+    CURRENT_WORKER.with(|worker| f(worker.get()))
 }
 
 fn worker_main(registry: Arc<Registry>, index: usize) {
-    let worker = WorkerThread {
-        registry,
-        index,
-        rng: Cell::new((index as u32).wrapping_mul(0x9E37_79B9) | 1),
-    };
-    CURRENT_WORKER.with(|current| current.set(&worker));
-    worker.wait_until(&worker.registry.terminate);
-    CURRENT_WORKER.with(|current| current.set(std::ptr::null()));
+    CURRENT_WORKER.with(|worker| {
+        let worker = worker.get_or_init(|| WorkerThread {
+            registry,
+            index,
+            rng: Cell::new((index as u32).wrapping_mul(0x9E37_79B9) | 1),
+        });
+        worker.wait_until(&worker.registry.terminate);
+    });
 }
 
 impl WorkerThread {
-    /// Return the worker state for the current thread, if it is a pool worker.
-    fn current() -> Option<&'static WorkerThread> {
-        let ptr = CURRENT_WORKER.with(|current| current.get());
-
-        // Safety: The pointer is set by `worker_main` for the lifetime of the
-        // worker loop, which encloses all code that runs on the worker.
-        unsafe { ptr.as_ref() }
-    }
-
     fn info(&self) -> &WorkerInfo {
         &self.registry.workers[self.index]
     }
 
-    fn push(&self, job: JobRef) {
-        self.info().deque.push_back(job);
-        self.registry.notify_new_job();
+    /// Execute a job and wake the thread waiting for it.
+    fn execute(&self, job: JobRef) {
+        let waiter = job.execute();
+        self.registry.wake(waiter);
     }
 
     fn pop_local(&self) -> Option<JobRef> {
@@ -468,8 +438,7 @@ impl WorkerThread {
         let mut idle_rounds = 0;
         while !done.load(Ordering::Acquire) {
             if let Some(job) = self.find_work() {
-                // Safety: Jobs in queues are alive until executed.
-                unsafe { job.execute() };
+                self.execute(job);
                 idle_rounds = 0;
             } else if idle_rounds < SPIN_ROUNDS {
                 if idle_rounds < BUSY_SPIN_ROUNDS {
@@ -527,7 +496,9 @@ impl FnContext {
 
 /// Run `a` and `b`, potentially in parallel, and return both results.
 ///
-/// When called from outside a pool, this runs in the global pool.
+/// When called from outside a pool, this runs in the global pool. If `a`
+/// panics, `b` may not be run. The panic is propagated after `b` has either
+/// completed or been discarded.
 pub fn join_context<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce(FnContext) -> RA + Send,
@@ -535,19 +506,23 @@ where
     RA: Send,
     RB: Send,
 {
-    if let Some(worker) = WorkerThread::current() {
-        return join_on_worker(worker, a, b, false);
-    }
+    with_current_worker(|worker| {
+        if let Some(worker) = worker {
+            return join_on_worker(worker, a, b, false);
+        }
 
-    let registry = global_registry();
-    if registry.num_threads() == 0 {
-        let ctx = FnContext { migrated: false };
-        return (a(ctx), b(ctx));
-    }
-    registry.run_cold(|worker| join_on_worker(worker, a, b, true))
+        let registry = global_registry();
+        if registry.num_threads() == 0 {
+            let ctx = FnContext { migrated: false };
+            return (a(ctx), b(ctx));
+        }
+        registry.run_cold(|worker| join_on_worker(worker, a, b, true))
+    })
 }
 
 /// Run `a` and `b`, potentially in parallel, and return both results.
+///
+/// See [`join_context`].
 pub fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -565,42 +540,28 @@ where
     RA: Send,
     RB: Send,
 {
-    let job_b = StackJob::new(|migrated| b(FnContext { migrated }), SpinLatch::new(worker));
+    let job_b = StackJob::new(|migrated| b(FnContext { migrated }));
+    let queued_b = QueuedJob::push(
+        &worker.info().deque,
+        &job_b,
+        Waiter::Worker(worker.index),
+        |done| worker.wait_until(done),
+    );
+    worker.registry.notify_new_job();
 
-    // Safety: We don't return until `job_b` has either been executed or
-    // popped from the deque.
-    let job_b_ref = unsafe { job_b.as_job_ref() };
-    let job_b_id = job_b_ref.id();
-    worker.push(job_b_ref);
+    // If `a` panics, dropping `queued_b` removes `job_b` from the deque or
+    // waits for the thread that took it.
+    let result_a = a(FnContext { migrated: injected });
 
-    let result_a = match catch_unwind(AssertUnwindSafe(|| a(FnContext { migrated: injected }))) {
-        Ok(result) => result,
-        Err(payload) => {
-            // `job_b` references this stack frame, so wait for it to finish
-            // before unwinding. If it was not stolen, the worker will find it
-            // on its local deque and execute it.
-            worker.wait_until(&job_b.latch.done);
-            resume_unwind(payload);
-        }
+    // While waiting for a stolen `job_b`, `wait_until` runs other jobs from
+    // the local deque or steals them.
+    let result_b = if queued_b.reclaim_or_wait() {
+        job_b.run_inline(false)
+    } else {
+        job_b.into_result()
     };
 
-    // Try to pop `job_b` back. Jobs above it on the deque were pushed by `a`
-    // and have already completed, so the first job popped is either `job_b`,
-    // or, if `job_b` was stolen, an older job which we can run while waiting.
-    while !job_b.latch.probe() {
-        let Some(job) = worker.pop_local() else {
-            worker.wait_until(&job_b.latch.done);
-            break;
-        };
-        if job.id() == job_b_id {
-            let result_b = job_b.run_inline(false);
-            return (result_a, result_b);
-        }
-        // Safety: Jobs in queues are alive until executed.
-        unsafe { job.execute() };
-    }
-
-    (result_a, job_b.into_result())
+    (result_a, result_b)
 }
 
 /// Error returned when a thread pool could not be created.
@@ -636,12 +597,10 @@ impl ThreadPool {
     ///
     /// Parallel operations started by `op` will use this pool's threads.
     pub fn install<R: Send, F: FnOnce() -> R + Send>(&self, op: F) -> R {
-        if let Some(worker) = WorkerThread::current()
-            && Arc::ptr_eq(&worker.registry, &self.registry)
-        {
-            return op();
-        }
-        self.registry.run_cold(|_| op())
+        with_current_worker(|worker| match worker {
+            Some(worker) if Arc::ptr_eq(&worker.registry, &self.registry) => op(),
+            _ => self.registry.run_cold(|_| op()),
+        })
     }
 
     /// Return the number of threads in the pool.
@@ -682,10 +641,10 @@ fn global_registry() -> &'static Arc<Registry> {
 /// This is the pool which the current thread belongs to, or the global pool
 /// if the current thread is not a pool worker.
 pub fn current_num_threads() -> usize {
-    let n = match WorkerThread::current() {
+    let n = with_current_worker(|worker| match worker {
         Some(worker) => worker.registry.num_threads(),
         None => global_registry().num_threads(),
-    };
+    });
     n.max(1)
 }
 
@@ -763,23 +722,40 @@ mod tests {
 
     #[test]
     fn test_panic_in_a() {
-        let pool = ThreadPool::new(2, |i| format!("test-{}", i)).unwrap();
-        let b_ran = AtomicUsize::new(0);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.install(|| {
-                join(
-                    || panic!("a panicked"),
-                    || {
-                        b_ran.fetch_add(1, Ordering::SeqCst);
-                    },
-                )
-            })
-        }));
-        assert!(result.is_err());
-        assert_eq!(b_ran.load(Ordering::SeqCst), 1);
+        // With one thread `b` is never stolen, so it is discarded when `a`
+        // panics. With two threads `b` is usually stolen while `a` sleeps, so
+        // `join` must wait for `b` to finish before propagating the panic.
+        for (n_threads, a_delay_ms) in [(1, 0), (2, 0), (2, 5)] {
+            let pool = ThreadPool::new(n_threads, |i| format!("test-{}", i)).unwrap();
+            let b_started = AtomicUsize::new(0);
+            let b_finished = AtomicUsize::new(0);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.install(|| {
+                    join(
+                        || {
+                            std::thread::sleep(std::time::Duration::from_millis(a_delay_ms));
+                            panic!("a panicked")
+                        },
+                        || {
+                            b_started.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            b_finished.fetch_add(1, Ordering::SeqCst);
+                        },
+                    )
+                })
+            }));
+            assert!(result.is_err());
 
-        // Pool remains usable after a panic.
-        assert_eq!(pool.install(|| fib(10)), 55);
+            let b_started = b_started.load(Ordering::SeqCst);
+            assert!(b_started <= 1);
+            assert_eq!(b_finished.load(Ordering::SeqCst), b_started);
+            if n_threads == 1 {
+                assert_eq!(b_started, 0);
+            }
+
+            // Pool remains usable after a panic.
+            assert_eq!(pool.install(|| fib(10)), 55);
+        }
     }
 
     #[test]
