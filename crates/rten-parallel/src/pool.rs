@@ -22,12 +22,13 @@ mod job;
 
 use job::{Job, JobRef, Waiter};
 
-/// Number of rounds an idle worker searches for work before going to sleep.
-const SPIN_ROUNDS: u32 = 64;
+/// Number of rounds an idle worker searches for work, with a spin-loop hint
+/// after each round, before it starts yielding.
+const BUSY_SPIN_ROUNDS: u32 = 1024;
 
-/// Number of initial idle rounds which use a spin-loop hint rather than
-/// yielding the thread.
-const BUSY_SPIN_ROUNDS: u32 = 16;
+/// Number of rounds an idle worker searches for work, yielding the thread
+/// after each round, before it goes to sleep.
+const YIELD_ROUNDS: u32 = 32;
 
 /// Job whose closure and result are stored on the stack of the thread that
 /// waits for it.
@@ -472,7 +473,7 @@ impl WorkerThread {
             if let Some(job) = self.find_work() {
                 self.execute(job);
                 idle_rounds = 0;
-            } else if idle_rounds < SPIN_ROUNDS {
+            } else if idle_rounds < BUSY_SPIN_ROUNDS + YIELD_ROUNDS {
                 if idle_rounds < BUSY_SPIN_ROUNDS {
                     std::hint::spin_loop();
                 } else {
