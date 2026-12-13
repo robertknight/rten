@@ -87,8 +87,9 @@ struct QueuedJob<'a, F: FnOnce(bool) -> R + Send, R: Send> {
     queue: &'a JobQueue,
     job: &'a StackJob<F, R>,
 
-    /// The worker that pushed the job, or `None` if it was pushed by a thread
-    /// outside the pool.
+    /// The current thread's worker state, or `None` if the current thread is
+    /// not a pool worker. A worker runs other jobs from its own pool while
+    /// waiting for the queued job to complete.
     worker: Option<&'a WorkerThread>,
 
     /// True once the job has been removed from the queue or completed.
@@ -98,18 +99,15 @@ struct QueuedJob<'a, F: FnOnce(bool) -> R + Send, R: Send> {
 impl<'a, F: FnOnce(bool) -> R + Send, R: Send> QueuedJob<'a, F, R> {
     /// Push `job` onto `queue` and return a guard for it.
     ///
-    /// `worker` is the current thread's worker state, or `None` if the
-    /// current thread is not a pool worker.
+    /// `waiter` identifies the current thread, for the thread which executes
+    /// the job to wake. `worker` is the current thread's worker state, or
+    /// `None` if the current thread is not a pool worker.
     fn push(
         queue: &'a JobQueue,
         job: &'a StackJob<F, R>,
+        waiter: Waiter,
         worker: Option<&'a WorkerThread>,
     ) -> Self {
-        let waiter = match worker {
-            Some(worker) => Waiter::Worker(worker.index),
-            None => Waiter::Thread(thread::current()),
-        };
-
         // Safety: The returned guard borrows `job` and does not finish
         // dropping until the reference has been removed from the queue or
         // `job.done` has been set. The guard is never leaked.
@@ -358,12 +356,22 @@ impl Registry {
 
     /// Run `op` on a worker in this pool and block until it completes.
     ///
-    /// The current thread must not be a worker in this pool.
-    fn run_cold<R: Send, F: FnOnce(&WorkerThread) -> R + Send>(&self, op: F) -> R {
+    /// `current` is the worker state of the current thread, which must not be
+    /// a worker in this pool. If the current thread is a worker in another
+    /// pool, it runs jobs from that pool while waiting.
+    fn run_cold<R: Send, F: FnOnce(&WorkerThread) -> R + Send>(
+        &self,
+        current: Option<&WorkerThread>,
+        op: F,
+    ) -> R {
         let job = StackJob::new(|_migrated| {
             with_current_worker(|worker| op(worker.expect("job should run on a worker")))
         });
-        let queued = QueuedJob::push(&self.injector, &job, None);
+        let waiter = match current {
+            Some(worker) => Waiter::OtherPoolWorker(worker.registry.clone(), worker.index),
+            None => Waiter::Thread(thread::current()),
+        };
+        let queued = QueuedJob::push(&self.injector, &job, waiter, current);
         self.notify_new_job();
         queued.wait();
         job.into_result()
@@ -374,6 +382,9 @@ impl Registry {
         match waiter {
             Waiter::Worker(index) => {
                 self.wake_worker(index);
+            }
+            Waiter::OtherPoolWorker(registry, index) => {
+                registry.wake_worker(index);
             }
             Waiter::Thread(thread) => thread.unpark(),
         }
@@ -534,7 +545,7 @@ where
             let ctx = FnContext { migrated: false };
             return (a(ctx), b(ctx));
         }
-        registry.run_cold(|worker| join_on_worker(worker, a, b, true))
+        registry.run_cold(None, |worker| join_on_worker(worker, a, b, true))
     })
 }
 
@@ -559,7 +570,12 @@ where
     RB: Send,
 {
     let job_b = StackJob::new(|migrated| b(FnContext { migrated }));
-    let queued_b = QueuedJob::push(&worker.info().deque, &job_b, Some(worker));
+    let queued_b = QueuedJob::push(
+        &worker.info().deque,
+        &job_b,
+        Waiter::Worker(worker.index),
+        Some(worker),
+    );
     worker.registry.notify_new_job();
 
     // If `a` panics, dropping `queued_b` removes `job_b` from the deque or
@@ -612,7 +628,7 @@ impl ThreadPool {
     pub fn install<R: Send, F: FnOnce() -> R + Send>(&self, op: F) -> R {
         with_current_worker(|worker| match worker {
             Some(worker) if Arc::ptr_eq(&worker.registry, &self.registry) => op(),
-            _ => self.registry.run_cold(|_| op()),
+            worker => self.registry.run_cold(worker, |_| op()),
         })
     }
 
@@ -787,6 +803,23 @@ mod tests {
         let pool_b = ThreadPool::new(3, |i| format!("b-{}", i)).unwrap();
         let n = pool_a.install(|| pool_b.install(current_num_threads));
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn test_install_cross_pool_reentrant() {
+        // Pool A's only worker waits for a job in pool B, which needs pool A.
+        // This deadlocks unless the waiting worker keeps running jobs from
+        // its own pool. Run on a separate thread so a deadlock fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool_a = ThreadPool::new(1, |i| format!("a-{}", i)).unwrap();
+            let pool_b = ThreadPool::new(1, |i| format!("b-{}", i)).unwrap();
+            let result = pool_a.install(|| pool_b.install(|| pool_a.install(|| fib(10))));
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(result, Ok(55));
     }
 
     #[test]

@@ -6,8 +6,11 @@
 //! until the reference has been executed or dropped.
 
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
+
+use super::Registry;
 
 /// Work which can be executed by a pool thread.
 pub(super) trait Job: Sync {
@@ -17,10 +20,13 @@ pub(super) trait Job: Sync {
 
 /// Thread to wake after a job has been executed.
 pub(super) enum Waiter {
-    /// A worker in the pool, identified by its index.
+    /// A worker in the pool which executes the job, identified by its index.
     Worker(usize),
 
-    /// A thread outside the pool, which parks while it waits.
+    /// A worker in a different pool than the one which executes the job.
+    OtherPoolWorker(Arc<Registry>, usize),
+
+    /// A thread outside any pool, which parks while it waits.
     Thread(Thread),
 }
 
