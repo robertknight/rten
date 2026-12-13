@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 
 [dependencies]
+num_cpus = "1.16.0"
 rten-base = { version = "0.28.0", path = "../rten-base" }
 
 [dev-dependencies]

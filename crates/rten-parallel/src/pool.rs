@@ -19,8 +19,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 mod job;
+mod num_threads;
 
 use job::{Job, JobRef, Waiter};
+use num_threads::default_num_threads;
 
 /// Number of rounds an idle worker searches for work, with a spin-loop hint
 /// after each round, before it starts yielding.
@@ -541,7 +543,7 @@ where
             return join_on_worker(worker, a, b, false);
         }
 
-        let registry = global_registry();
+        let registry = &ThreadPool::global().registry;
         if registry.num_threads() == 0 {
             let ctx = FnContext { migrated: false };
             return (a(ctx), b(ctx));
@@ -623,10 +625,36 @@ impl ThreadPool {
         Ok(ThreadPool { registry })
     }
 
+    /// Return the global pool, creating it on first use.
+    ///
+    /// This pool is used by parallel operations which are started outside of
+    /// any pool.
+    ///
+    /// The number of threads is chosen for CPU-bound work. It defaults to the
+    /// number of physical cores, or the number of performance cores on
+    /// systems which have a mix of performance and efficiency cores. This can
+    /// be overridden by setting the `RTEN_NUM_THREADS` environment variable
+    /// to a number between 1 and the logical core count.
+    ///
+    /// If threads cannot be spawned (eg. on WebAssembly) the global pool has
+    /// no threads and operations run on the calling thread.
+    pub fn global() -> &'static ThreadPool {
+        static GLOBAL: OnceLock<ThreadPool> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            let registry =
+                Registry::spawn(default_num_threads(), &|index| format!("rten-{}", index))
+                    .unwrap_or_else(|_| Arc::new(Registry::new(0)));
+            ThreadPool { registry }
+        })
+    }
+
     /// Run `op` in this pool.
     ///
     /// Parallel operations started by `op` will use this pool's threads.
     pub fn install<R: Send, F: FnOnce() -> R + Send>(&self, op: F) -> R {
+        if self.registry.num_threads() == 0 {
+            return op();
+        }
         with_current_worker(|worker| match worker {
             Some(worker) if Arc::ptr_eq(&worker.registry, &self.registry) => op(),
             worker => self.registry.run_cold(worker, |_| op()),
@@ -653,19 +681,6 @@ impl std::fmt::Debug for ThreadPool {
     }
 }
 
-/// Return the registry for the global pool, creating it on first use.
-///
-/// If threads cannot be spawned (eg. on WebAssembly) the global registry has
-/// no workers and parallel operations run on the calling thread.
-fn global_registry() -> &'static Arc<Registry> {
-    static GLOBAL: OnceLock<Arc<Registry>> = OnceLock::new();
-    GLOBAL.get_or_init(|| {
-        let num_threads = thread::available_parallelism().map_or(1, |n| n.get());
-        Registry::spawn(num_threads, &|index| format!("rten-global-{}", index))
-            .unwrap_or_else(|_| Arc::new(Registry::new(0)))
-    })
-}
-
 /// Return the number of threads in the current pool.
 ///
 /// This is the pool which the current thread belongs to, or the global pool
@@ -673,7 +688,7 @@ fn global_registry() -> &'static Arc<Registry> {
 pub fn current_num_threads() -> usize {
     let n = with_current_worker(|worker| match worker {
         Some(worker) => worker.registry.num_threads(),
-        None => global_registry().num_threads(),
+        None => ThreadPool::global().registry.num_threads(),
     });
     n.max(1)
 }
@@ -682,7 +697,9 @@ pub fn current_num_threads() -> usize {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{ThreadPool, current_num_threads, join, join_context};
+    use std::sync::Arc;
+
+    use super::{Registry, ThreadPool, current_num_threads, join, join_context};
 
     fn fib(n: u32) -> u64 {
         if n < 2 {
@@ -821,6 +838,28 @@ mod tests {
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(result, Ok(55));
+    }
+
+    #[test]
+    fn test_global() {
+        let pool = ThreadPool::global();
+        assert_eq!(current_num_threads(), pool.current_num_threads());
+        assert_eq!(
+            pool.install(current_num_threads),
+            pool.current_num_threads()
+        );
+        assert_eq!(pool.install(|| fib(10)), 55);
+    }
+
+    #[test]
+    fn test_install_no_threads() {
+        let pool = ThreadPool {
+            registry: Arc::new(Registry::new(0)),
+        };
+        let thread_id = std::thread::current().id();
+        let (install_thread_id, result) = pool.install(|| (std::thread::current().id(), fib(10)));
+        assert_eq!(install_thread_id, thread_id);
+        assert_eq!(result, 55);
     }
 
     #[test]
