@@ -654,7 +654,6 @@ dependencies = [
  "libm",
  "memmap2",
  "num_cpus",
- "rayon",
  "rten-base",
  "rten-bench",
  "rten-fft",
@@ -745,7 +744,6 @@ dependencies = [
 name = "rten-gemm"
 version = "0.28.0"
 dependencies = [
- "rayon",
  "rten-base",
  "rten-bench",
  "rten-parallel",
@@ -858,7 +856,6 @@ dependencies = [
 name = "rten-tensor"
 version = "0.28.0"
 dependencies = [
- "rayon",
  "rten-base",
  "rten-bench",
  "rten-parallel",

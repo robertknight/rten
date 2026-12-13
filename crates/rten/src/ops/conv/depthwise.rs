@@ -1,9 +1,8 @@
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
-use rayon::prelude::*;
 use rten_base::unroll::unroll_loop;
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 use rten_tensor::prelude::*;
 use rten_tensor::{AssumeInit, NdTensor, NdTensorView, NdTensorViewMut};
 use smallvec::SmallVec;
@@ -342,7 +341,7 @@ impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default>
                 .axis_iter_mut(0)
                 .into_par_iter()
                 .enumerate()
-                .map_sum_erased(|(out_chan, mut out_chans)| {
+                .map_sum(|(out_chan, mut out_chans)| {
                     let mut out_chans = out_chans
                         .reshaped_mut([1, out_chans.size(0), out_chans.size(1)])
                         .unwrap();

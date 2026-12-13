@@ -1,8 +1,6 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
-
-use crate::ErasedForEach;
+use crate::prelude::*;
 
 /// Initialize chunks of a buffer in parallel.
 ///
@@ -31,7 +29,7 @@ pub fn par_init_chunks<T: Send>(
     let buf = &mut vec.spare_capacity_mut()[..len];
     buf.par_chunks_mut(chunk_size)
         .enumerate()
-        .for_each_erased(|(idx, chunk)| {
+        .for_each(|(idx, chunk)| {
             let ptr = chunk.as_ptr();
             let len = chunk.len();
 

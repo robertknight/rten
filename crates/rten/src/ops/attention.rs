@@ -3,10 +3,9 @@
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use rten_base::bit_set::BitSet;
 use rten_gemm::{GemmExecutor, GemmInputA, GemmInputB, GemmUninitOptions};
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
@@ -56,7 +55,7 @@ fn add_softmax_in_place(
     qk.lanes_mut(axis)
         .into_par_iter()
         .zip(m.lanes(axis).into_par_iter())
-        .for_each_erased(|(mut qk_inner, m_inner)| {
+        .for_each(|(mut qk_inner, m_inner)| {
             // OK, as we made the lanes contiguous above.
             let qk_inner = qk_inner.as_slice_mut().unwrap();
             for (qk, m) in qk_inner.iter_mut().zip(m_inner) {
@@ -368,7 +367,7 @@ fn concat_kv_cache(
     out.inner_iter_mut::<2>()
         .into_par_iter()
         .enumerate()
-        .for_each_erased(|(i, mut block)| {
+        .for_each(|(i, mut block)| {
             let b = i / kv_heads;
             let h = i % kv_heads;
             block.slice_mut(..past_seq).init_from(&past.slice([b, h]));
@@ -605,7 +604,7 @@ fn sdpa_multi_head(
         .inner_iter_mut::<2>()
         .into_par_iter()
         .enumerate()
-        .for_each_erased(|(i, out)| {
+        .for_each(|(i, out)| {
             let b = i / q_heads;
             let h = i % q_heads;
             let kv_head = h / kv_factor;

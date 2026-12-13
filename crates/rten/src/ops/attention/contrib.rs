@@ -1,7 +1,6 @@
 //! ONNX Runtime contrib attention operators.
 
-use rayon::prelude::*;
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 
 use rten_base::bit_set::BitSet;
 use rten_gemm::GemmExecutor;
@@ -755,7 +754,7 @@ impl GroupQueryAttention {
             .inner_iter_mut::<2>()
             .into_par_iter()
             .enumerate()
-            .for_each_erased(|(i, out)| {
+            .for_each(|(i, out)| {
                 let b = i / num_heads;
                 let h = i % num_heads;
                 let kv_head = h / kv_factor;

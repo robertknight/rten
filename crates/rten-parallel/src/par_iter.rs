@@ -1,52 +1,28 @@
-//! [`ParIter`] utility to simplify implementing Rayon's parallel iterator traits.
-use rayon::iter::plumbing::{Consumer, Producer, ProducerCallback, UnindexedConsumer, bridge};
-use rayon::prelude::*;
+//! [`ParIter`] utility to simplify implementing parallel iterators.
 
 use rten_base::iter::SplitIterator;
 
-use crate::erased::ErasedForEach;
+use crate::prelude::*;
 
-/// Wraps a splittable iterator to implement Rayon's parallel iterator traits.
+/// Wraps a splittable iterator to implement [`ParallelIterator`].
 ///
-/// This type makes it easy to implement Rayon's parallel iterator traits
-/// ([`ParallelIterator`], [`IndexedParallelIterator`]) for custom iterators.
-/// Adding Rayon support to an iterator using this type requires implementing
-/// the following traits for the iterator:
-///
-/// 1. [`DoubleEndedIterator`] and [`ExactSizeIterator`]. These are requirements
-///    for Rayon's [`IndexedParallelIterator`]. The [`DoubleEndedIterator`]
-///    implementation is not actually needed for most uses, so a simple but
-///    slow implementation will suffice.
-///    See <https://github.com/rayon-rs/rayon/issues/1053>.
-/// 2. [`SplitIterator`] to define how Rayon should split the iterator
-///
-/// With these traits implemented, a parallel iterator can be created using
-/// `ParIter::from(iter)`. For improved ergonomics, you can also implement
-/// Rayon's [`IntoParallelIterator`] trait using [`ParIter<I>`] as the parallel
-/// iterator associated type.
+/// To add parallel iteration support to a custom iterator, implement
+/// [`ExactSizeIterator`] and [`SplitIterator`] for it. A parallel iterator can
+/// then be created using `ParIter::from(iter)`. For improved ergonomics, you
+/// can also implement [`IntoParallelIterator`] using [`ParIter<I>`] as the
+/// parallel iterator type.
 ///
 /// # Example
 ///
-/// This is a minimal example showing how to add Rayon support to a custom
-/// iterator type.
-///
 /// ```
-/// use rayon::iter::{ParallelIterator, IntoParallelIterator};
-///
 /// use rten_base::iter::SplitIterator;
 /// use rten_parallel::par_iter::ParIter;
+/// use rten_parallel::prelude::*;
 ///
 /// #[derive(Clone)]
 /// struct CustomRange {
 ///     start: u32,
 ///     end: u32,
-/// }
-///
-/// impl CustomRange {
-///     fn new(start: u32, end: u32) -> Self {
-///         assert!(start <= end);
-///         Self { start, end }
-///     }
 /// }
 ///
 /// impl Iterator for CustomRange {
@@ -70,26 +46,12 @@ use crate::erased::ErasedForEach;
 ///
 /// impl ExactSizeIterator for CustomRange {}
 ///
-/// // DoubleEndedIterator is currently necessary, but usually unused. A crude
-/// // but simple implementation will suffice.
-/// impl DoubleEndedIterator for CustomRange {
-///     fn next_back(&mut self) -> Option<Self::Item> {
-///         if self.start < self.end {
-///             let item = self.end - 1;
-///             self.end -= 1;
-///             Some(item)
-///         } else {
-///             None
-///         }
-///     }
-/// }
-///
 /// impl SplitIterator for CustomRange {
 ///     fn split_at(self, index: usize) -> (Self, Self) {
-///         assert!(index < self.len());
-///         let left = CustomRange { start: self.start, end: self.start + index as u32 };
-///         let right = CustomRange { start: self.start + index as u32, end: self.end };
-///         debug_assert_eq!(left.len() + right.len(), self.len());
+///         assert!(index <= self.len());
+///         let mid = self.start + index as u32;
+///         let left = CustomRange { start: self.start, end: mid };
+///         let right = CustomRange { start: mid, end: self.end };
 ///         (left, right)
 ///     }
 /// }
@@ -103,14 +65,10 @@ use crate::erased::ErasedForEach;
 ///     }
 /// }
 ///
-/// let range = CustomRange::new(0, 100);
-///
-/// // Process items in serial.
-/// let serial_nums: Vec<_> = range.clone().map(|x| x * x).collect();
-///
-/// // Process items in parallel.
-/// let par_nums: Vec<_> = range.into_par_iter().map(|x| x * x).collect();
-/// assert_eq!(par_nums, serial_nums);
+/// let range = CustomRange { start: 0, end: 100 };
+/// let serial_sum: usize = range.clone().map(|x| x as usize).sum();
+/// let par_sum = range.into_par_iter().map_sum(|x| x as usize);
+/// assert_eq!(par_sum, serial_sum);
 /// ```
 pub struct ParIter<I: SplitIterator>(I);
 
@@ -120,59 +78,21 @@ impl<I: SplitIterator> From<I> for ParIter<I> {
     }
 }
 
-impl<I: SplitIterator + DoubleEndedIterator + Send> ParallelIterator for ParIter<I>
-where
-    <I as Iterator>::Item: Send,
-{
+impl<I: SplitIterator + Send> ParallelIterator for ParIter<I> {
     type Item = I::Item;
-
-    fn drive_unindexed<C>(self, consumer: C) -> C::Result
-    where
-        C: UnindexedConsumer<Self::Item>,
-    {
-        bridge(self, consumer)
-    }
-
-    fn opt_len(&self) -> Option<usize> {
-        Some(ExactSizeIterator::len(&self.0))
-    }
-}
-
-impl<I: SplitIterator + DoubleEndedIterator + Send> IndexedParallelIterator for ParIter<I>
-where
-    <I as Iterator>::Item: Send,
-{
-    fn drive<C>(self, consumer: C) -> C::Result
-    where
-        C: Consumer<Self::Item>,
-    {
-        bridge(self, consumer)
-    }
+    type Serial = I;
 
     fn len(&self) -> usize {
         ExactSizeIterator::len(&self.0)
     }
 
-    fn with_producer<CB>(self, callback: CB) -> CB::Output
-    where
-        CB: ProducerCallback<Self::Item>,
-    {
-        callback.callback(self)
-    }
-}
-
-impl<I: SplitIterator + DoubleEndedIterator + Send> Producer for ParIter<I> {
-    type Item = I::Item;
-
-    type IntoIter = I;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0
-    }
-
     fn split_at(self, index: usize) -> (Self, Self) {
-        let (left_inner, right_inner) = SplitIterator::split_at(self.0, index);
-        (Self(left_inner), Self(right_inner))
+        let (left, right) = SplitIterator::split_at(self.0, index);
+        (Self(left), Self(right))
+    }
+
+    fn into_serial(self) -> I {
+        self.0
     }
 }
 
@@ -183,31 +103,27 @@ pub enum MaybeParallel<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> {
     Parallel(PI),
 }
 
-impl<PI: IndexedParallelIterator, SI: Iterator<Item = PI::Item>> MaybeParallel<PI, SI> {
+impl<PI: ParallelIterator, SI: Iterator<Item = PI::Item>> MaybeParallel<PI, SI> {
     pub fn for_each<F: Fn(PI::Item) + Send + Sync>(self, f: F) {
         match self {
             MaybeParallel::Serial(iter) => iter.for_each(f),
-            MaybeParallel::Parallel(iter) => iter.for_each_erased(f),
+            MaybeParallel::Parallel(iter) => iter.for_each(f),
         }
     }
 }
 
-/// Trait which allows use of Rayon parallelism to be conditionally enabled.
-///
-/// See <https://crates.io/crates/rayon-cond> for a more full-featured alternative.
+/// Trait which allows parallelism to be conditionally enabled.
 pub trait MaybeParIter {
     type Item;
     type ParIter: ParallelIterator<Item = Self::Item>;
     type Iter: Iterator<Item = Self::Item>;
 
     /// Return an iterator which executes either in serial on the current
-    /// thread, or in parallel in a Rayon thread pool if `parallel` is true.
+    /// thread, or in parallel in the current thread pool if `parallel` is true.
     fn maybe_par_iter(self, parallel: bool) -> MaybeParallel<Self::ParIter, Self::Iter>;
 }
 
-impl<Item, I: rayon::iter::IntoParallelIterator<Item = Item> + IntoIterator<Item = Item>>
-    MaybeParIter for I
-{
+impl<Item, I: IntoParallelIterator<Item = Item> + IntoIterator<Item = Item>> MaybeParIter for I {
     type Item = Item;
     type ParIter = I::Iter;
     type Iter = I::IntoIter;

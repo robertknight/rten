@@ -8,8 +8,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 
 [dependencies]
-rayon = { workspace = true }
 rten-base = { version = "0.28.0", path = "../rten-base" }
+
+[dev-dependencies]
+rayon = { workspace = true }
 
 [lib]
 crate-type = ["lib"]

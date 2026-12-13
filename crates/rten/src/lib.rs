@@ -51,9 +51,7 @@
 //! ## Threading
 //!
 //! RTen automatically executes models using multiple threads. For this purpose
-//! it creates its own Rayon
-//! [ThreadPool](https://docs.rs/rayon/latest/rayon/struct.ThreadPool.html)
-//! which is sized to match the number of physical cores. You can access this
+//! it creates its own [`ThreadPool`] which is sized to match the number of physical cores. You can access this
 //! pool using [threading::thread_pool] if you want to run your own tasks in
 //! this pool.
 //!

@@ -3,11 +3,10 @@
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
-use rayon::prelude::*;
 use rten_base::iter::range_chunks;
 use rten_base::num::AsUsize;
-use rten_parallel::ErasedForEach;
 use rten_parallel::par_iter::ParIter;
+use rten_parallel::prelude::*;
 use rten_simd::ops::{BitOps, Extend, IntOps, Interleave, NumOps, ToFloat};
 use rten_simd::{Isa, Simd, SimdOp};
 use rten_tensor::{AsView, AssumeInit, Contiguous, Layout, NdTensor, NdTensorView};
@@ -117,7 +116,7 @@ impl BlockQuantizedGemm {
 
                 ParIter::from(range_chunks(0..n, col_block))
                     .zip(out_row.par_chunks_mut(col_block))
-                    .for_each_erased(|(col_range, out_row_chunk)| match lhs_row {
+                    .for_each(|(col_range, out_row_chunk)| match lhs_row {
                         LhsRow::Quant { data, scales } => {
                             let op = VecDotMatrixQuant {
                                 lhs_data: data,

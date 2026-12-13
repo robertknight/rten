@@ -1,6 +1,6 @@
-use rayon::prelude::*;
 use rten_base::iter::SplitIterator;
 use rten_parallel::par_iter::ParIter;
+use rten_parallel::prelude::*;
 
 use super::{
     AxisChunks, AxisChunksMut, AxisIter, AxisIterMut, InnerIter, InnerIterBase, InnerIterMut, Iter,
@@ -298,7 +298,7 @@ impl<T: Sync + Send> IntoParallelIterator for LanesMut<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use rayon::prelude::*;
+    use rten_parallel::prelude::*;
 
     use crate::rng::XorShiftRng;
     use crate::{AsView, Tensor};
@@ -314,7 +314,7 @@ mod tests {
             let mut rng = XorShiftRng::new(1234);
             let $x = Tensor::<f32>::rand(&[4, 8, 16, 32], &mut rng);
             let serial: Vec<_> = $iter.collect();
-            let parallel: Vec<_> = $iter.into_par_iter().collect();
+            let parallel: Vec<_> = $iter.into_par_iter().collect_vec();
             assert_eq!(serial, parallel);
         };
     }
@@ -331,7 +331,12 @@ mod tests {
             let mut $x =
                 Tensor::<i32>::from_simple_fn(&[4, 8, 16, 32], || (rng.next_f32() * 100.) as i32);
             let serial: i32 = $iter.map($item_sum).sum();
-            let parallel: i32 = $iter.into_par_iter().map($item_sum).sum();
+            let parallel: i32 = $iter
+                .into_par_iter()
+                .collect_vec()
+                .into_iter()
+                .map($item_sum)
+                .sum();
 
             assert_eq!(serial, parallel);
         };
@@ -347,7 +352,7 @@ mod tests {
             let $x = Tensor::<f32>::rand(&[4, 8, 16, 32], &mut rng);
 
             let serial: Vec<_> = $iter.collect();
-            let parallel: Vec<_> = $iter.into_par_iter().collect();
+            let parallel: Vec<_> = $iter.into_par_iter().collect_vec();
 
             let serial_items: Vec<f32> = serial.into_iter().flatten().copied().collect();
             let parallel_items: Vec<f32> = parallel.into_iter().flatten().copied().collect();
@@ -355,78 +360,72 @@ mod tests {
         };
     }
 
-    // Parallel tests are skipped under Miri due to
-    // https://github.com/crossbeam-rs/crossbeam/issues/1181.
-
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_inner_iter_parallel() {
         test_parallel_iterator!(x, x.inner_iter::<2>());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_inner_iter_mut_parallel() {
         test_parallel_iterator_mut!(x, x.inner_iter_mut::<2>(), |x| x.iter().sum::<i32>());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_iter_parallel() {
         test_parallel_iterator!(x, x.iter());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_iter_mut_parallel() {
         test_parallel_iterator_mut!(x, x.iter_mut(), |x| *x);
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_axis_chunks_parallel() {
         test_parallel_iterator!(x, x.axis_chunks(0, 2));
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_axis_chunks_mut_parallel() {
         test_parallel_iterator_mut!(x, x.axis_chunks_mut(0, 2), |x| x.iter().sum::<i32>());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_axis_iter_parallel() {
         test_parallel_iterator!(x, x.axis_iter(0));
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_axis_iter_mut_parallel() {
         test_parallel_iterator_mut!(x, x.axis_iter_mut(0), |x| x.iter().sum::<i32>());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_lanes_parallel() {
         test_parallel_iterator_flatten!(x, x.lanes(0));
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_lanes_mut_parallel() {
         test_parallel_iterator_mut!(x, x.lanes_mut(0), |x| x.map(|x| *x).sum::<i32>());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_lanes_parallel_empty_lane() {
         let mut x = Tensor::<i32>::zeros(&[64, 0]);
-        let lane_lens: Vec<_> = x.lanes(1).into_par_iter().map(|lane| lane.len()).collect();
+        let lane_lens: Vec<_> = x
+            .lanes(1)
+            .into_par_iter()
+            .collect_vec()
+            .into_iter()
+            .map(|lane| lane.len())
+            .collect();
         assert_eq!(lane_lens, [0; 64]);
         let lane_lens: Vec<_> = x
             .lanes_mut(1)
             .into_par_iter()
+            .collect_vec()
+            .into_iter()
             .map(|lane| lane.len())
             .collect();
         assert_eq!(lane_lens, [0; 64]);

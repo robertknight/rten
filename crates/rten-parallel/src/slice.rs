@@ -1,9 +1,9 @@
 //! Slice-related traits.
 
-use rayon::prelude::*;
-use rayon::slice::{Chunks, ChunksMut};
+use crate::iter::{Chunks, ChunksMut};
+use crate::prelude::*;
 
-/// Variants of Rayon's [`par_chunks`](ParallelSlice::par_chunks) and
+/// Variants of [`par_chunks`](ParallelSlice::par_chunks) and
 /// [`par_chunks_mut`](ParallelSliceMut::par_chunks_mut) which return `None`
 /// instead of panicking if the chunk size is zero.
 ///
@@ -44,15 +44,14 @@ impl<T> TryParChunks<T> for [T] {
 
 #[cfg(test)]
 mod tests {
-    use rayon::prelude::*;
-
     use super::TryParChunks;
+    use crate::prelude::*;
 
     #[test]
     fn test_try_par_chunks() {
         let mut data = [1, 2, 3, 4, 5];
 
-        let chunks: Vec<_> = data.try_par_chunks(2).unwrap().collect();
+        let chunks = data.try_par_chunks(2).unwrap().collect_vec();
         assert_eq!(chunks, [&[1, 2][..], &[3, 4], &[5]]);
         assert!(data.try_par_chunks(0).is_none());
 

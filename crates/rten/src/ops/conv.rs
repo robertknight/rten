@@ -1,9 +1,8 @@
-use rayon::prelude::*;
 use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOutT, GemmUninitOptions,
     QuantParams,
 };
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 use rten_shape_inference::ops as shape_ops;
 use rten_tensor::prelude::*;
 use rten_tensor::{CowTensor, NdTensor, NdTensorView, Tensor, TensorView};
@@ -324,7 +323,7 @@ where
             .axis_iter_mut(0)
             .into_par_iter()
             .zip(in_group.axis_iter(0))
-            .map_sum_erased(|(mut out_item, in_item)| {
+            .map_sum(|(mut out_item, in_item)| {
                 let out_mat = out_item
                     .reshaped_mut([out_chans_per_group, out_h * out_w])
                     .unwrap();

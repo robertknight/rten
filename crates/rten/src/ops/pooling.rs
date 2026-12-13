@@ -1,8 +1,7 @@
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
 use rten_base::num::div_ceil;
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 use rten_shape_inference::ops as shape_ops;
 use rten_simd::SimdOp;
 use rten_tensor::prelude::*;
@@ -382,7 +381,7 @@ where
         .axis_iter_mut(0)
         .into_par_iter()
         .zip(input.axis_iter(0))
-        .map_sum_erased(|(mut out_item, in_item)| {
+        .map_sum(|(mut out_item, in_item)| {
             let [_, out_h, out_w] = out_item.shape();
             let mut n_init = 0;
 
@@ -539,7 +538,7 @@ fn global_pool<T: Clone + Send + Sync>(
     out_data.spare_capacity_mut()[..n_out]
         .par_iter_mut()
         .zip(input.lanes(2).into_par_iter())
-        .for_each_erased(|(out, chan_data)| {
+        .for_each(|(out, chan_data)| {
             let chan_slice = chan_data.as_slice().unwrap();
             out.write(kernel(chan_slice));
         });

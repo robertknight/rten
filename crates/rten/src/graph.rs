@@ -4,9 +4,8 @@ use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rayon::prelude::*;
 use rten_base::num::AsUsize;
-use rten_parallel::ErasedForEach;
+use rten_parallel::prelude::*;
 use rten_tensor::prelude::*;
 
 // The std HashMap/HashSet provide DOS resistance. In this module hash keys are
@@ -606,8 +605,9 @@ impl Graph {
 
         // Prepack inputs of each operator in parallel.
         threading::thread_pool().run(|| {
-            op_nodes.par_iter_mut().for_each_erased(
-                |&mut (op_node_id, op_node, ref mut op_entries)| {
+            op_nodes
+                .par_iter_mut()
+                .for_each(|&mut (op_node_id, op_node, ref mut op_entries)| {
                     for input_index in op_node.operator().prepack_inputs() {
                         let Some(key) = self.prepack_key(op_node, input_index) else {
                             // Input is missing.
@@ -657,8 +657,7 @@ impl Graph {
                     if !subgraph_caches.is_empty() {
                         op_entries.push(Entry::SubgraphCache((op_node_id, subgraph_caches)));
                     }
-                },
-            );
+                });
         });
         // Move the entries into the output cache in serial.
         for entry in op_nodes.into_iter().flat_map(|(_, _, entries)| entries) {

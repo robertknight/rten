@@ -3,21 +3,22 @@ use std::sync::OnceLock;
 
 use rten_base::num::AsUsize;
 
-/// A wrapper around the Rayon thread pool used to run models.
+/// A wrapper around the thread pool used to run models.
 ///
 /// On platforms where threads are not supported (eg. WebAssembly) this runs
 /// operations directly on the main thread.
 #[derive(Debug)]
 pub struct ThreadPool {
     /// The wrapped thread pool, or None if we failed to construct one.
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<rten_parallel::ThreadPool>,
 }
 
 impl ThreadPool {
     /// Run a function in the thread pool.
     ///
-    /// This corresponds to [`rayon::ThreadPool::install`], except on platforms
-    /// where threading is not supported, where it just runs `op` directly.
+    /// This corresponds to [`rten_parallel::ThreadPool::install`], except on
+    /// platforms where threading is not supported, where it just runs `op`
+    /// directly.
     pub fn run<R: Send, Op: FnOnce() -> R + Send>(&self, op: Op) -> R {
         if let Some(pool) = self.pool.as_ref() {
             pool.install(op)
@@ -28,11 +29,7 @@ impl ThreadPool {
 
     /// Create a thread pool with a given number of threads.
     pub fn with_num_threads(num_threads: usize) -> ThreadPool {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .thread_name(|index| format!("rten-{}", index))
-            .build();
-
+        let pool = rten_parallel::ThreadPool::new(num_threads, |index| format!("rten-{}", index));
         ThreadPool { pool: pool.ok() }
     }
 }
@@ -56,9 +53,9 @@ fn optimal_core_count() -> u32 {
     core_count
 }
 
-/// Return the [Rayon][rayon] thread pool which is used to execute RTen models.
+/// Return the thread pool which is used to execute RTen models.
 ///
-/// This differs from Rayon's default global thread pool in that it is tuned for
+/// This differs from the default global thread pool in that it is tuned for
 /// CPU rather than IO-bound work by choosing a thread count based on the number
 /// of physical rather than logical cores.
 ///
@@ -71,8 +68,6 @@ fn optimal_core_count() -> u32 {
 ///
 /// To run your own tasks in this thread pool, you can use
 /// [`ThreadPool::run`].
-///
-/// [rayon]: https://github.com/rayon-rs/rayon
 pub fn thread_pool() -> &'static ThreadPool {
     static THREAD_POOL: OnceLock<ThreadPool> = OnceLock::new();
     THREAD_POOL.get_or_init(|| {
