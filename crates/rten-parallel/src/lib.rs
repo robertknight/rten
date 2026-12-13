@@ -6,6 +6,5 @@
 
 pub mod iter;
 pub mod par_init;
-pub mod par_iter;
 
 pub use par_init::par_init_chunks;
