@@ -44,7 +44,7 @@ fn optimal_core_count() -> u32 {
 
     #[cfg(target_os = "macos")]
     {
-        use rten_simd::isa_detection::macos::sysctl_int;
+        use rten_base::macos::sysctl_int;
         if let Ok(perf_core_count) = sysctl_int(c"hw.perflevel0.physicalcpu") {
             core_count = core_count.clamp(1, perf_core_count as u32);
         }

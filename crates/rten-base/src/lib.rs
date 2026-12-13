@@ -8,6 +8,8 @@ pub mod byte_cast;
 pub mod from;
 pub mod hint;
 pub mod iter;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod num;
 pub mod slice;
 pub mod unroll;
