@@ -1,5 +1,6 @@
 use std::any::TypeId;
 
+use rten_base::bit_set::BitSet;
 use rten_base::byte_cast::FromByteArray;
 use rten_gemm::{
     BiasVector, GemmExecutor, GemmInT, GemmInputA, GemmInputB, GemmOptions, GemmOutT,
@@ -15,8 +16,8 @@ use smallvec::SmallVec;
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
 use crate::operator::{
-    IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType, OutputTypeList,
-    OutputTypesContext, PrepackedInput, check_eq, static_dims,
+    InPlaceInputs, IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType,
+    OutputTypeList, OutputTypesContext, PrepackedInput, check_eq, static_dims,
 };
 use crate::ops::binary_elementwise::broadcast_shapes;
 use crate::ops::layout::expand_to;
@@ -218,11 +219,16 @@ where
         MatmulStrategy::Auto,
         None,
         None,
+        None, /* residual */
         None, /* a_quant */
         None, /* b_quant */
     )
 }
 
+/// Compute `alpha * (a @ b) + bias + residual`.
+///
+/// If `residual` is provided, it must have the same shape as the output. The
+/// result is accumulated into its buffer, which is returned as the output.
 fn matmul_impl<LhsT: GemmInT, RhsT: GemmInT, OutT: Default + GemmOutT>(
     pool: &BufferPool,
     mut a: TensorView<LhsT>,
@@ -231,6 +237,7 @@ fn matmul_impl<LhsT: GemmInT, RhsT: GemmInT, OutT: Default + GemmOutT>(
     strategy: MatmulStrategy,
     bias: Option<BiasVector<OutT>>,
     alpha: Option<f32>,
+    residual: Option<Tensor<OutT>>,
     a_quant: Option<QuantParams<LhsT>>,
     b_quant: Option<QuantParams<RhsT>>,
 ) -> Result<Tensor<OutT>, OpError>
@@ -291,6 +298,16 @@ where
         out_shape.push(b_cols);
     }
 
+    let residual = match residual {
+        Some(residual) if residual.shape() != out_shape.as_slice() => {
+            return Err(OpError::incompatible_input_shapes(
+                "Residual shape does not match output shape",
+            ));
+        }
+        Some(residual) => Some(residual.into_contiguous_in(pool).into_inner()),
+        None => None,
+    };
+
     // A batched matrix multiplication with `[A, M, K] x [K, N]`, where `A` can
     // consist of multiple dimensions, can be converted to a non-batched matmul
     // by reshaping the inputs as `[A * M, K]` * `[K, N]`, and then reshaping
@@ -314,6 +331,11 @@ where
                 .collect()
         });
 
+        let residual = residual.map(|mut residual| {
+            residual.reshape(&[num_a_matrices * a_rows, b_cols]);
+            residual
+        });
+
         let mut output = matmul_impl(
             pool,
             a_matrix.view(),
@@ -322,6 +344,7 @@ where
             strategy,
             bias,
             alpha,
+            residual,
             a_quant.as_ref().map(|zero_point| QuantParams {
                 zero_point: zero_point.as_slice(),
             }),
@@ -334,7 +357,7 @@ where
     // Early exit if the output is empty.
     if out_shape.iter().product::<usize>() == 0 {
         // Don't need to use the pool here since the buffer has zero size.
-        return Ok(Tensor::zeros(&out_shape));
+        return Ok(residual.unwrap_or_else(|| Tensor::zeros(&out_shape)));
     }
 
     let a_broadcast_shape = [out_prefix.as_slice(), &[a_rows, a_cols]].concat();
@@ -397,6 +420,28 @@ where
         })
         .collect();
 
+    // Quantization parameters for pre-packed inputs are stored in the packed
+    // data.
+    let a_quant = a_quant.filter(|_| prepacked_a.is_none());
+    let b_quant = b_quant.filter(|_| prepacked_b.is_none());
+
+    if let Some(mut output) = residual {
+        gemm.batched_gemm(
+            output.data_mut().unwrap(),
+            &a_mats,
+            &b_mats,
+            GemmOptions {
+                alpha: alpha.unwrap_or(1.),
+                beta: OutT::one(),
+                bias,
+                a_quant,
+                b_quant,
+            },
+        )
+        .unwrap();
+        return Ok(output);
+    }
+
     let out_len = out_shape.iter().product();
 
     let mut out_data = pool.alloc(out_len);
@@ -409,10 +454,8 @@ where
             GemmUninitOptions {
                 alpha: alpha.unwrap_or(1.),
                 bias,
-                // Quantization parameters for pre-packed inputs are stored in
-                // the packed data.
-                a_quant: a_quant.filter(|_| prepacked_a.is_none()),
-                b_quant: b_quant.filter(|_| prepacked_b.is_none()),
+                a_quant,
+                b_quant,
             },
         )
         .unwrap()
@@ -477,6 +520,7 @@ pub fn matmul_fused<LhsT: GemmInT, RhsT: GemmInT, OutT: Default + GemmOutT>(
     packed_b: Option<&PackedBMatrix<RhsT>>,
     bias: Option<BiasVector<OutT>>,
     alpha: Option<f32>,
+    residual: Option<Tensor<OutT>>,
 ) -> Result<Tensor<OutT>, OpError>
 where
     GemmExecutor<LhsT, RhsT, OutT>: Default,
@@ -489,28 +533,30 @@ where
         MatmulStrategy::Auto,
         bias,
         alpha,
+        residual,
         None, /* a_quant */
         None, /* b_quant */
     )
 }
 
-/// MatMul with fused addition of bias and scaling of result.
+/// MatMul with fused scaling of the result and addition of a bias and residual.
+///
+/// This computes `alpha * (a @ b) + bias + residual`. The inputs are
+/// `(a, b, bias, residual)`, where `bias` and `residual` are optional. `bias`
+/// is a vector which is added to each row of the output. `residual` has the
+/// same shape as the output and can be updated in-place.
 #[derive(Clone, Debug)]
 pub struct FusedMatMul {
     /// Scaling factor to apply to result of matrix multiplication. Defaults to 1.
     pub alpha: Option<f32>,
 }
 
-impl Operator for FusedMatMul {
-    fn name(&self) -> &str {
-        "FusedMatMul"
-    }
-
-    fn max_inputs(&self) -> Option<usize> {
-        Some(3)
-    }
-
-    fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
+impl FusedMatMul {
+    fn run_impl(
+        &self,
+        ctx: &OpRunContext,
+        residual: Option<Tensor>,
+    ) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
         let a = inputs.require_as(0)?;
         let b = inputs.require_as(1)?;
@@ -524,7 +570,38 @@ impl Operator for FusedMatMul {
             .map(|b| b.to_contiguous_in(ctx.pool()));
         let bias = bias.as_ref().map(|b| BiasVector::Row(b.data()));
 
-        matmul_fused(ctx.pool(), a, b, packed_b, bias, self.alpha).into_op_result()
+        matmul_fused(ctx.pool(), a, b, packed_b, bias, self.alpha, residual).into_op_result()
+    }
+}
+
+impl Operator for FusedMatMul {
+    fn name(&self) -> &str {
+        "FusedMatMul"
+    }
+
+    fn max_inputs(&self) -> Option<usize> {
+        Some(4)
+    }
+
+    fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
+        let residual = ctx
+            .inputs()
+            .get_as::<TensorView>(3)?
+            .map(|residual| residual.to_tensor_in(ctx.pool()));
+        self.run_impl(ctx, residual)
+    }
+
+    fn in_place_inputs(&self) -> BitSet<u16> {
+        BitSet::from_indices([3])
+    }
+
+    fn run_in_place(
+        &self,
+        in_place: InPlaceInputs,
+        ctx: &OpRunContext,
+    ) -> Result<OutputList, OpError> {
+        let residual: Tensor = in_place.into_single().try_into()?;
+        self.run_impl(ctx, Some(residual))
     }
 
     fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
@@ -679,6 +756,7 @@ where
         MatmulStrategy::Auto,
         None,
         None,
+        None, /* residual */
         Some(a_quant),
         Some(b_quant),
     )
@@ -892,7 +970,7 @@ mod tests {
 
     use crate::buffer_pool::AutoReturn;
     use crate::buffer_pool::BufferPool;
-    use crate::operator::{InputList, Operator, OutputMask, PrepackedInput};
+    use crate::operator::{InPlaceInputs, InputList, Operator, OutputMask, PrepackedInput};
     use crate::ops::binary_elementwise::broadcast_shapes;
 
     use super::{
@@ -1332,32 +1410,64 @@ mod tests {
     #[test]
     fn test_matmul_fused() {
         let mut rng = XorShiftRng::new(1234);
-        let a = Tensor::rand(&[10, 15], &mut rng);
         let b = Tensor::rand(&[15, 5], &mut rng);
         let bias_data: Vec<f32> = (0..b.size(b.ndim() - 1)).map(|_| rng.next_f32()).collect();
 
         #[derive(Debug)]
         struct Case<'a> {
+            a_shape: &'a [usize],
             bias: Option<BiasVector<'a, f32>>,
             alpha: Option<f32>,
+            residual: bool,
         }
 
         let cases = [
             Case {
+                a_shape: &[10, 15],
                 bias: Some(BiasVector::Row(&bias_data)),
                 alpha: None,
+                residual: false,
             },
             Case {
+                a_shape: &[10, 15],
                 bias: None,
                 alpha: Some(0.5),
+                residual: false,
+            },
+            Case {
+                a_shape: &[10, 15],
+                bias: Some(BiasVector::Row(&bias_data)),
+                alpha: Some(0.5),
+                residual: true,
+            },
+            // Batched LHS, which is reshaped to a single matrix.
+            Case {
+                a_shape: &[2, 10, 15],
+                bias: Some(BiasVector::Row(&bias_data)),
+                alpha: Some(0.5),
+                residual: true,
+            },
+            // Vector LHS.
+            Case {
+                a_shape: &[15],
+                bias: None,
+                alpha: None,
+                residual: true,
             },
         ];
 
         cases.test_each(|case| {
-            let Case { bias, alpha } = case;
+            let Case {
+                a_shape,
+                bias,
+                alpha,
+                residual,
+            } = case;
 
+            let mut rng = XorShiftRng::new(5678);
+            let a = Tensor::rand(a_shape, &mut rng);
             let pool = BufferPool::new();
-            let expected = reference_matmul(
+            let mut expected = reference_matmul(
                 a.view(),
                 b.view(),
                 MatMulOpts {
@@ -1366,9 +1476,68 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let result = matmul_fused(&pool, a.view(), b.view(), None, *bias, *alpha).unwrap();
+            let residual = residual.then(|| Tensor::<f32>::rand(expected.shape(), &mut rng));
+            if let Some(residual) = &residual {
+                for (x, r) in expected.iter_mut().zip(residual.iter()) {
+                    *x += r;
+                }
+            }
+
+            let result =
+                matmul_fused(&pool, a.view(), b.view(), None, *bias, *alpha, residual).unwrap();
             expect_equal(&result, &expected).unwrap();
         })
+    }
+
+    #[test]
+    fn test_fused_matmul_residual_in_place() {
+        let mut rng = XorShiftRng::new(1234);
+        let a = Tensor::<f32>::rand(&[2, 4, 3], &mut rng);
+        let b = Tensor::<f32>::rand(&[3, 5], &mut rng);
+        let bias = Tensor::<f32>::rand(&[5], &mut rng);
+        let residual = Tensor::<f32>::rand(&[2, 4, 5], &mut rng);
+
+        let op = FusedMatMul { alpha: Some(0.5) };
+        let pool = BufferPool::new();
+
+        // Run with the residual passed by reference, which copies it.
+        let mut inputs = InputList::from(&[a.view().into(), b.view().into(), bias.view().into()]);
+        inputs.push(residual.view());
+        let ctx = OpRunContext::new(&pool, &inputs, OutputMask::all_used(1));
+        let expected: Tensor<f32> = op.run(&ctx).unwrap().remove(0).try_into().unwrap();
+
+        // Run with the residual passed by value, which is updated in-place.
+        let residual_ptr = residual.data().unwrap().as_ptr();
+        let mut inputs = InputList::from(&[a.view().into(), b.view().into(), bias.view().into()]);
+        inputs.push_optional(None::<TensorView>);
+        let ctx = OpRunContext::new(&pool, &inputs, OutputMask::all_used(1));
+        let in_place = InPlaceInputs::from((3, residual.into()));
+        let result: Tensor<f32> = op
+            .run_in_place(in_place, &ctx)
+            .unwrap()
+            .remove(0)
+            .try_into()
+            .unwrap();
+
+        assert_eq!(result.data().unwrap().as_ptr(), residual_ptr);
+        expect_equal(&result, &expected).unwrap();
+    }
+
+    #[test]
+    fn test_matmul_fused_wrong_residual_shape() {
+        let pool = BufferPool::new();
+        let a = Tensor::<f32>::zeros(&[2, 3]);
+        let b = Tensor::<f32>::zeros(&[3, 4]);
+        let residual = Tensor::<f32>::zeros(&[1, 4]);
+
+        let result = matmul_fused(&pool, a.view(), b.view(), None, None, None, Some(residual));
+
+        assert_eq!(
+            result.err(),
+            Some(OpError::incompatible_input_shapes(
+                "Residual shape does not match output shape"
+            ))
+        );
     }
 
     #[test]
@@ -1384,6 +1553,7 @@ mod tests {
             b.view(),
             None,
             Some(BiasVector::Row(&bias)),
+            None,
             None,
         );
 
@@ -1945,6 +2115,7 @@ mod tests {
                         b.view(),
                         None,
                         strategy,
+                        None,
                         None,
                         None,
                         None,

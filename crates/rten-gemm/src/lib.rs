@@ -432,6 +432,47 @@ impl<LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT> GemmExecutor<LhsT, RhsT, OutT
         }
     }
 
+    /// Perform a batched matrix multiplication.
+    ///
+    /// This is the same as [`GemmExecutor::batched_gemm_uninit`] but takes an
+    /// initialized output. For each matrix in the batch this computes
+    /// `output = alpha * (a @ b) + beta * output`, as in [`GemmExecutor::gemm`].
+    pub fn batched_gemm(
+        &self,
+        out_data: &mut [OutT],
+        a: &[GemmInputA<LhsT>],
+        b: &[GemmInputB<RhsT>],
+        opts: GemmOptions<LhsT, RhsT, OutT>,
+    ) -> GemmResult {
+        if a.len() != b.len() {
+            return Err(GemmError::BatchSizeMismatch);
+        }
+
+        let out_mat_stride = match (a, b) {
+            ([a, ..], [b, ..]) => a.rows() * b.cols(),
+            _ => 0,
+        };
+
+        if a.len() * out_mat_stride != out_data.len() {
+            return Err(GemmError::OutputSizeMismatch);
+        }
+
+        match (a, b) {
+            _ if out_data.is_empty() => Ok(()),
+            ([a], [b]) => {
+                // Skip parallel iteration for batch size of 1
+                self.gemm(out_data, *a, *b, opts)
+            }
+            (a, b) => a
+                .par_iter()
+                .zip(b)
+                .zip(out_data.par_chunks_mut(out_mat_stride))
+                .try_for_each(|((a_mat, b_mat), out_mat)| {
+                    self.gemm(out_mat, *a_mat, *b_mat, opts.clone())
+                }),
+        }
+    }
+
     /// Return true if the GEMM kernel may encounter saturation in a data type
     /// that is smaller than the output.
     ///

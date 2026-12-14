@@ -873,6 +873,9 @@ impl PatternFusion for MatMulAddFusion {
 /// A subgraph of the form `Mul(MatMul(Mul(X, c), Mul(Y, d)), e)` where c, d
 /// and e are constants can be rewritten as `FusedMatMul(X, Y, alpha=c * d *
 /// e)`. Each `Mul(X, c)` can also be expressed as `Div(X, 1/c)`.
+///
+/// The MatMul can also be a `FusedMatMul` without a residual input. If it has
+/// a bias, scaling the output also scales the bias.
 pub struct MatMulScaleFusion {}
 
 impl FusionVisitor for MatMulScaleFusion {
@@ -931,24 +934,32 @@ impl FusionVisitor for MatMulScaleFusion {
         let mut alpha = 1.0;
 
         // Check if this is a Mul/Div node scaling the output of a MatMul.
-        let matmul_node = if ["Mul", "Div"].contains(&op_node.operator().name()) {
+        let (matmul_node, output_scale) = if ["Mul", "Div"].contains(&op_node.operator().name()) {
             let (output_scale, scale_input) =
                 get_scale_factor(graph, op_node).ok_or(FusionError::NoMatch)?;
             alpha *= output_scale;
             let (_, scale_input_op) = graph
                 .get_source_node(scale_input)
                 .ok_or(FusionError::NoMatch)?;
-            scale_input_op
+            (scale_input_op, output_scale)
         } else {
-            op_node
+            (op_node, 1.0)
         };
 
-        if matmul_node.operator().name() != "MatMul" {
-            return Err(FusionError::NoMatch);
-        }
-
-        let [matmul_lhs, matmul_rhs] =
-            binary_op_input_ids(matmul_node).ok_or(FusionError::NoMatch)?;
+        let (matmul_lhs, matmul_rhs, bias, matmul_alpha) =
+            if matmul_node.operator().name() == "MatMul" {
+                let [lhs, rhs] = binary_op_input_ids(matmul_node).ok_or(FusionError::NoMatch)?;
+                (lhs, rhs, None, 1.0)
+            } else if let Some(fused) = matmul_node.operator().downcast_ref::<FusedMatMul>() {
+                let (lhs, rhs, bias) = match matmul_node.input_ids() {
+                    [Some(lhs), Some(rhs)] | [Some(lhs), Some(rhs), None] => (*lhs, *rhs, None),
+                    [Some(lhs), Some(rhs), Some(bias)] => (*lhs, *rhs, Some(*bias)),
+                    _ => return Err(FusionError::NoMatch),
+                };
+                (lhs, rhs, bias, fused.alpha.unwrap_or(1.0))
+            } else {
+                return Err(FusionError::NoMatch);
+            };
         let lhs_input = if let Some((_, lhs_source_op)) = graph.get_source_node(matmul_lhs) {
             let (lhs_scale, lhs_input) =
                 get_scale_factor(graph, lhs_source_op).unwrap_or((1.0, matmul_lhs));
@@ -974,10 +985,114 @@ impl FusionVisitor for MatMulScaleFusion {
             return Err(FusionError::NoEffect);
         }
 
+        // The bias is added after scaling by alpha, so it needs to be scaled
+        // by the output scale factor.
+        let (bias_input, new_bias) = match bias {
+            Some(bias) if output_scale != 1.0 => {
+                let bias = graph
+                    .get_vector::<f32>(bias)
+                    .ok_or(FusionError::CheckFailed("bias is not an f32 vector"))?;
+                let scaled_bias = bias.iter().map(|x| x * output_scale).collect();
+                (None, Some(vector_constant(scaled_bias)))
+            }
+            bias => (bias, None),
+        };
+
+        let mut input_ids = vec![Some(lhs_input), Some(rhs_input)];
+        if bias.is_some() {
+            input_ids.push(bias_input);
+        }
+
+        Ok(Fusion::Op(FusedOp {
+            name: matmul_node.name().map(|s| s.to_string()),
+            fused_op: Arc::new(FusedMatMul {
+                alpha: Some(matmul_alpha * alpha),
+            }),
+            input_ids,
+            new_constant_inputs: new_bias.map(|bias| (2, bias)).into_iter().collect(),
+            output_ids: op_node.output_ids().to_vec(),
+            unused_input_ids: Vec::new(),
+        }))
+    }
+}
+
+/// Fuse `Add(MatMul(a, b), x)` into `FusedMatMul(a, b, residual=x)`.
+///
+/// The MatMul can also be a `FusedMatMul` without a residual input. `x` must
+/// have the same shape as the MatMul output.
+pub struct MatMulResidualFusion {}
+
+impl FusionVisitor for MatMulResidualFusion {
+    type State = ();
+
+    fn name(&self) -> &str {
+        "MatMulResidualFusion"
+    }
+
+    fn prepare(&self, _: &Graph) {}
+
+    fn maybe_fuse(
+        &self,
+        _state: &(),
+        graph: &Graph,
+        op_node_id: NodeId,
+        op_node: &OperatorNode,
+    ) -> Result<Fusion, FusionError> {
+        if op_node.operator().name() != "Add" {
+            return Err(FusionError::NoMatch);
+        }
+        let [Some(lhs), Some(rhs)] = op_node.input_ids() else {
+            return Err(FusionError::NoMatch);
+        };
+
+        // Return the inputs and alpha of `id`'s source operator if it is a
+        // MatMul or FusedMatMul without a residual, whose output is used only
+        // by this `Add`.
+        let matmul_source = |id: NodeId| {
+            if graph.get_consumers(id) != Some(&[op_node_id]) || graph.output_ids().contains(&id) {
+                return None;
+            }
+            let (_, op) = graph.get_source_node(id)?;
+            let alpha = if op.operator().name() == "MatMul" {
+                None
+            } else {
+                op.operator().downcast_ref::<FusedMatMul>()?.alpha
+            };
+            let (a, b, bias) = match op.input_ids() {
+                [Some(a), Some(b)] | [Some(a), Some(b), None] => (*a, *b, None),
+                [Some(a), Some(b), Some(bias)] => (*a, *b, Some(*bias)),
+                _ => return None,
+            };
+            Some((op, a, b, bias, alpha))
+        };
+
+        // `Add` is commutative, so try both orderings.
+        let ((matmul_op, a, b, bias, alpha), matmul_out, residual) =
+            if let Some(matmul) = matmul_source(*lhs) {
+                (matmul, *lhs, *rhs)
+            } else if let Some(matmul) = matmul_source(*rhs) {
+                (matmul, *rhs, *lhs)
+            } else {
+                return Err(FusionError::NoMatch);
+            };
+
+        // Check the residual does not broadcast the MatMul output to a larger
+        // shape. We require the shapes to be the same, as that is the
+        // common case.
+        let shape = |id: NodeId| graph.get_node(id).and_then(|n| n.shape());
+        match (shape(matmul_out), shape(residual)) {
+            (Some(matmul_shape), Some(residual_shape)) if matmul_shape == residual_shape => {}
+            _ => {
+                return Err(FusionError::CheckFailed(
+                    "residual shape does not match matmul output",
+                ));
+            }
+        }
+
         Ok(Fusion::from_op(
-            matmul_node.name(),
-            Arc::new(FusedMatMul { alpha: Some(alpha) }),
-            &[Some(lhs_input), Some(rhs_input)],
+            matmul_op.name(),
+            Arc::new(FusedMatMul { alpha }),
+            &[Some(a), Some(b), bias, Some(residual)],
             op_node.output_ids(),
             &[],
         ))

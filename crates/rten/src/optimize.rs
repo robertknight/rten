@@ -29,10 +29,10 @@ use fusions::{
     AddSoftmaxFusion, ApproxGeluFusion, BatchNormalizationFusion, CastElimination,
     ComputeShapeFusion, ConvAddFusion, ConvBatchNormFusion, ConvIntegerToFloatFusion, Fusion,
     FusionError, FusionVisitor, GeluFusion, GroupedQueryAttentionMatMulFusion, IdentityFusion,
-    LayerNormalizationFusion, MatMulAddFusion, MatMulIntegerToFloatFusion, MatMulScaleFusion,
-    PatternFusion, RMSNormalizationFusion, ReciprocalFusion, ReduceMeanAxesFusion,
-    RepeatInterleaveFusion, SafeSoftmaxFusion, ShapeSliceToConstant, SiluFusion, SwishFusion,
-    TransposeFusion,
+    LayerNormalizationFusion, MatMulAddFusion, MatMulIntegerToFloatFusion, MatMulResidualFusion,
+    MatMulScaleFusion, PatternFusion, RMSNormalizationFusion, ReciprocalFusion,
+    ReduceMeanAxesFusion, RepeatInterleaveFusion, SafeSoftmaxFusion, ShapeSliceToConstant,
+    SiluFusion, SwishFusion, TransposeFusion,
 };
 
 /// Errors that occur while applying graph optimizations.
@@ -690,6 +690,7 @@ impl GraphOptimizer {
         // Matmul fusions
         fusions.push(MatMulAddFusion {}.into_visitor());
         fusions.push(MatMulScaleFusion {});
+        fusions.push(MatMulResidualFusion {});
         fusions.push(MatMulIntegerToFloatFusion {}.into_visitor());
 
         // Convolution fusions

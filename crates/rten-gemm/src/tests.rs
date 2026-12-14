@@ -635,6 +635,56 @@ fn test_gemm_beta() {
 }
 
 #[test]
+fn test_batched_gemm() {
+    #[derive(Debug)]
+    struct Case {
+        batch: usize,
+    }
+
+    let cases = [Case { batch: 1 }, Case { batch: 3 }];
+
+    cases.test_each(|&Case { batch }| {
+        let (m, k, n) = (10, 5, 15);
+        let mut rng = XorShiftRng::new(1234);
+        let a = NdTensor::<f32, 3>::rand([batch, m, k], &mut rng);
+        let b = NdTensor::<f32, 3>::rand([batch, k, n], &mut rng);
+        let mut result = NdTensor::<f32, 3>::rand([batch, m, n], &mut rng);
+        let mut expected = result.clone();
+        let opts = GemmOpts {
+            alpha: 0.5,
+            beta: 1.0,
+            ..Default::default()
+        };
+
+        let a_mats: Vec<_> = a.inner_iter::<2>().map(GemmInputA::Unpacked).collect();
+        let b_mats: Vec<_> = b.inner_iter::<2>().map(GemmInputB::Unpacked).collect();
+        GemmExecutor::default()
+            .batched_gemm(
+                result.data_mut().unwrap(),
+                &a_mats,
+                &b_mats,
+                GemmOptions {
+                    alpha: opts.alpha,
+                    beta: opts.beta,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        for i in 0..batch {
+            reference_gemm(
+                expected.slice_mut(i),
+                a.slice(i),
+                b.slice(i),
+                Some(opts.clone()),
+            );
+        }
+
+        expect_equal(&result, &expected).unwrap();
+    })
+}
+
+#[test]
 fn test_gemm_beta_zero() {
     #[derive(Debug)]
     struct Case {

@@ -743,6 +743,117 @@ fn test_fuse_matmul_scaled() {
 }
 
 #[test]
+fn test_fuse_matmul_residual() {
+    #[derive(Debug)]
+    struct Case {
+        residual_shape: Vec<Dimension>,
+        bias: bool,
+        output_scale: Option<f32>,
+        expect_fused: bool,
+    }
+
+    let cases = [
+        Case {
+            residual_shape: dims!("batch", 5, 3).into(),
+            bias: false,
+            output_scale: None,
+            expect_fused: true,
+        },
+        // Residual block of the form `x + c * (x @ W + bias)`.
+        Case {
+            residual_shape: dims!("batch", 5, 3).into(),
+            bias: true,
+            output_scale: Some(0.5),
+            expect_fused: true,
+        },
+        // Residual which broadcasts the MatMul output to a larger shape.
+        Case {
+            residual_shape: dims!(2, "batch", 5, 3).into(),
+            bias: false,
+            output_scale: None,
+            expect_fused: false,
+        },
+    ];
+
+    cases.test_each(|case| {
+        let graph = {
+            let float = ValueType::Tensor(DataType::Float);
+            let a = Expr::value_with_info("a", float, &dims!("batch", 5, 4));
+            let b = Expr::value_with_info("b", float, &dims!(4, 3));
+            let x = Expr::value_with_info("x", float, &case.residual_shape);
+            let mut y = a.matmul(b);
+            if case.bias {
+                y = y + Tensor::from([1., 2., 3.]);
+            }
+            if let Some(scale) = case.output_scale {
+                y = y * scale;
+            }
+            (x + y).build_graph(["a", "b", "x"])
+        };
+
+        let graph = optimize_graph_infer_shapes(graph).unwrap();
+
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+        if !case.expect_fused {
+            assert_eq!(op.operator().name(), "Add");
+            return;
+        }
+
+        let fused_matmul_op = op.operator().downcast_ref::<FusedMatMul>().unwrap();
+        assert_eq!(fused_matmul_op.alpha, case.output_scale);
+
+        let [_a, _b, bias, Some(residual)] = op.input_ids() else {
+            panic!("expected residual input");
+        };
+        assert_eq!(graph.get_node(*residual).unwrap().name(), Some("x"));
+
+        // The bias is scaled by the output scale.
+        let bias = bias.map(|bias_id| {
+            let constant = graph.get_node(bias_id).unwrap().as_constant().unwrap();
+            TypedConstant::<f32>::as_typed_view(constant)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<f32>>()
+        });
+        let expected_bias = case.bias.then(|| {
+            let scale = case.output_scale.unwrap_or(1.);
+            [1., 2., 3.].map(|x| x * scale).to_vec()
+        });
+        assert_eq!(bias, expected_bias);
+    })
+}
+
+#[test]
+fn test_fuse_matmul_residual_both_inputs_matmul() {
+    // Both inputs to the residual `Add` are MatMul outputs, but only one of
+    // them is not used elsewhere.
+    let graph = {
+        let float = ValueType::Tensor(DataType::Float);
+        let a = Expr::value_with_info("a", float, &dims!(5, 4));
+        let b = Expr::value_with_info("b", float, &dims!(4, 3));
+        let c = Expr::value_with_info("c", float, &dims!(5, 4));
+        let d = Expr::value_with_info("d", float, &dims!(4, 3));
+        let x = c.matmul(d);
+        ((x.clone() + a.matmul(b)) + x).build_graph(["a", "b", "c", "d"])
+    };
+
+    let graph = optimize_graph_infer_shapes(graph).unwrap();
+
+    let (_, outer_add) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+    let inner_add = outer_add.input_ids()[0].unwrap();
+    let (_, op) = graph.get_source_node(inner_add).unwrap();
+    assert_eq!(op.operator().name(), "FusedMatMul");
+    let [Some(a), Some(b), None, Some(residual)] = op.input_ids() else {
+        panic!("expected residual input");
+    };
+    assert_eq!(graph.get_node(*a).unwrap().name(), Some("a"));
+    assert_eq!(graph.get_node(*b).unwrap().name(), Some("b"));
+    let (_, residual_op) = graph.get_source_node(*residual).unwrap();
+    assert_eq!(residual_op.operator().name(), "MatMul");
+}
+
+#[test]
 fn test_chained_fused_ops() {
     // Two consecutive decomposed Silu operations
     let graph = {
