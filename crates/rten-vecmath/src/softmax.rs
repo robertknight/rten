@@ -70,34 +70,37 @@ impl<'dst> SimdOp for Softmax<'_, 'dst> {
         // Compute `y = exp(x - max(x))` and `sum(y)`.
         let (dest, exp_sum) = exp_sum_minus_max(isa, self.src_dest, max_val);
 
-        // Divide by `exp_sum`.
-        let exp_sum = ops.splat(exp_sum);
-        let inv_exp_sum = ops.reciprocal(exp_sum);
-        const UNROLL: usize = 2;
-        let zero = ops.zero();
-
-        if self.flush_nans_to_zero {
-            simd_apply::<_, _, _, UNROLL>(
-                ops,
-                dest,
-                #[inline(always)]
-                |x| {
-                    let y = ops.mul(x, inv_exp_sum);
-                    let not_nan = ops.eq(y, y);
-                    ops.select(y, zero, not_nan)
-                },
-            );
-        } else {
-            simd_apply::<_, _, _, UNROLL>(
-                ops,
-                dest,
-                #[inline(always)]
-                |x| ops.mul(x, inv_exp_sum),
-            );
+        // The sum is NaN if any input is NaN or +inf, zero if all inputs are
+        // -inf, and otherwise >= 1 because it includes `exp(0)` for the
+        // maximum. In the first two cases every output is NaN, in the last
+        // none are.
+        if self.flush_nans_to_zero && (exp_sum.is_nan() || exp_sum == 0.) {
+            return fill_zeros(dest);
         }
+
+        // Divide by `exp_sum`.
+        let inv_exp_sum = ops.reciprocal(ops.splat(exp_sum));
+        simd_apply::<_, _, _, 2>(
+            ops,
+            dest,
+            #[inline(always)]
+            |x| ops.mul(x, inv_exp_sum),
+        );
 
         dest
     }
+}
+
+/// Set all elements of `xs` to zero and return it.
+///
+/// This is kept out of line, and returns `xs` so the caller can tail-call it,
+/// to avoid the `memset` call adding stack frame setup to the common path of
+/// [`Softmax`].
+#[cold]
+#[inline(never)]
+fn fill_zeros(xs: &mut [f32]) -> &mut [f32] {
+    xs.fill(0.);
+    xs
 }
 
 /// Computes the log softmax function over a slice of floats.
@@ -295,6 +298,34 @@ mod tests {
             .flush_nans_to_zero(true)
             .dispatch();
         assert_eq!(input, [0.; 3]);
+    }
+
+    #[test]
+    fn test_softmax_nan_input() {
+        // NaN at the start, middle and end of a slice which spans multiple
+        // vectors and has a tail.
+        for nan_pos in [0, 9, 18] {
+            for flush in [false, true] {
+                let mut input: Vec<f32> = (0..19).map(|x| x as f32).collect();
+                input[nan_pos] = f32::NAN;
+                Softmax::new_mut(&mut input)
+                    .flush_nans_to_zero(flush)
+                    .dispatch();
+                if flush {
+                    assert!(input.iter().all(|x| *x == 0.));
+                } else {
+                    assert!(input.iter().all(|x| x.is_nan()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_softmax_masked() {
+        // Masked positions produce exact zeros.
+        let mut input = [1., f32::NEG_INFINITY, 1., -200., f32::NEG_INFINITY];
+        Softmax::new_mut(&mut input).dispatch();
+        assert_eq!(input, [0.5, 0., 0.5, 0., 0.]);
     }
 
     #[test]
