@@ -128,14 +128,20 @@ impl SimdUnaryOp<f32> for Exp {
     }
 }
 
-/// Cutoff value chosen such that if `k = round(x / ln2)`, `2**k` is a normal
-/// number.
-const EXP_LOWER_CUTOFF: f32 = -126.5 * std::f32::consts::LN_2 + 0.01; // ~87.67
+/// Lower bound that [`ReducedRangeExp`] clamps inputs to.
+///
+/// This is chosen such that `round(x / ln2) = -127`, which makes the result
+/// zero (see `ReducedRangeExp::eval`). Inputs below `-126.5 * ln2` also round
+/// to this value of `k`, so they return zero too.
+const EXP_LOWER_CLAMP: f32 = -127. * std::f32::consts::LN_2; // ~-88.03
+
+/// `ROUNDING_MAGIC` plus the f32 exponent bias. See `ReducedRangeExp::eval`.
+const ROUNDING_MAGIC_BIASED: f32 = ROUNDING_MAGIC + 127.;
 
 /// A simplified and faster version of [`Exp`] with a reduced domain and range.
 ///
 /// 1. The input value must be <= 0
-/// 2. The lower cutoff for which `exp(x)` returns 0 is higher (~87.67 instead of ~104).
+/// 2. The lower cutoff for which `exp(x)` returns 0 is higher (~-87.68 instead of ~-104).
 #[derive(Default)]
 pub struct ReducedRangeExp {}
 
@@ -145,50 +151,40 @@ impl SimdUnaryOp<f32> for ReducedRangeExp {
         let ops = isa.f32();
         let int_ops = isa.i32();
 
-        // Load constants
-        let inv_log_2 = ops.splat(INV_LOG2);
-        let rounding_magic = ops.splat(ROUNDING_MAGIC);
-        let ln2_hi = ops.splat(LOG2_HI);
-        let ln2_lo = ops.splat(LOG2_LO);
-
-        let p6 = ops.splat(EXP_POLY_6);
-        let p5 = ops.splat(EXP_POLY_5);
-        let p4 = ops.splat(EXP_POLY_4);
-        let p3 = ops.splat(EXP_POLY_3);
-        let p2 = ops.splat(EXP_POLY_2);
-        let p1 = ops.splat(EXP_POLY_1);
-        let p0 = ops.splat(EXP_POLY_0);
-
-        // Compute `k = rintf(x / ln2), r = x - k * ln2`.
+        // Clamp inputs so that `k = round(x / ln2) >= -127`. At `k = -127` the
+        // scale factor `2**k` computed below has a biased exponent of zero and
+        // is 0.0, so the result is zero.
         //
-        // Since x <= 0, also k <= 0.
-        let j = ops.mul_add(x, inv_log_2, rounding_magic);
-        let j = ops.sub(j, rounding_magic);
-        let r = ops.mul_add(j, ln2_hi, x);
-        let r = ops.mul_add(j, ln2_lo, r);
-        let k = ops.to_int_trunc(j);
+        // `x` is the second operand so that NaN inputs propagate.
+        let x = ops.max(ops.splat(EXP_LOWER_CLAMP), x);
 
-        // Approximate `exp(r)` on interval [-ln2 / 2, +ln2 / 2]
-        let mut tmp = p6;
-        tmp = ops.mul_add(tmp, r, p5);
-        tmp = ops.mul_add(tmp, r, p4);
-        tmp = ops.mul_add(tmp, r, p3);
-        tmp = ops.mul_add(tmp, r, p2);
-        tmp = ops.mul_add(tmp, r, p1);
-        let r = ops.mul_add(tmp, r, p0);
-
-        // Reconstruct `exp(x) = 2**k * exp(r)`.
+        // Compute `k = round(x / ln2), r = x - k * ln2`.
         //
-        // This is valid as long as `k >= -126`, so that `2**k` as f32 is a
-        // normal number.
-        let exponent_bias = int_ops.splat(127);
-        let k_pow2 = int_ops.shift_left::<23>(int_ops.add(k, exponent_bias));
-        let k_pow2: I::F32 = k_pow2.reinterpret_cast();
-        let r = ops.mul(r, k_pow2);
+        // Since x <= 0, also k <= 0. After adding `ROUNDING_MAGIC_BIASED`, the
+        // low mantissa bits of `j_magic` hold `k + 127` (the biased exponent
+        // of `2**k`).
+        let rounding_magic = ops.splat(ROUNDING_MAGIC_BIASED);
+        let j_magic = ops.mul_add(x, ops.splat(INV_LOG2), rounding_magic);
+        let j = ops.sub(j_magic, rounding_magic);
+        let r = ops.mul_add(j, ops.splat(LOG2_HI), x);
+        let r = ops.mul_add(j, ops.splat(LOG2_LO), r);
 
-        // Handle underflow. We don't need to handle overflow since x <= 0.
-        let underflow_mask = ops.lt(x, ops.splat(EXP_LOWER_CUTOFF));
-        ops.select(ops.zero(), r, underflow_mask)
+        // Shift `k + 127` into the exponent field to get `2**k`. The bits of
+        // `ROUNDING_MAGIC` are shifted out.
+        let j_bits: I::I32 = j_magic.reinterpret_cast();
+        let scale: I::F32 = int_ops.shift_left::<23>(j_bits).reinterpret_cast();
+
+        // Approximate `exp(r) = 1 + r + r^2 * q(r)` on interval
+        // [-ln2 / 2, +ln2 / 2].
+        let mut q = ops.splat(EXP_POLY_6);
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_5));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_4));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_3));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_2));
+        let s = ops.mul_add(ops.mul(r, r), q, r);
+
+        // Reconstruct `exp(x) = 2**k * (1 + s)`.
+        ops.mul_add(s, scale, scale)
     }
 }
 
@@ -297,7 +293,7 @@ impl SimdUnaryOp<f32> for Softplus {
 mod tests {
     use rten_simd::SimdUnaryOp;
 
-    use super::{EXP_LOWER_CUTOFF, ReducedRangeExp};
+    use super::ReducedRangeExp;
     use crate::testing::{AllF32s, Tolerance, UnaryOpTester, arange, benchmark_op};
     use crate::{Elu, Exp, Sigmoid, Silu, Softplus, Swish};
 
@@ -368,10 +364,20 @@ mod tests {
         let test = UnaryOpTester {
             reference: f32::exp,
             simd: ReducedRangeExp {},
-            range: arange(EXP_LOWER_CUTOFF, 0., 0.015),
+            // Start just above the point where the output becomes zero.
+            range: arange(-126.5 * std::f32::consts::LN_2 + 0.01, 0., 0.015),
             tolerance: Tolerance::Ulp(MAX_EXP_ERROR_ULPS),
         };
         test.run();
+    }
+
+    #[test]
+    fn test_reduced_range_exp_special_values() {
+        let op = ReducedRangeExp {};
+        assert_eq!(op.scalar_eval(0.), 1.);
+        assert_eq!(op.scalar_eval(-100.), 0.);
+        assert_eq!(op.scalar_eval(f32::NEG_INFINITY), 0.);
+        assert!(op.scalar_eval(f32::NAN).is_nan());
     }
 
     #[test]
