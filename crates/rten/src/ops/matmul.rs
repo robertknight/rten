@@ -494,11 +494,37 @@ where
     )
 }
 
-/// MatMul with fused addition of bias and scaling of result.
-#[derive(Clone, Debug)]
+/// MatMul with fused addition of bias, transposition of inputs and scaling of
+/// result.
+///
+/// This is also the implementation of the `com.microsoft.FusedMatMul` contrib
+/// operator. See <https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#com.microsoft.FusedMatMul>.
+#[derive(Clone, Debug, Default)]
 pub struct FusedMatMul {
     /// Scaling factor to apply to result of matrix multiplication. Defaults to 1.
     pub alpha: Option<f32>,
+
+    /// Swap the last two dimensions of the LHS input before multiplying.
+    ///
+    /// This has no effect if the input is a vector.
+    pub transpose_a: bool,
+
+    /// Swap the last two dimensions of the RHS input before multiplying.
+    ///
+    /// This has no effect if the input is a vector.
+    pub transpose_b: bool,
+}
+
+/// Swap the last two dimensions of `x`, or return it unchanged if it has
+/// fewer than two dimensions.
+fn transpose_last_two_dims<T>(x: TensorView<T>) -> TensorView<T> {
+    let ndim = x.ndim();
+    if ndim < 2 {
+        return x;
+    }
+    let mut perm: SmallVec<[usize; 4]> = (0..ndim).collect();
+    perm.swap(ndim - 2, ndim - 1);
+    x.permuted(&perm)
 }
 
 impl Operator for FusedMatMul {
@@ -512,8 +538,14 @@ impl Operator for FusedMatMul {
 
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
-        let a = inputs.require_as(0)?;
-        let b = inputs.require_as(1)?;
+        let mut a = inputs.require_as(0)?;
+        let mut b = inputs.require_as(1)?;
+        if self.transpose_a {
+            a = transpose_last_two_dims(a);
+        }
+        if self.transpose_b {
+            b = transpose_last_two_dims(b);
+        }
         let packed_b = match inputs.get_prepacked(1) {
             Some(PrepackedInput::FloatBMatrix(pb)) => Some(pb),
             _ => None,
@@ -537,11 +569,16 @@ impl Operator for FusedMatMul {
         input: ValueView,
         _zero_point: Option<ValueView>,
     ) -> Option<PrepackedInput> {
-        if index == 1 {
-            matmul_prepack_b::<f32, f32, f32>(input, None)
-        } else {
-            None
+        if index != 1 {
+            return None;
         }
+        if !self.transpose_b {
+            return matmul_prepack_b::<f32, f32, f32>(input, None);
+        }
+        let tensor: TensorView<f32> = input.try_into().ok()?;
+        let matrix: Matrix<f32> = tensor.try_into().ok()?;
+        let packed = GemmExecutor::<f32, f32, f32>::default().prepack_b(matrix.transposed());
+        Some(packed.into())
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
@@ -892,7 +929,7 @@ mod tests {
 
     use crate::buffer_pool::AutoReturn;
     use crate::buffer_pool::BufferPool;
-    use crate::operator::{InputList, Operator, OutputMask, PrepackedInput};
+    use crate::operator::{InputList, Operator, OperatorExt, OutputMask, PrepackedInput};
     use crate::ops::binary_elementwise::broadcast_shapes;
 
     use super::{
@@ -1286,7 +1323,7 @@ mod tests {
                 bias_input: false,
             },
             Case {
-                op: Box::new(FusedMatMul { alpha: None }),
+                op: Box::new(FusedMatMul::default()),
                 bias_input: true,
             },
         ];
@@ -1369,6 +1406,144 @@ mod tests {
             let result = matmul_fused(&pool, a.view(), b.view(), None, *bias, *alpha).unwrap();
             expect_equal(&result, &expected).unwrap();
         })
+    }
+
+    #[test]
+    fn test_fused_matmul_transposed_inputs() {
+        #[derive(Debug)]
+        struct Case<'a> {
+            a_shape: &'a [usize],
+            b_shape: &'a [usize],
+            transpose_a: bool,
+            transpose_b: bool,
+            alpha: Option<f32>,
+        }
+
+        let cases = [
+            Case {
+                a_shape: &[4, 3],
+                b_shape: &[4, 5],
+                transpose_a: true,
+                transpose_b: false,
+                alpha: None,
+            },
+            Case {
+                a_shape: &[3, 4],
+                b_shape: &[5, 4],
+                transpose_a: false,
+                transpose_b: true,
+                alpha: Some(0.5),
+            },
+            Case {
+                a_shape: &[4, 3],
+                b_shape: &[5, 4],
+                transpose_a: true,
+                transpose_b: true,
+                alpha: Some(2.0),
+            },
+            // Batched inputs. Only the last two dimensions are swapped.
+            Case {
+                a_shape: &[2, 4, 3],
+                b_shape: &[2, 5, 4],
+                transpose_a: true,
+                transpose_b: true,
+                alpha: None,
+            },
+            // Broadcast batch dimensions.
+            Case {
+                a_shape: &[2, 1, 4, 3],
+                b_shape: &[3, 5, 4],
+                transpose_a: true,
+                transpose_b: true,
+                alpha: None,
+            },
+            // Transposition is ignored for vector inputs.
+            Case {
+                a_shape: &[4],
+                b_shape: &[5, 4],
+                transpose_a: true,
+                transpose_b: true,
+                alpha: None,
+            },
+            Case {
+                a_shape: &[3, 4],
+                b_shape: &[4],
+                transpose_a: false,
+                transpose_b: true,
+                alpha: None,
+            },
+        ];
+
+        cases.test_each(|case| {
+            let mut rng = XorShiftRng::new(1234);
+            let a = Tensor::<f32>::rand(case.a_shape, &mut rng);
+            let b = Tensor::<f32>::rand(case.b_shape, &mut rng);
+
+            let swap_last_two = |x: &Tensor<f32>, transpose: bool| {
+                let ndim = x.ndim();
+                if !transpose || ndim < 2 {
+                    return x.clone();
+                }
+                let mut perm: Vec<usize> = (0..ndim).collect();
+                perm.swap(ndim - 2, ndim - 1);
+                x.permuted(perm.as_slice()).to_tensor()
+            };
+            let expected = reference_matmul(
+                swap_last_two(&a, case.transpose_a).view(),
+                swap_last_two(&b, case.transpose_b).view(),
+                MatMulOpts {
+                    alpha: case.alpha,
+                    ..Default::default()
+                },
+            );
+
+            let op = FusedMatMul {
+                alpha: case.alpha,
+                transpose_a: case.transpose_a,
+                transpose_b: case.transpose_b,
+            };
+            let result: Tensor<f32> = op.run_simple((a.view(), b.view())).unwrap();
+
+            expect_equal(&result, &expected).unwrap();
+        })
+    }
+
+    #[test]
+    fn test_fused_matmul_prepacked_transposed_rhs() -> Result<(), Box<dyn Error>> {
+        let mut rng = XorShiftRng::new(1234);
+        let a = Tensor::<f32>::rand(&[5, 10], &mut rng);
+
+        // As in `test_matmul_with_prepacked_inputs`, the unpacked input has
+        // different data than the packed input, so that the test fails if the
+        // packed data is not used.
+        let b = Tensor::<f32>::rand(&[3, 10], &mut rng);
+        let packed_b_input = Tensor::<f32>::rand(&[3, 10], &mut rng);
+
+        let op = FusedMatMul {
+            alpha: None,
+            transpose_a: false,
+            transpose_b: true,
+        };
+        let packed_b = op.prepack(1, packed_b_input.view().into(), None).unwrap();
+        let expected = reference_matmul(
+            a.view(),
+            packed_b_input.transposed().to_tensor().view(),
+            MatMulOpts::default(),
+        );
+
+        let pool = BufferPool::new();
+        let get_prepacked = |idx| {
+            if idx == 1 { Some(&packed_b) } else { None }
+        };
+        let inputs =
+            InputList::from(&[a.view().into(), b.view().into()]).with_prepacked(&get_prepacked);
+        let ctx = OpRunContext::new(&pool, &inputs, OutputMask::all_used(1));
+        let mut result = op.run(&ctx).unwrap();
+        let result: Tensor<f32> = result.remove(0).try_into().unwrap();
+
+        expect_equal(&result, &expected)?;
+
+        Ok(())
     }
 
     #[test]

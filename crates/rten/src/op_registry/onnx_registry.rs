@@ -281,6 +281,7 @@ impl OnnxOpRegistry {
         register_op!("com.microsoft", BiasGelu, feature = "contrib");
         register_op!("com.microsoft", DynamicQuantizeLSTM, feature = "contrib");
         register_op!("com.microsoft", FastGelu, feature = "contrib");
+        register_op!("com.microsoft", FusedMatMul, feature = "contrib");
         register_op!("com.microsoft", GatherBlockQuantized, feature = "contrib");
         register_op!("com.microsoft", "Gelu", GeluMicrosoft, feature = "contrib");
         register_op!("com.microsoft", GroupQueryAttention, feature = "contrib");
@@ -871,6 +872,24 @@ impl_read_op!("com.microsoft", BiasGelu, |_attrs: &Attrs| {
 #[cfg(feature = "contrib")]
 impl_read_op!("com.microsoft", FastGelu, |_attrs: &Attrs| {
     Ok(ops::FastGelu {})
+});
+
+#[cfg(feature = "contrib")]
+impl_read_op!("com.microsoft", FusedMatMul, |attrs: &Attrs| {
+    let alpha = attrs.get_as("alpha").unwrap_or(1.0);
+    let transpose_a = attrs.get_as("transA").unwrap_or(false);
+    let transpose_b = attrs.get_as("transB").unwrap_or(false);
+    for batch_attr in ["transBatchA", "transBatchB"] {
+        if attrs.get_as(batch_attr).unwrap_or(false) {
+            return Err(ReadOpError::attr_error(batch_attr, "unsupported value"));
+        }
+    }
+
+    Ok(ops::FusedMatMul {
+        alpha: (alpha != 1.0).then_some(alpha),
+        transpose_a,
+        transpose_b,
+    })
 });
 
 #[cfg(feature = "contrib")]
@@ -2185,7 +2204,7 @@ mod tests {
     };
     #[cfg(feature = "contrib")]
     use crate::ops::{
-        Direction, DynamicQuantizeLSTM, GroupQueryAttention, RotaryEmbeddingMicrosoft,
+        Direction, DynamicQuantizeLSTM, FusedMatMul, GroupQueryAttention, RotaryEmbeddingMicrosoft,
     };
     use crate::value::Scalar;
 
@@ -2250,6 +2269,47 @@ mod tests {
         let rotary = op.downcast_ref::<RotaryEmbeddingMicrosoft>().unwrap();
         assert_eq!(rotary.num_heads, Some(2));
         assert_eq!(rotary.name(), "com.microsoft.RotaryEmbedding");
+    }
+
+    #[cfg(feature = "contrib")]
+    #[test]
+    fn test_read_fused_matmul() {
+        let reg = OnnxOpRegistry::with_all_ops();
+        let read = |node: onnx::NodeProto| {
+            reg.read_op(
+                &node.with_domain("com.microsoft"),
+                &FakeOpLoadContext::default(),
+            )
+            .map(|parsed| parsed.op)
+        };
+
+        let op = read(create_node("FusedMatMul")).unwrap();
+        let matmul = op.downcast_ref::<FusedMatMul>().unwrap();
+        assert_eq!(matmul.alpha, None);
+        assert!(!matmul.transpose_a);
+        assert!(!matmul.transpose_b);
+
+        let op = read(
+            create_node("FusedMatMul")
+                .with_attr("alpha", 0.125f32)
+                .with_attr("transA", 1i64)
+                .with_attr("transB", 1i64)
+                .with_attr("transBatchA", 0i64)
+                .with_attr("transBatchB", 0i64),
+        )
+        .unwrap();
+        let matmul = op.downcast_ref::<FusedMatMul>().unwrap();
+        assert_eq!(matmul.alpha, Some(0.125));
+        assert!(matmul.transpose_a);
+        assert!(matmul.transpose_b);
+
+        for batch_attr in ["transBatchA", "transBatchB"] {
+            let err = read(create_node("FusedMatMul").with_attr(batch_attr, 1i64)).err();
+            assert_eq!(
+                err.map(|err| err.to_string()),
+                Some(ReadOpError::attr_error(batch_attr, "unsupported value").to_string())
+            );
+        }
     }
 
     #[cfg(feature = "contrib")]

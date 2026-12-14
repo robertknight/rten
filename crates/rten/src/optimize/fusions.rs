@@ -859,7 +859,7 @@ impl PatternFusion for MatMulAddFusion {
             ));
         }
 
-        Ok(FusedMatMul { alpha: None })
+        Ok(FusedMatMul::default())
     }
 }
 
@@ -972,7 +972,10 @@ impl FusionVisitor for MatMulScaleFusion {
 
         Ok(Fusion::from_op(
             matmul_node.name(),
-            Arc::new(FusedMatMul { alpha: Some(alpha) }),
+            Arc::new(FusedMatMul {
+                alpha: Some(alpha),
+                ..Default::default()
+            }),
             &[Some(lhs_input), Some(rhs_input)],
             op_node.output_ids(),
             &[],
@@ -1704,6 +1707,9 @@ impl PatternFusion for GroupedQueryAttentionMatMulFusion {
                 .node_id("scaled_matmul")
                 .and_then(|id| graph.get_operator::<FusedMatMul>(id))
             {
+                if matmul.transpose_a || matmul.transpose_b {
+                    return Err(FusionError::CheckFailed("matmul transposes its inputs"));
+                }
                 alpha = matmul.alpha;
             }
         }
