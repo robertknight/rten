@@ -625,11 +625,17 @@ pub unsafe trait NumOps<T: Elem>: BitOps<T> {
     fn gt(self, x: Self::Simd, y: Self::Simd) -> <Self::Simd as Simd>::Mask;
 
     /// Return the minimum of `x` and `y` for each lane.
+    ///
+    /// For floats, the result is NaN if `y` is NaN. If only `x` is NaN, the
+    /// result may be either NaN or `y`.
     fn min(self, x: Self::Simd, y: Self::Simd) -> Self::Simd {
         self.select(x, y, self.le(x, y))
     }
 
     /// Return the maximum of `x` and `y` for each lane.
+    ///
+    /// For floats, the result is NaN if `y` is NaN. If only `x` is NaN, the
+    /// result may be either NaN or `y`.
     fn max(self, x: Self::Simd, y: Self::Simd) -> Self::Simd {
         self.select(x, y, self.ge(x, y))
     }
@@ -1172,7 +1178,9 @@ mod tests {
     macro_rules! test_float_ops {
         ($modname:ident, $elem:ident, $int_elem:ident) => {
             mod $modname {
-                use super::{BitOps, FloatOps, Isa, Simd, SimdOp, assert_simd_eq, test_simd_op};
+                use super::{
+                    BitOps, FloatOps, Isa, NumOps, Simd, SimdOp, assert_simd_eq, test_simd_op,
+                };
 
                 #[test]
                 fn test_div() {
@@ -1240,6 +1248,20 @@ mod tests {
 
                         let x = ops.splat(-1. as $elem);
                         assert!(ops.sqrt(x).to_array().into_iter().all(|x| x.is_nan()));
+                    })
+                }
+
+                #[test]
+                fn test_min_max_nan() {
+                    test_simd_op!(isa, {
+                        let ops = isa.$elem();
+
+                        let x = ops.splat(1. as $elem);
+                        let nan = ops.splat(<$elem>::NAN);
+                        let max = ops.max(x, nan).to_array();
+                        assert!(max.into_iter().all(|x| x.is_nan()));
+                        let min = ops.min(x, nan).to_array();
+                        assert!(min.into_iter().all(|x| x.is_nan()));
                     })
                 }
 
