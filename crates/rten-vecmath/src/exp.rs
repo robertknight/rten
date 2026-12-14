@@ -17,9 +17,9 @@ const LOG2_LO: f32 = -1.42860677e-6;
 // Coefficients of polynomial used to approximate `exp(x)` in `[0, ln2/2]`.
 //
 // These values are very close to, but not exactly the same as the coefficients
-// of the Taylor series around 0 (1, 1/1!, 1/2!, 1/3!, 1/4! ...).
-const EXP_POLY_0: f32 = 1.0;
-const EXP_POLY_1: f32 = 1.0;
+// of the Taylor series around 0 (1, 1/1!, 1/2!, 1/3!, 1/4! ...). The first two
+// coefficients are exactly 1, so the polynomial is evaluated as
+// `1 + r + r^2 * q(r)` where `q` uses the remaining coefficients.
 const EXP_POLY_2: f32 = 4.99999851e-1; // ~ 1/2!
 const EXP_POLY_3: f32 = 1.66664720e-1; // ~ 1/3! or 1/6
 const EXP_POLY_4: f32 = 4.16695364e-2; // ~ 1/4! or 1/24
@@ -66,65 +66,54 @@ impl SimdUnaryOp<f32> for Exp {
         let ops = isa.f32();
         let int_ops = isa.i32();
 
-        // Load constants
-        let inv_log_2 = ops.splat(INV_LOG2);
+        // Clamp inputs to `[-EXP_CLAMP, EXP_CLAMP]`. At the lower bound the
+        // result underflows to zero and at the upper bound it overflows to
+        // infinity.
+        //
+        // `x` is the second operand so that NaN inputs propagate.
+        let x = ops.max(ops.splat(-EXP_CLAMP), x);
+        let x = ops.min(ops.splat(EXP_CLAMP), x);
+
+        // Compute `k = round(x / ln2), r = x - k * ln2`.
+        //
+        // After adding `ROUNDING_MAGIC`, the low mantissa bits of `j_magic`
+        // hold `k`.
         let rounding_magic = ops.splat(ROUNDING_MAGIC);
-        let ln2_hi = ops.splat(LOG2_HI);
-        let ln2_lo = ops.splat(LOG2_LO);
+        let j_magic = ops.mul_add(x, ops.splat(INV_LOG2), rounding_magic);
+        let j = ops.sub(j_magic, rounding_magic);
+        let r = ops.mul_add(j, ops.splat(LOG2_HI), x);
+        let r = ops.mul_add(j, ops.splat(LOG2_LO), r);
 
-        let p6 = ops.splat(EXP_POLY_6);
-        let p5 = ops.splat(EXP_POLY_5);
-        let p4 = ops.splat(EXP_POLY_4);
-        let p3 = ops.splat(EXP_POLY_3);
-        let p2 = ops.splat(EXP_POLY_2);
-        let p1 = ops.splat(EXP_POLY_1);
-        let p0 = ops.splat(EXP_POLY_0);
+        // Shift `k` into the exponent field. The bits of `ROUNDING_MAGIC` are
+        // shifted out.
+        let j_bits: I::I32 = j_magic.reinterpret_cast();
+        let k_exp = int_ops.shift_left::<23>(j_bits);
 
-        // Compute `k = rintf(x / ln2), r = x - k * ln2`.
-        let j = ops.mul_add(x, inv_log_2, rounding_magic);
-        let j = ops.sub(j, rounding_magic);
-        let r = ops.mul_add(j, ln2_hi, x);
-        let r = ops.mul_add(j, ln2_lo, r);
-        let k = ops.to_int_trunc(j);
+        // Approximate `exp(r) = 1 + r + r^2 * q(r)` on interval
+        // [-ln2 / 2, +ln2 / 2].
+        let mut q = ops.splat(EXP_POLY_6);
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_5));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_4));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_3));
+        q = ops.mul_add(q, r, ops.splat(EXP_POLY_2));
+        let s = ops.mul_add(ops.mul(r, r), q, r);
 
-        // Approximate `exp(r)` on interval [-ln2 / 2, +ln2 / 2]
-        let mut tmp = p6;
-        tmp = ops.mul_add(tmp, r, p5);
-        tmp = ops.mul_add(tmp, r, p4);
-        tmp = ops.mul_add(tmp, r, p3);
-        tmp = ops.mul_add(tmp, r, p2);
-        tmp = ops.mul_add(tmp, r, p1);
-        let r = ops.mul_add(tmp, r, p0);
-
-        // Reconstruct `exp(x) = 2**k * exp(r`).
+        // Reconstruct `exp(x) = 2**k * (1 + s)`.
         //
-        // Reconstruction is split into steps to extend the input domain of the
-        // function. The split reconstruction is effectively:
+        // `2**k` is split into two factors so that each is a normal number
+        // for the full range of `k`:
         //
-        //   When k > 0:  exp(r) * exp2(127) * exp2(k - 127)
-        //   When k <= 0: exp(r) * exp2(-123) * exp2(k + 123)
+        //   When k > 0:  exp2(127) * exp2(k - 127)
+        //   When k <= 0: exp2(-123) * exp2(k + 123)
         //
         // Where 127 is the exponent bias for f32.
-        let ia = int_ops.gt(k, int_ops.zero());
         let x7f = int_ops.splat(0x7f000000);
         #[allow(overflowing_literals)]
         let x83 = int_ops.splat(0x83000000);
-        let ia = int_ops.select(int_ops.zero(), x83, ia);
-        let is = int_ops.add(ia, x7f);
-
-        let it = int_ops.shift_left::<23>(k);
-        let it = int_ops.sub(it, ia);
-
-        let s: I::F32 = is.reinterpret_cast();
-        let t: I::F32 = it.reinterpret_cast();
-        let r = ops.mul(r, s);
-        let r = ops.mul(r, t);
-
-        // Handle overflow and underflow when `x.abs() >= 104.`
-        let overflow_mask = ops.ge(x, ops.splat(104.0));
-        let underflow_mask = ops.le(x, ops.splat(-104.0));
-        let r = ops.select(ops.splat(f32::INFINITY), r, overflow_mask);
-        ops.select(ops.zero(), r, underflow_mask)
+        let ia = int_ops.select(int_ops.zero(), x83, int_ops.gt(k_exp, int_ops.zero()));
+        let scale_a: I::F32 = int_ops.add(ia, x7f).reinterpret_cast();
+        let scale_b: I::F32 = int_ops.sub(k_exp, ia).reinterpret_cast();
+        ops.mul(ops.mul_add(s, scale_a, scale_a), scale_b)
     }
 }
 
@@ -134,6 +123,11 @@ impl SimdUnaryOp<f32> for Exp {
 /// zero (see `ReducedRangeExp::eval`). Inputs below `-126.5 * ln2` also round
 /// to this value of `k`, so they return zero too.
 const EXP_LOWER_CLAMP: f32 = -127. * std::f32::consts::LN_2; // ~-88.03
+
+/// Magnitude that [`Exp`] clamps inputs to.
+///
+/// `exp(-104)` rounds to zero and `exp(104)` overflows to infinity.
+const EXP_CLAMP: f32 = 104.;
 
 /// `ROUNDING_MAGIC` plus the f32 exponent bias. See `ReducedRangeExp::eval`.
 const ROUNDING_MAGIC_BIASED: f32 = ROUNDING_MAGIC + 127.;
@@ -357,6 +351,17 @@ mod tests {
             tolerance: Tolerance::Ulp(MAX_EXP_ERROR_ULPS),
         };
         test.run();
+    }
+
+    #[test]
+    fn test_exp_special_values() {
+        let op = Exp {};
+        assert_eq!(op.scalar_eval(0.), 1.);
+        assert_eq!(op.scalar_eval(-104.), 0.);
+        assert_eq!(op.scalar_eval(f32::NEG_INFINITY), 0.);
+        assert_eq!(op.scalar_eval(104.), f32::INFINITY);
+        assert_eq!(op.scalar_eval(f32::INFINITY), f32::INFINITY);
+        assert!(op.scalar_eval(f32::NAN).is_nan());
     }
 
     #[test]
