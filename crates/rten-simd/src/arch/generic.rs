@@ -251,14 +251,16 @@ macro_rules! num_ops_common {
             x.map_with(y, |x, y| if x > y { !0 } else { 0 })
         }
 
+        // Return `y` if the comparison is false, so a NaN in `y` propagates,
+        // matching x86 `minps` / `maxps`.
         #[inline]
         fn min(self, x: $simd, y: $simd) -> $simd {
-            x.map_with(y, |x, y| x.min(y))
+            x.map_with(y, |x, y| if x < y { x } else { y })
         }
 
         #[inline]
         fn max(self, x: $simd, y: $simd) -> $simd {
-            x.map_with(y, |x, y| x.max(y))
+            x.map_with(y, |x, y| if x > y { x } else { y })
         }
     };
 }
