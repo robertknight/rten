@@ -10,7 +10,7 @@ use rten_model_file::schema as sg;
 use rten_model_file::schema::root_as_model;
 use rten_tensor::ArcTensor;
 
-use super::load_error::{LoadError, LoadErrorImpl, load_error};
+use super::load_error::{LoadError, LoadErrorImpl, check_dim_sizes, load_error};
 use super::metadata::{MetadataField, ModelMetadata};
 use super::{Model, ModelOptions, OptimizeMode};
 use crate::constant_storage::{ArcSlice, ArcTensorView, ConstantStorage};
@@ -300,6 +300,14 @@ fn add_graph_value(
             })
             .collect()
     });
+    if let Some(shape) = value.shape() {
+        let fixed_sizes: Vec<usize> = shape
+            .iter()
+            .filter(|dim| dim.name().is_none())
+            .map(|dim| dim.value() as usize)
+            .collect();
+        check_dim_sizes(name, &fixed_sizes)?;
+    }
     let dtype = value
         .dtype()
         .map(|dtype| convert_dtype("", dtype))
@@ -317,6 +325,7 @@ fn add_graph_constant(
     tensor_data_offset: Option<u64>,
 ) -> Result<NodeId, LoadError> {
     let shape: Vec<usize> = constant.shape().iter().map(|x| x.as_usize()).collect();
+    check_dim_sizes(name, &shape)?;
 
     if let Some(data_offset) = constant.data_offset() {
         // Constant data is stored outside the model buffer, in the same file.
@@ -449,9 +458,13 @@ fn constant_data_from_storage_offset<T: LeBytes + FromByteArray>(
 mod tests {
     use std::sync::Arc;
 
+    use rten_tensor::Tensor;
+    use rten_tensor::prelude::*;
+
     use super::load;
     use crate::LoadError;
     use crate::constant_storage::ConstantStorage;
+    use crate::graph::Dimension;
     use crate::model::rten_builder::{ModelBuilder, OpType};
     use crate::model::{Model, ModelOptions};
 
@@ -480,6 +493,42 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "in node \"relu_op\": operator error: operator has 2 inputs but maximum is 1"
+        );
+    }
+
+    #[test]
+    fn test_value_with_oversized_dim() {
+        let mut builder = ModelBuilder::default();
+
+        let mut gb = builder.graph_builder();
+        gb.add_value("x", Some(&[Dimension::Fixed(1 << 31)]), None);
+        let graph = gb.finish();
+        builder.set_graph(graph);
+
+        let err = load_from_builder(builder).err().unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "in node \"x\": graph error: dimension size 2147483648 exceeds i32::MAX"
+        );
+    }
+
+    #[test]
+    fn test_constant_with_oversized_dim() {
+        let mut builder = ModelBuilder::default();
+
+        let mut gb = builder.graph_builder();
+        let x = gb.add_constant(Tensor::<f32>::zeros(&[0, 1 << 31]).view());
+        let y = gb.add_value("y", None, None);
+        gb.add_operator("relu_op", OpType::Relu, &[Some(x)], &[y]);
+        let graph = gb.finish();
+        builder.set_graph(graph);
+
+        let err = load_from_builder(builder).err().unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "graph error: dimension size 2147483648 exceeds i32::MAX"
         );
     }
 }

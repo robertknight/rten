@@ -11,7 +11,7 @@ use rten_tensor::{ArcTensor, Storage, Tensor};
 use rten_vecmath::{BF16ToF32, ExtendInit, F16ToF32};
 
 use super::external_data::{DataLoader, DataLocation, DataSlice};
-use super::load_error::{LoadError, LoadErrorImpl, load_error};
+use super::load_error::{LoadError, LoadErrorImpl, check_dim_sizes, load_error};
 use super::metadata::{MetadataField, ModelMetadata};
 use super::{Model, ModelOptions, OptimizeMode};
 use crate::constant_storage::{ArcSlice, ArcTensorView};
@@ -21,7 +21,7 @@ use crate::graph::{
 use crate::op_registry::onnx_registry::{ConstInput, DynParsedOp, OpLoadContext};
 use crate::op_registry::{OpRegistry, ReadOpError};
 use crate::optimize::GraphOptimizer;
-use crate::value::{DataType, ValueType};
+use crate::value::{DataType, MAX_DIM_SIZE, ValueType};
 use crate::weight_cache::WeightCache;
 
 /// Specifies where to load an ONNX model from.
@@ -366,7 +366,8 @@ fn load_value_info(
                 .iter()
                 .map(|dim| {
                     if let Some(value) = dim.dim_value
-                        && let Ok(size) = value.try_into()
+                        && let Ok(size) = usize::try_from(value)
+                        && size <= MAX_DIM_SIZE
                     {
                         Dimension::Fixed(size)
                     } else if let Some(name) = &dim.dim_param {
@@ -396,6 +397,7 @@ pub(crate) fn load_constant(
     let shape: Result<Vec<usize>, _> = initializer.dims.iter().map(|&dim| dim.try_into()).collect();
     let shape =
         shape.map_err(|_| load_error!(GraphError, name, "initializer has invalid shape"))?;
+    check_dim_sizes(name, &shape)?;
 
     // Check if this tensor data is stored in the .onnx file or an external file.
     let data_location = initializer
@@ -1445,6 +1447,27 @@ mod tests {
     }
 
     #[test]
+    fn test_initializer_with_oversized_dim() {
+        let tensor = create_tensor(
+            "init",
+            &[0, 1 << 31],
+            onnx::DataType::FLOAT,
+            TensorData::Raw(Vec::new()),
+        );
+
+        let model_proto = onnx::GraphProto::default()
+            .with_initializer(tensor)
+            .into_model();
+
+        let err = load_model(model_proto, None).err().unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "in node \"init\": graph error: dimension size 2147483648 exceeds i32::MAX"
+        );
+    }
+
+    #[test]
     fn test_initializer_with_external_data() {
         let external_tensor = |name, dtype, offset, length| {
             create_tensor(
@@ -1791,6 +1814,11 @@ mod tests {
         // Add unnamed dimension
         shape.dim.push(onnx::Dimension::default());
 
+        // Add fixed dimension whose size exceeds i32::MAX
+        let mut dim4 = onnx::Dimension::default();
+        dim4.dim_value = Some(1 << 31);
+        shape.dim.push(dim4);
+
         tensor_type.shape = Some(shape);
         type_proto.tensor_type = Some(tensor_type);
         value_info.r#type = Some(type_proto);
@@ -1812,6 +1840,7 @@ mod tests {
                 Dimension::Fixed(3),
                 Dimension::Symbolic("batch".to_string()),
                 Dimension::Symbolic("unnamed_1".to_string()),
+                Dimension::Symbolic("unnamed_2".to_string()),
             ]
         );
     }
