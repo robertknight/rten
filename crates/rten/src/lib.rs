@@ -135,6 +135,14 @@
 //! does not limit the CPU time or memory an inference may use. See the
 //! [security guide][security] for more details.
 //!
+//! # Tensor size limits
+//!
+//! The size of tensor dimensions is limited to `i32::MAX`. This affects model
+//! inputs and outputs, intermediate values produced during inference and
+//! model weights. The total number of elements in tensors may be larger,
+//! although some operators may fail if an input has more than `i32::MAX`
+//! elements.
+//!
 //! # Crate features
 //!
 //!  - **all-ops** - Enables all operators which are not enabled by default

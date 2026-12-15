@@ -23,7 +23,7 @@ use crate::operator::{
 };
 use crate::ops::{Add, Concat, Conv, Identity, If, MatMul, MatMulInteger, Mul, Relu, Shape};
 use crate::timing::Profiler;
-use crate::value::{DataType, Value, ValueType, ValueView};
+use crate::value::{DataType, Sequence, Value, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
 
 #[derive(Clone, Debug, Default)]
@@ -420,6 +420,24 @@ fn test_graph_run_invalid_input() {
             input: Tensor::<f32>::zeros(&[3, 4]).into(),
             expected_error: Some(
                 "input \"input\" is invalid: expected dim 1 to have size 2 but got 4",
+            ),
+        },
+        // Dimension size exceeds i32::MAX.
+        Case {
+            expected_shape: None,
+            expected_dtype: None,
+            input: Tensor::<f32>::zeros(&[0, 1 << 31]).into(),
+            expected_error: Some(
+                "input \"input\" is invalid: dimension size 2147483648 exceeds i32::MAX",
+            ),
+        },
+        // Dimension size of a tensor in a sequence exceeds i32::MAX.
+        Case {
+            expected_shape: None,
+            expected_dtype: None,
+            input: Sequence::from(vec![Tensor::<f32>::zeros(&[0, 1 << 31])]).into(),
+            expected_error: Some(
+                "input \"input\" is invalid: dimension size 2147483648 exceeds i32::MAX",
             ),
         },
     ];
@@ -1475,6 +1493,36 @@ fn test_not_enough_outputs() {
     assert!(
         err.to_string()
             .contains("operator returned 2 outputs but expected 3")
+    );
+}
+
+#[test]
+fn test_output_dim_exceeds_i32_max() {
+    let mut g = Graph::new();
+    let input_a = g.add_value(Some("a"), None, None).unwrap();
+    let input_b = g.add_value(Some("b"), None, None).unwrap();
+    let (_, concat_out) = g
+        .add_simple_op("concat", Concat { axis: 1 }, &[input_a, input_b])
+        .unwrap();
+
+    // Each input is within the dimension size limit, but the output is not.
+    let a = Tensor::<f32>::zeros(&[0, i32::MAX as usize]);
+    let b = Tensor::<f32>::zeros(&[0, 1]);
+    let err = g
+        .run(
+            vec![(input_a, a.into()), (input_b, b.into())],
+            &[concat_out],
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+
+    assert_eq!(err.kind(), RunErrorKind::OperatorError);
+    assert_eq!(err.node_path(), [Some("concat")]);
+    assert!(
+        err.to_string()
+            .contains("output dimension size 2147483648 exceeds i32::MAX")
     );
 }
 

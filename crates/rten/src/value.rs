@@ -14,6 +14,15 @@ use smallvec::SmallVec;
 
 use crate::buffer_pool::{Buffer, BufferPool, ExtractBuffer};
 
+/// Maximum size of a tensor dimension.
+pub(crate) const MAX_DIM_SIZE: usize = i32::MAX as usize;
+
+/// Return the size of the first dimension in `shape` that exceeds
+/// [`MAX_DIM_SIZE`].
+pub(crate) fn oversized_dim(shape: &[usize]) -> Option<usize> {
+    shape.iter().copied().find(|&size| size > MAX_DIM_SIZE)
+}
+
 /// Element type of a tensor.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -347,6 +356,17 @@ impl<'a> ValueView<'a> {
         }
     }
 
+    /// Return the size of the first dimension that exceeds [`MAX_DIM_SIZE`].
+    pub(crate) fn oversized_dim(&self) -> Option<usize> {
+        match self {
+            ValueView::FloatTensor(t) => oversized_dim(t.shape()),
+            ValueView::Int32Tensor(t) => oversized_dim(t.shape()),
+            ValueView::Int8Tensor(t) => oversized_dim(t.shape()),
+            ValueView::UInt8Tensor(t) => oversized_dim(t.shape()),
+            ValueView::Sequence(seq) => seq.oversized_dim(),
+        }
+    }
+
     /// Extract shape and data type information from this tensor.
     pub(crate) fn to_meta(&self) -> ValueMeta {
         ValueMeta {
@@ -565,6 +585,17 @@ impl Value {
             Self::Int8Tensor(_) => t(DataType::Int8),
             Self::UInt8Tensor(_) => t(DataType::UInt8),
             Self::Sequence(seq) => ValueType::Sequence(seq.dtype()),
+        }
+    }
+
+    /// Return the size of the first dimension that exceeds [`MAX_DIM_SIZE`].
+    pub(crate) fn oversized_dim(&self) -> Option<usize> {
+        match self {
+            Value::FloatTensor(t) => oversized_dim(t.shape()),
+            Value::Int32Tensor(t) => oversized_dim(t.shape()),
+            Value::Int8Tensor(t) => oversized_dim(t.shape()),
+            Value::UInt8Tensor(t) => oversized_dim(t.shape()),
+            Value::Sequence(seq) => seq.oversized_dim(),
         }
     }
 
@@ -801,6 +832,14 @@ pub enum ValueOrView<'a> {
 }
 
 impl<'a> ValueOrView<'a> {
+    /// Return the size of the first dimension that exceeds [`MAX_DIM_SIZE`].
+    pub(crate) fn oversized_dim(&self) -> Option<usize> {
+        match self {
+            ValueOrView::View(view) => view.oversized_dim(),
+            ValueOrView::Value(value) => value.oversized_dim(),
+        }
+    }
+
     /// Convert this value to a tensor view.
     pub fn as_view(&self) -> ValueView<'_> {
         match self {
@@ -1075,6 +1114,20 @@ impl Sequence {
             Self::UInt8(ints) => ints.remove(index).into(),
         };
         Ok(value)
+    }
+
+    /// Return the size of the first dimension in any tensor in the sequence
+    /// that exceeds [`MAX_DIM_SIZE`].
+    fn oversized_dim(&self) -> Option<usize> {
+        fn find<T>(tensors: &[Tensor<T>]) -> Option<usize> {
+            tensors.iter().find_map(|t| oversized_dim(t.shape()))
+        }
+        match self {
+            Self::Float(tensors) => find(tensors),
+            Self::Int32(tensors) => find(tensors),
+            Self::Int8(tensors) => find(tensors),
+            Self::UInt8(tensors) => find(tensors),
+        }
     }
 
     /// Return an iterator over values in the sequence.

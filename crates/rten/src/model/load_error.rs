@@ -3,6 +3,7 @@ use std::fmt::{Display, Formatter};
 
 use crate::graph::DuplicateNodeName;
 use crate::optimize::OptimizeError;
+use crate::value::oversized_dim;
 
 /// Errors that occur when loading a model.
 #[derive(Debug)]
@@ -219,3 +220,17 @@ macro_rules! load_error {
 }
 
 pub(crate) use load_error;
+
+/// Check that the dimension sizes of a node's shape do not exceed
+/// [`MAX_DIM_SIZE`](crate::value::MAX_DIM_SIZE).
+pub(crate) fn check_dim_sizes(node_name: Option<&str>, shape: &[usize]) -> Result<(), LoadError> {
+    match oversized_dim(shape) {
+        Some(size) => Err(load_error!(
+            GraphError,
+            node_name,
+            "dimension size {} exceeds i32::MAX",
+            size
+        )),
+        None => Ok(()),
+    }
+}
