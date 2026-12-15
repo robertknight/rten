@@ -11,8 +11,8 @@ use rten_testing::TestCases;
 
 use super::{
     BiasVector, BlockQuantizedMatrix, ColOffsets, F32KernelType, GemmError, GemmExecutor, GemmInT,
-    GemmInputA, GemmInputB, GemmOptions, GemmOutT, Im2Col, QuantParams, ReducedRangeRng,
-    RowOffsets, WithKernel,
+    GemmInputA, GemmInputB, GemmOptions, GemmOutT, Im2Col, Im2ColOffsets, QuantParams,
+    ReducedRangeRng, RowOffsets, WithKernel,
 };
 
 /// Scale a possibly non-float value by a float.
@@ -951,11 +951,11 @@ fn test_gemm_prepack_wrong_quant_param_size() {
 // This builds a mapping between elements of an image and a
 // `[chans, height x width]` matrix where `image[c, y, x]` maps to
 // `im2col_matrix[c, y / width, y % width]`.
-fn build_im2col<T: Copy>(
+fn build_im2col_offsets<T: Copy>(
     image: NdTensorView<T, 3>,
     col_count_step: usize,
     row_count_step: usize,
-) -> Im2Col<T> {
+) -> Im2ColOffsets {
     let [chans, img_h, img_w] = image.shape();
     let [chan_stride, h_stride, w_stride] = image.strides();
 
@@ -994,18 +994,15 @@ fn build_im2col<T: Copy>(
         col_offsets.x.push(i32::MAX);
     }
 
-    let max_y_offset = (img_h - 1) * h_stride;
-    let max_x_offset = (img_w - 1) * w_stride;
-
-    Im2Col {
-        image,
+    Im2ColOffsets::new(
+        image.shape(),
+        image.strides(),
         row_offsets,
         col_offsets,
+        rows,
         n_cols,
-        n_rows: rows,
-        max_y_offset: max_y_offset as i32,
-        max_x_offset: max_x_offset as i32,
-    }
+    )
+    .unwrap()
 }
 
 #[test]
@@ -1020,11 +1017,12 @@ fn test_gemm_im2col_f32() -> Result<(), Box<dyn Error>> {
     let kernel_chans = 3;
 
     let img = NdTensor::<f32, 3>::rand([img_chans, img_h, img_w], &mut rng);
-    let im2col = build_im2col(
+    let offsets = build_im2col_offsets(
         img.view(),
         gemm.im2col_col_count_step(),
         gemm.im2col_row_count_step(),
     );
+    let im2col = Im2Col::new(img.view(), &offsets).unwrap();
 
     let kernel_mat = NdTensor::<f32, 2>::rand([kernel_chans, img_chans], &mut rng);
     let mut output_mat = NdTensor::<f32, 2>::zeros([kernel_chans, img_h * img_w]);
@@ -1065,11 +1063,12 @@ fn test_gemm_im2col_u8i8_i32() -> Result<(), Box<dyn Error>> {
     let img = NdTensor::<i8, 3>::rand([img_chans, img_h, img_w], &mut rng);
 
     for gemm in all_gemms() {
-        let im2col = build_im2col(
+        let offsets = build_im2col_offsets(
             img.view(),
             gemm.im2col_col_count_step(),
             gemm.im2col_row_count_step(),
         );
+        let im2col = Im2Col::new(img.view(), &offsets).unwrap();
         let kernel_mat = NdTensor::<u8, 2>::rand([kernel_chans, img_chans], &mut rng);
         let mut output_mat = NdTensor::<i32, 2>::zeros([kernel_chans, img_h * img_w]);
 
