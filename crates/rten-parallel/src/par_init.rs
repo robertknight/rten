@@ -1,3 +1,5 @@
+//! Initialize pieces of a collection in parallel.
+
 use std::mem::MaybeUninit;
 
 use crate::iter::{ParallelIterator, ParallelSliceMut};
