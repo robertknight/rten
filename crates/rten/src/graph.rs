@@ -810,7 +810,8 @@ impl Graph {
     }
 
     /// Check that supplied input values match the shape and dtype specified
-    /// in the graph's metadata for the input node.
+    /// in the graph's metadata for the input node, and that dimension sizes
+    /// do not exceed [`MAX_DIM_SIZE`](crate::value::MAX_DIM_SIZE).
     ///
     /// Symbolic dimensions in the expected shape can match any size.
     fn validate_inputs(&self, inputs: &[(NodeId, ValueOrView)]) -> Result<(), RunError> {
@@ -823,6 +824,13 @@ impl Graph {
         };
 
         for (node_id, input) in inputs {
+            if let Some(size) = input.oversized_dim() {
+                return Err(error(
+                    *node_id,
+                    format!("dimension size {} exceeds i32::MAX", size),
+                ));
+            }
+
             let Some(Node::Value(value_node)) = self.get_node(*node_id) else {
                 continue;
             };
@@ -1334,6 +1342,14 @@ impl Graph {
                         outputs.len(),
                         expected_num_outputs,
                     ),
+                }
+                .into());
+            }
+
+            if let Some(size) = outputs.iter().find_map(|output| output.oversized_dim()) {
+                return Err(RunErrorImpl::OutputMismatch {
+                    name: op_node.name().unwrap_or_default().to_string(),
+                    error: format!("output dimension size {} exceeds i32::MAX", size),
                 }
                 .into());
             }
