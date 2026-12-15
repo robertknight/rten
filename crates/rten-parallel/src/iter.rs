@@ -2,18 +2,28 @@
 //!
 //! This module provides iterators which can be processed in parallel, using a
 //! design based on a simplified version of
-//! [Rayon](https://docs.rs/rayon/latest/rayon/)'s APIs. The entry point is use
-//! [`IntoParallelIterator`] to convert a serial iterator into a parallel one
-//! and then use methods of [`ParallelIterator`] to apply adapters (eg. `map`)
-//! and dispatch processing (eg. using `for_each`).
+//! [Rayon](https://docs.rs/rayon/latest/rayon/)'s APIs.
+//!
+//! Parallel processing uses the same primitives from [`rayon_core`] as Rayon
+//! and execute in the same thread pool as if Rayon's own iterator APIs were
+//! used. The motivation for having a different "front-end" is to reduce
+//! binary size, as explained in the _Differences from Rayon_ section below.
+//!
+//! ## Using parallel iterators
+//!
+//! The entry point is to use [`IntoParallelIterator`] to convert a serial
+//! iterator into a parallel one which implements [`ParallelIterator`]. Methods
+//! of `ParallelIterator` can then be used to modify or combine iterators
+//! (`map`, `zip`). To dispatch processing, use a terminal method like
+//! [`for_each`](ParallelIterator::for_each) or
+//! [`fold_reduce`](ParallelIterator::fold_reduce).
 //!
 //! The [`IntoParallelIterator`] trait is implemented for several common
 //! collections (`Range`, slices) plus there is a [`ParIter`] utility which
 //! implements the trait for all iterators that can be partitioned using
 //! [`SplitIterator`].
 //!
-//! Parallel execution uses primitives from [`rayon_core`], the same as
-//! Rayon's parallel iterators.
+//! ## Differences from Rayon
 //!
 //! Compared to Rayon's parallel iterators, the main differences are:
 //!
