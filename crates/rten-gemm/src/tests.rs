@@ -9,10 +9,10 @@ use rten_tensor::test_util::{ApproxEq, expect_equal};
 use rten_tensor::{Matrix, MatrixLayout, MatrixMut, NdTensor, NdTensorView, RandomSource};
 use rten_testing::TestCases;
 
+use super::im2col::POINTWISE_CONV;
 use super::{
-    BiasVector, BlockQuantizedMatrix, ColOffsets, F32KernelType, GemmError, GemmExecutor, GemmInT,
-    GemmInputA, GemmInputB, GemmOptions, GemmOutT, Im2Col, Im2ColOffsets, QuantParams,
-    ReducedRangeRng, RowOffsets, WithKernel,
+    BiasVector, BlockQuantizedMatrix, F32KernelType, GemmError, GemmExecutor, GemmInT, GemmInputA,
+    GemmInputB, GemmOptions, GemmOutT, Im2ColPlan, QuantParams, ReducedRangeRng, WithKernel,
 };
 
 /// Scale a possibly non-float value by a float.
@@ -946,63 +946,15 @@ fn test_gemm_prepack_wrong_quant_param_size() {
     assert_eq!(packed_b.err(), Some(GemmError::WrongQuantParamSize));
 }
 
-// Simplified version of the im2col builder used by convolution code.
-//
-// This builds a mapping between elements of an image and a
-// `[chans, height x width]` matrix where `image[c, y, x]` maps to
-// `im2col_matrix[c, y / width, y % width]`.
-fn build_im2col_offsets<T: Copy>(
-    image: NdTensorView<T, 3>,
-    col_count_step: usize,
-    row_count_step: usize,
-) -> Im2ColOffsets {
-    let [chans, img_h, img_w] = image.shape();
-    let [chan_stride, h_stride, w_stride] = image.strides();
-
-    let n_cols = img_w * img_h;
-    let n_cols_padded = n_cols.next_multiple_of(col_count_step);
-
-    let rows = chans;
-    let n_rows_padded = rows.next_multiple_of(row_count_step);
-
-    let mut row_offsets = RowOffsets {
-        chan: (0..rows as i32)
-            .map(|chan| chan * chan_stride as i32)
-            .collect(),
-        y: vec![0; rows],
-        x: vec![0; rows],
-    };
-
-    for _ in rows..n_rows_padded {
-        row_offsets.chan.push(i32::MAX);
-        row_offsets.x.push(i32::MAX);
-        row_offsets.y.push(i32::MAX);
-    }
-
-    let mut col_offsets = ColOffsets {
-        y: (0..n_cols)
-            .map(|i| i as i32 / img_w as i32)
-            .map(|y| y * h_stride as i32)
-            .collect(),
-        x: (0..n_cols)
-            .map(|i| i as i32 % img_w as i32)
-            .map(|x| x * w_stride as i32)
-            .collect(),
-    };
-    for _ in n_cols..n_cols_padded {
-        col_offsets.y.push(i32::MAX);
-        col_offsets.x.push(i32::MAX);
-    }
-
-    Im2ColOffsets::new(
-        image.shape(),
-        image.strides(),
-        row_offsets,
-        col_offsets,
-        rows,
-        n_cols,
-    )
-    .unwrap()
+/// Create an im2col plan for a 1x1 convolution over `image`.
+///
+/// This maps `image[c, y, x]` to `im2col_matrix[c, y * width + x]`.
+fn pointwise_im2col_plan<LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
+    gemm: &GemmExecutor<LhsT, RhsT, OutT>,
+    image: NdTensorView<RhsT, 3>,
+) -> Im2ColPlan {
+    gemm.plan_im2col(image.shape(), image.strides(), POINTWISE_CONV)
+        .unwrap()
 }
 
 #[test]
@@ -1017,12 +969,8 @@ fn test_gemm_im2col_f32() -> Result<(), Box<dyn Error>> {
     let kernel_chans = 3;
 
     let img = NdTensor::<f32, 3>::rand([img_chans, img_h, img_w], &mut rng);
-    let offsets = build_im2col_offsets(
-        img.view(),
-        gemm.im2col_col_count_step(),
-        gemm.im2col_row_count_step(),
-    );
-    let im2col = Im2Col::new(img.view(), &offsets).unwrap();
+    let plan = pointwise_im2col_plan(&gemm, img.view());
+    let im2col = plan.bind_to_image(img.view()).unwrap();
 
     let kernel_mat = NdTensor::<f32, 2>::rand([kernel_chans, img_chans], &mut rng);
     let mut output_mat = NdTensor::<f32, 2>::zeros([kernel_chans, img_h * img_w]);
@@ -1051,6 +999,33 @@ fn test_gemm_im2col_f32() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn test_gemm_im2col_plan_from_other_kernel() {
+    let gemm = GemmExecutor::default();
+    let img = NdTensor::<f32, 3>::zeros([2, 2, 2]);
+
+    // Plan with step sizes that differ from the executor's kernel.
+    let plan = Im2ColPlan::new(
+        img.shape(),
+        img.strides(),
+        POINTWISE_CONV,
+        gemm.kernel.im2col_col_count_step() * 2,
+        gemm.kernel.im2col_row_count_step(),
+    )
+    .unwrap();
+    let im2col = plan.bind_to_image(img.view()).unwrap();
+
+    let kernel_mat = NdTensor::<f32, 2>::zeros([3, 2]);
+    let mut output_mat = NdTensor::<f32, 2>::zeros([3, 4]);
+    let result = gemm.gemm(
+        output_mat.data_mut().unwrap(),
+        GemmInputA::Unpacked(kernel_mat.view()),
+        GemmInputB::Im2Col(&im2col),
+        GemmOptions::default(),
+    );
+    assert_eq!(result.err(), Some(GemmError::InvalidIm2Col));
+}
+
+#[test]
 fn test_gemm_im2col_u8i8_i32() -> Result<(), Box<dyn Error>> {
     let mut rng = XorShiftRng::new(1234);
 
@@ -1063,12 +1038,8 @@ fn test_gemm_im2col_u8i8_i32() -> Result<(), Box<dyn Error>> {
     let img = NdTensor::<i8, 3>::rand([img_chans, img_h, img_w], &mut rng);
 
     for gemm in all_gemms() {
-        let offsets = build_im2col_offsets(
-            img.view(),
-            gemm.im2col_col_count_step(),
-            gemm.im2col_row_count_step(),
-        );
-        let im2col = Im2Col::new(img.view(), &offsets).unwrap();
+        let plan = pointwise_im2col_plan(&gemm, img.view());
+        let im2col = plan.bind_to_image(img.view()).unwrap();
         let kernel_mat = NdTensor::<u8, 2>::rand([kernel_chans, img_chans], &mut rng);
         let mut output_mat = NdTensor::<i32, 2>::zeros([kernel_chans, img_h * img_w]);
 

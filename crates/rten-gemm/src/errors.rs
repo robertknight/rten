@@ -30,8 +30,8 @@ pub enum GemmError {
     BlockQuantizedInputNotSupported,
     /// Quantization element size is not supported.
     QuantBitsNotSupported,
-    /// The row or column offsets of an im2col matrix are invalid for the
-    /// image.
+    /// An im2col plan could not be created for the image and parameters, or
+    /// is incompatible with the image or GEMM executor it is used with.
     InvalidIm2Col,
 }
 
@@ -67,7 +67,7 @@ impl Display for GemmError {
                     "quantized input has an unsupported number of bits per element"
                 )
             }
-            Self::InvalidIm2Col => write!(fmt, "im2col offsets are invalid for image"),
+            Self::InvalidIm2Col => write!(fmt, "im2col plan is invalid or incompatible"),
         }
     }
 }

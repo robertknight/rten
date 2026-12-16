@@ -14,29 +14,127 @@ use crate::errors::GemmError;
 ///
 /// For efficiency when packing the image, the locations are premultiplied by
 /// the corresponding stride.
-pub struct RowOffsets {
+struct RowOffsets {
     /// Map of row index to `channel * channel_stride`.
-    pub chan: Vec<i32>,
+    chan: Vec<i32>,
 
     /// Map of row index to `kernel_y * dilation_y * row_stride`.
-    pub y: Vec<i32>,
+    y: Vec<i32>,
 
     /// Map of row index to `kernel_x * dilation_x * col_stride`.
-    pub x: Vec<i32>,
+    x: Vec<i32>,
 }
 
 /// Maps columns of an [`Im2Col`] matrix to locations in the source image.
 ///
 /// For efficiency when packing the image, the locations are premultiplied by
 /// the corresponding stride.
-pub struct ColOffsets {
+struct ColOffsets {
     /// Map of column index to `row * row_stride` where `row` is the top Y
     /// coordinate of the patch in the source image.
-    pub y: Vec<i32>,
+    y: Vec<i32>,
 
     /// Map of column index to `col * col_stride` where `col` is the left X
     /// coordinate of the patch in the source image.
-    pub x: Vec<i32>,
+    x: Vec<i32>,
+}
+
+/// Parameters of a 2D convolution, used to create an [`Im2ColPlan`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conv2dParams {
+    /// Kernel size as `[height, width]`.
+    pub kernel: [usize; 2],
+
+    /// Padding as `[top, left, bottom, right]`.
+    pub padding: [usize; 4],
+
+    /// Strides as `[y, x]`.
+    pub strides: [usize; 2],
+
+    /// Dilations as `[y, x]`.
+    pub dilations: [usize; 2],
+}
+
+/// Parameters of a 2D convolution along one spatial axis of an image.
+struct ConvAxis {
+    image_size: usize,
+    image_stride: usize,
+
+    /// Number of patches along the axis.
+    out_size: usize,
+    stride: usize,
+    dilation: usize,
+    pad_start: usize,
+}
+
+impl ConvAxis {
+    /// Return the parameters of a convolution along an axis of size
+    /// `image_size` with stride `image_stride`.
+    ///
+    /// Returns `None` if the parameters are invalid or the offsets of
+    /// positions in the padded axis do not fit in an `i32`.
+    fn new(
+        image_size: usize,
+        image_stride: usize,
+        kernel: usize,
+        stride: usize,
+        dilation: usize,
+        [pad_start, pad_end]: [usize; 2],
+    ) -> Option<Self> {
+        if stride == 0 || dilation == 0 {
+            return None;
+        }
+        let dilated_kernel = kernel
+            .checked_sub(1)?
+            .checked_mul(dilation)?
+            .checked_add(1)?;
+        let padded_size = image_size.checked_add(pad_start)?.checked_add(pad_end)?;
+        let out_size = padded_size.checked_sub(dilated_kernel)? / stride + 1;
+
+        // Patches cover positions in `[0, padded_size)` of the padded axis.
+        // Require that the offsets of these positions relative to the start
+        // of the padded and unpadded axis fit in an `i32`.
+        let max = i32::MAX as usize;
+        if (padded_size - 1).checked_mul(image_stride)? > max
+            || pad_start.checked_mul(image_stride)? > max
+        {
+            return None;
+        }
+
+        Some(ConvAxis {
+            image_size,
+            image_stride,
+            out_size,
+            stride,
+            dilation,
+            pad_start,
+        })
+    }
+
+    /// Return the offset of the last position in the unpadded axis, or `None`
+    /// if the axis is empty.
+    fn max_offset(&self) -> Option<i32> {
+        self.image_size
+            .checked_sub(1)
+            .map(|max| (max * self.image_stride) as i32)
+    }
+
+    /// Return the offset of kernel position `k` relative to the start of a
+    /// patch.
+    ///
+    /// `k` must be less than the kernel size.
+    fn kernel_offset(&self, k: usize) -> i32 {
+        (k * self.dilation * self.image_stride) as i32
+    }
+
+    /// Return the offset of the start of patch `patch` relative to the start
+    /// of the image.
+    ///
+    /// `patch` must be less than `out_size`.
+    fn patch_offset(&self, patch: usize) -> i32 {
+        (patch * self.stride * self.image_stride) as i32
+            - (self.pad_start * self.image_stride) as i32
+    }
 }
 
 /// A matrix formed by unrolling patches of an image into columns.
@@ -56,61 +154,52 @@ pub struct ColOffsets {
 /// The matrix is _virtual_ as it is not materialized fully in memory. Instead
 /// blocks of the matrix are materialized during computation.
 ///
-/// An `Im2Col` combines an image with [`Im2ColOffsets`] that map rows and
-/// columns of the matrix to elements of the image.
+/// To create an `Im2Col`, first create an [`Im2ColPlan`] from the image's
+/// shape and strides and the convolution parameters using
+/// [`GemmExecutor::plan_im2col`](crate::GemmExecutor::plan_im2col), then
+/// combine it with the image using [`Im2ColPlan::bind_to_image`].
 pub struct Im2Col<'a, T> {
     image: NdTensorView<'a, T, 3>,
 
-    /// Offsets of matrix elements in `image`.
+    /// Plan used to pack `image`.
     ///
-    /// In addition to the invariants of `Im2ColOffsets`, [`Im2Col::new`]
-    /// ensures that for rows `< n_rows`, every non-padding offset is a valid
-    /// offset into the image's storage. Packing relies on this to avoid
-    /// out-of-bounds reads.
-    offsets: &'a Im2ColOffsets,
+    /// [`Im2ColPlan::bind_to_image`] ensures that `image` has the shape and
+    /// strides the plan was created for. Combined with the invariants of
+    /// `Im2ColPlan`, this means that for rows `< n_rows`, every non-padding
+    /// offset is a valid offset into the image's storage.
+    plan: &'a Im2ColPlan,
 }
 
 impl<'a, T> Im2Col<'a, T> {
-    /// Create an im2col matrix from an image and compatible offsets.
-    ///
-    /// Returns an error if the offsets are incompatible with the image.
-    pub fn new(
-        image: NdTensorView<'a, T, 3>,
-        offsets: &'a Im2ColOffsets,
-    ) -> Result<Self, GemmError> {
-        if image.shape() != offsets.image_shape || image.strides() != offsets.image_strides {
-            return Err(GemmError::InvalidIm2Col);
-        }
-        if offsets
-            .max_offset
-            .is_some_and(|max_offset| max_offset >= image.storage().len())
-        {
-            return Err(GemmError::InvalidIm2Col);
-        }
-        Ok(Im2Col { image, offsets })
-    }
-
     /// Return the number of rows in the im2col matrix.
     pub fn rows(&self) -> usize {
-        self.offsets.n_rows
+        self.plan.n_rows
     }
 
     /// Return the number of columns in the im2col matrix.
     pub fn cols(&self) -> usize {
-        self.offsets.n_cols
+        self.plan.n_cols()
+    }
+
+    /// Return the `[col, row]` step sizes the plan was created with.
+    pub(crate) fn count_steps(&self) -> [usize; 2] {
+        self.plan.count_steps
     }
 }
 
-/// Offsets of elements in an image that form the rows and columns of an
-/// [`Im2Col`] matrix.
+/// Precomputed data that accelerates packing of an [`Im2Col`] matrix during
+/// matrix multiplication.
 ///
-/// The same offsets can be combined with any image that has the shape and
-/// strides used to create them.
-pub struct Im2ColOffsets {
-    /// Shape of images these offsets can be used with.
+/// A plan is created once, using
+/// [`GemmExecutor::plan_im2col`](crate::GemmExecutor::plan_im2col), for the
+/// shape and strides of an image and the parameters of an operation such as a
+/// convolution. It can then be combined with any image that has the same shape
+/// and strides using [`bind_to_image`](Self::bind_to_image).
+pub struct Im2ColPlan {
+    /// Shape of images this plan can be used with.
     image_shape: [usize; 3],
 
-    /// Strides of images these offsets can be used with.
+    /// Strides of images this plan can be used with.
     image_strides: [usize; 3],
 
     /// Map of im2col row index to position within image patch (channel,
@@ -125,12 +214,13 @@ pub struct Im2ColOffsets {
     /// patch in image, pre-multiplied by corresponding stride.
     ///
     /// The arrays may be padded to a multiple of a step size specified by the
-    /// GEMM kernel. `n_cols` contains the actual number of columns in the
-    /// virtual matrix. The arrays have at least `n_cols` entries.
+    /// GEMM kernel. The arrays have at least as many entries as there are
+    /// columns in the virtual matrix.
     col_offsets: ColOffsets,
 
-    /// Number of columns in the im2col matrix.
-    n_cols: usize,
+    /// Number of patches in the Y and X directions. The im2col matrix has
+    /// one column per patch.
+    output_size: [usize; 2],
 
     /// Number of rows in the im2col matrix.
     n_rows: usize,
@@ -143,104 +233,167 @@ pub struct Im2ColOffsets {
     /// correspond to the padding region.
     max_x_offset: i32,
 
-    /// Maximum offset of an element loaded from the image, or `None` if
-    /// every position is padding.
-    ///
-    /// For rows `< n_rows`, `chan + y + x` is in `[0, max_offset]`, where
-    /// `chan` is the row's channel offset and `y` and `x` are in `[0,
-    /// max_y_offset]` and `[0, max_x_offset]`. `max_offset` does not exceed
-    /// `i32::MAX`.
-    max_offset: Option<usize>,
+    /// Step sizes that the column and row counts were padded to. These must
+    /// match the kernel that packs the matrix.
+    count_steps: [usize; 2],
 }
 
-impl Im2ColOffsets {
-    /// Create im2col offsets with `n_rows` rows and `n_cols` columns, for
-    /// images with a given shape and strides.
+impl Im2ColPlan {
+    /// Create a plan for the im2col matrix of a 2D convolution, for images
+    /// with a given shape and strides.
     ///
-    /// The arrays in `row_offsets` and `col_offsets` must be padded to a
-    /// multiple of
-    /// [`im2col_row_count_step`](crate::GemmExecutor::im2col_row_count_step)
-    /// and [`im2col_col_count_step`](crate::GemmExecutor::im2col_col_count_step)
-    /// respectively for the GEMM executor that will use the matrix, otherwise
-    /// the GEMM operation will panic.
+    /// The column and row offsets are padded to multiples of `col_count_step`
+    /// and `row_count_step`. These must match
+    /// [`Kernel::im2col_col_count_step`](crate::kernels::Kernel::im2col_col_count_step)
+    /// and [`Kernel::im2col_row_count_step`](crate::kernels::Kernel::im2col_row_count_step)
+    /// for the kernel that will pack the matrix.
     ///
-    /// Positions where the sum of the row and column Y offsets is outside
-    /// `[0, (height - 1) * row_stride]`, or the sum of X offsets is outside
-    /// `[0, (width - 1) * col_stride]`, are treated as padding.
-    ///
-    /// Returns an error if the offsets are incompatible with the image or the
-    /// image is too large.
-    pub fn new(
+    /// Returns an error if the convolution parameters are invalid for the
+    /// image or the image is too large.
+    pub(crate) fn new(
         image_shape: [usize; 3],
         image_strides: [usize; 3],
-        row_offsets: RowOffsets,
-        col_offsets: ColOffsets,
-        n_rows: usize,
-        n_cols: usize,
+        params: Conv2dParams,
+        col_count_step: usize,
+        row_count_step: usize,
     ) -> Result<Self, GemmError> {
-        let rows_ok = [&row_offsets.chan, &row_offsets.y, &row_offsets.x]
-            .iter()
-            .all(|offsets| offsets.len() >= n_rows);
-        let cols_ok = [&col_offsets.y, &col_offsets.x]
-            .iter()
-            .all(|offsets| offsets.len() >= n_cols);
-        if !rows_ok || !cols_ok {
+        let chans = image_shape[0];
+        let im_stride_c = image_strides[0];
+        let [k_h, k_w] = params.kernel;
+
+        let max_image_offset = image_shape.iter().zip(image_strides).try_fold(
+            0usize,
+            |max_offset, (&size, stride)| {
+                size.saturating_sub(1)
+                    .checked_mul(stride)
+                    .and_then(|offset| max_offset.checked_add(offset))
+            },
+        );
+
+        // Packing computes offsets of image elements using `i32` arithmetic,
+        // so the offset of the last element must fit in an `i32`.
+        if max_image_offset.is_none_or(|offset| offset > i32::MAX as usize) {
             return Err(GemmError::InvalidIm2Col);
         }
 
-        let [_chans, h, w] = image_shape;
-        let max_offset = |size: usize, stride: usize| -> Result<i32, GemmError> {
-            match size.checked_sub(1) {
-                Some(max_index) => max_index
-                    .checked_mul(stride)
-                    .and_then(|offset| i32::try_from(offset).ok())
-                    .ok_or(GemmError::InvalidIm2Col),
-                // Treat every position along an empty axis as padding.
-                None => Ok(-1),
-            }
-        };
-        let max_y_offset = max_offset(h, image_strides[1])?;
-        let max_x_offset = max_offset(w, image_strides[2])?;
-
-        // `max_offset` is the largest offset of a non-padding element. This is
-        // the sum of the largest channel offset in the first `n_rows` rows and
-        // the max valid Y and X offsets. Packing computes offsets using `i32`
-        // arithmetic, so this must fit in an `i32`.
-        let mut max_offset = None;
-        if max_y_offset >= 0 && max_x_offset >= 0 && n_rows > 0 {
-            let (min_chan, max_chan) = row_offsets.chan[..n_rows]
-                .iter()
-                .fold((i32::MAX, i32::MIN), |(min, max), &chan| {
-                    (min.min(chan), max.max(chan))
-                });
-            let max_sum = max_chan as i64 + max_y_offset as i64 + max_x_offset as i64;
-            if min_chan < 0 || max_sum > i32::MAX as i64 {
-                return Err(GemmError::InvalidIm2Col);
-            }
-            max_offset = Some(max_sum as usize);
+        // Zero spatial strides (eg. from broadcasting) are currently
+        // unsupported in non-empty images.
+        if !image_shape.contains(&0) && image_strides[1..].contains(&0) {
+            return Err(GemmError::InvalidIm2Col);
         }
 
-        Ok(Im2ColOffsets {
+        // Get the convolution parameters along spatial axis `i` (0 for Y, 1
+        // for X).
+        let conv_axis = |i: usize| {
+            ConvAxis::new(
+                image_shape[i + 1],
+                image_strides[i + 1],
+                params.kernel[i],
+                params.strides[i],
+                params.dilations[i],
+                [params.padding[i], params.padding[i + 2]],
+            )
+            .ok_or(GemmError::InvalidIm2Col)
+        };
+        let y_axis = conv_axis(0)?;
+        let x_axis = conv_axis(1)?;
+
+        // Build lookup table of row index in the virtual im2col matrix to
+        // offsets in the image.
+        let n_rows = chans
+            .checked_mul(k_h)
+            .and_then(|n| n.checked_mul(k_w))
+            .ok_or(GemmError::InvalidIm2Col)?;
+        let n_rows_padded = n_rows.next_multiple_of(row_count_step);
+
+        let mut row_chan_offsets = Vec::<i32>::with_capacity(n_rows_padded);
+        let mut row_y_offsets = Vec::<i32>::with_capacity(n_rows_padded);
+        let mut row_x_offsets = Vec::<i32>::with_capacity(n_rows_padded);
+        for chan in 0..chans {
+            row_chan_offsets.extend(std::iter::repeat_n((chan * im_stride_c) as i32, k_h * k_w));
+            for k_y in 0..k_h {
+                row_y_offsets.extend(std::iter::repeat_n(y_axis.kernel_offset(k_y), k_w));
+                row_x_offsets.extend((0..k_w).map(|k_x| x_axis.kernel_offset(k_x)));
+            }
+        }
+
+        // Extend offsets from `n_rows` up to `n_rows_padded`. Packing writes
+        // zeros for rows beyond `n_rows`, so the value used here does not
+        // matter.
+        row_chan_offsets.resize(n_rows_padded, 0);
+        row_y_offsets.resize(n_rows_padded, 0);
+        row_x_offsets.resize(n_rows_padded, 0);
+
+        // Build lookup table of column index in the virtual im2col matrix to
+        // offsets in the image.
+        let n_cols = y_axis
+            .out_size
+            .checked_mul(x_axis.out_size)
+            .ok_or(GemmError::InvalidIm2Col)?;
+        let n_cols_padded = n_cols.next_multiple_of(col_count_step);
+
+        let mut col_y_offsets = Vec::with_capacity(n_cols_padded);
+        let mut col_x_offsets = Vec::with_capacity(n_cols_padded);
+        for patch_y in 0..y_axis.out_size {
+            col_y_offsets.extend(std::iter::repeat_n(
+                y_axis.patch_offset(patch_y),
+                x_axis.out_size,
+            ));
+            col_x_offsets.extend((0..x_axis.out_size).map(|patch_x| x_axis.patch_offset(patch_x)));
+        }
+
+        // Extend offsets from `n_cols` up to `n_cols_padded`. The value used
+        // here does not matter.
+        col_y_offsets.resize(n_cols_padded, 0);
+        col_x_offsets.resize(n_cols_padded, 0);
+
+        Ok(Im2ColPlan {
             image_shape,
             image_strides,
-            row_offsets,
-            col_offsets,
-            n_cols,
+            row_offsets: RowOffsets {
+                chan: row_chan_offsets,
+                y: row_y_offsets,
+                x: row_x_offsets,
+            },
+            col_offsets: ColOffsets {
+                y: col_y_offsets,
+                x: col_x_offsets,
+            },
+            output_size: [y_axis.out_size, x_axis.out_size],
             n_rows,
-            max_y_offset,
-            max_x_offset,
-            max_offset,
+            // Use -1 if axis is empty to treat every position as padding.
+            max_y_offset: y_axis.max_offset().unwrap_or(-1),
+            max_x_offset: x_axis.max_offset().unwrap_or(-1),
+            count_steps: [col_count_step, row_count_step],
         })
     }
 
-    /// Create an im2col matrix by combining these offsets with an image.
+    /// Return the number of patches in the Y and X directions.
     ///
-    /// See [`Im2Col::new`].
+    /// For a convolution this is the `[height, width]` of the output. The
+    /// im2col matrix has one column per patch.
+    pub fn output_size(&self) -> [usize; 2] {
+        self.output_size
+    }
+
+    /// Return the number of columns in the im2col matrix.
+    fn n_cols(&self) -> usize {
+        let [h, w] = self.output_size;
+        h * w
+    }
+
+    /// Create an im2col matrix by combining this plan with an image.
+    ///
+    /// Returns an error if the image's shape or strides do not match those
+    /// the plan was created for.
     pub fn bind_to_image<'a, T>(
         &'a self,
         image: NdTensorView<'a, T, 3>,
     ) -> Result<Im2Col<'a, T>, GemmError> {
-        Im2Col::new(image, self)
+        if image.shape() != self.image_shape || image.strides() != self.image_strides {
+            return Err(GemmError::InvalidIm2Col);
+        }
+        Ok(Im2Col { image, plan: self })
     }
 }
 
@@ -271,11 +424,11 @@ impl<T: Copy + Default> Im2Col<'_, T> {
         let used_size = rows.len() * col_range.len();
         assert_eq!(out.len(), used_size);
 
-        let col_y_offsets = &self.offsets.col_offsets.y[col_range.clone()];
-        let col_x_offsets = &self.offsets.col_offsets.x[col_range.clone()];
-        let row_chan_offsets = &self.offsets.row_offsets.chan[rows.clone()];
-        let row_y_offsets = &self.offsets.row_offsets.y[rows.clone()];
-        let row_x_offsets = &self.offsets.row_offsets.x[rows.clone()];
+        let col_y_offsets = &self.plan.col_offsets.y[col_range.clone()];
+        let col_x_offsets = &self.plan.col_offsets.x[col_range.clone()];
+        let row_chan_offsets = &self.plan.row_offsets.chan[rows.clone()];
+        let row_y_offsets = &self.plan.row_offsets.y[rows.clone()];
+        let row_x_offsets = &self.plan.row_offsets.x[rows.clone()];
 
         let empty_data = [T::default()];
         let img_data = if self.image.storage().len() > 0 {
@@ -300,8 +453,8 @@ impl<T: Copy + Default> Im2Col<'_, T> {
                 std::array::from_fn(|i| ops.load(&col_y_offsets[start_col + ops.len() * i..]));
             let col_x_offset: [I::I32; NR_REGS] =
                 std::array::from_fn(|i| ops.load(&col_x_offsets[start_col + ops.len() * i..]));
-            let max_x_offset = ops.splat(self.offsets.max_x_offset);
-            let max_y_offset = ops.splat(self.offsets.max_y_offset);
+            let max_x_offset = ops.splat(self.plan.max_x_offset);
+            let max_y_offset = ops.splat(self.plan.max_y_offset);
 
             for ((&row_chan_offset, &row_y_offset), &row_x_offset) in row_chan_offsets
                 .iter()
@@ -436,22 +589,22 @@ impl Im2Col<'_, i8> {
         debug_assert!(rows.end <= self.rows());
         debug_assert!(cols.end <= self.cols());
 
-        let max_x_offset = ops.splat(self.offsets.max_x_offset);
-        let max_y_offset = ops.splat(self.offsets.max_y_offset);
+        let max_x_offset = ops.splat(self.plan.max_x_offset);
+        let max_y_offset = ops.splat(self.plan.max_y_offset);
 
-        let col_x_offsets = &self.offsets.col_offsets.x;
+        let col_x_offsets = &self.plan.col_offsets.x;
         debug_assert_eq!(col_x_offsets.len() % ops.len(), 0);
 
-        let col_y_offsets = &self.offsets.col_offsets.y;
+        let col_y_offsets = &self.plan.col_offsets.y;
         debug_assert_eq!(col_y_offsets.len() % ops.len(), 0);
 
-        let row_x_offsets = &self.offsets.row_offsets.x;
+        let row_x_offsets = &self.plan.row_offsets.x;
         debug_assert_eq!(row_x_offsets.len() % K_TILE, 0);
 
-        let row_y_offsets = &self.offsets.row_offsets.y;
+        let row_y_offsets = &self.plan.row_offsets.y;
         debug_assert_eq!(row_y_offsets.len() % K_TILE, 0);
 
-        let row_chan_offsets = &self.offsets.row_offsets.chan;
+        let row_chan_offsets = &self.plan.row_offsets.chan;
         debug_assert_eq!(row_chan_offsets.len() % K_TILE, 0);
 
         let empty_data = [0i8];
@@ -482,7 +635,7 @@ impl Im2Col<'_, i8> {
                     // Rows added to round K up to a multiple of `K_TILE` are
                     // filled with zero, so they don't contribute to the column
                     // sums.
-                    if k >= self.offsets.n_rows {
+                    if k >= self.plan.n_rows {
                         for col in 0..NR {
                             let out_elem =
                                 unsafe { out.get_unchecked_mut(out_offset + col * K_TILE + i) };
@@ -521,7 +674,7 @@ impl Im2Col<'_, i8> {
                             };
                             // Safety: Offsets are zero for padding elements,
                             // and valid for other elements per the invariants
-                            // ensured by `Im2ColOffsets::new` and `Im2Col::new`.
+                            // of `Im2Col::plan`.
                             let src_elem =
                                 unsafe { *img_data.get_unchecked(offsets_array[idx] as usize) };
 
@@ -572,152 +725,256 @@ impl Im2Col<'_, i8> {
     }
 }
 
+/// Parameters of a 1x1 convolution with no padding, unit strides and unit
+/// dilations.
+#[cfg(test)]
+pub(crate) const POINTWISE_CONV: Conv2dParams = Conv2dParams {
+    kernel: [1, 1],
+    padding: [0; 4],
+    strides: [1, 1],
+    dilations: [1, 1],
+};
+
 #[cfg(test)]
 mod tests {
     use rten_tensor::NdTensor;
     use rten_tensor::prelude::*;
     use rten_testing::TestCases;
 
-    use super::{ColOffsets, Im2Col, Im2ColOffsets, RowOffsets};
+    use super::{Conv2dParams, Im2ColPlan, POINTWISE_CONV};
     use crate::errors::GemmError;
 
     #[test]
-    fn test_im2col_new() {
+    fn test_im2col_plan_output_size() {
+        #[derive(Debug)]
+        struct Case {
+            params: Conv2dParams,
+            expected: [usize; 2],
+        }
+
+        let params = Conv2dParams {
+            kernel: [3, 3],
+            ..POINTWISE_CONV
+        };
+        let cases = [
+            Case {
+                params,
+                expected: [3, 5],
+            },
+            // Padding on all sides.
+            Case {
+                params: Conv2dParams {
+                    padding: [1, 1, 1, 1],
+                    ..params
+                },
+                expected: [5, 7],
+            },
+            // Asymmetric padding.
+            Case {
+                params: Conv2dParams {
+                    padding: [1, 0, 0, 2],
+                    ..params
+                },
+                expected: [4, 7],
+            },
+            // Strides with padding.
+            Case {
+                params: Conv2dParams {
+                    padding: [1, 1, 1, 1],
+                    strides: [2, 2],
+                    ..params
+                },
+                expected: [3, 4],
+            },
+            // Dilations.
+            Case {
+                params: Conv2dParams {
+                    dilations: [2, 2],
+                    ..params
+                },
+                expected: [1, 3],
+            },
+        ];
+
+        cases.test_each(|case| {
+            let image = NdTensor::<f32, 3>::zeros([2, 5, 7]);
+            let plan = Im2ColPlan::new(image.shape(), image.strides(), case.params, 1, 1).unwrap();
+            assert_eq!(plan.output_size(), case.expected);
+
+            let im2col = plan.bind_to_image(image.view()).unwrap();
+            assert_eq!(im2col.cols(), case.expected[0] * case.expected[1]);
+        })
+    }
+
+    #[test]
+    fn test_im2col_plan_bind_to_image() {
+        let image = NdTensor::<f32, 3>::zeros([2, 2, 2]);
+        let plan = Im2ColPlan::new(image.shape(), image.strides(), POINTWISE_CONV, 1, 1).unwrap();
+
+        // Image with the shape and strides the plan was created for.
+        assert!(plan.bind_to_image(image.view()).is_ok());
+
+        // Images with a different shape or strides.
+        let other_shape = NdTensor::<f32, 3>::zeros([2, 2, 3]);
+        assert_eq!(
+            plan.bind_to_image(other_shape.view()).err(),
+            Some(GemmError::InvalidIm2Col)
+        );
+        let transposed = image.permuted([0, 2, 1]);
+        assert_eq!(
+            plan.bind_to_image(transposed).err(),
+            Some(GemmError::InvalidIm2Col)
+        );
+    }
+
+    #[test]
+    fn test_im2col_plan_new() {
         #[derive(Debug)]
         struct Case {
             shape: [usize; 3],
-            chan_offsets: Vec<i32>,
-            n_rows: usize,
-            n_cols: usize,
+            strides: Option<[usize; 3]>,
+            params: Conv2dParams,
             expected: Result<(), GemmError>,
         }
 
+        let max = i32::MAX as usize;
+        let params = POINTWISE_CONV;
+
         let cases = [
-            // Offsets of all valid elements are in bounds.
+            // Offset of last element is `i32::MAX`.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![0, 4],
-                n_rows: 2,
-                n_cols: 1,
+                shape: [2, 1, 1],
+                strides: Some([max, 1, 1]),
+                params,
                 expected: Ok(()),
             },
-            // Channel offsets in padding rows are not used.
+            // Offset of last element exceeds `i32::MAX`.
+            Case {
+                shape: [3, 1, 1],
+                strides: Some([1 << 30, 1, 1]),
+                params,
+                expected: Err(GemmError::InvalidIm2Col),
+            },
+            // Offset of last element overflows `usize`.
             Case {
                 shape: [2, 2, 2],
-                chan_offsets: vec![0, 4, i32::MAX],
-                n_rows: 2,
-                n_cols: 1,
+                strides: Some([usize::MAX, 2, 1]),
+                params,
+                expected: Err(GemmError::InvalidIm2Col),
+            },
+            // Stride of a size-1 dim is not used.
+            Case {
+                shape: [1, 2, 2],
+                strides: Some([max + 1, 2, 1]),
+                params,
                 expected: Ok(()),
             },
-            // Channel offset plus max Y and X offsets is outside the image's
-            // storage.
+            // Offset of padding start exceeds `i32::MAX`.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![0, 5],
-                n_rows: 2,
-                n_cols: 1,
+                shape: [1, 1, 0],
+                strides: None,
+                params: Conv2dParams {
+                    padding: [0, max + 1, 0, 0],
+                    ..params
+                },
                 expected: Err(GemmError::InvalidIm2Col),
             },
-            // Negative channel offset.
+            // Offset of padding end exceeds `i32::MAX`.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![-1, 4],
-                n_rows: 2,
-                n_cols: 1,
+                shape: [1, 1, 2],
+                strides: None,
+                params: Conv2dParams {
+                    padding: [0, 0, 0, max],
+                    ..params
+                },
                 expected: Err(GemmError::InvalidIm2Col),
             },
-            // Channel offset plus max Y and X offsets overflows `i32`.
+            // Dilated kernel size overflows `usize`.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![0, i32::MAX],
-                n_rows: 2,
-                n_cols: 1,
+                shape: [1, 1, 2],
+                strides: None,
+                params: Conv2dParams {
+                    kernel: [1, 3],
+                    dilations: [1, usize::MAX],
+                    ..params
+                },
+                expected: Err(GemmError::InvalidIm2Col),
+            },
+            // Kernel larger than padded image.
+            Case {
+                shape: [1, 2, 2],
+                strides: None,
+                params: Conv2dParams {
+                    kernel: [3, 3],
+                    padding: [0, 0, 0, 1],
+                    ..params
+                },
                 expected: Err(GemmError::InvalidIm2Col),
             },
             // Every position is padding in an empty image.
             Case {
                 shape: [2, 0, 2],
-                chan_offsets: vec![0, i32::MAX],
-                n_rows: 2,
-                n_cols: 1,
+                strides: None,
+                params: Conv2dParams {
+                    padding: [1, 0, 0, 0],
+                    ..params
+                },
                 expected: Ok(()),
             },
-            // Fewer row offsets than rows.
+            // Zero spatial stride in a non-empty image.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![0, 4],
-                n_rows: 3,
-                n_cols: 1,
+                shape: [1, 2, 2],
+                strides: Some([4, 2, 0]),
+                params,
                 expected: Err(GemmError::InvalidIm2Col),
             },
-            // Fewer column offsets than columns.
+            // Zero spatial stride in an empty image.
             Case {
-                shape: [2, 2, 2],
-                chan_offsets: vec![0, 4],
-                n_rows: 2,
-                n_cols: 2,
+                shape: [1, 2, 0],
+                strides: None,
+                params: Conv2dParams {
+                    padding: [1, 1, 1, 1],
+                    ..params
+                },
+                expected: Ok(()),
+            },
+            // Zero-sized kernel.
+            Case {
+                shape: [1, 2, 2],
+                strides: None,
+                params: Conv2dParams {
+                    kernel: [0, 1],
+                    ..params
+                },
+                expected: Err(GemmError::InvalidIm2Col),
+            },
+            // Zero stride.
+            Case {
+                shape: [1, 2, 2],
+                strides: None,
+                params: Conv2dParams {
+                    strides: [1, 0],
+                    ..params
+                },
+                expected: Err(GemmError::InvalidIm2Col),
+            },
+            // Zero dilation.
+            Case {
+                shape: [1, 2, 2],
+                strides: None,
+                params: Conv2dParams {
+                    dilations: [0, 1],
+                    ..params
+                },
                 expected: Err(GemmError::InvalidIm2Col),
             },
         ];
 
         cases.test_each(|case| {
-            let image = NdTensor::<f32, 3>::zeros(case.shape);
-            let n_offsets = case.chan_offsets.len();
-            let row_offsets = RowOffsets {
-                chan: case.chan_offsets.clone(),
-                y: vec![0; n_offsets],
-                x: vec![0; n_offsets],
-            };
-            let col_offsets = ColOffsets {
-                y: vec![0],
-                x: vec![0],
-            };
-            let result = Im2ColOffsets::new(
-                image.shape(),
-                image.strides(),
-                row_offsets,
-                col_offsets,
-                case.n_rows,
-                case.n_cols,
-            )
-            .and_then(|offsets| Im2Col::new(image.view(), &offsets).map(|_| ()));
+            let [_, h, w] = case.shape;
+            let strides = case.strides.unwrap_or([h * w, w, 1]);
+            let result = Im2ColPlan::new(case.shape, strides, case.params, 1, 1).map(|_| ());
             assert_eq!(result, case.expected);
         })
-    }
-
-    #[test]
-    fn test_im2col_new_image_mismatch() {
-        let image = NdTensor::<f32, 3>::zeros([2, 2, 2]);
-        let offsets = Im2ColOffsets::new(
-            image.shape(),
-            image.strides(),
-            RowOffsets {
-                chan: vec![0, 4],
-                y: vec![0; 2],
-                x: vec![0; 2],
-            },
-            ColOffsets {
-                y: vec![0],
-                x: vec![0],
-            },
-            2,
-            1,
-        )
-        .unwrap();
-
-        // Image with the shape and strides the offsets were built for.
-        assert!(Im2Col::new(image.view(), &offsets).is_ok());
-
-        // Images with a different shape or strides.
-        let other_shape = NdTensor::<f32, 3>::zeros([2, 2, 3]);
-        assert_eq!(
-            Im2Col::new(other_shape.view(), &offsets).err(),
-            Some(GemmError::InvalidIm2Col)
-        );
-        let transposed = image.permuted([0, 2, 1]);
-        assert_eq!(
-            Im2Col::new(transposed, &offsets).err(),
-            Some(GemmError::InvalidIm2Col)
-        );
     }
 }

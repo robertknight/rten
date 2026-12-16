@@ -30,7 +30,7 @@ mod tiles;
 
 pub use block_quant::{BlockQuantizedGemm, BlockQuantizedMatrix, ComputeMode};
 pub use errors::{BlockQuantizedError, GemmError};
-pub use im2col::{ColOffsets, Im2Col, Im2ColOffsets, RowOffsets};
+pub use im2col::{Conv2dParams, Im2Col, Im2ColPlan};
 pub use kernels::QuantParams;
 use kernels::generic::GenericKernel;
 use kernels::{Kernel, MatVecOutput};
@@ -254,18 +254,29 @@ impl<LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT> GemmExecutor<LhsT, RhsT, OutT
         prepack::prepack_a(&*self.kernel, alloc, a, Some(quant))
     }
 
-    /// Return column count step for building an [`Im2Col`] input.
+    /// Create a plan for packing the im2col matrix of a 2D convolution, for
+    /// images with a given shape and strides.
     ///
-    /// The number of columns in [`ColOffsets`] must be a multiple of this.
-    pub fn im2col_col_count_step(&self) -> usize {
-        self.kernel.im2col_col_count_step()
-    }
-
-    /// Return row count step for building an [`Im2Col`] input.
+    /// The plan can be combined with an image using
+    /// [`Im2ColPlan::bind_to_image`] to create an [`Im2Col`] input for this
+    /// executor. GEMM operations return an error if the input is used with an
+    /// executor that has a different kernel.
     ///
-    /// The number of rows in [`RowOffsets`] must be a multiple of this.
-    pub fn im2col_row_count_step(&self) -> usize {
-        self.kernel.im2col_row_count_step()
+    /// Returns an error if the convolution parameters are invalid for the
+    /// image or the image is too large.
+    pub fn plan_im2col(
+        &self,
+        image_shape: [usize; 3],
+        image_strides: [usize; 3],
+        params: Conv2dParams,
+    ) -> Result<Im2ColPlan, GemmError> {
+        Im2ColPlan::new(
+            image_shape,
+            image_strides,
+            params,
+            self.kernel.im2col_col_count_step(),
+            self.kernel.im2col_row_count_step(),
+        )
     }
 
     /// Prepack a matrix for use as the right-hand or "B" matrix input.
@@ -875,6 +886,16 @@ fn gemm_impl<'a, LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT>(
 ) -> GemmResult<&'a mut [OutT]> {
     if a.cols() != b.rows() {
         return Err(GemmError::KSizeMismatch);
+    }
+
+    if let GemmInputB::Im2Col(im) = b
+        && im.count_steps()
+            != [
+                kernel.im2col_col_count_step(),
+                kernel.im2col_row_count_step(),
+            ]
+    {
+        return Err(GemmError::InvalidIm2Col);
     }
 
     let bias_ok = match bias {
