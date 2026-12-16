@@ -30,7 +30,7 @@ mod tiles;
 
 pub use block_quant::{BlockQuantizedGemm, BlockQuantizedMatrix, ComputeMode};
 pub use errors::{BlockQuantizedError, GemmError};
-pub use im2col::{ColOffsets, Im2Col, RowOffsets};
+pub use im2col::{ColOffsets, Im2Col, Im2ColOffsets, RowOffsets};
 pub use kernels::QuantParams;
 use kernels::generic::GenericKernel;
 use kernels::{Kernel, MatVecOutput};

@@ -23,7 +23,7 @@ mod depthwise;
 mod im2col;
 
 use depthwise::DepthwiseConvExecutor;
-use im2col::build_im2col;
+use im2col::build_im2col_offsets;
 
 /// Specialization of conv_2d for pointwise convolutions over one image. This
 /// can be reduced to tensor reshaping and matrix multiplication.
@@ -284,6 +284,20 @@ where
     let mut output = NdTensor::uninit_in(pool, [batch, out_channels, n_patches]);
     let gemm = GemmExecutor::<W, X, Y>::default();
 
+    // Build the im2col offsets struct used to accelerate im2col packing. Every
+    // image has the same shape and strides, so do this once.
+    let im2col_offsets = build_im2col_offsets(
+        [in_chans_per_group, in_h, in_w],
+        [input.stride(1), input.stride(2), input.stride(3)],
+        [k_h, k_w],
+        fixed_padding,
+        [stride_y, stride_x],
+        [dilation_y, dilation_x],
+        gemm.im2col_col_count_step(),
+        gemm.im2col_row_count_step(),
+    )
+    .map_err(|_| OpError::unsupported_value("input image has too many elements"))?;
+
     // Bias must be contiguous for use with `gemm_bias`.
     let bias = bias.map(|b| b.to_contiguous());
     let bias = bias.as_ref().map(|b| b.view());
@@ -328,15 +342,7 @@ where
                     .reshaped_mut([out_chans_per_group, out_h * out_w])
                     .unwrap();
 
-                let im2col = build_im2col(
-                    in_item,
-                    [k_h, k_w],
-                    fixed_padding,
-                    [stride_y, stride_x],
-                    [dilation_y, dilation_x],
-                    gemm.im2col_col_count_step(),
-                    gemm.im2col_row_count_step(),
-                );
+                let im2col = im2col_offsets.bind_to_image(in_item).unwrap();
 
                 let bias_vec = bias
                     .as_ref()
