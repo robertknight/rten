@@ -1629,30 +1629,40 @@ pub(crate) fn for_each_lane<T, R>(
     }
 }
 
-/// Call `f` on each element of `view`.
-pub(crate) fn for_each_mut<T, F: Fn(&mut T)>(mut view: TensorViewMut<T>, f: F) {
-    while view.ndim() < 4 {
-        view.insert_axis(0);
+/// Kernel which updates elements of a tensor in place.
+///
+/// This is used to apply an operation to the elements of a tensor with code
+/// that is instantiated once per closure, while the iteration over the tensor
+/// is instantiated once per element type.
+pub(crate) trait ApplyKernel<T> {
+    /// Update the elements of a contiguous slice.
+    fn apply_slice(&self, data: &mut [T]);
+
+    /// Update the elements of a non-contiguous lane.
+    fn apply_lane(&self, lane: LaneMut<T>);
+}
+
+/// Call `kernel` on each lane along the last dimension of `view`.
+pub(crate) fn for_each_lane_mut<T>(mut view: TensorViewMut<T>, kernel: &dyn ApplyKernel<T>) {
+    if let Some(data) = view.data_mut() {
+        kernel.apply_slice(data);
+        return;
+    }
+    if view.is_empty() {
+        return;
     }
 
-    // This could be improved by sorting dimensions of `view` in order of
-    // decreasing stride. If the resulting view is contiguous, `f` can be
-    // applied to the underlying data directly. Even if it isn't, this will
-    // still make memory access as contiguous as possible.
+    // Merge axes to make lanes as long as possible.
+    view.merge_axes();
 
-    view.inner_iter_mut::<4>().for_each(|mut src| {
-        for i0 in 0..src.size(0) {
-            for i1 in 0..src.size(1) {
-                for i2 in 0..src.size(2) {
-                    for i3 in 0..src.size(3) {
-                        // Safety: i0..i3 are in `[0, src.size(i))`.
-                        let x = unsafe { src.get_unchecked_mut([i0, i1, i2, i3]) };
-                        f(x);
-                    }
-                }
-            }
+    let last_dim = view.ndim() - 1;
+    for mut lane in view.lanes_mut(last_dim) {
+        if let Some(data) = lane.as_slice_mut() {
+            kernel.apply_slice(data);
+        } else {
+            kernel.apply_lane(lane);
         }
-    });
+    }
 }
 
 // Tests for iterator internals. Most tests of iterators are currently done via
