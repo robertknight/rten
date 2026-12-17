@@ -2290,18 +2290,13 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
     {
         let len = self.len();
         let mut buf = alloc.alloc(len);
-        if let Some(data) = self.data() {
-            // Fast path for contiguous tensors.
-            buf.extend(data.iter().map(f));
-        } else {
-            let dest = &mut buf.spare_capacity_mut()[..len];
-            map_into_slice(self.as_dyn(), dest, f);
+        let dest = &mut buf.spare_capacity_mut()[..len];
+        map_into_slice(self.as_dyn(), dest, f);
 
-            // Safety: `map_into` initialized all elements of `dest`.
-            unsafe {
-                buf.set_len(len);
-            }
-        };
+        // Safety: `map_into_slice` initialized all elements of `dest`.
+        unsafe {
+            buf.set_len(len);
+        }
         TensorBase::from_data(self.shape(), buf)
     }
 

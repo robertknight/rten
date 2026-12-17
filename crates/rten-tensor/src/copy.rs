@@ -4,6 +4,7 @@ use rten_base::iter::{range_chunks, range_chunks_exact};
 use smallvec::SmallVec;
 
 use crate::assume_init::AssumeInit;
+use crate::iterators::{Lane, MapIntoKernel, for_each_lane};
 use crate::layout::MatrixLayout;
 use crate::slice_range::{IndexRange, SliceItem};
 use crate::storage::{Storage, StorageMut};
@@ -356,44 +357,24 @@ pub fn copy_into_uninit<T: Clone>(mut src: TensorView<T>, mut dest: TensorViewMu
 
 /// Apply `f` to each element of `src` and write the output to `dest` in
 /// contiguous order.
-pub fn map_into_slice<T, R, F: Fn(&T) -> R>(
-    mut src: TensorView<T>,
-    dest: &mut [MaybeUninit<R>],
-    f: F,
-) {
-    assert!(src.len() == dest.len());
+pub fn map_into_slice<T, R, F: Fn(&T) -> R>(src: TensorView<T>, dest: &mut [MaybeUninit<R>], f: F) {
+    struct Kernel<F>(F);
 
-    while src.ndim() < 4 {
-        src.insert_axis(0);
-    }
-
-    // This would benefit from the same optimizations that `copy_into_slice` has
-    // for eg. transposed inputs, preferably without generating a ton of
-    // duplicate code for each map function `F`.
-
-    let mut out_offset = 0;
-    src.inner_iter::<4>().for_each(|src| {
-        for i0 in 0..src.size(0) {
-            for i1 in 0..src.size(1) {
-                for i2 in 0..src.size(2) {
-                    for i3 in 0..src.size(3) {
-                        // Safety: i0..i3 are in `[0, src.size(i))`.
-                        let x = unsafe { src.get_unchecked([i0, i1, i2, i3]) };
-                        let y = f(x);
-
-                        // Safety: We write to `src.len()` successive output
-                        // elements, and `src` and `dest` have the same length.
-                        unsafe {
-                            dest.get_unchecked_mut(out_offset).write(y);
-                        }
-                        out_offset += 1;
-                    }
-                }
+    impl<T, R, F: Fn(&T) -> R> MapIntoKernel<T, R> for Kernel<F> {
+        fn map_slice(&self, src: &[T], dest: &mut [MaybeUninit<R>]) {
+            for (x, y) in src.iter().zip(dest) {
+                y.write(self.0(x));
             }
         }
-    });
 
-    debug_assert!(out_offset == src.len());
+        fn map_lane(&self, src: Lane<T>, dest: &mut [MaybeUninit<R>]) {
+            for (x, y) in src.zip(dest) {
+                y.write(self.0(x));
+            }
+        }
+    }
+
+    for_each_lane(src, dest, &Kernel(f));
 }
 
 /// Copy a slice of `src` specified by `ranges` into `dest` in contiguous order.
@@ -481,7 +462,9 @@ fn copy_range_into_slice_inner<T: Clone>(
 mod tests {
     use rten_testing::TestCases;
 
-    use super::{copy_into, copy_into_slice, copy_into_uninit, copy_range_into_slice};
+    use super::{
+        copy_into, copy_into_slice, copy_into_uninit, copy_range_into_slice, map_into_slice,
+    };
     use crate::rng::XorShiftRng;
     use crate::{AsView, Layout, NdTensor, SliceItem, Tensor, TensorView};
 
@@ -565,6 +548,82 @@ mod tests {
         let src = Tensor::<String>::from([String::from("one"), "two".into(), "three".into()]);
         let dst = copy_into_vec(src.view());
         assert_eq!(dst, &["one", "two", "three"]);
+    }
+
+    /// Wrapper around `map_into_slice` that allocates a Vec to hold the result.
+    fn map_into_vec<T, R>(src: TensorView<T>, f: impl Fn(&T) -> R) -> Vec<R> {
+        let src_len = src.len();
+        let mut result = Vec::with_capacity(src_len);
+        map_into_slice(src, &mut result.spare_capacity_mut()[..src_len], f);
+
+        // Safety: `map_into_slice` initialized `src_len` elements of result.
+        unsafe { result.set_len(src_len) };
+
+        result
+    }
+
+    #[test]
+    fn test_map_into_slice() {
+        #[derive(Debug)]
+        struct Case<'a> {
+            src: TensorView<'a, i32>,
+        }
+
+        let vec = Tensor::arange(0, 600, None);
+        let mat = Tensor::arange(0, 20 * 600, None).into_shape([20, 600].as_slice());
+        let col = Tensor::from_data(&[4, 1], vec![1, 2, 3, 4]);
+        let empty = Tensor::<i32>::zeros(&[0, 5]);
+
+        let cases = [
+            // Contiguous
+            Case { src: mat.view() },
+            // Scalar
+            Case {
+                src: vec.slice(3).as_dyn(),
+            },
+            // Strided lanes shorter than the chunk size
+            Case {
+                src: mat.slice((.., ..5)).transposed().as_dyn(),
+            },
+            // Strided lanes longer than the chunk size
+            Case {
+                src: mat.slice((..3, ..)).transposed().as_dyn(),
+            },
+            // Contiguous lanes shorter than the chunk size, which straddle
+            // chunk boundaries.
+            Case {
+                src: mat.slice((.., ..100)).as_dyn(),
+            },
+            // Contiguous lanes longer than the chunk size
+            Case {
+                src: mat.slice((.., ..300)).as_dyn(),
+            },
+            // Broadcast with contiguous lanes
+            Case {
+                src: vec.slice(..4).broadcast([3, 4].as_slice()),
+            },
+            // Broadcast with zero-stride lanes
+            Case {
+                src: col.broadcast([4, 300].as_slice()),
+            },
+            // Empty, non-contiguous
+            Case {
+                src: empty.transposed(),
+            },
+        ];
+
+        cases.test_each(|Case { src }| {
+            let f = |x: &i32| *x as i64 * 2 + 1;
+            let expected: Vec<i64> = src.iter().map(f).collect();
+            assert_eq!(map_into_vec(src.view(), f), expected);
+        })
+    }
+
+    #[test]
+    fn test_map_into_slice_clone_type() {
+        let src = Tensor::from_data(&[2, 2], ["a", "b", "c", "d"].map(String::from).to_vec());
+        let dst = map_into_vec(src.transposed(), |s| s.to_uppercase());
+        assert_eq!(dst, ["A", "C", "B", "D"]);
     }
 
     #[test]

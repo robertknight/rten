@@ -1,13 +1,15 @@
 //! Iterators over tensor elements and sub-views.
 
 use std::iter::FusedIterator;
-use std::mem::transmute;
+use std::mem::{MaybeUninit, transmute};
 use std::ops::Range;
 
 use rten_base::iter::SplitIterator;
 use smallvec::SmallVec;
 
-use super::{AsView, DynLayout, NdTensorView, NdTensorViewMut, TensorBase, TensorViewMut};
+use super::{
+    AsView, DynLayout, NdTensorView, NdTensorViewMut, TensorBase, TensorView, TensorViewMut,
+};
 use crate::layout::{Layout, MutLayout, NdLayout, OverlapPolicy, RemoveDim, SizeArray, merge_axes};
 use crate::storage::{StorageMut, ViewData, ViewMutData};
 
@@ -1578,6 +1580,52 @@ impl<'a, T, L: MutLayout> DoubleEndedIterator for AxisChunksMut<'a, T, L> {
             None
         };
         Some(current)
+    }
+}
+
+/// Kernel which maps elements of a tensor, in order, into an output.
+pub(crate) trait MapIntoKernel<T, R> {
+    /// Map the elements of a contiguous slice into `dest`.
+    ///
+    /// `src` and `dest` have the same length.
+    fn map_slice(&self, src: &[T], dest: &mut [MaybeUninit<R>]);
+
+    /// Map the elements of a non-contiguous lane into `dest`.
+    ///
+    /// `src` and `dest` have the same length.
+    fn map_lane(&self, src: Lane<T>, dest: &mut [MaybeUninit<R>]);
+}
+
+/// Call `kernel` on each lane along the last dimension of `view`, with the
+/// corresponding range of `dest`.
+///
+/// Panics if `dest.len() != view.len()`.
+pub(crate) fn for_each_lane<T, R>(
+    mut view: TensorView<T>,
+    dest: &mut [MaybeUninit<R>],
+    kernel: &dyn MapIntoKernel<T, R>,
+) {
+    assert_eq!(dest.len(), view.len());
+
+    if let Some(data) = view.data() {
+        kernel.map_slice(data, dest);
+        return;
+    }
+    if view.is_empty() {
+        return;
+    }
+
+    // Merge axes to make lanes as long as possible.
+    view.merge_axes();
+
+    let last_dim = view.ndim() - 1;
+    let lane_len = view.size(last_dim);
+    for (lane, dest) in view.lanes(last_dim).zip(dest.chunks_exact_mut(lane_len)) {
+        if let Some(data) = lane.as_slice() {
+            kernel.map_slice(data, dest);
+        } else {
+            kernel.map_lane(lane, dest);
+        }
     }
 }
 
