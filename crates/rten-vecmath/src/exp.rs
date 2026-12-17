@@ -190,7 +190,8 @@ impl SimdUnaryOp<f32> for ReducedRangeExp {
 /// (1. + (-x).exp())`.
 ///
 /// This has a maximum error of 4 ULPs compared to a reference implementation
-/// using `1. / (1. + (-x).exp())`.
+/// using `1. / (1. + (-x).exp())`. Results that would be subnormal may be
+/// flushed to zero.
 ///
 /// [sigmoid]: https://en.wikipedia.org/wiki/Logistic_function#Mathematical_properties
 #[derive(Default)]
@@ -201,9 +202,14 @@ impl SimdUnaryOp<f32> for Sigmoid {
     fn eval<I: Isa>(&self, isa: I, x: I::F32) -> I::F32 {
         let ops = isa.f32();
 
-        // 1. + exp(-x)
-        let denom = ops.add(ops.one(), Exp::apply(isa, ops.neg(x)));
-        ops.reciprocal(denom)
+        // Evaluate the sigmoid via `e = exp(-|x|)` so the exponent is never
+        // positive and the cheaper reduced-range exp can be used:
+        //
+        //   sigmoid(x) = 1 / (1 + e)  when x >= 0
+        //   sigmoid(x) = e / (1 + e)  when x < 0
+        let e = ReducedRangeExp::apply(isa, ops.neg(ops.abs(x)));
+        let numer = ops.select(ops.one(), e, ops.ge(x, ops.zero()));
+        ops.div(numer, ops.add(ops.one(), e))
     }
 }
 
@@ -216,10 +222,7 @@ impl SimdUnaryOp<f32> for Silu {
     #[inline(always)]
     fn eval<I: Isa>(&self, isa: I, x: I::F32) -> I::F32 {
         let ops = isa.f32();
-
-        // 1. + exp(-x)
-        let denom = ops.add(ops.one(), Exp::apply(isa, ops.neg(x)));
-        ops.div(x, denom)
+        ops.mul(x, Sigmoid::apply(isa, x))
     }
 }
 
@@ -425,12 +428,30 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Ignored by default due to long runtime
-    fn test_sigmoid_exhaustive() {
+    fn test_sigmoid_subnormal_results() {
+        // Inputs for which the result is subnormal or close to it. These
+        // results may be flushed to zero.
         let test = UnaryOpTester {
             reference: reference_sigmoid,
             simd: Sigmoid {},
-            range: AllF32s::new(),
+            range: arange(-89., -87., 0.0001),
+            tolerance: Tolerance::Absolute(f32::MIN_POSITIVE),
+        };
+        test.run();
+    }
+
+    #[test]
+    #[ignore] // Ignored by default due to long runtime
+    fn test_sigmoid_exhaustive() {
+        // Skip inputs with subnormal results, which may be flushed to zero.
+        // These are covered by `test_sigmoid_subnormal_results`.
+        let test = UnaryOpTester {
+            reference: reference_sigmoid,
+            simd: Sigmoid {},
+            range: AllF32s::new().filter(|&x| {
+                let y = reference_sigmoid(x);
+                y == 0. || y >= f32::MIN_POSITIVE
+            }),
             tolerance: Tolerance::Ulp(MAX_SIGMOID_ERROR_ULPS),
         };
         test.run_with_progress();
@@ -560,6 +581,41 @@ mod tests {
             },
             |xs, ys| {
                 Sigmoid {}.map(xs, ys);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_silu() {
+        benchmark_op(
+            -6.,
+            6.,
+            |xs, ys| {
+                xs.iter()
+                    .zip(ys.iter_mut())
+                    .for_each(|(x, y)| *y = reference_silu(*x))
+            },
+            |xs, ys| {
+                Silu {}.map(xs, ys);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_swish() {
+        let alpha = 1.7;
+        benchmark_op(
+            -6.,
+            6.,
+            |xs, ys| {
+                xs.iter()
+                    .zip(ys.iter_mut())
+                    .for_each(|(x, y)| *y = reference_swish(*x, alpha))
+            },
+            |xs, ys| {
+                Swish { alpha }.map(xs, ys);
             },
         );
     }

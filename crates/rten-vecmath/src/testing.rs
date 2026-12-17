@@ -196,7 +196,7 @@ pub fn benchmark_op<RF: Fn(&[f32], &mut [f32]), VF: Fn(&[f32], &mut [MaybeUninit
         .take(1_000_000)
         .collect();
 
-    let mut output = Vec::with_capacity(input.len());
+    let mut output = vec![0.; input.len()];
     let iters = 100;
 
     let reference_start = Instant::now();
@@ -205,6 +205,7 @@ pub fn benchmark_op<RF: Fn(&[f32], &mut [f32]), VF: Fn(&[f32], &mut [MaybeUninit
     }
     let reference_elapsed = reference_start.elapsed().as_micros();
 
+    output.clear();
     let vecmath_vec_start = Instant::now();
     for _ in 0..iters {
         vectorized(&input, output.spare_capacity_mut());

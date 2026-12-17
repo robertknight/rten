@@ -7,8 +7,7 @@ use std::f32::consts::SQRT_2;
 use rten_simd::ops::{BitOps, FloatOps, NumOps};
 use rten_simd::{Isa, SimdUnaryOp};
 
-use crate::exp::ReducedRangeExp;
-use crate::tanh::Tanh;
+use crate::exp::{ReducedRangeExp, Sigmoid};
 
 /// Vectorized error function (erf).
 ///
@@ -88,14 +87,14 @@ impl SimdUnaryOp<f32> for ApproxGelu {
     fn eval<I: Isa>(&self, isa: I, x: I::F32) -> I::F32 {
         let ops = isa.f32();
 
-        // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-        let half_x = ops.mul(x, ops.splat(0.5));
+        // 0.5 * x * (1 + tanh(y)), where y = sqrt(2/pi) * (x + 0.044715 * x^3).
+        //
+        // Compute this using the identity `0.5 * (1 + tanh(y)) = sigmoid(2y)`,
+        // which is cheaper than evaluating tanh.
         let x_cubed = ops.mul(ops.mul(x, x), x);
         let y = ops.mul_add(x_cubed, ops.splat(0.044715), x);
-        let y = ops.mul(y, ops.splat(SQRT_2_PI));
-        let y = Tanh::apply(isa, y);
-        let y = ops.add(y, ops.splat(1.));
-        ops.mul(half_x, y)
+        let two_y = ops.mul(y, ops.splat(2. * SQRT_2_PI));
+        ops.mul(x, Sigmoid::apply(isa, two_y))
     }
 }
 
@@ -170,6 +169,23 @@ mod tests {
             tolerance: Tolerance::Absolute(5e-7),
         };
         test.run();
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_approx_gelu() {
+        benchmark_op(
+            -6.,
+            6.,
+            |xs, ys| {
+                xs.iter()
+                    .zip(ys.iter_mut())
+                    .for_each(|(x, y)| *y = reference_approx_gelu(*x))
+            },
+            |xs, ys| {
+                ApproxGelu {}.map(xs, ys);
+            },
+        );
     }
 
     #[test]
