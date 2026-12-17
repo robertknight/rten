@@ -143,14 +143,25 @@ impl InferShapes for Reshape {
                 }
             });
 
-            // If the input is a scalar or vector and the shape has the same
-            // rank, this reshape must be a no-op. In that case we can
-            // preserve the values in a symbolic value.
-            if data.values().is_some()
+            // If the input values are known and the output is a scalar or
+            // vector, the output contains the input values in order.
+            if let Some(values) = data.values()
                 && dim_sizes.len() <= 1
-                && data.ndim() == Some(dim_sizes.len())
             {
-                data.clone()
+                match dim_sizes {
+                    [] => {
+                        let [value] = values else {
+                            return Err(InferShapesError::IncompatibleShapes);
+                        };
+                        SymTensor::from_scalar(value.clone())
+                    }
+                    [SymExpr::Value(size)]
+                        if *size >= min_fixed && *size as usize != values.len() =>
+                    {
+                        return Err(InferShapesError::IncompatibleShapes);
+                    }
+                    _ => SymTensor::from_vec(values.to_vec()),
+                }
             } else if all_fixed {
                 // If all output sizes are fixed, we can generate the output shape
                 // whether we know the input shape or not.
@@ -681,6 +692,33 @@ mod tests {
             .infer_shapes([data.clone(), shape].into(), &mut sym_gen)
             .unwrap();
         assert_eq!(result[0], data);
+
+        // Reshape of symbolic scalar to a single-element vector. The symbolic
+        // value should be preserved, including when the target size is
+        // symbolic.
+        for shape in [sym_vec!(1), sym_vec!(-1), sym_vec!("n")] {
+            let data = SymTensor::from_scalar(SymExpr::from("past") + SymExpr::from("seq"));
+            let result = op.infer_shapes([data, shape].into(), &mut sym_gen).unwrap();
+            assert_eq!(
+                result[0],
+                sym_vec!(SymExpr::from("past") + SymExpr::from("seq"))
+            );
+        }
+
+        // Reshape of single-element symbolic vector to scalar. The symbolic
+        // value should be preserved.
+        let data = sym_vec!("seq");
+        let shape = sym_vec!();
+        let result = op.infer_shapes([data, shape].into(), &mut sym_gen).unwrap();
+        assert_eq!(result[0], SymTensor::from_scalar("seq".into()));
+
+        // Reshape of symbolic vector to a scalar or vector with a different
+        // number of elements.
+        for shape in [sym_vec!(), sym_vec!(2)] {
+            let data = sym_vec!("batch", 3, 8);
+            let result = op.infer_shapes([data, shape].into(), &mut sym_gen);
+            assert_eq!(result, Err(InferShapesError::IncompatibleShapes));
+        }
 
         // Unknown input shape, but known output shape.
         let data = SymTensor::unknown("unknown");
