@@ -419,6 +419,7 @@ impl<T: Copy + Default> Im2Col<'_, T> {
         let mask_ops = isa.m32();
 
         assert_eq!(panel_width, ops.len() * NR_REGS);
+        assert!(rows.end <= self.rows());
 
         let col_range = cols.start..cols.end.next_multiple_of(panel_width);
         let used_size = rows.len() * col_range.len();
@@ -439,10 +440,6 @@ impl<T: Copy + Default> Im2Col<'_, T> {
             // unused value from offset zero.
             empty_data.as_slice().into_storage()
         };
-
-        // Compute max valid image buffer offset. Used to clamp generated offsets
-        // as a form of bounds check.
-        let max_img_offset = ops.splat((img_data.len() - 1).min(i32::MAX as usize) as i32);
 
         // Loop over column panels, then rows, then SIMD-wide column groups
         // within each panel.
@@ -471,10 +468,6 @@ impl<T: Copy + Default> Im2Col<'_, T> {
 
                     let offsets = ops.add(ops.add(row_chan_offset, y_offset), x_offset);
 
-                    // Ensure offsets cannot be out of bounds even if row /
-                    // column offsets were calculated incorrectly.
-                    let offsets = ops.min(ops.max(offsets, ops.zero()), max_img_offset);
-
                     // Create mask to specify offsets which are valid. Others
                     // correspond to the padding region.
                     let zero = ops.zero();
@@ -492,7 +485,9 @@ impl<T: Copy + Default> Im2Col<'_, T> {
 
                     // Gather elements and store in packing buffer.
                     for idx in 0..ops.len() {
-                        // Safety: Offsets are clamped to `[0, max_img_offset]`.
+                        // Safety: Offsets are zero for padding elements,
+                        // and valid for other elements per the invariants
+                        // of `Im2Col::plan`.
                         let src_elem =
                             unsafe { *img_data.get_unchecked(offsets_array[idx] as usize) };
 
