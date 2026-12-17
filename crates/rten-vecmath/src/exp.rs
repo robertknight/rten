@@ -222,10 +222,7 @@ impl SimdUnaryOp<f32> for Silu {
     #[inline(always)]
     fn eval<I: Isa>(&self, isa: I, x: I::F32) -> I::F32 {
         let ops = isa.f32();
-
-        // 1. + exp(-x)
-        let denom = ops.add(ops.one(), Exp::apply(isa, ops.neg(x)));
-        ops.div(x, denom)
+        ops.mul(x, Sigmoid::apply(isa, x))
     }
 }
 
@@ -584,6 +581,23 @@ mod tests {
             },
             |xs, ys| {
                 Sigmoid {}.map(xs, ys);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_silu() {
+        benchmark_op(
+            -6.,
+            6.,
+            |xs, ys| {
+                xs.iter()
+                    .zip(ys.iter_mut())
+                    .for_each(|(x, y)| *y = reference_silu(*x))
+            },
+            |xs, ys| {
+                Silu {}.map(xs, ys);
             },
         );
     }
