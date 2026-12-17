@@ -22,8 +22,9 @@ pub enum SplitSizes<'a> {
     /// Split a tensor into pieces with sizes specified by a vector. The sum of
     /// the piece sizes must match the size of the axis.
     Sizes(NdTensorView<'a, i32, 1>),
-    /// Split a tensor into N equal-sized pieces. If the size of the axis being
-    /// split is not evenly divisible by N, the last chunk will be smaller.
+    /// Split a tensor into N pieces of size `ceil(axis_size / N)`, except for
+    /// the last piece which contains the remainder. The last piece may be
+    /// empty.
     NumSplits(u32),
 }
 
@@ -32,14 +33,12 @@ impl SplitSizes<'_> {
     fn get_ranges(&self, input_shape: &[usize], axis: usize) -> Result<Vec<Range<usize>>, OpError> {
         let axis_size = input_shape[axis];
 
-        let split_with_chunk_size = |chunk_size| range_chunks(0..axis_size, chunk_size).collect();
-
         let outputs = match self {
             SplitSizes::Size(size) => {
                 if *size < 1 {
                     return Err(OpError::invalid_value("Split size must be >= 1"));
                 }
-                split_with_chunk_size(*size as usize)
+                range_chunks(0..axis_size, *size as usize).collect()
             }
             SplitSizes::Sizes(split) => {
                 if split.iter().any(|size| *size < 0) {
@@ -70,10 +69,17 @@ impl SplitSizes<'_> {
                 if n_splits == 0 {
                     return Err(OpError::invalid_value("num_outputs must be > 0"));
                 }
-                if n_splits > axis_size {
-                    return Err(OpError::invalid_value("num_outputs exceeds dim size"));
+                let chunk_size = axis_size.div_ceil(n_splits);
+                let last_start = (n_splits - 1) * chunk_size;
+                if last_start > axis_size {
+                    return Err(OpError::invalid_value(
+                        "num_outputs would produce a negative final split",
+                    ));
                 }
-                split_with_chunk_size(axis_size.div_ceil(n_splits))
+                (0..n_splits - 1)
+                    .map(|i| i * chunk_size..(i + 1) * chunk_size)
+                    .chain(std::iter::once(last_start..axis_size))
+                    .collect()
             }
         };
 
@@ -135,10 +141,14 @@ impl Operator for Split {
         let split_sizes = if let Some(splits) = splits {
             SplitSizes::Sizes(splits)
         } else {
-            SplitSizes::NumSplits(
-                self.num_outputs
-                    .unwrap_or_else(|| ctx.outputs().len() as u32),
-            )
+            let n_outputs = ctx.outputs().len() as u32;
+            let n_splits = self.num_outputs.unwrap_or(n_outputs);
+            if n_splits != n_outputs {
+                return Err(OpError::invalid_value(
+                    "num_outputs does not match output count",
+                ));
+            }
+            SplitSizes::NumSplits(n_splits)
         };
 
         map_view_as_bits!(input, x, dtype, {
@@ -225,11 +235,24 @@ mod tests {
                 axis: 0,
                 splits: None,
                 num_outputs: Some(3),
-                graph_outputs: None,
+                graph_outputs: Some(3),
                 expected: [
                     Tensor::from([[0., 1.], [2., 3.]]),
                     Tensor::from([[4., 5.], [6., 7.]]),
                     Tensor::from([[8., 9.]]),
+                ]
+                .into(),
+            },
+            // Split count specified via `num_outputs`, with empty last chunk.
+            Case {
+                axis: 1,
+                splits: None,
+                num_outputs: Some(3),
+                graph_outputs: Some(3),
+                expected: [
+                    Tensor::from([[0.], [2.], [4.], [6.], [8.]]),
+                    Tensor::from([[1.], [3.], [5.], [7.], [9.]]),
+                    Tensor::<f32>::zeros(&[5, 0]),
                 ]
                 .into(),
             },
@@ -278,6 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn test_split_num_outputs_mismatch() {
+        let input = Tensor::from([0., 1., 2., 3.]);
+        let split_op = Split {
+            axis: 0,
+            num_outputs: Some(3),
+        };
+        let inputs = InputList::from_iter([Some(input.view().into())]);
+        let pool = BufferPool::new();
+        let ctx = OpRunContext::new(&pool, &inputs, OutputMask::all_used(2));
+        let result = split_op.run(&ctx);
+        assert_eq!(
+            result.err(),
+            Some(OpError::invalid_value(
+                "num_outputs does not match output count"
+            ))
+        );
+    }
+
+    #[test]
     fn test_split_invalid_inputs() {
         let input = Tensor::from([[0., 1.], [2., 3.], [4., 5.], [6., 7.], [8., 9.]]);
 
@@ -317,9 +359,11 @@ mod tests {
                 expected: OpError::invalid_value("num_outputs must be > 0"),
             },
             Case {
-                axis: 1,
-                splits: SplitSizes::NumSplits(3),
-                expected: OpError::invalid_value("num_outputs exceeds dim size"),
+                axis: 0,
+                splits: SplitSizes::NumSplits(4),
+                expected: OpError::invalid_value(
+                    "num_outputs would produce a negative final split",
+                ),
             },
         ];
 
