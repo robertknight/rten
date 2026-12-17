@@ -14,17 +14,21 @@ const ROUNDING_MAGIC: f32 = 12582912.; // 0x3 << 22
 const LOG2_HI: f32 = -6.93145752e-1;
 const LOG2_LO: f32 = -1.42860677e-6;
 
-// Coefficients of polynomial used to approximate `exp(x)` in `[0, ln2/2]`.
+// Coefficients of the polynomial used to approximate `exp(r)` in
+// `[-ln2/2, ln2/2]`.
 //
-// These values are very close to, but not exactly the same as the coefficients
-// of the Taylor series around 0 (1, 1/1!, 1/2!, 1/3!, 1/4! ...). The first two
-// coefficients are exactly 1, so the polynomial is evaluated as
+// These come from Norbert Juffa's `my_expf` (see link below). They are
+// a minimax approximation, generated using the Remez algorithm and then
+// fine-tuned by a brute-force search over the f32 coefficients which minimized
+// the error of the complete function, including the reconstruction step.
+//
+// The first two coefficients are exactly 1, so the polynomial is evaluated as
 // `1 + r + r^2 * q(r)` where `q` uses the remaining coefficients.
-const EXP_POLY_2: f32 = 4.99999851e-1; // ~ 1/2!
-const EXP_POLY_3: f32 = 1.66664720e-1; // ~ 1/3! or 1/6
-const EXP_POLY_4: f32 = 4.16695364e-2; // ~ 1/4! or 1/24
-const EXP_POLY_5: f32 = 8.37312452e-3; // ~ 1/5! or 1/120
-const EXP_POLY_6: f32 = 1.37805939e-3; // ~ 1/6! or 1/720
+const EXP_POLY_2: f32 = 4.99999851e-1; // 0x1.fffff6p-2
+const EXP_POLY_3: f32 = 1.66664720e-1; // 0x1.555450p-3
+const EXP_POLY_4: f32 = 4.16695364e-2; // 0x1.555b5ap-5
+const EXP_POLY_5: f32 = 8.37312452e-3; // 0x1.125edcp-7
+const EXP_POLY_6: f32 = 1.37805939e-3; // 0x1.694000p-10
 
 /// Vectorized exponential function.
 ///
