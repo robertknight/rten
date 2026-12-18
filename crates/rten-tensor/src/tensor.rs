@@ -11,8 +11,8 @@ use crate::copy::{
 };
 use crate::errors::{DimensionError, ExpandError, FromDataError, ReshapeError, SliceError};
 use crate::iterators::{
-    AxisChunks, AxisChunksMut, AxisIter, AxisIterMut, InnerIter, InnerIterMut, Iter, IterMut,
-    Lanes, LanesMut, for_each_mut,
+    ApplyKernel, AxisChunks, AxisChunksMut, AxisIter, AxisIterMut, InnerIter, InnerIterMut, Iter,
+    IterMut, LaneMut, Lanes, LanesMut, for_each_lane_mut,
 };
 use crate::layout::{
     AsIndex, AsShape, BroadcastLayout, DynLayout, FromShape, InsertDim, IntoLayout, Layout,
@@ -792,12 +792,23 @@ impl<S: StorageMut, L: Clone + Layout> TensorBase<S, L> {
     /// Replace each element in this tensor with the result of applying `f` to
     /// the element.
     pub fn apply<F: Fn(&S::Elem) -> S::Elem>(&mut self, f: F) {
-        if let Some(data) = self.data_mut() {
-            // Fast path for contiguous tensors.
-            data.iter_mut().for_each(|x| *x = f(x));
-        } else {
-            for_each_mut(self.as_dyn_mut(), |x| *x = f(x));
+        struct Kernel<F>(F);
+
+        impl<T, F: Fn(&T) -> T> ApplyKernel<T> for Kernel<F> {
+            fn apply_slice(&self, data: &mut [T]) {
+                for x in data {
+                    *x = self.0(x);
+                }
+            }
+
+            fn apply_lane(&self, lane: LaneMut<T>) {
+                for x in lane {
+                    *x = self.0(x);
+                }
+            }
         }
+
+        for_each_lane_mut(self.as_dyn_mut(), &Kernel(f));
     }
 
     /// Return a mutable view of this tensor with a dynamic dimension count.
@@ -2290,18 +2301,13 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
     {
         let len = self.len();
         let mut buf = alloc.alloc(len);
-        if let Some(data) = self.data() {
-            // Fast path for contiguous tensors.
-            buf.extend(data.iter().map(f));
-        } else {
-            let dest = &mut buf.spare_capacity_mut()[..len];
-            map_into_slice(self.as_dyn(), dest, f);
+        let dest = &mut buf.spare_capacity_mut()[..len];
+        map_into_slice(self.as_dyn(), dest, f);
 
-            // Safety: `map_into` initialized all elements of `dest`.
-            unsafe {
-                buf.set_len(len);
-            }
-        };
+        // Safety: `map_into_slice` initialized all elements of `dest`.
+        unsafe {
+            buf.set_len(len);
+        }
         TensorBase::from_data(self.shape(), buf)
     }
 

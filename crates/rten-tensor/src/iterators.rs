@@ -1,13 +1,15 @@
 //! Iterators over tensor elements and sub-views.
 
 use std::iter::FusedIterator;
-use std::mem::transmute;
+use std::mem::{MaybeUninit, transmute};
 use std::ops::Range;
 
 use rten_base::iter::SplitIterator;
 use smallvec::SmallVec;
 
-use super::{AsView, DynLayout, NdTensorView, NdTensorViewMut, TensorBase, TensorViewMut};
+use super::{
+    AsView, DynLayout, NdTensorView, NdTensorViewMut, TensorBase, TensorView, TensorViewMut,
+};
 use crate::layout::{Layout, MutLayout, NdLayout, OverlapPolicy, RemoveDim, SizeArray, merge_axes};
 use crate::storage::{StorageMut, ViewData, ViewMutData};
 
@@ -1581,30 +1583,86 @@ impl<'a, T, L: MutLayout> DoubleEndedIterator for AxisChunksMut<'a, T, L> {
     }
 }
 
-/// Call `f` on each element of `view`.
-pub(crate) fn for_each_mut<T, F: Fn(&mut T)>(mut view: TensorViewMut<T>, f: F) {
-    while view.ndim() < 4 {
-        view.insert_axis(0);
+/// Kernel which maps elements of a tensor, in order, into an output.
+pub(crate) trait MapIntoKernel<T, R> {
+    /// Map the elements of a contiguous slice into `dest`.
+    ///
+    /// `src` and `dest` have the same length.
+    fn map_slice(&self, src: &[T], dest: &mut [MaybeUninit<R>]);
+
+    /// Map the elements of a non-contiguous lane into `dest`.
+    ///
+    /// `src` and `dest` have the same length.
+    fn map_lane(&self, src: Lane<T>, dest: &mut [MaybeUninit<R>]);
+}
+
+/// Call `kernel` on each lane along the last dimension of `view`, with the
+/// corresponding range of `dest`.
+///
+/// Panics if `dest.len() != view.len()`.
+pub(crate) fn for_each_lane<T, R>(
+    mut view: TensorView<T>,
+    dest: &mut [MaybeUninit<R>],
+    kernel: &dyn MapIntoKernel<T, R>,
+) {
+    assert_eq!(dest.len(), view.len());
+
+    if let Some(data) = view.data() {
+        kernel.map_slice(data, dest);
+        return;
+    }
+    if view.is_empty() {
+        return;
     }
 
-    // This could be improved by sorting dimensions of `view` in order of
-    // decreasing stride. If the resulting view is contiguous, `f` can be
-    // applied to the underlying data directly. Even if it isn't, this will
-    // still make memory access as contiguous as possible.
+    // Merge axes to make lanes as long as possible.
+    view.merge_axes();
 
-    view.inner_iter_mut::<4>().for_each(|mut src| {
-        for i0 in 0..src.size(0) {
-            for i1 in 0..src.size(1) {
-                for i2 in 0..src.size(2) {
-                    for i3 in 0..src.size(3) {
-                        // Safety: i0..i3 are in `[0, src.size(i))`.
-                        let x = unsafe { src.get_unchecked_mut([i0, i1, i2, i3]) };
-                        f(x);
-                    }
-                }
-            }
+    let last_dim = view.ndim() - 1;
+    let lane_len = view.size(last_dim);
+    for (lane, dest) in view.lanes(last_dim).zip(dest.chunks_exact_mut(lane_len)) {
+        if let Some(data) = lane.as_slice() {
+            kernel.map_slice(data, dest);
+        } else {
+            kernel.map_lane(lane, dest);
         }
-    });
+    }
+}
+
+/// Kernel which updates elements of a tensor in place.
+///
+/// This is used to apply an operation to the elements of a tensor with code
+/// that is instantiated once per closure, while the iteration over the tensor
+/// is instantiated once per element type.
+pub(crate) trait ApplyKernel<T> {
+    /// Update the elements of a contiguous slice.
+    fn apply_slice(&self, data: &mut [T]);
+
+    /// Update the elements of a non-contiguous lane.
+    fn apply_lane(&self, lane: LaneMut<T>);
+}
+
+/// Call `kernel` on each lane along the last dimension of `view`.
+pub(crate) fn for_each_lane_mut<T>(mut view: TensorViewMut<T>, kernel: &dyn ApplyKernel<T>) {
+    if let Some(data) = view.data_mut() {
+        kernel.apply_slice(data);
+        return;
+    }
+    if view.is_empty() {
+        return;
+    }
+
+    // Merge axes to make lanes as long as possible.
+    view.merge_axes();
+
+    let last_dim = view.ndim() - 1;
+    for mut lane in view.lanes_mut(last_dim) {
+        if let Some(data) = lane.as_slice_mut() {
+            kernel.apply_slice(data);
+        } else {
+            kernel.apply_lane(lane);
+        }
+    }
 }
 
 // Tests for iterator internals. Most tests of iterators are currently done via

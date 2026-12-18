@@ -5,7 +5,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use super::{AsView, InitEmpty, NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView};
+use rten_testing::TestCases;
+
+use super::{
+    AsView, InitEmpty, NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView, TensorViewMut,
+};
 use crate::errors::{DimensionError, ExpandError, FromDataError};
 use crate::layout::{DynLayout, FromShape, MatrixLayout};
 use crate::prelude::*;
@@ -176,6 +180,94 @@ fn test_apply() {
     tensor.transpose();
     tensor.apply(|x| *x / 2.);
     assert_eq!(tensor.to_vec(), &[1., 3., 2., 4.]);
+}
+
+#[test]
+fn test_apply_layouts() {
+    #[derive(Debug)]
+    struct Case {
+        shape: Vec<usize>,
+        slice: Vec<SliceItem>,
+        transpose: bool,
+    }
+
+    let full = SliceItem::full_range();
+    let cases = [
+        // Contiguous
+        Case {
+            shape: [20, 600].into(),
+            slice: [].into(),
+            transpose: false,
+        },
+        // Strided lanes shorter than the chunk size
+        Case {
+            shape: [20, 600].into(),
+            slice: [full, SliceItem::range(0, Some(5), 1)].into(),
+            transpose: true,
+        },
+        // Strided lanes longer than the chunk size
+        Case {
+            shape: [20, 600].into(),
+            slice: [SliceItem::range(0, Some(3), 1)].into(),
+            transpose: true,
+        },
+        // Stepped lanes
+        Case {
+            shape: [20, 600].into(),
+            slice: [full, SliceItem::range(0, None, 3)].into(),
+            transpose: false,
+        },
+        // Contiguous lanes shorter than the chunk size, which straddle
+        // chunk boundaries.
+        Case {
+            shape: [20, 600].into(),
+            slice: [full, SliceItem::range(0, Some(100), 1)].into(),
+            transpose: false,
+        },
+        // Contiguous lanes longer than the chunk size
+        Case {
+            shape: [20, 600].into(),
+            slice: [full, SliceItem::range(0, Some(300), 1)].into(),
+            transpose: false,
+        },
+        // Empty, non-contiguous
+        Case {
+            shape: [0, 5].into(),
+            slice: [].into(),
+            transpose: true,
+        },
+    ];
+
+    cases.test_each(|case| {
+        let len = case.shape.iter().product::<usize>() as i32;
+        let mut actual = Tensor::arange(0, len, None).into_shape(case.shape.as_slice());
+        let mut expected = actual.clone();
+        let f = |x: &i32| *x * 2 + 1;
+
+        fn view_mut<'a>(x: &'a mut Tensor<i32>, case: &Case) -> TensorViewMut<'a, i32> {
+            let mut view = x.slice_mut(case.slice.as_slice());
+            if case.transpose {
+                view.transpose();
+            }
+            view
+        }
+        view_mut(&mut actual, case).apply(f);
+        view_mut(&mut expected, case)
+            .iter_mut()
+            .for_each(|x| *x = f(x));
+
+        assert_eq!(actual, expected);
+    })
+}
+
+#[test]
+fn test_apply_non_copy_type() {
+    let mut x = Tensor::from_data(&[2, 2], ["a", "b", "c", "d"].map(String::from).to_vec());
+    let mut transposed = x.view_mut();
+    transposed.transpose();
+    transposed.apply(|s| s.to_uppercase() + "!");
+    x.slice_mut((.., 1)).apply(|s| s.to_lowercase());
+    assert_eq!(x.to_vec(), ["A!", "b!", "C!", "d!"]);
 }
 
 #[test]
