@@ -690,15 +690,15 @@ impl PatternFusion for LayerNormalizationFusion {
 
         // Middle step: Normalize variance
         let epsilon = Pattern::const_symbol("epsilon");
+        let variance = Pattern::unary_op(
+            "ReduceMean",
+            Pattern::binary_op("Pow", center_pat.clone(), 2.0),
+        )
+        .with_name("norm_mean");
         let normalize_variance_pat = center_pat.clone()
             / Pattern::unary_op(
                 "Sqrt",
-                epsilon
-                    + Pattern::unary_op(
-                        "ReduceMean",
-                        Pattern::binary_op("Pow", center_pat.clone(), 2.0),
-                    )
-                    .with_name("norm_mean"),
+                Pattern::any_of([epsilon + variance.clone(), variance].into()),
             );
 
         // Final step: Scale, and optionally shift, the normalized values
@@ -732,10 +732,13 @@ impl PatternFusion for LayerNormalizationFusion {
             return Err(FusionError::CheckFailed("not applied to last axis"));
         }
 
-        let epsilon_input = pat_match.node_id("epsilon").unwrap();
-        let epsilon = graph
-            .get_scalar(epsilon_input)
-            .ok_or(FusionError::CheckFailed("epsilon not a scalar"))?;
+        let epsilon = if let Some(epsilon_input) = pat_match.node_id("epsilon") {
+            graph
+                .get_scalar(epsilon_input)
+                .ok_or(FusionError::CheckFailed("epsilon not a scalar"))?
+        } else {
+            0.
+        };
 
         Ok(LayerNormalization {
             axis: -1,
@@ -765,17 +768,15 @@ impl PatternFusion for RMSNormalizationFusion {
         //
         // Here we test for `x * 1/(sqrt(rms) + epsilon)` because that is the
         // observed pattern in models like T5. Ideally we would recognize both.
+        let mean_square =
+            Pattern::unary_op("ReduceMean", Pattern::binary_op("Pow", x.clone(), 2.0))
+                .with_name("norm_mean");
         x.clone()
             * Pattern::unary_op(
                 "Reciprocal",
                 Pattern::unary_op(
                     "Sqrt",
-                    epsilon
-                        + Pattern::unary_op(
-                            "ReduceMean",
-                            Pattern::binary_op("Pow", x.clone(), 2.0),
-                        )
-                        .with_name("norm_mean"),
+                    Pattern::any_of([epsilon + mean_square.clone(), mean_square].into()),
                 ),
             )
             * scale
@@ -786,10 +787,13 @@ impl PatternFusion for RMSNormalizationFusion {
     }
 
     fn maybe_fuse(&self, rms_match: &Match, graph: &Graph) -> Result<Self::Operator, FusionError> {
-        let epsilon_input = rms_match.node_id("epsilon").unwrap();
-        let epsilon = graph
-            .get_scalar(epsilon_input)
-            .ok_or(FusionError::CheckFailed("epsilon not a scalar"))?;
+        let epsilon = if let Some(epsilon_input) = rms_match.node_id("epsilon") {
+            graph
+                .get_scalar(epsilon_input)
+                .ok_or(FusionError::CheckFailed("epsilon not a scalar"))?
+        } else {
+            0.
+        };
         let norm_mean = rms_match.node_id("norm_mean").unwrap();
 
         if !op_applied_to_last_axis::<ReduceMean>(graph, norm_mean) {

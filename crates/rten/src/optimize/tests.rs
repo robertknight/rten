@@ -839,15 +839,19 @@ fn test_fuse_approx_gelu() {
     assert!(gelu.approximate);
 }
 
-fn layer_norm_graph(with_bias: bool) -> Graph {
+fn layer_norm_graph(with_bias: bool, epsilon: Option<f32>) -> Graph {
     // Center mean
-    let epsilon = 1e-6;
     let x = Expr::value("x");
     let x_mean = x.mean();
     let x_sub_mean = x.clone() - x_mean;
 
     // Normalize variance
-    let normalized = x_sub_mean.clone() / (x_sub_mean.square().mean() + epsilon).sqrt();
+    let variance = x_sub_mean.square().mean();
+    let std_dev = match epsilon {
+        Some(epsilon) => (variance + epsilon).sqrt(),
+        None => variance.sqrt(),
+    };
+    let normalized = x_sub_mean.clone() / std_dev;
 
     // Shift and scale result
     let scale = Tensor::from([3., 4., 5.]);
@@ -865,40 +869,88 @@ fn test_fuse_layer_norm() {
     #[derive(Debug)]
     struct Case {
         with_bias: bool,
+        epsilon: Option<f32>,
+        expected_epsilon: f32,
     }
 
-    let cases = [Case { with_bias: true }, Case { with_bias: false }];
+    let cases = [
+        Case {
+            with_bias: true,
+            epsilon: Some(1e-6),
+            expected_epsilon: 1e-6,
+        },
+        Case {
+            with_bias: false,
+            epsilon: Some(1e-6),
+            expected_epsilon: 1e-6,
+        },
+        // No epsilon term.
+        Case {
+            with_bias: true,
+            epsilon: None,
+            expected_epsilon: 0.,
+        },
+    ];
 
-    cases.test_each(|&Case { with_bias }| {
-        let graph = layer_norm_graph(with_bias);
-        let graph = optimize_graph(graph).unwrap();
-        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
-        assert_eq!(op.operator().name(), "LayerNormalization");
+    cases.test_each(
+        |&Case {
+             with_bias,
+             epsilon,
+             expected_epsilon,
+         }| {
+            let graph = layer_norm_graph(with_bias, epsilon);
+            let graph = optimize_graph(graph).unwrap();
+            let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+            assert_eq!(op.operator().name(), "LayerNormalization");
 
-        let layer_norm = op.operator().downcast_ref::<LayerNormalization>().unwrap();
-        assert_eq!(layer_norm.epsilon, Some(1e-6));
-        let bias_input = op.input_ids().get(2).copied().flatten();
-        assert_eq!(bias_input.is_some(), with_bias);
-    })
+            let layer_norm = op.operator().downcast_ref::<LayerNormalization>().unwrap();
+            assert_eq!(layer_norm.epsilon, Some(expected_epsilon));
+            let bias_input = op.input_ids().get(2).copied().flatten();
+            assert_eq!(bias_input.is_some(), with_bias);
+        },
+    )
 }
 
 #[test]
 fn test_fuse_rms_norm() {
-    // See https://arxiv.org/pdf/1910.07467
-    let graph = {
-        let x = Expr::value("x");
-        let epsilon = 1e-6;
-        let rms = (x.square().mean() + epsilon).sqrt();
-        let scale = Tensor::from([3., 4., 5.]);
-        let expr = x * (Expr::constant(1.) / rms) * scale;
-        expr.build_graph(["x"])
-    };
+    #[derive(Debug)]
+    struct Case {
+        epsilon: Option<f32>,
+        expected_epsilon: f32,
+    }
 
-    let graph = optimize_graph(graph).unwrap();
+    let cases = [
+        Case {
+            epsilon: Some(1e-6),
+            expected_epsilon: 1e-6,
+        },
+        // No epsilon term.
+        Case {
+            epsilon: None,
+            expected_epsilon: 0.,
+        },
+    ];
 
-    let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
-    let rms_norm = op.operator().downcast_ref::<RMSNormalization>().unwrap();
-    assert_eq!(rms_norm.epsilon, Some(1e-6));
+    cases.test_each(|case| {
+        // See https://arxiv.org/pdf/1910.07467
+        let graph = {
+            let x = Expr::value("x");
+            let mean_square = x.square().mean();
+            let rms = match case.epsilon {
+                Some(epsilon) => (mean_square + epsilon).sqrt(),
+                None => mean_square.sqrt(),
+            };
+            let scale = Tensor::from([3., 4., 5.]);
+            let expr = x * (Expr::constant(1.) / rms) * scale;
+            expr.build_graph(["x"])
+        };
+
+        let graph = optimize_graph(graph).unwrap();
+
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+        let rms_norm = op.operator().downcast_ref::<RMSNormalization>().unwrap();
+        assert_eq!(rms_norm.epsilon, Some(case.expected_epsilon));
+    })
 }
 
 #[test]
