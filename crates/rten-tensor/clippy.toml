@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "rten_tensor::storage::Alloc::alloc", reason = "use `checked_alloc` instead" },
+]
