@@ -10,7 +10,7 @@ use rten_testing::TestCases;
 use super::{
     AsView, InitEmpty, NdTensor, NdTensorView, NdTensorViewMut, Tensor, TensorView, TensorViewMut,
 };
-use crate::errors::{DimensionError, ExpandError, FromDataError};
+use crate::errors::{DimensionError, ExpandError, FromDataError, ReshapeError};
 use crate::layout::{DynLayout, FromShape, MatrixLayout};
 use crate::prelude::*;
 use crate::rng::XorShiftRng;
@@ -165,6 +165,20 @@ fn test_concat() {
     let result = Tensor::concat(0, &[a, b]).unwrap();
     assert_eq!(result.shape(), &[3, 2]);
     assert_eq!(result.to_vec(), vec![1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn test_concat_too_large() {
+    let x = NdTensor::from([1]);
+    let big = x.broadcast([isize::MAX as usize]);
+
+    // Result size exceeds limit.
+    let result = NdTensor::concat(0, &[big, big]);
+    assert_eq!(result, Err(ExpandError::TooLarge));
+
+    // Result size overflows `usize`.
+    let result = NdTensor::concat(0, &[big, big, big]);
+    assert_eq!(result, Err(ExpandError::TooLarge));
 }
 
 #[test]
@@ -715,6 +729,26 @@ fn test_from_data_shape_mismatch() {
 }
 
 #[test]
+#[should_panic(expected = "product of non-zero sizes exceeds isize::MAX")]
+fn test_reshaped_too_large() {
+    let x = NdTensor::<i32, 1>::zeros([0]);
+    x.reshaped([0, isize::MAX as usize, 2]);
+}
+
+#[test]
+fn test_reshaped_mut_too_large() {
+    let mut x = NdTensor::<i32, 1>::zeros([0]);
+    let result = x.reshaped_mut([0, isize::MAX as usize, 2]);
+    assert_eq!(result.err(), Some(ReshapeError::TooLarge));
+}
+
+#[test]
+#[should_panic(expected = "product of non-zero sizes exceeds isize::MAX")]
+fn test_from_data_too_large() {
+    NdTensor::<i32, 3>::from_data([0, isize::MAX as usize, 2], vec![]);
+}
+
+#[test]
 fn test_from_data_with_strides() {
     let x = NdTensor::from_data_with_strides([2, 2, 1], vec![1, 2, 3, 4], [1, 2, 4]).unwrap();
     assert_eq!(x.shape(), [2, 2, 1]);
@@ -728,6 +762,9 @@ fn test_from_data_with_strides() {
     // Invalid strides (overlapping)
     let x = NdTensor::from_data_with_strides([2, 2], vec![1, 2], [0, 1]);
     assert_eq!(x, Err(FromDataError::MayOverlap));
+    // Invalid strides (length does not match shape)
+    let x = Tensor::from_data_with_strides(&[2, 2], vec![1, 2, 3, 4], &[1]);
+    assert_eq!(x, Err(FromDataError::StridesLengthMismatch));
 }
 
 #[test]
@@ -2016,6 +2053,9 @@ fn test_try_from_data() {
 
     let x = NdTensor::try_from_data([1, 2, 2], vec![1]);
     assert_eq!(x, Err(FromDataError::StorageLengthMismatch));
+
+    let x = NdTensor::<i32, 3>::try_from_data([0, isize::MAX as usize, 2], vec![]);
+    assert_eq!(x, Err(FromDataError::TooLarge));
 }
 
 #[test]

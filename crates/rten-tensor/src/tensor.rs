@@ -17,7 +17,7 @@ use crate::iterators::{
 use crate::layout::{
     AsIndex, AsShape, BroadcastLayout, DynLayout, FromShape, InsertDim, IntoLayout, Layout,
     LayoutExt, MatrixLayout, MutLayout, NdLayout, OverlapPolicy, RemoveDim, ResizeLayout,
-    SizeArray, SliceWith, TrustedLayout,
+    SizeArray, SliceWith, shape_too_large,
 };
 use crate::overlap::may_have_internal_overlap;
 use crate::slice_range::{IntoSliceItems, SliceItem};
@@ -153,10 +153,7 @@ pub trait AsView: Layout {
 
     /// Return a reference to the element at a given index, or `None` if the
     /// index is invalid.
-    fn get<I: AsIndex<Self::Layout>>(&self, index: I) -> Option<&Self::Elem>
-    where
-        Self::Layout: TrustedLayout,
-    {
+    fn get<I: AsIndex<Self::Layout>>(&self, index: I) -> Option<&Self::Elem> {
         self.view().get(index)
     }
 
@@ -298,7 +295,7 @@ pub trait AsView: Layout {
     /// # Panics
     ///
     /// Panics if the number of elements in the new shape does not match the
-    /// current shape.
+    /// current shape or does not meet the layout's size restrictions.
     fn reshaped<S: Copy + IntoLayout>(
         &self,
         shape: S,
@@ -556,7 +553,8 @@ pub trait AsView: Layout {
 impl<S: Storage, L: Layout> TensorBase<S, L> {
     /// Construct a new tensor from a given shape and storage.
     ///
-    /// Panics if the data length does not match the product of `shape`.
+    /// Panics if the data length does not match the product of `shape` or the
+    /// shape exceeds the layout's size limits.
     #[track_caller]
     pub fn from_data<D: IntoStorage<Output = S>>(shape: L::Shape<'_>, data: D) -> TensorBase<S, L>
     where
@@ -567,13 +565,15 @@ impl<S: Storage, L: Layout> TensorBase<S, L> {
         let len = data.len();
         match Self::try_from_data(shape.clone(), data) {
             Ok(data) => data,
+            Err(FromDataError::TooLarge) => shape_too_large(&shape),
             Err(_) => panic!("data length {} does not match shape {:?}", len, shape),
         }
     }
 
     /// Construct a new tensor from a given shape and storage.
     ///
-    /// This will fail if the data length does not match the product of `shape`.
+    /// This will fail if the data length does not match the product of `shape`
+    /// or the shape exceeds the layout's size limits.
     pub fn try_from_data<D: IntoStorage<Output = S>>(
         shape: L::Shape<'_>,
         data: D,
@@ -582,7 +582,7 @@ impl<S: Storage, L: Layout> TensorBase<S, L> {
         L: FromShape,
     {
         let data = data.into_storage();
-        let layout = L::from_shape(shape);
+        let layout = L::try_from_shape(shape)?;
         if layout.min_data_len() != data.len() {
             return Err(FromDataError::StorageLengthMismatch);
         }
@@ -616,7 +616,8 @@ impl<S: Storage, L: Layout> TensorBase<S, L> {
     /// strides.
     ///
     /// This will fail if the data length is incorrect for the shape and stride
-    /// combination, or if the strides lead to overlap (see [`OverlapPolicy`]).
+    /// combination, if the strides lead to overlap (see [`OverlapPolicy`]) or
+    /// if the shape exceeds the size limit described in [`Layout`].
     /// See also [`TensorBase::from_slice_with_strides`] which is a similar method
     /// for immutable views that does allow overlapping strides.
     pub fn from_data_with_strides<D: IntoStorage<Output = S>>(
@@ -908,10 +909,7 @@ impl<S: StorageMut, L: Clone + Layout> TensorBase<S, L> {
 
     /// Return a mutable reference to the element at `index`, or `None` if the
     /// index is invalid.
-    pub fn get_mut<I: AsIndex<L>>(&mut self, index: I) -> Option<&mut S::Elem>
-    where
-        L: TrustedLayout,
-    {
+    pub fn get_mut<I: AsIndex<L>>(&mut self, index: I) -> Option<&mut S::Elem> {
         self.offset(index.as_index()).map(|offset| unsafe {
             // Safety: We verified the offset is in-bounds.
             self.data.get_unchecked_mut(offset)
@@ -1183,7 +1181,9 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         assert!(start <= end, "start must be <= end");
         assert!(end <= self.size(dim), "end must be <= dim size");
 
-        self.layout.resize_dim(dim, end - start);
+        self.layout
+            .resize_dim(dim, end - start)
+            .expect("reducing size should succeed");
 
         let range = if self.is_empty() {
             0..0
@@ -1214,7 +1214,7 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: MutLayout,
     {
         let mut new_layout = self.layout.clone();
-        new_layout.resize_dim(axis, new_size);
+        new_layout.resize_dim(axis, new_size).ok()?;
         let new_data_len = new_layout.min_data_len();
 
         let has_capacity = new_data_len <= self.data.capacity()
@@ -1276,12 +1276,9 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
     where
         T: Clone,
     {
-        let Ok(layout) = self.layout.reshaped_for_copy(shape) else {
-            panic!(
-                "element count mismatch reshaping {:?} to {:?}",
-                self.shape(),
-                shape
-            );
+        let layout = match self.layout.reshaped_for_copy(shape) {
+            Ok(layout) => layout,
+            Err(err) => reshape_failed(&self.shape(), &shape, err),
         };
         TensorBase {
             layout,
@@ -1503,9 +1500,9 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
 
     /// Concatenate a slice of tensors along a given dimension.
     ///
-    /// All tensors must have the same shape, except along `dim` where the
-    /// sizes may differ. Returns an error if `tensors` is empty or if shapes
-    /// are incompatible.
+    /// All tensors must have the same shape, except along `dim` where the sizes
+    /// may differ. Returns an error if `tensors` is empty, if shapes are
+    /// incompatible or the resulting shape is too large.
     pub fn concat<S2: Storage<Elem = T>>(
         dim: usize,
         tensors: &[TensorBase<S2, L>],
@@ -1515,10 +1512,13 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: FromShape + MutLayout,
     {
         let first = tensors.first().ok_or(ExpandError::ShapeMismatch)?;
-        let total_dim_size: usize = tensors.iter().map(|t| t.size(dim)).sum();
+        let total_dim_size = tensors
+            .iter()
+            .try_fold(0usize, |acc, t| acc.checked_add(t.size(dim)))
+            .ok_or(ExpandError::TooLarge)?;
 
-        let mut target_layout = first.layout().clone();
-        target_layout.resize_dim(dim, total_dim_size);
+        let mut target_layout = L::from_shape(first.shape());
+        target_layout.resize_dim(dim, total_dim_size)?;
 
         let mut result = Self::with_capacity(target_layout.shape(), dim);
         for tensor in tensors {
@@ -1641,12 +1641,9 @@ impl<'a, T, L: Layout> TensorBase<CowData<'a, T>, L> {
                 layout,
             }
         } else {
-            let Ok(layout) = self.layout.reshaped_for_copy(shape.clone()) else {
-                panic!(
-                    "element count mismatch reshaping {:?} to {:?}",
-                    self.shape(),
-                    shape
-                );
+            let layout = match self.layout.reshaped_for_copy(shape.clone()) {
+                Ok(layout) => layout,
+                Err(err) => reshape_failed(&self.shape(), &shape, err),
             };
 
             TensorBase {
@@ -1809,15 +1806,12 @@ impl<'a, T, L: Clone + Layout> TensorBase<ViewData<'a, T>, L> {
         self.data.view()
     }
 
-    pub fn get<I: AsIndex<L>>(&self, index: I) -> Option<&'a T>
-    where
-        L: TrustedLayout,
-    {
+    pub fn get<I: AsIndex<L>>(&self, index: I) -> Option<&'a T> {
         self.offset(index.as_index()).map(|offset|
                 // Safety:
                 // - No logically overlapping mutable view exist.
-                // - For trusted layouts, offset is promised to be less than
-                //   the storage length
+                // - `Layout` promises that offset is less than the storage
+                //   length
                 unsafe {
                 self.data.get_unchecked(offset)
             })
@@ -1970,12 +1964,9 @@ impl<'a, T, L: Clone + Layout> TensorBase<ViewData<'a, T>, L> {
                 layout,
             }
         } else {
-            let Ok(layout) = self.layout.reshaped_for_copy(shape) else {
-                panic!(
-                    "element count mismatch reshaping {:?} to {:?}",
-                    self.shape(),
-                    shape
-                );
+            let layout = match self.layout.reshaped_for_copy(shape) {
+                Ok(layout) => layout,
+                Err(err) => reshape_failed(&self.shape(), &shape, err),
             };
 
             TensorBase {
@@ -2169,7 +2160,8 @@ impl<'a, T, L: Clone + Layout> TensorBase<ViewData<'a, T>, L> {
     }
 }
 
-impl<S: Storage, L: Layout> Layout for TensorBase<S, L> {
+// Safety: This proxies to the tensor's layout.
+unsafe impl<S: Storage, L: Layout> Layout for TensorBase<S, L> {
     type Shape<'a>
         = L::Shape<'a>
     where
@@ -2215,6 +2207,10 @@ impl<S: Storage, L: Layout> Layout for TensorBase<S, L> {
 
     fn offset(&self, index: Self::Index<'_>) -> Option<usize> {
         self.layout.offset(index)
+    }
+
+    fn min_data_len(&self) -> usize {
+        self.layout.min_data_len()
     }
 }
 
@@ -2436,12 +2432,9 @@ impl<T> TensorBase<Vec<T>, DynLayout> {
         if !self.is_contiguous() {
             self.data = self.to_vec_in(alloc);
         }
-        let Ok(layout) = self.layout.reshaped_for_copy(shape) else {
-            panic!(
-                "element count mismatch reshaping {:?} to {:?}",
-                self.shape(),
-                shape
-            );
+        let layout = match self.layout.reshaped_for_copy(shape) {
+            Ok(layout) => layout,
+            Err(err) => reshape_failed(&self.shape(), &shape, err),
         };
         self.layout = layout;
     }
@@ -2662,7 +2655,20 @@ pub type ArcTensor<T> = TensorBase<Arc<Vec<T>>, DynLayout>;
 /// See also the notes for [`ArcTensor`].
 pub type ArcNdTensor<T, const N: usize> = TensorBase<Arc<Vec<T>>, NdLayout<N>>;
 
-impl<T, S: Storage<Elem = T>, L: TrustedLayout, I: AsIndex<L>> Index<I> for TensorBase<S, L> {
+/// Panic with an error describing why reshaping from `from` to `to` failed.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn reshape_failed(from: &dyn std::fmt::Debug, to: &dyn std::fmt::Debug, err: ReshapeError) -> ! {
+    match err {
+        ReshapeError::TooLarge => shape_too_large(to),
+        ReshapeError::LengthMismatch | ReshapeError::NotContiguous => {
+            panic!("element count mismatch reshaping {:?} to {:?}", from, to)
+        }
+    }
+}
+
+impl<T, S: Storage<Elem = T>, L: Layout, I: AsIndex<L>> Index<I> for TensorBase<S, L> {
     type Output = T;
 
     /// Return the element at a given index.
@@ -2671,13 +2677,13 @@ impl<T, S: Storage<Elem = T>, L: TrustedLayout, I: AsIndex<L>> Index<I> for Tens
     fn index(&self, index: I) -> &Self::Output {
         let offset = self.layout.must_offset(index.as_index());
 
-        // Safety: `TrustedLayout` guarantees offsets are < `min_data_len`.
+        // Safety: `Layout` guarantees offsets are < `min_data_len`.
         // TensorBase guarantees storage length is >= `min_data_len`.
         unsafe { self.data.get_unchecked(offset) }
     }
 }
 
-impl<T, S: StorageMut<Elem = T>, L: TrustedLayout, I: AsIndex<L>> IndexMut<I> for TensorBase<S, L> {
+impl<T, S: StorageMut<Elem = T>, L: Layout, I: AsIndex<L>> IndexMut<I> for TensorBase<S, L> {
     /// Return the element at a given index.
     ///
     /// Panics if the index is out of bounds along any dimension.
@@ -2685,7 +2691,7 @@ impl<T, S: StorageMut<Elem = T>, L: TrustedLayout, I: AsIndex<L>> IndexMut<I> fo
         let index = index.as_index();
         let offset = self.layout.must_offset(index);
 
-        // Safety: `TrustedLayout` guarantees offsets are < `min_data_len`.
+        // Safety: `Layout` guarantees offsets are < `min_data_len`.
         // TensorBase guarantees storage length is >= `min_data_len`.
         unsafe { self.data.get_unchecked_mut(offset) }
     }
@@ -2846,7 +2852,8 @@ pub struct WeaklyCheckedView<S: Storage, L: Layout> {
     base: TensorBase<S, L>,
 }
 
-impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
+// Safety: This proxies to the view's layout.
+unsafe impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
     type Shape<'a>
         = L::Shape<'a>
     where
@@ -2864,6 +2871,10 @@ impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
 
     fn offset(&self, index: Self::Index<'_>) -> Option<usize> {
         self.base.offset(index)
+    }
+
+    fn min_data_len(&self) -> usize {
+        self.base.min_data_len()
     }
 
     fn len(&self) -> usize {

@@ -23,7 +23,7 @@ use crate::operator::{
 };
 use crate::ops::{Add, Concat, Conv, Identity, If, MatMul, MatMulInteger, Mul, Relu, Shape};
 use crate::timing::Profiler;
-use crate::value::{DataType, Sequence, Value, ValueType, ValueView};
+use crate::value::{DataType, Value, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
 
 #[derive(Clone, Debug, Default)]
@@ -423,6 +423,10 @@ fn test_graph_run_invalid_input() {
             ),
         },
         // Dimension size exceeds i32::MAX.
+        //
+        // On 32-bit platforms such tensors exceed the layout size limit, so
+        // cannot be created.
+        #[cfg(target_pointer_width = "64")]
         Case {
             expected_shape: None,
             expected_dtype: None,
@@ -432,10 +436,11 @@ fn test_graph_run_invalid_input() {
             ),
         },
         // Dimension size of a tensor in a sequence exceeds i32::MAX.
+        #[cfg(target_pointer_width = "64")]
         Case {
             expected_shape: None,
             expected_dtype: None,
-            input: Sequence::from(vec![Tensor::<f32>::zeros(&[0, 1 << 31])]).into(),
+            input: crate::value::Sequence::from(vec![Tensor::<f32>::zeros(&[0, 1 << 31])]).into(),
             expected_error: Some(
                 "input \"input\" is invalid: dimension size 2147483648 exceeds i32::MAX",
             ),
@@ -1496,6 +1501,9 @@ fn test_not_enough_outputs() {
     );
 }
 
+// On 32-bit platforms the output exceeds the layout size limit, so the operator
+// fails before the output dimension check.
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_output_dim_exceeds_i32_max() {
     let mut g = Graph::new();
