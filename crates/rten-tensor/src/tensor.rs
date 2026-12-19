@@ -23,7 +23,7 @@ use crate::overlap::may_have_internal_overlap;
 use crate::slice_range::{IntoSliceItems, SliceItem};
 use crate::storage::{
     Alloc, CastStorage, CowData, GlobalAlloc, IntoStorage, Storage, StorageMut, ViewData,
-    ViewMutData,
+    ViewMutData, checked_alloc,
 };
 use crate::type_num::IndexCount;
 use crate::vec_util::push_within_capacity;
@@ -444,7 +444,7 @@ pub trait AsView: Layout {
             })
             .collect();
         let sliced_len = sliced_shape.iter().product();
-        let mut sliced_data = pool.alloc(sliced_len);
+        let mut sliced_data = checked_alloc(pool, sliced_len);
 
         copy_range_into_slice(
             self.as_dyn(),
@@ -1320,7 +1320,7 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
     {
         let layout = L::from_shape(shape);
         let len = layout.len();
-        let mut data = alloc.alloc(len);
+        let mut data = checked_alloc(alloc, len);
 
         // Iterate over indices using `for_each` as this is faster than `next`.
         // Use `push_within_capacity` as this optimizes better than `push`.
@@ -1353,7 +1353,7 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: FromShape,
     {
         let len = shape.iter().product();
-        let mut data = alloc.alloc(len);
+        let mut data = checked_alloc(alloc, len);
         data.extend((0..len).map(|_| f()));
         TensorBase::from_data(shape, data)
     }
@@ -1383,7 +1383,7 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: FromShape,
     {
         let len = shape.iter().product();
-        let mut data = alloc.alloc(len);
+        let mut data = checked_alloc(alloc, len);
         data.resize(len, value);
         TensorBase::from_data(shape, data)
     }
@@ -1492,8 +1492,7 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         L: FromShape,
     {
         let len = shape.iter().product();
-        let mut data = alloc.alloc(len);
-        assert!(data.capacity() >= len);
+        let mut data = checked_alloc(alloc, len);
 
         // Safety: The capacity is at least `len`, and since the contents of the
         // `Vec` are `MaybeUninit`, we don't need to initialize them.
@@ -2300,7 +2299,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
         L: FromShape,
     {
         let len = self.len();
-        let mut buf = alloc.alloc(len);
+        let mut buf = checked_alloc(alloc, len);
         let dest = &mut buf.spare_capacity_mut()[..len];
         map_into_slice(self.as_dyn(), dest, f);
 
@@ -2359,7 +2358,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
         S::Elem: Clone,
     {
         let len = self.len();
-        let mut buf = alloc.alloc(len);
+        let mut buf = checked_alloc(alloc, len);
 
         if let Some(data) = self.data() {
             buf.extend_from_slice(data);

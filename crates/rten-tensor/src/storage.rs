@@ -624,8 +624,21 @@ pub trait Alloc {
     fn dealloc<T>(&self, buf: Vec<T>);
 }
 
+/// Allocate an empty `Vec` with at least the given capacity using `alloc`.
+///
+/// Since [`Alloc`] is a safe trait, callers can't rely on implementations
+/// returning a `Vec` that satisfies the trait's contract. This function
+/// verifies that the returned `Vec` is empty and has sufficient capacity.
+pub(crate) fn checked_alloc<A: Alloc, T>(alloc: A, capacity: usize) -> Vec<T> {
+    #[allow(clippy::disallowed_methods)]
+    let buf = alloc.alloc(capacity);
+    assert!(buf.is_empty() && buf.capacity() >= capacity);
+    buf
+}
+
 impl<A: Alloc> Alloc for &A {
     fn alloc<T>(&self, capacity: usize) -> Vec<T> {
+        #[allow(clippy::disallowed_methods)]
         A::alloc(self, capacity)
     }
 
