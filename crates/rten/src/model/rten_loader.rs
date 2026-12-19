@@ -458,9 +458,6 @@ fn constant_data_from_storage_offset<T: LeBytes + FromByteArray>(
 mod tests {
     use std::sync::Arc;
 
-    use rten_tensor::Tensor;
-    use rten_tensor::prelude::*;
-
     use super::load;
     use crate::LoadError;
     use crate::constant_storage::ConstantStorage;
@@ -513,8 +510,14 @@ mod tests {
         );
     }
 
+    // On 32-bit platforms the constant exceeds the layout size limit, so cannot
+    // be created.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn test_constant_with_oversized_dim() {
+        use rten_tensor::Tensor;
+        use rten_tensor::prelude::*;
+
         let mut builder = ModelBuilder::default();
 
         let mut gb = builder.graph_builder();

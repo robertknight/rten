@@ -41,6 +41,14 @@ pub enum FromDataError {
     ///
     /// This error can only occur when the storage is mutable.
     MayOverlap,
+
+    /// The number of strides did not match the number of dimensions in the
+    /// shape.
+    StridesLengthMismatch,
+
+    /// The product of the non-zero sizes in the shape, or the maximum offset
+    /// of the layout, exceeds `isize::MAX`.
+    TooLarge,
 }
 
 impl Display for FromDataError {
@@ -49,6 +57,10 @@ impl Display for FromDataError {
             FromDataError::StorageTooShort => write!(f, "data too short"),
             FromDataError::StorageLengthMismatch => write!(f, "data length mismatch"),
             FromDataError::MayOverlap => write!(f, "may have internal overlap"),
+            FromDataError::StridesLengthMismatch => {
+                write!(f, "strides length does not match shape length")
+            }
+            FromDataError::TooLarge => write!(f, "shape is too large"),
         }
     }
 }
@@ -156,6 +168,10 @@ pub enum ReshapeError {
     /// The reshaped layout would have a different length than the current
     /// layout.
     LengthMismatch,
+
+    /// The product of the non-zero sizes in the new shape exceeds
+    /// `isize::MAX`.
+    TooLarge,
 }
 
 impl std::fmt::Display for ReshapeError {
@@ -163,6 +179,7 @@ impl std::fmt::Display for ReshapeError {
         match self {
             ReshapeError::NotContiguous => write!(f, "view is not contiguous"),
             ReshapeError::LengthMismatch => write!(f, "new shape has a different length"),
+            ReshapeError::TooLarge => write!(f, "new shape is too large"),
         }
     }
 }
@@ -176,6 +193,10 @@ pub enum ExpandError {
 
     /// The tensor cannot be resized without copying into a new buffer.
     InsufficientCapacity,
+
+    /// The product of the non-zero sizes in the target shape exceeds
+    /// `isize::MAX`.
+    TooLarge,
 }
 
 impl std::fmt::Display for ExpandError {
@@ -190,6 +211,7 @@ impl std::fmt::Display for ExpandError {
             ExpandError::InsufficientCapacity => {
                 write!(f, "insufficient capacity for new dimension size")
             }
+            ExpandError::TooLarge => write!(f, "target shape is too large"),
         }
     }
 }
