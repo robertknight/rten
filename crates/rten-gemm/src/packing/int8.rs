@@ -303,7 +303,9 @@ impl RowMajorLayout {
     }
 }
 
-impl Layout for RowMajorLayout {
+// Safety: The shape and strides are copied from an `NdLayout`, which upholds the
+// size and offset limits. `offset` returns `None` for out-of-bounds indices.
+unsafe impl Layout for RowMajorLayout {
     type Shape<'a> = [usize; 2];
     type Strides<'a> = [usize; 2];
     type Index<'a> = [usize; 2];
