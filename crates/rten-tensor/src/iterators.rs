@@ -927,8 +927,18 @@ impl<'a, T> LaneMut<'a, T> {
 
     /// Return the remaining part of the lane as a slice, if it is contiguous.
     pub fn as_slice_mut(&mut self) -> Option<&mut [T]> {
-        let (index, end) = (self.index, self.end);
-        self.view.data_mut().map(|data| &mut data[index..end])
+        let len = self.end - self.index;
+        let stride = self.view.stride(0);
+        if len == 0 {
+            return Some(&mut []);
+        } else if len > 1 && stride != 1 {
+            return None;
+        }
+        let start = self.index * stride;
+
+        // Safety: `start..start + len` are the storage offsets of the
+        // remaining elements, which are contiguous and have not been yielded.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.view.data_ptr_mut().add(start), len) })
     }
 
     /// Return the entire lane as a mutable 1D tensor view.
@@ -2034,6 +2044,29 @@ mod tests {
         assert_eq!(iter.next(), Some(&4));
         assert_eq!(iter.next_back(), Some(&3));
         assert_eq!(iter.collect::<Vec<_>>(), [&2, &5]);
+    }
+
+    #[test]
+    fn test_lane_mut_as_slice_mut() {
+        let mut x = NdTensor::from([1, 2, 3, 4]);
+        let mut lane = x.lanes_mut(0).next().unwrap();
+        let first = lane.next().unwrap();
+        let last = lane.next_back().unwrap();
+        assert_eq!(lane.as_slice_mut(), Some([2, 3].as_mut_slice()));
+        assert_eq!((*first, *last), (1, 4));
+
+        // Non-contiguous lane.
+        let mut x = NdTensor::from([[1, 2], [3, 4]]);
+        let mut lane = x.lanes_mut(0).next().unwrap();
+        assert_eq!(lane.as_slice_mut(), None);
+
+        // Non-contiguous lane with one remaining element.
+        lane.next();
+        assert_eq!(lane.as_slice_mut(), Some([3].as_mut_slice()));
+
+        // Non-contiguous lane with no remaining elements.
+        lane.next();
+        assert_eq!(lane.as_slice_mut(), Some([].as_mut_slice()));
     }
 
     #[test]
