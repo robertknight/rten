@@ -199,20 +199,6 @@ impl OffsetsBase {
         self.outer_pos.len() + self.inner_pos.len()
     }
 
-    /// Compute the storage offset of an element given a linear index into a
-    /// tensor's element sequence.
-    fn offset_from_linear_index(&self, index: usize) -> usize {
-        let mut offset = 0;
-        let mut shape_product = 1;
-        for dim in (0..self.ndim()).rev() {
-            let pos = self.pos(dim);
-            let dim_index = (index / shape_product) % pos.size();
-            shape_product *= pos.size();
-            offset += dim_index * pos.stride;
-        }
-        offset
-    }
-
     /// Truncate this iterator so that it yields at most `len` elements.
     fn truncate(&mut self, len: usize) {
         // We adjust `self.len` here but not any of the iteration positions.
@@ -303,10 +289,19 @@ impl DoubleEndedIterator for OffsetsBase {
             return None;
         }
 
+        // Find the position of the last remaining element by adding
+        // `len - 1` to the front position, carrying between dimensions.
+        //
         // This is inefficient compared to forward iteration, but that's OK
         // because reverse iteration is not performance critical.
-        let index = self.len - 1;
-        let offset = self.offset_from_linear_index(index);
+        let mut carry = self.len - 1;
+        let mut offset = 0;
+        for dim in (0..self.ndim()).rev() {
+            let pos = self.pos(dim);
+            let index = pos.index() + carry;
+            offset += (index % pos.size()) * pos.stride;
+            carry = index / pos.size();
+        }
         self.len -= 1;
 
         Some(offset)
@@ -1994,6 +1989,20 @@ mod tests {
         assert_eq!(lane.next(), Some(&mut 1));
         assert_eq!(lane.nth(usize::MAX), None);
         assert_eq!(lane.next(), None);
+    }
+
+    #[test]
+    fn test_iter_next_back_after_next() {
+        let mut x = NdTensor::from([[1, 2, 3], [4, 5, 6]]);
+        // Make tensor non-contiguous to avoid fast path.
+        x.transpose();
+
+        let mut iter = x.iter();
+        assert_eq!(iter.next(), Some(&1));
+        assert_eq!(iter.next_back(), Some(&6));
+        assert_eq!(iter.next(), Some(&4));
+        assert_eq!(iter.next_back(), Some(&3));
+        assert_eq!(iter.collect::<Vec<_>>(), [&2, &5]);
     }
 
     #[test]
