@@ -103,7 +103,13 @@ impl<'a, T: Send, L: MutLayout + Send + Sync> IntoParallelIterator for InnerIter
 
 impl<'a, T, L: MutLayout + RemoveDim> SplitIterator for AxisIter<'a, T, L> {
     fn split_at(self, index: usize) -> (Self, Self) {
-        let (left_view, right_view) = self.view.split_at(self.axis, index);
+        assert!(index <= self.len());
+
+        // Exclude items which have already been yielded from the front or back.
+        let (_, remainder) = self.view.split_at(self.axis, self.index);
+        let (remainder, _) = remainder.split_at(self.axis, self.end - self.index);
+
+        let (left_view, right_view) = remainder.split_at(self.axis, index);
         let left = AxisIter::new(&left_view, self.axis);
         let right = AxisIter::new(&right_view, self.axis);
         (left, right)
@@ -119,7 +125,13 @@ where
 
 impl<'a, T, L: MutLayout + RemoveDim> SplitIterator for AxisIterMut<'a, T, L> {
     fn split_at(self, index: usize) -> (Self, Self) {
-        let (left_view, right_view) = self.view.split_at_mut(self.axis, index);
+        assert!(index <= self.len());
+
+        // Exclude items which have already been yielded from the front or back.
+        let (_, remainder) = self.view.split_at_mut(self.axis, self.index);
+        let (remainder, _) = remainder.split_at_mut(self.axis, self.end - self.index);
+
+        let (left_view, right_view) = remainder.split_at_mut(self.axis, index);
         let left = AxisIterMut::new(left_view, self.axis);
         let right = AxisIterMut::new(right_view, self.axis);
         (left, right)
@@ -408,6 +420,27 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_axis_iter_mut_parallel() {
         test_parallel_iterator_mut!(x, x.axis_iter_mut(0), |x| x.iter().sum::<i32>());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_axis_iter_parallel_after_next() {
+        let x = Tensor::arange(0, 16, None).into_shape([4, 4]);
+        let mut iter = x.axis_iter(0);
+        iter.next();
+        iter.next_back();
+        let rows = iter.into_par_iter().map(|row| row.to_vec()).collect_vec();
+        assert_eq!(rows, [x.slice(1).to_vec(), x.slice(2).to_vec()]);
+
+        let mut x = x;
+        let expected = [x.slice(1).to_vec(), x.slice(2).to_vec()];
+        let mut iter = x.axis_iter_mut(0);
+        let first = iter.next().unwrap();
+        let last = iter.next_back().unwrap();
+        let rows = iter.into_par_iter().map(|row| row.to_vec()).collect_vec();
+        assert_eq!(rows, expected);
+        assert_eq!(first.to_vec(), [0, 1, 2, 3]);
+        assert_eq!(last.to_vec(), [12, 13, 14, 15]);
     }
 
     #[test]
