@@ -421,7 +421,9 @@ impl<'a> ValueView<'a> {
     }
 }
 
-impl Layout for ValueView<'_> {
+// Safety: Tensor values proxy to a `DynLayout`. Sequence values use the
+// length of a `Vec`, which is at most `isize::MAX`.
+unsafe impl Layout for ValueView<'_> {
     impl_proxy_layout!();
 }
 
@@ -694,7 +696,9 @@ fn tensor_bytes<S: Storage, L: Layout>(tensor: &TensorBase<S, L>) -> usize {
     tensor.len() * size_of::<S::Elem>()
 }
 
-impl Layout for Value {
+// Safety: Tensor values proxy to a `DynLayout`. Sequence values use the
+// length of a `Vec`, which is at most `isize::MAX`.
+unsafe impl Layout for Value {
     impl_proxy_layout!();
 }
 
@@ -920,7 +924,9 @@ impl<'a> From<&'a Value> for ValueOrView<'a> {
     }
 }
 
-impl Layout for ValueOrView<'_> {
+// Safety: Tensor values proxy to a `DynLayout`. Sequence values use the
+// length of a `Vec`, which is at most `isize::MAX`.
+unsafe impl Layout for ValueOrView<'_> {
     impl_proxy_layout!();
 }
 

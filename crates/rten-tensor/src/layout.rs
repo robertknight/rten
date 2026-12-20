@@ -51,6 +51,70 @@ pub(crate) fn merge_axes<S: SizeArray, St: SizeArray>(
     merged
 }
 
+/// Return true if the product of the non-zero sizes in `shape` is at most
+/// `isize::MAX`.
+#[inline]
+fn is_valid_shape(shape: &[usize]) -> bool {
+    shape
+        .iter()
+        .filter(|&&size| size != 0)
+        .try_fold(1usize, |acc, &size| acc.checked_mul(size))
+        .is_some_and(|product| product <= isize::MAX as usize)
+}
+
+/// Return true if the maximum offset of a layout with a given shape and strides
+/// is at most `isize::MAX`.
+fn is_valid_max_offset(shape: &[usize], strides: &[usize]) -> bool {
+    shape
+        .iter()
+        .zip(strides)
+        .try_fold(0usize, |acc, (&size, &stride)| {
+            size.saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|offset| acc.checked_add(offset))
+        })
+        .is_some_and(|max_offset| max_offset <= isize::MAX as usize)
+}
+
+/// Return true if `shape` and `strides` satisfy the size and offset limits for
+/// layouts.
+fn is_valid_layout(shape: &[usize], strides: &[usize]) -> bool {
+    is_valid_shape(shape) && is_valid_max_offset(shape, strides)
+}
+
+/// Check that a layout with a given shape and strides is valid for use with
+/// [`MutLayout::from_shape_and_strides`].
+fn validate_layout(
+    shape: &[usize],
+    strides: &[usize],
+    overlap: OverlapPolicy,
+) -> Result<(), FromDataError> {
+    if shape.len() != strides.len() {
+        return Err(FromDataError::StridesLengthMismatch);
+    }
+    if !is_valid_layout(shape, strides) {
+        return Err(FromDataError::TooLarge);
+    }
+    match overlap {
+        OverlapPolicy::DisallowOverlap if may_have_internal_overlap(shape, strides) => {
+            Err(FromDataError::MayOverlap)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Panic with an error indicating that `shape` exceeds the size limit for
+/// layouts.
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(crate) fn shape_too_large(shape: &dyn std::fmt::Debug) -> ! {
+    panic!(
+        "shape {:?} is too large: product of non-zero sizes exceeds isize::MAX",
+        shape
+    );
+}
+
 /// Generate debug assertion that a dimension index is valid for a layout.
 macro_rules! debug_assert_dim_valid {
     ($layout:ident, $dim:expr) => {
@@ -108,7 +172,18 @@ impl<T: Clone + AsRef<[usize]> + std::fmt::Debug + PartialEq<Self>> SizeArray fo
 /// ([`TensorBase`](crate::TensorBase)), as well as the underlying layout types
 /// such as [`NdLayout`] (for tensors with a static number of dimensions) and
 /// [`DynLayout`] (for tensors with a dynamic number of dimensions).
-pub trait Layout {
+///
+/// # Safety
+///
+/// Implementations must ensure:
+///
+/// 1. The product of the non-zero dimension sizes does not exceed `isize::MAX`.
+///    The non-zero constraint ensures that removing a dimension does not turn
+///    a valid layout into an invalid one.
+/// 2. The maximum offset returned by [`offset`](Layout::offset) and
+///    [`offset_unchecked`](Layout::offset_unchecked) does not exceed `isize::MAX`
+/// 3. The maximum offset is less than [`min_data_len`](Layout::min_data_len)
+pub unsafe trait Layout {
     /// Type used to represent the layout's shape.
     type Shape<'a>: SizeArray
     where
@@ -143,10 +218,8 @@ pub trait Layout {
     /// Map an index to a storage offset, or return `None` if the index is out
     /// of bounds along any dimension.
     ///
-    /// Offsets returned by this method must be less than the layout's minimum
-    /// storage length reported by [`min_data_len`](Layout::min_data_len).
-    /// If a layout also implements [`TrustedLayout`] then callers can rely
-    /// on this to avoid subsequent bounds checks.
+    /// Returned offsets are less than [`min_data_len`](Layout::min_data_len)
+    /// (see the safety requirements for [`Layout`]).
     fn offset(&self, index: Self::Index<'_>) -> Option<usize> {
         let shape = self.shape();
         if shape.len() != index.as_ref().len()
@@ -285,25 +358,13 @@ pub trait Layout {
 
     /// Return a new layout formed by reshaping this one to `shape`.
     fn reshaped_for_copy<S: IntoLayout>(&self, shape: S) -> Result<S::Layout, ReshapeError> {
-        let layout = shape.into_layout();
+        let layout = shape.into_layout().map_err(|_| ReshapeError::TooLarge)?;
         if layout.len() != self.len() {
             return Err(ReshapeError::LengthMismatch);
         }
         Ok(layout)
     }
 }
-
-/// A layout which upholds guarantees on returned storage offsets.
-///
-/// # Safety
-///
-/// Layouts which implement this trait promise that any offsets returned by
-/// [`offset`](Layout::offset) and
-/// [`offset_unchecked`](Layout::offset_unchecked) are less than the than the
-/// minimum required storage length reported by
-/// [`min_data_len`](Layout::min_data_len). This promise means that the offsets
-/// can be used to access elements in a buffer without a bounds check.
-pub unsafe trait TrustedLayout: Layout {}
 
 /// Extension methods for layouts.
 ///
@@ -351,7 +412,11 @@ pub struct NdLayout<const N: usize> {
     strides: [usize; N],
 }
 
-impl<const N: usize> Layout for NdLayout<N> {
+// Safety: Constructors and methods which can increase the size of dimensions
+// or the maximum offset check the size and offset limits. `offset` returns
+// `None` for out-of-bounds indices, and the offsets of in-bounds indices are at
+// most `min_data_len() - 1`.
+unsafe impl<const N: usize> Layout for NdLayout<N> {
     type Shape<'a> = [usize; N];
     type Strides<'a> = [usize; N];
     type Index<'a> = [usize; N];
@@ -397,9 +462,8 @@ impl<const N: usize> Layout for NdLayout<N> {
     }
 }
 
-unsafe impl<const N: usize> TrustedLayout for NdLayout<N> {}
-
-impl<L: Layout> Layout for &L {
+// Safety: The `Layout` impl for references proxies to the target.
+unsafe impl<L: Layout> Layout for &L {
     type Shape<'b>
         = L::Shape<'b>
     where
@@ -427,6 +491,10 @@ impl<L: Layout> Layout for &L {
         (*self).offset_unchecked(index)
     }
 
+    fn min_data_len(&self) -> usize {
+        (*self).min_data_len()
+    }
+
     fn shape(&self) -> Self::Shape<'_> {
         (*self).shape()
     }
@@ -439,10 +507,6 @@ impl<L: Layout> Layout for &L {
         (*self).indices()
     }
 }
-
-// The `Layout` impl for references proxies to the target, so upholds invariants
-// if the target does.
-unsafe impl<L: TrustedLayout> TrustedLayout for &L {}
 
 impl MatrixLayout for NdLayout<2> {
     #[inline]
@@ -631,7 +695,11 @@ impl Clone for DynLayout {
     }
 }
 
-impl Layout for DynLayout {
+// Safety: Constructors and methods which can increase the size of dimensions
+// or the maximum offset check the size and offset limits. `offset` returns
+// `None` for out-of-bounds indices, and the offsets of in-bounds indices are at
+// most `min_data_len() - 1`.
+unsafe impl Layout for DynLayout {
     type Shape<'a> = &'a [usize];
     type Strides<'a> = &'a [usize];
     type Index<'a> = &'a [usize];
@@ -674,8 +742,6 @@ impl Layout for DynLayout {
     }
 }
 
-unsafe impl TrustedLayout for DynLayout {}
-
 impl DynLayout {
     pub fn make_contiguous(&mut self) {
         self.shape_and_strides = Self::contiguous_shape_and_strides(self.shape());
@@ -717,10 +783,15 @@ impl DynLayout {
 
 impl<L: Layout> From<&L> for DynLayout {
     fn from(layout: &L) -> DynLayout {
-        let shape: SmallVec<[usize; 5]> = layout.shape().iter().collect();
-        let strides: SmallVec<[usize; 5]> = layout.strides().iter().collect();
-        DynLayout::from_shape_and_strides(&shape, &strides, OverlapPolicy::AllowOverlap)
-            .expect("invalid layout")
+        // `L: Layout` upholds the size and offset limits, so the result does
+        // too.
+        DynLayout {
+            shape_and_strides: layout
+                .shape()
+                .iter()
+                .chain(layout.strides().iter())
+                .collect(),
+        }
     }
 }
 
@@ -791,8 +862,8 @@ pub trait MutLayout: Layout + Clone {
     /// Return a layout with the axes permuted according to the given order.
     fn permuted(&self, order: Self::Index<'_>) -> Self;
 
-    // Modify the size of a dimension. This does not alter the strides.
-    fn resize_dim(&mut self, dim: usize, size: usize);
+    /// Modify the size of a dimension. This does not alter the strides.
+    fn resize_dim(&mut self, dim: usize, size: usize) -> Result<(), ExpandError>;
 
     /// Reverse the order of dimensions. This is equivalent to
     /// `self.permuted([N-1, N-2, ... 0])`.
@@ -831,7 +902,9 @@ pub trait MutLayout: Layout + Clone {
         }
 
         let mut sliced_layout = self.clone();
-        sliced_layout.resize_dim(axis, range.len());
+        sliced_layout
+            .resize_dim(axis, range.len())
+            .expect("reducing size should succeed");
         let range = if sliced_layout.is_empty() {
             0..0
         } else {
@@ -853,14 +926,29 @@ pub trait MutLayout: Layout + Clone {
 }
 
 /// Trait for creating a layout from a shape.
-pub trait FromShape: Layout {
+pub trait FromShape: Layout + Sized {
     /// Create a new contiguous layout with a given shape.
-    fn from_shape(shape: Self::Shape<'_>) -> Self;
+    ///
+    /// This can fail if the shape does not meet the layout's size restrictions.
+    fn try_from_shape(shape: Self::Shape<'_>) -> Result<Self, FromDataError>;
+
+    /// Create a new contiguous layout with a given shape.
+    ///
+    /// Panics if the shape does not meet the layout's size restrictions.
+    #[track_caller]
+    fn from_shape(shape: Self::Shape<'_>) -> Self {
+        match Self::try_from_shape(shape.clone()) {
+            Ok(layout) => layout,
+            Err(_) => shape_too_large(&shape),
+        }
+    }
 }
 
 /// Trait for broadcasting a layout from one shape to another.
 pub trait BroadcastLayout<L: Layout> {
     /// Broadcast the `self` layout to a given shape.
+    ///
+    /// This can fail if the shape does not meet the layout's size restrictions.
     fn broadcast<S: IntoLayout<Layout = L>>(&self, shape: S) -> Result<L, ExpandError>;
 }
 
@@ -872,6 +960,11 @@ impl<const N: usize, const M: usize> BroadcastLayout<NdLayout<M>> for NdLayout<N
         let shape: [usize; M] = shape.as_ref().try_into().unwrap();
         if !self.can_broadcast_to(&shape) {
             return Err(ExpandError::ShapeMismatch);
+        }
+        // We validate the shape here, but not the maximum offset, since
+        // expanded dimensions get a stride of zero.
+        if !is_valid_shape(&shape) {
+            return Err(ExpandError::TooLarge);
         }
         let mut strides = [0usize; M];
         for (i, stride) in broadcast_strides(&self.shape(), &self.strides(), &shape).enumerate() {
@@ -902,6 +995,11 @@ impl BroadcastLayout<DynLayout> for DynLayout {
         if !self.can_broadcast_to(to_shape) {
             return Err(ExpandError::ShapeMismatch);
         }
+        // We validate the shape here, but not the maximum offset, since
+        // expanded dimensions get a stride of zero.
+        if !is_valid_shape(to_shape) {
+            return Err(ExpandError::TooLarge);
+        }
 
         let mut shape_and_strides = SmallVec::with_capacity(to_shape.len() * 2);
         shape_and_strides.extend(to_shape.iter().copied());
@@ -925,11 +1023,14 @@ impl<const N: usize> BroadcastLayout<NdLayout<N>> for DynLayout {
 }
 
 impl<const N: usize> FromShape for NdLayout<N> {
-    fn from_shape(shape: [usize; N]) -> Self {
-        Self {
+    fn try_from_shape(shape: [usize; N]) -> Result<Self, FromDataError> {
+        if !is_valid_shape(&shape) {
+            return Err(FromDataError::TooLarge);
+        }
+        Ok(Self {
             shape,
             strides: Self::contiguous_strides(shape),
-        }
+        })
     }
 }
 
@@ -939,18 +1040,8 @@ impl<const N: usize> MutLayout for NdLayout<N> {
         strides: Self::Strides<'_>,
         overlap: OverlapPolicy,
     ) -> Result<Self, FromDataError> {
-        let layout = NdLayout { shape, strides };
-
-        match overlap {
-            OverlapPolicy::DisallowOverlap => {
-                if may_have_internal_overlap(layout.shape, layout.strides) {
-                    return Err(FromDataError::MayOverlap);
-                }
-            }
-            OverlapPolicy::AllowOverlap => {}
-        }
-
-        Ok(layout)
+        validate_layout(&shape, &strides, overlap)?;
+        Ok(NdLayout { shape, strides })
     }
 
     fn move_axis(&mut self, from: usize, to: usize) {
@@ -971,8 +1062,18 @@ impl<const N: usize> MutLayout for NdLayout<N> {
         NdLayout { shape, strides }
     }
 
-    fn resize_dim(&mut self, dim: usize, size: usize) {
+    fn resize_dim(&mut self, dim: usize, size: usize) -> Result<(), ExpandError> {
+        // Validate resized shape if the new shape might exceed the size or
+        // offset limits.
+        if size > self.shape[dim] {
+            let mut shape = self.shape;
+            shape[dim] = size;
+            if !is_valid_layout(&shape, &self.strides) {
+                return Err(ExpandError::TooLarge);
+            }
+        }
         self.shape[dim] = size;
+        Ok(())
     }
 
     fn transposed(&self) -> NdLayout<N> {
@@ -1053,10 +1154,13 @@ impl<const N: usize> MutLayout for NdLayout<N> {
 }
 
 impl FromShape for DynLayout {
-    fn from_shape(shape: &[usize]) -> Self {
-        DynLayout {
-            shape_and_strides: Self::contiguous_shape_and_strides(shape),
+    fn try_from_shape(shape: &[usize]) -> Result<Self, FromDataError> {
+        if !is_valid_shape(shape) {
+            return Err(FromDataError::TooLarge);
         }
+        Ok(DynLayout {
+            shape_and_strides: Self::contiguous_shape_and_strides(shape),
+        })
     }
 }
 
@@ -1066,21 +1170,11 @@ impl MutLayout for DynLayout {
         strides: &[usize],
         overlap: OverlapPolicy,
     ) -> Result<Self, FromDataError> {
+        validate_layout(shape, strides, overlap)?;
         let mut shape_and_strides = SmallVec::with_capacity(shape.len() + strides.len());
         shape_and_strides.extend_from_slice(shape);
         shape_and_strides.extend_from_slice(strides);
-        let layout = DynLayout { shape_and_strides };
-
-        match overlap {
-            OverlapPolicy::DisallowOverlap => {
-                if may_have_internal_overlap(layout.shape(), layout.strides()) {
-                    return Err(FromDataError::MayOverlap);
-                }
-            }
-            OverlapPolicy::AllowOverlap => {}
-        }
-
-        Ok(layout)
+        Ok(DynLayout { shape_and_strides })
     }
 
     fn move_axis(&mut self, from: usize, to: usize) {
@@ -1099,8 +1193,18 @@ impl MutLayout for DynLayout {
         permuted
     }
 
-    fn resize_dim(&mut self, dim: usize, size: usize) {
+    fn resize_dim(&mut self, dim: usize, size: usize) -> Result<(), ExpandError> {
+        // Validate resized shape if the new shape might exceed the size or
+        // offset limits.
+        if size > self.size(dim) {
+            let mut shape: SmallVec<[usize; 4]> = SmallVec::from_slice(self.shape());
+            shape[dim] = size;
+            if !is_valid_layout(&shape, self.strides()) {
+                return Err(ExpandError::TooLarge);
+            }
+        }
         self.shape_and_strides[dim] = size;
+        Ok(())
     }
 
     fn transposed(&self) -> DynLayout {
@@ -1207,15 +1311,17 @@ pub trait IntoLayout: AsRef<[usize]> + std::fmt::Debug {
     type Layout: MutLayout;
 
     /// Convert this shape into a contiguous layout.
-    fn into_layout(self) -> Self::Layout;
+    ///
+    /// This can fail if the shape does not meet the layout's size restrictions.
+    fn into_layout(self) -> Result<Self::Layout, FromDataError>;
 }
 
 impl<const N: usize> IntoLayout for [usize; N] {
     type Layout = NdLayout<N>;
 
     #[inline]
-    fn into_layout(self) -> NdLayout<N> {
-        NdLayout::from_shape(self)
+    fn into_layout(self) -> Result<NdLayout<N>, FromDataError> {
+        NdLayout::try_from_shape(self)
     }
 }
 
@@ -1223,8 +1329,8 @@ impl IntoLayout for &[usize] {
     type Layout = DynLayout;
 
     #[inline]
-    fn into_layout(self) -> DynLayout {
-        DynLayout::from_shape(self)
+    fn into_layout(self) -> Result<DynLayout, FromDataError> {
+        DynLayout::try_from_shape(self)
     }
 }
 
@@ -1577,10 +1683,12 @@ mod tests {
 
     use std::ops::Range;
 
-    use super::OverlapPolicy;
+    use super::{OverlapPolicy, is_valid_max_offset, is_valid_shape};
     use crate::SliceItem;
-    use crate::errors::{ReshapeError, SliceError};
-    use crate::layout::{DynLayout, FromShape, Layout, MutLayout, NdLayout, ResizeLayout};
+    use crate::errors::{ExpandError, FromDataError, ReshapeError, SliceError};
+    use crate::layout::{
+        BroadcastLayout, DynLayout, FromShape, Layout, MutLayout, NdLayout, ResizeLayout,
+    };
 
     fn layout_with_strides<const N: usize>(shape: [usize; N], strides: [usize; N]) -> NdLayout<N> {
         NdLayout::from_shape_and_strides(shape, strides, OverlapPolicy::AllowOverlap).unwrap()
@@ -1692,6 +1800,239 @@ mod tests {
 
             let (_, sliced_layout_dyn) = layout.as_dyn().index_axis(*axis, *index);
             assert_eq!(sliced_layout_dyn, expected_layout.as_dyn());
+        })
+    }
+
+    #[test]
+    fn test_is_valid_shape() {
+        #[derive(Debug)]
+        struct Case {
+            shape: Vec<usize>,
+            valid: bool,
+        }
+
+        const MAX: usize = isize::MAX as usize;
+
+        let cases = [
+            Case {
+                shape: vec![],
+                valid: true,
+            },
+            Case {
+                shape: vec![0],
+                valid: true,
+            },
+            Case {
+                shape: vec![MAX],
+                valid: true,
+            },
+            Case {
+                shape: vec![MAX, 1, 0],
+                valid: true,
+            },
+            Case {
+                shape: vec![MAX + 1],
+                valid: false,
+            },
+            Case {
+                shape: vec![2, MAX / 2 + 1],
+                valid: false,
+            },
+            // Product of all sizes is zero, but product of non-zero sizes
+            // exceeds the limit.
+            Case {
+                shape: vec![0, MAX, 2],
+                valid: false,
+            },
+            // Product of non-zero sizes overflows `usize`.
+            Case {
+                shape: vec![MAX, MAX],
+                valid: false,
+            },
+        ];
+
+        cases.test_each(|Case { shape, valid }| {
+            assert_eq!(is_valid_shape(shape), *valid);
+        })
+    }
+
+    #[test]
+    fn test_is_valid_max_offset() {
+        #[derive(Debug)]
+        struct Case {
+            shape: Vec<usize>,
+            strides: Vec<usize>,
+            valid: bool,
+        }
+
+        const MAX: usize = isize::MAX as usize;
+
+        let cases = [
+            Case {
+                shape: vec![],
+                strides: vec![],
+                valid: true,
+            },
+            Case {
+                shape: vec![MAX, 1],
+                strides: vec![1, 1],
+                valid: true,
+            },
+            // Size-one dimensions do not contribute to the maximum offset.
+            Case {
+                shape: vec![1, 2],
+                strides: vec![usize::MAX, 1],
+                valid: true,
+            },
+            // Size-zero dimensions do not contribute to the maximum offset.
+            Case {
+                shape: vec![0, 2],
+                strides: vec![usize::MAX, 1],
+                valid: true,
+            },
+            Case {
+                shape: vec![2, 2],
+                strides: vec![MAX - 1, 1],
+                valid: true,
+            },
+            Case {
+                shape: vec![2, 2],
+                strides: vec![MAX, 1],
+                valid: false,
+            },
+            // Offset of a single dimension overflows `usize`.
+            Case {
+                shape: vec![3],
+                strides: vec![MAX],
+                valid: false,
+            },
+            // Sum of offsets overflows `usize`.
+            Case {
+                shape: vec![2, 2],
+                strides: vec![MAX, MAX + 2],
+                valid: false,
+            },
+        ];
+
+        cases.test_each(
+            |Case {
+                 shape,
+                 strides,
+                 valid,
+             }| {
+                assert_eq!(is_valid_max_offset(shape, strides), *valid);
+            },
+        )
+    }
+
+    #[test]
+    fn test_try_from_shape_too_large() {
+        let shape = [0, isize::MAX as usize, 2];
+        assert_eq!(
+            NdLayout::try_from_shape(shape),
+            Err(FromDataError::TooLarge)
+        );
+        assert_eq!(
+            DynLayout::try_from_shape(&shape),
+            Err(FromDataError::TooLarge)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "product of non-zero sizes exceeds isize::MAX")]
+    fn test_nd_from_shape_too_large() {
+        NdLayout::from_shape([0, isize::MAX as usize, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "product of non-zero sizes exceeds isize::MAX")]
+    fn test_dyn_from_shape_too_large() {
+        DynLayout::from_shape(&[0, isize::MAX as usize, 2]);
+    }
+
+    #[test]
+    fn test_from_shape_and_strides_too_large() {
+        #[derive(Debug)]
+        struct Case {
+            shape: [usize; 3],
+            strides: [usize; 3],
+        }
+
+        const MAX: usize = isize::MAX as usize;
+
+        let cases = [
+            // Product of non-zero sizes exceeds limit.
+            Case {
+                shape: [0, MAX, 2],
+                strides: [0, 0, 0],
+            },
+            // Maximum offset exceeds limit.
+            Case {
+                shape: [1, 2, 2],
+                strides: [0, MAX, 1],
+            },
+        ];
+
+        cases.test_each(|Case { shape, strides }| {
+            let result =
+                NdLayout::from_shape_and_strides(*shape, *strides, OverlapPolicy::AllowOverlap);
+            assert_eq!(result, Err(FromDataError::TooLarge));
+
+            let result =
+                DynLayout::from_shape_and_strides(shape, strides, OverlapPolicy::AllowOverlap);
+            assert_eq!(result, Err(FromDataError::TooLarge));
+        })
+    }
+
+    #[test]
+    fn test_from_shape_and_strides_length_mismatch() {
+        let result = DynLayout::from_shape_and_strides(&[2, 3], &[1], OverlapPolicy::AllowOverlap);
+        assert_eq!(result, Err(FromDataError::StridesLengthMismatch));
+    }
+
+    #[test]
+    fn test_broadcast_too_large() {
+        let shape = [isize::MAX as usize, 2];
+
+        let result = NdLayout::from_shape([1, 1]).broadcast(shape);
+        assert_eq!(result, Err(ExpandError::TooLarge));
+
+        let result: Result<DynLayout, _> =
+            DynLayout::from_shape(&[1, 1]).broadcast(shape.as_slice());
+        assert_eq!(result, Err(ExpandError::TooLarge));
+    }
+
+    #[test]
+    fn test_resize_dim_too_large() {
+        #[derive(Debug)]
+        struct Case {
+            layout: NdLayout<2>,
+            size: usize,
+        }
+
+        const MAX: usize = isize::MAX as usize;
+
+        let cases = [
+            // Product of non-zero sizes exceeds limit.
+            Case {
+                layout: NdLayout::from_shape([0, MAX]),
+                size: 2,
+            },
+            // Maximum offset exceeds limit.
+            Case {
+                layout: layout_with_strides([1, 1], [MAX, 1]),
+                size: 3,
+            },
+        ];
+
+        cases.test_each(|Case { layout, size }| {
+            let mut nd_layout = *layout;
+            assert_eq!(nd_layout.resize_dim(0, *size), Err(ExpandError::TooLarge));
+            assert_eq!(nd_layout, *layout);
+
+            let mut dyn_layout = layout.as_dyn();
+            assert_eq!(dyn_layout.resize_dim(0, *size), Err(ExpandError::TooLarge));
+            assert_eq!(dyn_layout, layout.as_dyn());
         })
     }
 
@@ -1822,6 +2163,12 @@ mod tests {
                 new_shape: &[3],
                 for_copy: false,
                 error: Some(ReshapeError::LengthMismatch),
+            },
+            Case {
+                layout: DynLayout::from_shape(&[0]),
+                new_shape: &[0, isize::MAX as usize, 2],
+                for_copy: true,
+                error: Some(ReshapeError::TooLarge),
             },
         ];
 
