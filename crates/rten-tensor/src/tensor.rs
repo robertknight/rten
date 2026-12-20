@@ -542,12 +542,6 @@ pub trait AsView: Layout {
     {
         TensorBase::from_data(self.layout().shape(), self.to_vec_in(alloc))
     }
-
-    /// Return a view which performs "weak" checking when indexing via
-    /// `view[<index>]`. See [`WeaklyCheckedView`] for an explanation.
-    fn weakly_checked_view(&self) -> WeaklyCheckedView<ViewData<'_, Self::Elem>, Self::Layout> {
-        self.view().weakly_checked_view()
-    }
 }
 
 impl<S: Storage, L: Layout> TensorBase<S, L> {
@@ -1063,14 +1057,6 @@ impl<S: StorageMut, L: Clone + Layout> TensorBase<S, L> {
         TensorBase {
             data: self.data.view_mut(),
             layout: self.layout.clone(),
-        }
-    }
-
-    /// Return a mutable view that performs only "weak" checking when indexing,
-    /// this is faster but can hide bugs. See [`WeaklyCheckedView`].
-    pub fn weakly_checked_view_mut(&mut self) -> WeaklyCheckedView<ViewMutData<'_, S::Elem>, L> {
-        WeaklyCheckedView {
-            base: self.view_mut(),
         }
     }
 }
@@ -2154,10 +2140,6 @@ impl<'a, T, L: Clone + Layout> TensorBase<ViewData<'a, T>, L> {
             layout: &self.layout,
         }
     }
-
-    pub fn weakly_checked_view(&self) -> WeaklyCheckedView<ViewData<'a, T>, L> {
-        WeaklyCheckedView { base: self.view() }
-    }
 }
 
 // Safety: This proxies to the tensor's layout.
@@ -2838,81 +2820,6 @@ where
             .cloned()
             .collect();
         Self::from_data([D0, D1, D2].as_shape(), data)
-    }
-}
-
-/// A view of a tensor which does "weak" checking when indexing via
-/// `view[<index>]`. This means that it does not bounds-check individual
-/// dimensions, but does bounds-check the computed offset.
-///
-/// This offers a middle-ground between regular indexing, which bounds-checks
-/// each index element, and unchecked indexing, which does no bounds-checking
-/// at all and is thus unsafe.
-pub struct WeaklyCheckedView<S: Storage, L: Layout> {
-    base: TensorBase<S, L>,
-}
-
-// Safety: This proxies to the view's layout.
-unsafe impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
-    type Shape<'a>
-        = L::Shape<'a>
-    where
-        Self: 'a;
-    type Strides<'a>
-        = L::Strides<'a>
-    where
-        Self: 'a;
-    type Index<'a> = L::Index<'a>;
-    type Indices = L::Indices;
-
-    fn ndim(&self) -> usize {
-        self.base.ndim()
-    }
-
-    fn offset(&self, index: Self::Index<'_>) -> Option<usize> {
-        self.base.offset(index)
-    }
-
-    fn min_data_len(&self) -> usize {
-        self.base.min_data_len()
-    }
-
-    fn len(&self) -> usize {
-        self.base.len()
-    }
-
-    fn shape(&self) -> Self::Shape<'_> {
-        self.base.shape()
-    }
-
-    fn strides(&self) -> Self::Strides<'_> {
-        self.base.strides()
-    }
-
-    fn indices(&self) -> Self::Indices {
-        self.base.indices()
-    }
-}
-
-impl<S: Storage, L: Layout, I: AsIndex<L>> Index<I> for WeaklyCheckedView<S, L> {
-    type Output = S::Elem;
-
-    fn index(&self, index: I) -> &Self::Output {
-        let offset = self.base.layout.offset_unchecked(index.as_index());
-        unsafe {
-            // Safety: See comments in [Storage] trait.
-            self.base.data.get(offset).expect("invalid offset")
-        }
-    }
-}
-
-impl<S: StorageMut, L: Layout, I: AsIndex<L>> IndexMut<I> for WeaklyCheckedView<S, L> {
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        let offset = self.base.layout.offset_unchecked(index.as_index());
-        unsafe {
-            // Safety: See comments in [Storage] trait.
-            self.base.data.get_mut(offset).expect("invalid offset")
-        }
     }
 }
 

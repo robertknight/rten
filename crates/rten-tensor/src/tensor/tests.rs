@@ -2132,39 +2132,6 @@ fn test_view_mut() {
 }
 
 #[test]
-fn test_weakly_checked_view() {
-    let tensor = NdTensor::from_data([2, 2], vec![1, 2, 3, 4]);
-    let view = tensor.weakly_checked_view();
-
-    // Valid indexing should work the same as a normal view.
-    for y in 0..tensor.size(0) {
-        for x in 0..tensor.size(1) {
-            assert_eq!(view[[y, x]], tensor[[y, x]]);
-        }
-    }
-
-    // Indexes that are invalid, but lead to an in-bounds offset, won't
-    // trigger a panic, unlike a normal view.
-    assert_eq!(view[[0, 2]], 3);
-}
-
-#[test]
-fn test_weakly_checked_view_mut() {
-    let mut tensor = NdTensor::from_data([2, 2], vec![1, 2, 3, 4]);
-    let mut view = tensor.weakly_checked_view_mut();
-
-    // Valid indices
-    view[[0, 0]] = 5;
-    view[[1, 1]] = 6;
-
-    // Indices that are invalid, but lead to an in-bounds offset, won't
-    // trigger a panic, unlike a normal view.
-    view[[0, 2]] = 7;
-
-    assert_eq!(tensor.data(), Some([5, 2, 7, 6].as_slice()));
-}
-
-#[test]
 fn test_zeros() {
     let tensor = NdTensor::zeros([2, 2]);
     assert_eq!(tensor.shape(), [2, 2]);
