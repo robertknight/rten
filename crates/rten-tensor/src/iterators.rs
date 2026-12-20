@@ -83,6 +83,18 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
         // Safety: Offset is valid for data length.
         Some(unsafe { self.data.get_unchecked(offset) })
     }
+
+    fn rfold<B, F>(self, init: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        self.offsets.rfold(init, |acc, offset| {
+            // Safety: Offset is valid for data length.
+            let item = unsafe { self.data.get_unchecked(offset) };
+            f(acc, item)
+        })
+    }
 }
 
 impl<T> ExactSizeIterator for Iter<'_, T> {}
@@ -158,6 +170,19 @@ impl<T> DoubleEndedIterator for IterMut<'_, T> {
         // Safety: Offset is valid for data length, `offsets.next` yields each
         // offset only once.
         Some(unsafe { transmute_lifetime_mut(self.data.get_unchecked_mut(offset)) })
+    }
+
+    fn rfold<B, F>(mut self, init: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        self.offsets.rfold(init, |acc, offset| {
+            // Safety: Offset is valid for data length, `offsets.rfold` yields
+            // each offset only once.
+            let item = unsafe { transmute_lifetime_mut(self.data.get_unchecked_mut(offset)) };
+            f(acc, item)
+        })
     }
 }
 
@@ -1871,6 +1896,68 @@ mod tests {
             result = reduce(slice.iter().rev());
         });
         println!("sum {}", result);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_iter_next() {
+        use crate::TensorView;
+        use rten_bench::run_bench;
+
+        // Call `next` explicitly, to avoid using the faster `fold` path.
+        #[allow(clippy::while_let_on_iterator)]
+        fn sum_next(view: TensorView<i32>) -> i32 {
+            let mut iter = view.iter();
+            let mut acc = 0i32;
+            while let Some(x) = iter.next() {
+                acc = acc.wrapping_add(*x);
+            }
+            acc
+        }
+
+        let n_trials = 200;
+        let x = Tensor::<i32>::arange(0, 512 * 513, None);
+
+        let contiguous = x.slice(..512 * 512).to_tensor().into_shape([512, 512]);
+        let wide = x.clone().into_shape([512, 513]);
+        let short = Tensor::<i32>::arange(0, 65536 * 4, None).into_shape([65536, 4]);
+        let mut four_d = contiguous.clone().into_shape([16, 16, 32, 32]);
+        four_d.permute([0, 1, 3, 2]);
+        let mut five_d = contiguous.clone().into_shape([8, 8, 8, 16, 32]);
+        five_d.permute([4, 3, 2, 1, 0]);
+
+        let long_rows = wide.slice((.., ..512));
+        let transposed = contiguous.transposed();
+        let short_rows = short.slice((.., ..3));
+
+        let cases: [(&str, TensorView<i32>); 6] = [
+            ("contiguous [512, 512]", contiguous.as_dyn()),
+            ("long rows [512, 512 of 513]", long_rows.as_dyn()),
+            ("transposed [512, 512]", transposed.as_dyn()),
+            ("short rows [65536, 3 of 4]", short_rows.as_dyn()),
+            ("4D last two dims swapped", four_d.as_dyn()),
+            ("5D reversed", five_d.as_dyn()),
+        ];
+
+        for (name, view) in cases {
+            let ns_per_elem =
+                |stats: rten_bench::BenchStats| stats.median as f64 * 1e6 / view.len() as f64;
+            let next_stats = run_bench(n_trials, None, || {
+                std::hint::black_box(sum_next(std::hint::black_box(view.view())));
+            });
+            let fold_stats = run_bench(n_trials, None, || {
+                std::hint::black_box(
+                    std::hint::black_box(view.view())
+                        .iter()
+                        .fold(0i32, |acc, x| acc.wrapping_add(*x)),
+                );
+            });
+            println!(
+                "{name:30} next {:.3} ns/elem, fold {:.3} ns/elem",
+                ns_per_elem(next_stats),
+                ns_per_elem(fold_stats)
+            );
+        }
     }
 
     #[test]
