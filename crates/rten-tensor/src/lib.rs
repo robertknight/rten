@@ -93,7 +93,6 @@ pub use storage::Storage;
 pub use tensor::{
     ArcNdTensor, ArcTensor, AsView, CowNdTensor, CowTensor, InitEmpty, Matrix, MatrixMut, NdTensor,
     NdTensorView, NdTensorViewMut, Scalar, Tensor, TensorBase, TensorView, TensorViewMut,
-    WeaklyCheckedView,
 };
 
 /// This module provides a convenient way to import the most common traits

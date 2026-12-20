@@ -98,8 +98,6 @@ impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
         _input_zero: f32,
         _kernel_zero: f32,
     ) {
-        let kernel_view = kernel_chan.weakly_checked_view();
-
         // Initialize output row.
         for x in out_row.iter_mut() {
             x.write(out_init);
@@ -118,7 +116,7 @@ impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
             for (k_x, (in_range, out_range)) in params.col_range_for_kernel_x.iter().enumerate() {
                 let dest = &mut out_row[out_range.clone()];
                 let src = &in_row[in_range.clone()];
-                let scale = kernel_view[[k_y, k_x]];
+                let scale = kernel_chan[[k_y, k_x]];
 
                 let src_els = src.len().div_ceil(params.stride_w);
                 debug_assert!(src_els == dest.len());
@@ -146,7 +144,6 @@ impl DepthwiseConvKernel<i8, u8, i32> for GenericDepthwiseConvKernel {
         input_zero: i8,
         kernel_zero: u8,
     ) {
-        let kernel_view = kernel_chan.weakly_checked_view();
         let input_zero = input_zero as i32;
         let kernel_zero = kernel_zero as i32;
 
@@ -168,7 +165,7 @@ impl DepthwiseConvKernel<i8, u8, i32> for GenericDepthwiseConvKernel {
             for (k_x, (in_range, out_range)) in params.col_range_for_kernel_x.iter().enumerate() {
                 let dest = &mut out_row[out_range.clone()];
                 let src = &in_row[in_range.clone()];
-                let scale = kernel_view[[k_y, k_x]] as i32 - kernel_zero;
+                let scale = kernel_chan[[k_y, k_x]] as i32 - kernel_zero;
 
                 let src_els = src.len().div_ceil(params.stride_w);
                 debug_assert!(src_els == dest.len());
