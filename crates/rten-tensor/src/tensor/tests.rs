@@ -1771,6 +1771,30 @@ fn test_slice_copy() {
             ],
             expected: Tensor::from_data(&[2, 1, 1, 1, 2], vec![3, 1, 7, 5]),
         },
+        // Out-of-range range with a negative step is clamped.
+        Case {
+            shape: &[4],
+            slice_range: &[SliceItem::Range(SliceRange::new(10, None, -1))],
+            expected: Tensor::from([3, 2, 1, 0]),
+        },
+        // Out-of-range range before a negative step is clamped.
+        Case {
+            shape: &[2, 2],
+            slice_range: &[
+                SliceItem::Range(SliceRange::new(0, Some(10), 1)),
+                SliceItem::Range(SliceRange::new(-1, None, -1)),
+            ],
+            expected: Tensor::from([[1, 0], [3, 2]]),
+        },
+        // Out-of-range range after a negative step is clamped.
+        Case {
+            shape: &[2, 2],
+            slice_range: &[
+                SliceItem::Range(SliceRange::new(-1, None, -1)),
+                SliceItem::Range(SliceRange::new(0, Some(10), 1)),
+            ],
+            expected: Tensor::from([[2, 3], [0, 1]]),
+        },
     ];
 
     for Case {

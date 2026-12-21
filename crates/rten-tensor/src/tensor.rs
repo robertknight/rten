@@ -428,6 +428,11 @@ pub trait AsView: Layout {
         match self.try_slice(range.clone()) {
             Ok(slice_view) => return slice_view.to_tensor_in(pool),
             Err(SliceError::InvalidStep { .. }) => {}
+            // Handle out-of-range ranges by falling through to the fallback
+            // path which clamps them. This preserves existing behavior for
+            // `slice_copy`, but is inconsistent with how `slice` works, so
+            // we'll probably want to change it in future.
+            Err(SliceError::InvalidRange { .. }) => {}
             Err(err) => panic!("slice failed: {:?}", err),
         }
 
