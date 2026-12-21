@@ -839,22 +839,20 @@ impl<S: StorageMut, L: Clone + Layout> TensorBase<S, L> {
         if let Some(dest) = self.data_mut() {
             if let Some(src) = other.data() {
                 dest.clone_from_slice(src);
-            } else {
-                // Drop all the existing values. This should be compiled away for
-                // `Copy` types.
+                return;
+            } else if !std::mem::needs_drop::<S::Elem>() {
                 let uninit_dest: &mut [MaybeUninit<S::Elem>] = unsafe { std::mem::transmute(dest) };
-                for x in &mut *uninit_dest {
-                    // Safety: All elements were initialized at the start of this
-                    // block, and we haven't written to the slice yet.
-                    unsafe { x.assume_init_drop() }
-                }
 
-                // Copy source into destination in contiguous order.
+                // Copy source into destination in contiguous order. This
+                // overwrites existing values in the destination rather than
+                // dropping them. If a clone panics, all elements are still
+                // initialized.
                 copy_into_slice(other.as_dyn(), uninit_dest);
+                return;
             }
-        } else {
-            copy_into(other.as_dyn(), self.as_dyn_mut());
         }
+
+        copy_into(other.as_dyn(), self.as_dyn_mut());
     }
 
     /// Return the data in this tensor as a slice if it is contiguous.
@@ -1404,8 +1402,9 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         }
         let new_data = self.to_vec_in(&alloc);
         let old_data = std::mem::replace(&mut self.data, new_data);
-        alloc.dealloc(old_data);
+        // Update the layout before calling `dealloc`, in case it panics.
         self.layout = L::from_shape(self.layout.shape());
+        alloc.dealloc(old_data);
     }
 
     /// Convert this tensor into a contiguous tensor.
@@ -2418,13 +2417,13 @@ impl<T> TensorBase<Vec<T>, DynLayout> {
     where
         T: Clone,
     {
-        if !self.is_contiguous() {
-            self.data = self.to_vec_in(alloc);
-        }
         let layout = match self.layout.reshaped_for_copy(shape) {
             Ok(layout) => layout,
             Err(err) => reshape_failed(&self.shape(), &shape, err),
         };
+        if !self.is_contiguous() {
+            self.data = self.to_vec_in(alloc);
+        }
         self.layout = layout;
     }
 }
