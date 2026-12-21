@@ -36,10 +36,25 @@ impl SliceItem {
 
     /// Return stepped index range selected by this item from an axis with a
     /// given size.
+    ///
+    /// Panics if this is an index which is out of bounds for `dim_size`.
     pub(crate) fn index_range(&self, dim_size: usize) -> IndexRange {
         let range = match *self {
             SliceItem::Range(range) => range,
-            SliceItem::Index(idx) => SliceRange::new(idx, Some(idx + 1), 1),
+            SliceItem::Index(idx) => {
+                let pos_idx = if idx >= 0 {
+                    idx
+                } else {
+                    idx + dim_size as isize
+                };
+                assert!(
+                    pos_idx >= 0 && pos_idx < dim_size as isize,
+                    "slice index {} is invalid for axis of size {}",
+                    idx,
+                    dim_size
+                );
+                SliceRange::new(pos_idx, Some(pos_idx + 1), 1)
+            }
         };
         range.index_range(dim_size)
     }
@@ -669,11 +684,11 @@ mod tests {
                 dim_size: 4,
                 indices: vec![2],
             },
-            // Single index, out of range
+            // Single negative index
             Case {
-                range: SliceItem::Index(2),
-                dim_size: 0,
-                indices: vec![],
+                range: SliceItem::Index(-1),
+                dim_size: 4,
+                indices: vec![3],
             },
         ];
 

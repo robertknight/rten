@@ -1747,6 +1747,54 @@ fn test_slice_copy() {
             ],
             expected: Tensor::from([[15, 13], [11, 9], [7, 5], [3, 1]]),
         },
+        // Negative index and negative step, with >4 dims.
+        Case {
+            shape: &[2, 1, 1, 1, 2],
+            slice_range: &[
+                SliceItem::Index(-1),
+                SliceItem::full_range(),
+                SliceItem::full_range(),
+                SliceItem::full_range(),
+                SliceItem::Range(SliceRange::new(-1, None, -1)),
+            ],
+            expected: Tensor::from_data(&[1, 1, 1, 2], vec![3, 2]),
+        },
+        // Negative step on a subset of an inner dim, with >4 dims.
+        Case {
+            shape: &[2, 1, 1, 1, 4],
+            slice_range: &[
+                SliceItem::full_range(),
+                SliceItem::full_range(),
+                SliceItem::full_range(),
+                SliceItem::full_range(),
+                SliceItem::Range(SliceRange::new(-1, None, -2)),
+            ],
+            expected: Tensor::from_data(&[2, 1, 1, 1, 2], vec![3, 1, 7, 5]),
+        },
+        // Out-of-range range with a negative step is clamped.
+        Case {
+            shape: &[4],
+            slice_range: &[SliceItem::Range(SliceRange::new(10, None, -1))],
+            expected: Tensor::from([3, 2, 1, 0]),
+        },
+        // Out-of-range range before a negative step is clamped.
+        Case {
+            shape: &[2, 2],
+            slice_range: &[
+                SliceItem::Range(SliceRange::new(0, Some(10), 1)),
+                SliceItem::Range(SliceRange::new(-1, None, -1)),
+            ],
+            expected: Tensor::from([[1, 0], [3, 2]]),
+        },
+        // Out-of-range range after a negative step is clamped.
+        Case {
+            shape: &[2, 2],
+            slice_range: &[
+                SliceItem::Range(SliceRange::new(-1, None, -1)),
+                SliceItem::Range(SliceRange::new(0, Some(10), 1)),
+            ],
+            expected: Tensor::from([[2, 3], [0, 1]]),
+        },
     ];
 
     for Case {
@@ -1760,6 +1808,41 @@ fn test_slice_copy() {
         let sliced = tensor.slice_copy(slice_range);
         assert_eq!(sliced, expected);
     }
+}
+
+#[test]
+#[should_panic(expected = "slice index 2 is invalid for axis of size 2")]
+fn test_slice_copy_invalid_index() {
+    let tensor = Tensor::<i32>::zeros(&[2, 1, 1, 1, 2]);
+    tensor.slice_copy(
+        [
+            // Negative step, to trigger the fallback path in `slice_copy`.
+            SliceItem::Range(SliceRange::new(-1, None, -1)),
+            SliceItem::full_range(),
+            SliceItem::full_range(),
+            SliceItem::full_range(),
+            // Out of bounds index. This must come after the negative step,
+            // otherwise the fallback path is never reached.
+            SliceItem::Index(2),
+        ]
+        .as_slice(),
+    );
+}
+
+#[test]
+#[should_panic(expected = "slice failed: InvalidIndex")]
+fn test_slice_copy_invalid_index_positive_step() {
+    let tensor = Tensor::<i32>::zeros(&[2, 1, 1, 1, 2]);
+    tensor.slice_copy(
+        [
+            SliceItem::full_range(),
+            SliceItem::full_range(),
+            SliceItem::full_range(),
+            SliceItem::full_range(),
+            SliceItem::Index(2),
+        ]
+        .as_slice(),
+    );
 }
 
 #[test]

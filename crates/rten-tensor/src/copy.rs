@@ -418,16 +418,16 @@ fn copy_range_into_slice_inner<T: Clone>(
 ) {
     assert!(ranges.len() >= 4);
 
+    // Check output length matches the number of elements selected.
+    let sliced_len: usize = ranges.iter().map(|s| s.steps()).product();
+    assert_eq!(dest.len(), sliced_len, "output length mismatch");
+
     if ranges.len() == 4 {
         // Iterate over innermost 4 dims. This uses static-rank views and
         // nested loops for efficiency.
 
         let src = src.nd_view::<4>();
         let ranges: [IndexRange; 4] = ranges.try_into().unwrap();
-
-        // Check output length is correct.
-        let sliced_len: usize = ranges.iter().map(|s| s.steps()).product();
-        assert_eq!(dest.len(), sliced_len, "output too short");
 
         let mut dest_offset = 0;
         for i0 in ranges[0] {
@@ -447,9 +447,10 @@ fn copy_range_into_slice_inner<T: Clone>(
         }
     } else {
         // Iterate over views of outermost dimension and recurse.
+        let inner_dest_len: usize = ranges[1..].iter().map(|s| s.steps()).product();
         for i0 in ranges[0] {
+            let (dest_slice, dest_tail) = dest.split_at_mut(inner_dest_len);
             let src_slice = src.slice(i0);
-            let (dest_slice, dest_tail) = dest.split_at_mut(src_slice.len());
 
             copy_range_into_slice_inner(src_slice, dest_slice, &ranges[1..]);
 
@@ -687,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "output too short")]
+    #[should_panic(expected = "output length mismatch")]
     fn test_copy_range_into_slice_invalid() {
         let mut dest = Vec::new();
 

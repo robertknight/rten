@@ -425,8 +425,15 @@ pub trait AsView: Layout {
         // all ranges except those with a negative step. This benefits from
         // optimizations that `Tensor::to_tensor` has for slices that are already
         // contiguous or have a small number of dims.
-        if let Ok(slice_view) = self.try_slice(range.clone()) {
-            return slice_view.to_tensor_in(pool);
+        match self.try_slice(range.clone()) {
+            Ok(slice_view) => return slice_view.to_tensor_in(pool),
+            Err(SliceError::InvalidStep { .. }) => {}
+            // Handle out-of-range ranges by falling through to the fallback
+            // path which clamps them. This preserves existing behavior for
+            // `slice_copy`, but is inconsistent with how `slice` works, so
+            // we'll probably want to change it in future.
+            Err(SliceError::InvalidRange { .. }) => {}
+            Err(err) => panic!("slice failed: {:?}", err),
         }
 
         let items = range.into_slice_items();
