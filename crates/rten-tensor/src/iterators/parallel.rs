@@ -3,7 +3,7 @@ use rten_parallel::iter::{IntoParallelIterator, ParIter};
 
 use super::{
     AxisChunks, AxisChunksMut, AxisIter, AxisIterMut, InnerIter, InnerIterBase, InnerIterMut, Iter,
-    IterMut, LaneRanges, Lanes, LanesMut, Offsets, OffsetsKind,
+    IterMut, LaneRanges, Lanes, LanesMut,
 };
 use crate::Storage;
 use crate::layout::{Layout, MutLayout, RemoveDim};
@@ -19,24 +19,6 @@ macro_rules! impl_parallel_iterator {
             self.into()
         }
     };
-}
-
-impl SplitIterator for Offsets {
-    fn split_at(self, index: usize) -> (Self, Self) {
-        assert!(index <= self.len());
-        let (left_kind, right_kind) = match self.base {
-            OffsetsKind::Range(r) => {
-                let left = r.start..r.start + index;
-                let right = r.start + index..r.end;
-                (OffsetsKind::Range(left), OffsetsKind::Range(right))
-            }
-            OffsetsKind::Indexing(base) => {
-                let (left, right) = base.split_at(index);
-                (OffsetsKind::Indexing(left), OffsetsKind::Indexing(right))
-            }
-        };
-        (Offsets { base: left_kind }, Offsets { base: right_kind })
-    }
 }
 
 impl<L: Layout + Clone> SplitIterator for InnerIterBase<L> {
