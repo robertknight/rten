@@ -29,6 +29,7 @@ members = [
   # Development crates. These are not published.
   "crates/rten-bench",
   "crates/rten-testing",
+  "crates/rten-wgsl",
 ]
 default-members = [
   "crates/rten",

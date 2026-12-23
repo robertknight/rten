@@ -1,0 +1,19 @@
+[package]
+name = "rten-wgsl"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Translates compute kernels from WGSL to the languages used by GPU backends"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+publish = false
+
+[dependencies]
+# Only naga's parser, validator and IR are used, not its writers for other languages.
+naga = { version = "31.0.1", default-features = false, features = ["wgsl-in"] }
+
+[dev-dependencies]
+rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+
+[lints.clippy]
+uninlined_format_args = "allow"
