@@ -19,6 +19,10 @@ mod operators;
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum GpuBackend {
+    /// Use NVIDIA GPUs. The CUDA toolkit must be installed.
+    #[cfg(feature = "cuda")]
+    Cuda,
+
     /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
@@ -29,6 +33,8 @@ impl GpuBackend {
     const AUTOMATIC: &[GpuBackend] = &[
         #[cfg(feature = "metal")]
         Self::Metal,
+        #[cfg(feature = "cuda")]
+        Self::Cuda,
     ];
 
     /// Return a connection to the GPU which is shared by all models.
@@ -46,6 +52,8 @@ impl GpuBackend {
 
     fn connect(self) -> Result<Arc<dyn Device>, GpuError> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda => Ok(Arc::new(rten_cuda::CudaDevice::new()?)),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
             #[cfg(all(feature = "metal", not(target_os = "macos")))]
@@ -114,7 +122,13 @@ pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) {
     }
 }
 
-#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", not(target_os = "macos"))
+    )
+))]
 mod tests {
     use std::sync::Arc;
 
@@ -122,7 +136,12 @@ mod tests {
 
     #[test]
     fn test_automatic_device() {
-        let expected = GpuBackend::Metal;
+        let expected = [
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            GpuBackend::Metal,
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            GpuBackend::Cuda,
+        ][0];
         let device = automatic_device().unwrap();
         assert!(Arc::ptr_eq(&device, &expected.shared_device().unwrap()));
     }

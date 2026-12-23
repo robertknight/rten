@@ -518,6 +518,8 @@ mod tests {
             crate::accel::gpu::GpuBackend::Metal
                 .shared_device()
                 .unwrap(),
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            crate::accel::gpu::GpuBackend::Cuda.shared_device().unwrap(),
         ]
     }
 

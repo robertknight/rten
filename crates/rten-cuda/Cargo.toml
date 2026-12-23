@@ -1,0 +1,25 @@
+[package]
+name = "rten-cuda"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Kernels for NVIDIA GPUs using CUDA"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[dependencies]
+rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
+
+# CUDA libraries are loaded when they are first used, so they are not needed to
+# build this crate. The version is the oldest one that is supported.
+[dependencies.cudarc]
+version = "0.19.10"
+default-features = false
+features = ["std", "cublas", "cuda-12000", "driver", "dynamic-loading", "nvrtc"]
+
+[dev-dependencies]
+rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+
+[lints.clippy]
+uninlined_format_args = "allow"
