@@ -751,7 +751,7 @@ impl ModelOptions {
     /// Run supported parts of the model on a GPU.
     ///
     /// This requires the crate feature for at least one [backend](crate::GpuBackend):
-    /// `cuda` or `metal`. Turning off
+    /// `cuda`, `metal` or `vulkan`. Turning off
     /// [optimization](Self::enable_optimization) or [shape
     /// inference](Self::shape_inference) can prevent the GPU from being used.
     ///

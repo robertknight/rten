@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Compute `a @ b * alpha`.
+//
+// Each workgroup computes a 32x32 tile of the output. Blocks of the inputs are
+// copied to shared memory, then each invocation computes a 4x4 tile.
+//
+// The grid is the number of tiles in each row and column, and the batch size.
+
+layout(push_constant, scalar) uniform Push {
+    Floats a;
+    Floats b;
+    OutFloats result;
+    MatMulParams params;
+    uvec3 grid;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Vec4 {
+    vec4 data;
+};
+
+const bool A_ROWS_CONTIGUOUS = (VARIANT & 1) != 0;
+const bool B_ROWS_CONTIGUOUS = (VARIANT & 2) != 0;
+
+const uint TILE = 32;
+const uint DEPTH = 16;
+const uint N_INVOCATIONS = 64;
+
+// `a_block` has a vector for each group of 4 rows and each column. `b_block` has
+// a vector for each row and each group of 4 columns.
+shared vec4 a_block[TILE / 4 * DEPTH];
+shared vec4 b_block[DEPTH * TILE / 4];
+
+// Read 4 elements, replacing elements after the first `len` with zeros.
+vec4 load4(Floats data, uint64_t offset, uint len, uint stride) {
+    if (stride == 1 && len >= 4) {
+        return Vec4(uint64_t(data) + offset * 4).data;
+    }
+    vec4 value = vec4(0.0);
+    for (uint i = 0; i < min(len, 4); i++) {
+        value[i] = load(data, offset + uint64_t(i) * stride);
+    }
+    return value;
+}
+
+uint remaining(uint size, uint pos) {
+    return size > pos ? size - pos : 0;
+}
+
+void main() {
+    uvec3 tile;
+    uint index = workgroup_index();
+    tile.x = index % grid.x;
+    index /= grid.x;
+    tile.y = index % grid.y;
+    tile.z = index / grid.y;
+    if (tile.z >= grid.z) {
+        return;
+    }
+
+    uint64_t a_offset = 0;
+    uint64_t b_offset = 0;
+    uint batch = tile.z;
+    for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
+        uint batch_index = batch % params.batch_shape[dim];
+        a_offset += uint64_t(batch_index) * params.a_batch_strides[dim];
+        b_offset += uint64_t(batch_index) * params.b_batch_strides[dim];
+        batch /= params.batch_shape[dim];
+    }
+    uint first_row = tile.y * TILE;
+    uint first_col = tile.x * TILE;
+    uint n_rows = min(TILE, params.rows - first_row);
+    uint n_cols = min(TILE, params.cols - first_col);
+    a_offset += uint64_t(first_row) * params.a_strides[0];
+    b_offset += uint64_t(first_col) * params.b_strides[1];
+
+    uint invocation = gl_LocalInvocationIndex;
+    uint row_block = invocation / (TILE / 4);
+    uint col_block = invocation % (TILE / 4);
+
+    // Rows of this invocation's tile.
+    vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+    uint a_col_stride = A_ROWS_CONTIGUOUS ? 1 : params.a_strides[1];
+    uint b_col_stride = B_ROWS_CONTIGUOUS ? 1 : params.b_strides[1];
+
+    for (uint k = 0; k < params.depth; k += DEPTH) {
+        uint n_depth = min(DEPTH, params.depth - k);
+
+        barrier();
+        // Transpose 4x4 blocks of `a`. There are 32 of them.
+        if (invocation < TILE / 4 * DEPTH / 4) {
+            uint block_row = invocation / (DEPTH / 4);
+            uint block_col = invocation % (DEPTH / 4) * 4;
+            vec4 values[4];
+            for (uint i = 0; i < 4; i++) {
+                uint row = block_row * 4 + i;
+                values[i] = vec4(0.0);
+                if (row < n_rows) {
+                    uint64_t offset = a_offset + uint64_t(row) * params.a_strides[0]
+                        + uint64_t(k + block_col) * a_col_stride;
+                    values[i] = load4(a, offset, remaining(n_depth, block_col), a_col_stride);
+                }
+            }
+            for (uint i = 0; i < 4; i++) {
+                a_block[block_row * DEPTH + block_col + i] =
+                    vec4(values[0][i], values[1][i], values[2][i], values[3][i]) * params.alpha;
+            }
+        }
+        for (uint i = invocation; i < DEPTH * TILE / 4; i += N_INVOCATIONS) {
+            uint row = i / (TILE / 4);
+            uint col = i % (TILE / 4) * 4;
+            vec4 value = vec4(0.0);
+            if (row < n_depth) {
+                uint64_t offset = b_offset + uint64_t(k + row) * params.b_strides[0]
+                    + uint64_t(col) * b_col_stride;
+                value = load4(b, offset, remaining(n_cols, col), b_col_stride);
+            }
+            b_block[i] = value;
+        }
+        barrier();
+
+        [[unroll]] for (uint i = 0; i < DEPTH; i++) {
+            vec4 a_col = a_block[row_block * DEPTH + i];
+            vec4 b_row = b_block[i * (TILE / 4) + col_block];
+            acc[0] = fma(vec4(a_col.x), b_row, acc[0]);
+            acc[1] = fma(vec4(a_col.y), b_row, acc[1]);
+            acc[2] = fma(vec4(a_col.z), b_row, acc[2]);
+            acc[3] = fma(vec4(a_col.w), b_row, acc[3]);
+        }
+    }
+
+    uint64_t out_offset =
+        (uint64_t(tile.z) * params.rows + first_row) * params.cols + first_col;
+    for (uint r = 0; r < 4; r++) {
+        uint row = row_block * 4 + r;
+        for (uint c = 0; c < 4; c++) {
+            uint col = col_block * 4 + c;
+            if (row < n_rows && col < n_cols) {
+                store(result, out_offset + uint64_t(row) * params.cols + col, acc[r][c]);
+            }
+        }
+    }
+}

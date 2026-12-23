@@ -520,6 +520,10 @@ mod tests {
                 .unwrap(),
             #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             crate::accel::gpu::GpuBackend::Cuda.shared_device().unwrap(),
+            #[cfg(feature = "vulkan")]
+            crate::accel::gpu::GpuBackend::Vulkan
+                .shared_device()
+                .unwrap(),
         ]
     }
 

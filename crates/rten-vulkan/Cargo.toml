@@ -1,0 +1,21 @@
+[package]
+name = "rten-vulkan"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Kernels for GPUs using Vulkan"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[dependencies]
+# The Vulkan library is loaded when it is first used, so it is not needed to build
+# this crate.
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
+
+[dev-dependencies]
+rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+
+[lints.clippy]
+uninlined_format_args = "allow"

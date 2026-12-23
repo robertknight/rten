@@ -60,7 +60,7 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "cuda" or "metal", or "auto" to use the first that is available.
+    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the first that is available.
     ///
     /// Each backend requires the crate feature with the same name.
     #[argh(option)]
@@ -468,32 +468,38 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
 }
 
 /// Run supported parts of the model on a GPU, using the backend with a given name.
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+    allow(unused_variables)
+)]
 fn enable_gpu(model_opts: &mut ModelOptions, backend: &str) -> Result<(), String> {
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     use rten::{GpuBackend, GpuOptions};
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         "auto" => model_opts.gpu(GpuOptions::new()),
         #[cfg(feature = "cuda")]
         "cuda" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Cuda)),
         #[cfg(feature = "metal")]
         "metal" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Metal)),
+        #[cfg(feature = "vulkan")]
+        "vulkan" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Vulkan)),
         "auto" => {
             return Err(
-                "`--gpu auto` requires the \"cuda\" or \"metal\" crate feature".to_string(),
+                "`--gpu auto` requires the \"cuda\", \"metal\" or \"vulkan\" crate feature"
+                    .to_string(),
             );
         }
-        "cuda" | "metal" => {
+        "cuda" | "metal" | "vulkan" => {
             return Err(format!(
                 "`--gpu {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --gpu argument. Valid options are \"auto\", \"cuda\" or \"metal\""
+                "Invalid --gpu argument. Valid options are \"auto\", \"cuda\", \"metal\" or \"vulkan\""
                     .to_string(),
             );
         }

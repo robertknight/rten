@@ -30,6 +30,7 @@ rten-testing = { path = "../rten-testing" }
 cuda = ["rten/cuda"]
 metal = ["rten/metal"]
 rten_format = ["rten/rten_format"]
+vulkan = ["rten/vulkan"]
 
 [lints.clippy]
 uninlined_format_args = "allow"

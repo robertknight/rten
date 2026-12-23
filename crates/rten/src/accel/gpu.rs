@@ -26,15 +26,26 @@ pub enum GpuBackend {
     /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
+
+    /// Use any GPU which supports Vulkan 1.3 and the optional features that are
+    /// needed.
+    ///
+    /// This is usually slower than the backends for specific types of GPU.
+    #[cfg(feature = "vulkan")]
+    Vulkan,
 }
 
 impl GpuBackend {
     /// Backends to try if one is not specified, in order of preference.
+    ///
+    /// Vulkan is last because it is usually slower than the others.
     const AUTOMATIC: &[GpuBackend] = &[
         #[cfg(feature = "metal")]
         Self::Metal,
         #[cfg(feature = "cuda")]
         Self::Cuda,
+        #[cfg(feature = "vulkan")]
+        Self::Vulkan,
     ];
 
     /// Return a connection to the GPU which is shared by all models.
@@ -58,6 +69,8 @@ impl GpuBackend {
             Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
             #[cfg(all(feature = "metal", not(target_os = "macos")))]
             Self::Metal => Err(GpuError::Unsupported("Metal is only available on macOS")),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan => Ok(Arc::new(rten_vulkan::VulkanDevice::new()?)),
         }
     }
 }
@@ -96,7 +109,8 @@ impl GpuOptions {
     /// Set which backend to use.
     ///
     /// By default, this is the first backend which is available on the current
-    /// system, out of those which are enabled by crate features.
+    /// system, out of those which are enabled by crate features. Backends for
+    /// specific types of GPU are preferred to Vulkan.
     pub fn backend(mut self, backend: GpuBackend) -> Self {
         self.backend = Some(backend);
         self
@@ -126,7 +140,8 @@ pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) {
     test,
     any(
         all(feature = "metal", target_os = "macos"),
-        all(feature = "cuda", not(target_os = "macos"))
+        all(feature = "cuda", not(target_os = "macos")),
+        feature = "vulkan"
     )
 ))]
 mod tests {
@@ -141,6 +156,8 @@ mod tests {
             GpuBackend::Metal,
             #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             GpuBackend::Cuda,
+            #[cfg(feature = "vulkan")]
+            GpuBackend::Vulkan,
         ][0];
         let device = automatic_device().unwrap();
         assert!(Arc::ptr_eq(&device, &expected.shared_device().unwrap()));
