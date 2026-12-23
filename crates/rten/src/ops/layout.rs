@@ -488,6 +488,10 @@ impl Operator for Shape {
         Some(1)
     }
 
+    fn uses_only_shape(&self) -> bool {
+        true
+    }
+
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let input = ctx.inputs().require(0)?;
 
@@ -534,6 +538,10 @@ impl Operator for Size {
 
     fn max_inputs(&self) -> Option<usize> {
         Some(1)
+    }
+
+    fn uses_only_shape(&self) -> bool {
+        true
     }
 
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {

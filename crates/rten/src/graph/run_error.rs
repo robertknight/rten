@@ -106,6 +106,9 @@ pub enum RunErrorKind {
     PlanningError,
     /// An error occurred when running an operator.
     OperatorError,
+    /// Part of the model could not be run on an accelerator, and running it on
+    /// the CPU instead was not allowed.
+    AcceleratorError,
 }
 
 /// Internal implementation of [`RunError`].
@@ -153,6 +156,9 @@ pub(crate) enum RunErrorImpl {
         error: String,
     },
 
+    /// Running part of the graph on an accelerator failed.
+    AcceleratorError(crate::accel::AcceleratorError),
+
     /// An error occurred while running a subgraph.
     SubgraphError {
         /// Name of the operator which ran the subgraph.
@@ -172,6 +178,7 @@ impl RunErrorImpl {
             Self::InvalidInput { .. } => Kind::InvalidInput,
             Self::PlanningError(_) => Kind::PlanningError,
             Self::OperatorError { .. } | Self::OutputMismatch { .. } => Kind::OperatorError,
+            Self::AcceleratorError(_) => Kind::AcceleratorError,
             Self::SubgraphError { error, .. } => error.kind(),
         }
     }
@@ -184,6 +191,7 @@ impl RunErrorImpl {
             Self::PlanningError(_) => [None].into(),
             Self::OperatorError { name, .. } => [Some(name.as_str())].into(),
             Self::OutputMismatch { name, .. } => [Some(name.as_str())].into(),
+            Self::AcceleratorError(_) => [].into(),
             Self::SubgraphError { name, error } => {
                 let mut path = vec![Some(name.as_str())];
                 path.extend(error.node_path());
@@ -223,6 +231,7 @@ impl Display for RunErrorImpl {
             Self::OutputMismatch { name, error } => {
                 write!(f, "operator \"{}\" output mismatch: {}", name, error)
             }
+            Self::AcceleratorError(err) => write!(f, "accelerator error: {err}"),
             Self::SubgraphError { name, error } => {
                 write!(f, "operator \"{}\" subgraph error: {}", name, error)
             }

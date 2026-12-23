@@ -581,6 +581,14 @@ pub trait Operator: Any + Debug {
         BitSet::new()
     }
 
+    /// Return true if this operator only uses the shapes and types of its inputs.
+    ///
+    /// The graph executor may pass inputs with unspecified values to these
+    /// operators.
+    fn uses_only_shape(&self) -> bool {
+        false
+    }
+
     /// Return true if this operator is commutative, meaning that its inputs
     /// can be re-ordered without affecting the result.
     ///
