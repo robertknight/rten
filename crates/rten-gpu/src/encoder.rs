@@ -205,6 +205,7 @@ impl<'a> Encoder<'a> {
                 size_of_val(uninit),
             )
         };
+        map_pages(bytes);
         self.commands.read(tensor.data(), bytes)?;
         // Safety: `read` initialized the elements, and `Element` types can have
         // any bit pattern.
@@ -219,5 +220,35 @@ impl<'a> Encoder<'a> {
     pub fn take_pool(&mut self) -> BufferPool {
         self.commands.cancel();
         std::mem::take(&mut self.pool)
+    }
+}
+
+/// Map the pages of newly allocated memory, before it is used as the destination
+/// of a copy from the GPU.
+///
+/// This is much faster than mapping pages during the copy. If the GPU does the
+/// copy, a page fault can take tens of microseconds.
+fn map_pages(memory: &mut [MaybeUninit<u8>]) {
+    const PAGE_SIZE: usize = 4096;
+
+    // Use huge pages for large buffers, so there are fewer to map.
+    #[cfg(target_os = "linux")]
+    {
+        const MIN_HUGE_PAGES_SIZE: usize = 4 * 1024 * 1024;
+        if memory.len() >= MIN_HUGE_PAGES_SIZE {
+            let start = memory.as_mut_ptr();
+            let offset = start.align_offset(PAGE_SIZE);
+            let len = (memory.len() - offset) / PAGE_SIZE * PAGE_SIZE;
+            // Safety: The range is inside `memory`. This doesn't change its
+            // contents.
+            //
+            // Errors are ignored because this is only an optimization.
+            unsafe { libc::madvise(start.add(offset).cast(), len, libc::MADV_HUGEPAGE) };
+        }
+    }
+
+    for page in memory.chunks_mut(PAGE_SIZE) {
+        // Safety: `page` is not empty. The write is volatile so it is not removed.
+        unsafe { page.as_mut_ptr().write_volatile(MaybeUninit::new(0)) };
     }
 }

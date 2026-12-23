@@ -12,5 +12,8 @@ include = ["/src"]
 # Tests which can be run for each backend.
 testing = []
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [lints.clippy]
 uninlined_format_args = "allow"

@@ -966,6 +966,9 @@ dependencies = [
 [[package]]
 name = "rten-gpu"
 version = "0.28.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rten-imageio"
