@@ -75,12 +75,18 @@ pub fn write_kernel(kernel: &Kernel, language: Language) -> Result<String> {
 
     // Functions refer to these, so they must be declared first.
     if language == Language::Glsl {
-        out += "\nlayout(push_constant, scalar) uniform Push {\n";
-        for buffer in &kernel.buffers {
+        let mut starts = String::new();
+        out += "\n";
+        for (i, buffer) in kernel.buffers.iter().enumerate() {
             let name = module.global_variables[*buffer].name.as_deref();
+            let name = name.unwrap_or_default();
             let ty = kernel.buffer_type(*buffer)?;
-            writeln!(out, "    {ty} {};", name.unwrap_or_default()).unwrap();
+            writeln!(out, "BUFFER({i}, {ty}, {name});").unwrap();
+            // Upper case prevents conflicts with variables in the kernel.
+            writeln!(starts, "    uint START_{name};").unwrap();
         }
+        out += "layout(push_constant, scalar) uniform Push {\n";
+        out += &starts;
         let name = module.global_variables[kernel.params].name.as_deref();
         let ty = kernel.params_type()?;
         writeln!(out, "    {ty} {};", name.unwrap_or_default()).unwrap();

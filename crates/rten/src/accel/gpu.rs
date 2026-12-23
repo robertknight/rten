@@ -79,12 +79,10 @@ impl GpuBackend {
 fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
     let mut errors = Vec::new();
     for backend in GpuBackend::AUTOMATIC {
-        let error = match backend.shared_device() {
-            Ok(device) if !device.has_known_issues() => return Ok(device),
-            Ok(device) => format!("not used automatically for {}", device.name()),
-            Err(err) => err.to_string(),
-        };
-        errors.push(format!("{backend:?}: {error}"));
+        match backend.shared_device() {
+            Ok(device) => return Ok(device),
+            Err(err) => errors.push(format!("{backend:?}: {err}")),
+        }
     }
     Err(AcceleratorError(format!(
         "no GPU backend is available ({})",

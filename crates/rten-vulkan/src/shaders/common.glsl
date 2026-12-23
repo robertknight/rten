@@ -1,12 +1,10 @@
 // Definitions which are used by all kernels.
 //
-// Each kernel has push constants that contain the addresses of its buffers,
-// followed by a parameter struct and the grid size.
+// Each kernel has push constants that contain the index of the first element to
+// use in each buffer, followed by a parameter struct and the grid size.
 
-#extension GL_EXT_buffer_reference : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -18,27 +16,16 @@ spirv_execution_mode(capabilities = [4466], 4461, 32);
 layout(constant_id = 0) const int VARIANT = 0;
 layout(local_size_x_id = 1) in;
 
-layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Floats {
-    float data;
-};
-layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Ints {
-    int data;
-};
-layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer OutFloats {
-    float data;
-};
+// Declare a buffer with one of the types below. The push constants must have a
+// field called `START_<name>`.
+#define BUFFER(index, type, name) \
+    layout(binding = index, scalar) restrict type(name)
+#define Floats(name) readonly buffer Buffer_##name { float data[]; } name
+#define Ints(name) readonly buffer Buffer_##name { int data[]; } name
+#define OutFloats(name) writeonly buffer Buffer_##name { float data[]; } name
 
-// Buffers are accessed using their addresses because arrays only support 32-bit
-// indices.
-float load(Floats buf, uint64_t index) {
-    return Floats(uint64_t(buf) + index * 4).data;
-}
-int load(Ints buf, uint64_t index) {
-    return Ints(uint64_t(buf) + index * 4).data;
-}
-void store(OutFloats buf, uint64_t index, float value) {
-    OutFloats(uint64_t(buf) + index * 4).data = value;
-}
+#define load(buf, index) buf.data[START_##buf + (index)]
+#define store(buf, index, value) buf.data[START_##buf + (index)] = (value)
 
 // Return the index of this workgroup.
 //

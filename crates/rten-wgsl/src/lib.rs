@@ -231,8 +231,9 @@ kernel void test(
 
         let glsl = translate(source, Language::Glsl).unwrap();
         for expected in [
-            "layout(push_constant, scalar) uniform Push {\n    Floats a;\n    OutFloats result;\n    \
-             Params params;\n    uvec3 grid;\n};",
+            "BUFFER(0, Floats, a);\nBUFFER(1, OutFloats, result);\n\
+             layout(push_constant, scalar) uniform Push {\n    uint START_a;\n    \
+             uint START_result;\n    Params params;\n    uvec3 grid;\n};",
             "float x = load(a, i);",
             "store(result, pos.x, VARIANT == 1 ? sqrt(sum) : sum);",
         ] {

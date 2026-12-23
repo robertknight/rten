@@ -8,8 +8,11 @@ use rten_gpu::{Buffer, GpuError};
 
 /// Maximum size of push constants, which contain the arguments for kernels.
 ///
-/// All Vulkan 1.4 devices support this, and most others do.
-pub const MAX_PUSH_CONSTANTS: usize = 256;
+/// All devices support this.
+pub const MAX_PUSH_CONSTANTS: usize = 128;
+
+/// Maximum number of buffers used by a kernel. All devices support this.
+pub const MAX_BUFFERS: usize = 4;
 
 pub fn vk_error(result: vk::Result) -> GpuError {
     GpuError::Framework(result.to_string())
@@ -34,10 +37,8 @@ pub struct Context {
     // This is dropped after the device is destroyed.
     _instance: Instance,
     pub device: ash::Device,
+    pub push_descriptor: khr::push_descriptor::Device,
     pub name: String,
-
-    /// PCI vendor ID.
-    pub vendor_id: u32,
 
     /// Queue which runs all commands, and the index of its family.
     pub queue: Mutex<vk::Queue>,
@@ -65,7 +66,6 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
     unsafe {
         let properties = instance.get_physical_device_properties(device);
         if properties.api_version < vk::API_VERSION_1_3
-            || (properties.limits.max_push_constants_size as usize) < MAX_PUSH_CONSTANTS
             || properties.limits.max_compute_work_group_invocations < 256
         {
             return None;
@@ -87,13 +87,20 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
             return None;
         }
 
+        let has_push_descriptor = instance
+            .enumerate_device_extension_properties(device)
+            .ok()?
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(khr::push_descriptor::NAME));
+        if !has_push_descriptor {
+            return None;
+        }
+
         // Other features that are used are required by Vulkan 1.3.
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
         instance.get_physical_device_features2(device, &mut features2);
-        if features2.features.shader_int64 == vk::FALSE
-            || features12.scalar_block_layout == vk::FALSE
-        {
+        if features12.scalar_block_layout == vk::FALSE {
             return None;
         }
 
@@ -189,13 +196,15 @@ impl Context {
                 .iter()
                 .filter(|ext| ext.extension_name_as_c_str() == Ok(portability_subset))
                 .map(|_| portability_subset.as_ptr())
+                .chain([khr::push_descriptor::NAME.as_ptr()])
                 .collect();
             let queue = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
                 .queue_priorities(&[1.]);
-            let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+            // Make it safe for shaders to read past the end of a buffer. NVIDIA's compiler
+            // can move reads in a loop before the check for the end of the loop.
+            let features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
             let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-                .buffer_device_address(true)
                 .host_query_reset(true)
                 .scalar_block_layout(true)
                 .timeline_semaphore(true);
@@ -227,10 +236,10 @@ impl Context {
             && properties.device_type != vk::PhysicalDeviceType::DISCRETE_GPU
             && find_memory_type(&memory, u32::MAX, UNIFIED_MEMORY).is_some();
         Ok(Context {
+            push_descriptor: khr::push_descriptor::Device::new(instance, &device),
             _instance: owner,
             device,
             name,
-            vendor_id: properties.vendor_id,
             queue: Mutex::new(queue),
             queue_family,
             limits: properties.limits,
@@ -298,9 +307,6 @@ pub struct VulkanBuffer {
     memory: vk::DeviceMemory,
     byte_len: usize,
 
-    /// Address used by shaders.
-    address: vk::DeviceAddress,
-
     /// Address used by the CPU, if it can access the memory.
     mapped: Option<*mut u8>,
 }
@@ -321,7 +327,6 @@ impl VulkanBuffer {
         let device = &context.device;
         let info = vk::BufferCreateInfo::default().size(byte_len as u64).usage(
             vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
         );
@@ -333,25 +338,19 @@ impl VulkanBuffer {
                 buffer: device.create_buffer(&info, None).map_err(vk_error)?,
                 memory: vk::DeviceMemory::null(),
                 byte_len,
-                address: 0,
                 mapped: None,
             };
             let requirements = device.get_buffer_memory_requirements(result.buffer);
             let memory_type =
                 find_memory_type(&context.memory, requirements.memory_type_bits, properties)
                     .ok_or(GpuError::Unsupported("no suitable type of memory"))?;
-            let mut flags = vk::MemoryAllocateFlagsInfo::default()
-                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(requirements.size)
-                .memory_type_index(memory_type)
-                .push_next(&mut flags);
+                .memory_type_index(memory_type);
             result.memory = device.allocate_memory(&info, None).map_err(vk_error)?;
             device
                 .bind_buffer_memory(result.buffer, result.memory, 0)
                 .map_err(vk_error)?;
-            let info = vk::BufferDeviceAddressInfo::default().buffer(result.buffer);
-            result.address = device.get_buffer_device_address(&info);
             if properties.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
                 let ptr = device
                     .map_memory(
@@ -367,12 +366,30 @@ impl VulkanBuffer {
         }
     }
 
-    /// Return the address of a byte in the buffer for use by shaders.
+    /// Describe the part of the buffer from an offset to the end, for use by shaders.
+    ///
+    /// The start of the part is rounded down to a multiple of the device's
+    /// alignment. This also returns the number of bytes between it and the offset.
     ///
     /// Panics if the offset is past the end of the buffer.
-    pub fn address(&self, byte_offset: usize) -> vk::DeviceAddress {
+    pub fn descriptor(
+        &self,
+        byte_offset: usize,
+    ) -> Result<(vk::DescriptorBufferInfo, usize), GpuError> {
         assert!(byte_offset <= self.byte_len);
-        self.address + byte_offset as vk::DeviceAddress
+        let limits = &self.context.limits;
+        let align = limits.min_storage_buffer_offset_alignment as usize;
+        // The part can't be empty.
+        let start = byte_offset.min(self.byte_len - 1) / align * align;
+        let range = self.byte_len - start;
+        if range > limits.max_storage_buffer_range as usize {
+            return Err(GpuError::Unsupported("tensor is too large"));
+        }
+        let info = vk::DescriptorBufferInfo::default()
+            .buffer(self.buffer)
+            .offset(start as u64)
+            .range(range as u64);
+        Ok((info, byte_offset - start))
     }
 
     /// Return a pointer to the content, if the CPU can access it.

@@ -6,7 +6,7 @@ use ash::vk;
 use rten_gpu::{Buffer, BufferSlice, Commands, Device, GpuError, Kernel};
 
 use crate::commands::{Queue, VulkanCommands};
-use crate::context::{Context, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error};
+use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error};
 
 macro_rules! shaders {
     ($($name:literal),* $(,)?) => {
@@ -37,6 +37,7 @@ type PipelineKey = (Kernel, u32);
 /// A connection to a GPU and a cache of compiled kernels.
 pub struct VulkanDevice {
     context: Arc<Context>,
+    descriptor_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipelines: Mutex<HashMap<PipelineKey, vk::Pipeline>>,
 
@@ -60,16 +61,33 @@ impl VulkanDevice {
     }
 
     fn with_context(context: Context) -> Result<VulkanDevice, GpuError> {
+        // Kernels which use fewer buffers ignore the remaining bindings.
+        let bindings: [_; MAX_BUFFERS] = std::array::from_fn(|i| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+            .bindings(&bindings);
+        // Safety: Arguments are valid.
+        let descriptor_layout = unsafe { context.device.create_descriptor_set_layout(&info, None) }
+            .map_err(vk_error)?;
+
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(MAX_PUSH_CONSTANTS as u32);
         let info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&descriptor_layout))
             .push_constant_ranges(std::slice::from_ref(&push_constants));
         // Safety: Arguments are valid.
         let pipeline_layout =
             unsafe { context.device.create_pipeline_layout(&info, None) }.map_err(vk_error)?;
         Ok(VulkanDevice {
             context: Arc::new(context),
+            descriptor_layout,
             pipeline_layout,
             pipelines: Mutex::new(HashMap::new()),
             queues: Mutex::new(Vec::new()),
@@ -173,6 +191,7 @@ impl Drop for VulkanDevice {
                 device.destroy_pipeline(*pipeline, None);
             }
             device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }
 }
@@ -180,12 +199,6 @@ impl Drop for VulkanDevice {
 impl Device for VulkanDevice {
     fn name(&self) -> String {
         self.context.name.clone()
-    }
-
-    fn has_known_issues(&self) -> bool {
-        // Some kernels hung when using NVIDIA's driver. The cause is unknown.
-        const NVIDIA: u32 = 0x10de;
-        self.context.vendor_id == NVIDIA
     }
 
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {

@@ -542,6 +542,23 @@ pub fn test_softmax(device: &dyn Device) {
     for len in [1, 70, 600, 3000] {
         check_softmax(device, len);
     }
+
+    // Use a different bias for each matrix in a batch. The bias doesn't start at
+    // the beginning of its buffer.
+    let a_data = values(2 * 3 * 4, 1);
+    let bias_data = values(3 * 4, 2);
+    let a = device.tensor(&a_data, &[2, 3, 4]).unwrap();
+    let bias = device.tensor(&bias_data, &[3, 1, 4]).unwrap();
+    let bias = bias.slice(0, 1, 3);
+    let result = eval(device, |enc| enc.softmax(&a, Some(&bias), false)).unwrap();
+    let mut expected = Vec::new();
+    for (row, x) in a_data.chunks(4).enumerate() {
+        let bias = &bias_data[(1 + row / 3) * 4..][..4];
+        let exp: Vec<f32> = x.iter().zip(bias).map(|(x, b)| (x + b).exp()).collect();
+        let sum: f32 = exp.iter().sum();
+        expected.extend(exp.iter().map(|x| x / sum));
+    }
+    assert!(max_diff(&result, &expected) < 1e-6);
 }
 
 fn check_softmax(device: &dyn Device, len: usize) {

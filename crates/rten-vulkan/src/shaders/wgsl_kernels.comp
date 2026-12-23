@@ -4,9 +4,11 @@
 #include "common.glsl"
 
 #ifdef KERNEL_unary
+BUFFER(0, Floats, a);
+BUFFER(1, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    OutFloats result;
+    uint START_a;
+    uint START_result;
     ElementwiseParams params;
     uvec3 grid;
 };
@@ -171,10 +173,13 @@ void main() {
 #endif
 
 #ifdef KERNEL_binary
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, b);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats b;
-    OutFloats result;
+    uint START_a;
+    uint START_b;
+    uint START_result;
     ElementwiseParams params;
     uvec3 grid;
 };
@@ -244,11 +249,15 @@ void main() {
 #endif
 
 #ifdef KERNEL_select
+BUFFER(0, Ints, cond);
+BUFFER(1, Floats, a);
+BUFFER(2, Floats, b);
+BUFFER(3, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Ints cond;
-    Floats a;
-    Floats b;
-    OutFloats result;
+    uint START_cond;
+    uint START_a;
+    uint START_b;
+    uint START_result;
     SelectParams params;
     uvec3 grid;
 };
@@ -282,8 +291,9 @@ void main() {
 #endif
 
 #ifdef KERNEL_fill
+BUFFER(0, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    OutFloats result;
+    uint START_result;
     FillParams params;
     uvec3 grid;
 };
@@ -298,10 +308,13 @@ void main() {
 #endif
 
 #ifdef KERNEL_gather
+BUFFER(0, Floats, a);
+BUFFER(1, Ints, indices);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Ints indices;
-    OutFloats result;
+    uint START_a;
+    uint START_indices;
+    uint START_result;
     GatherParams params;
     uvec3 grid;
 };
@@ -317,10 +330,13 @@ void main() {
 #endif
 
 #ifdef KERNEL_conv_depthwise
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, weights);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats weights;
-    OutFloats result;
+    uint START_a;
+    uint START_weights;
+    uint START_result;
     WindowParams params;
     uvec3 grid;
 };
@@ -356,10 +372,13 @@ void main() {
 #endif
 
 #ifdef KERNEL_conv_transpose
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, weights);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats weights;
-    OutFloats result;
+    uint START_a;
+    uint START_weights;
+    uint START_result;
     WindowParams params;
     uvec3 grid;
 };
@@ -404,9 +423,11 @@ void main() {
 #endif
 
 #ifdef KERNEL_pool
+BUFFER(0, Floats, a);
+BUFFER(1, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    OutFloats result;
+    uint START_a;
+    uint START_result;
     WindowParams params;
     uvec3 grid;
 };
@@ -450,9 +471,11 @@ void main() {
 #endif
 
 #ifdef KERNEL_im2col
+BUFFER(0, Floats, a);
+BUFFER(1, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    OutFloats result;
+    uint START_a;
+    uint START_result;
     WindowParams params;
     uvec3 grid;
 };
@@ -478,9 +501,11 @@ void main() {
 #endif
 
 #ifdef KERNEL_reduce
+BUFFER(0, Floats, a);
+BUFFER(1, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    OutFloats result;
+    uint START_a;
+    uint START_result;
     ReduceParams params;
     uvec3 grid;
 };
@@ -572,10 +597,13 @@ void main() {
 #endif
 
 #ifdef KERNEL_softmax
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, bias);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats bias;
-    OutFloats result;
+    uint START_a;
+    uint START_bias;
+    uint START_result;
     SoftmaxParams params;
     uvec3 grid;
 };
@@ -682,11 +710,15 @@ void main() {
 #endif
 
 #ifdef KERNEL_layer_norm
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, scale);
+BUFFER(2, Floats, bias);
+BUFFER(3, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats scale;
-    Floats bias;
-    OutFloats result;
+    uint START_a;
+    uint START_scale;
+    uint START_bias;
+    uint START_result;
     LayerNormParams params;
     uvec3 grid;
 };

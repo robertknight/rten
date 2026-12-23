@@ -48,12 +48,6 @@ pub trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
-    /// Return true if the device has known problems, so it should only be used if
-    /// the user asks for this backend.
-    fn has_known_issues(&self) -> bool {
-        false
-    }
-
     /// Allocate a buffer. The content is unspecified.
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError>;
 

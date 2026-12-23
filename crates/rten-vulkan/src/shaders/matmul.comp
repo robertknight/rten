@@ -9,16 +9,15 @@
 //
 // The grid is the number of tiles in each row and column, and the batch size.
 
+BUFFER(0, Floats, a);
+BUFFER(1, Floats, b);
+BUFFER(2, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
-    Floats a;
-    Floats b;
-    OutFloats result;
+    uint START_a;
+    uint START_b;
+    uint START_result;
     MatMulParams params;
     uvec3 grid;
-};
-
-layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Vec4 {
-    vec4 data;
 };
 
 const bool A_ROWS_CONTIGUOUS = (VARIANT & 1) != 0;
@@ -33,17 +32,22 @@ const uint N_INVOCATIONS = 64;
 shared vec4 a_block[TILE / 4 * DEPTH];
 shared vec4 b_block[DEPTH * TILE / 4];
 
-// Read 4 elements, replacing elements after the first `len` with zeros.
-vec4 load4(Floats data, uint64_t offset, uint len, uint stride) {
-    if (stride == 1 && len >= 4) {
-        return Vec4(uint64_t(data) + offset * 4).data;
+// Define a function which reads 4 elements from a buffer, replacing elements
+// after the first `len` with zeros.
+#define DEFINE_LOAD4(name, buf)                                  \
+    vec4 name(uint offset, uint len, uint stride) {              \
+        if (stride == 1 && len >= 4) {                           \
+            return vec4(load(buf, offset), load(buf, offset + 1), \
+                load(buf, offset + 2), load(buf, offset + 3));   \
+        }                                                        \
+        vec4 value = vec4(0.0);                                  \
+        for (uint i = 0; i < min(len, 4); i++) {                 \
+            value[i] = load(buf, offset + i * stride);           \
+        }                                                        \
+        return value;                                            \
     }
-    vec4 value = vec4(0.0);
-    for (uint i = 0; i < min(len, 4); i++) {
-        value[i] = load(data, offset + uint64_t(i) * stride);
-    }
-    return value;
-}
+DEFINE_LOAD4(load_a4, a)
+DEFINE_LOAD4(load_b4, b)
 
 uint remaining(uint size, uint pos) {
     return size > pos ? size - pos : 0;
@@ -60,21 +64,21 @@ void main() {
         return;
     }
 
-    uint64_t a_offset = 0;
-    uint64_t b_offset = 0;
+    uint a_offset = 0;
+    uint b_offset = 0;
     uint batch = tile.z;
     for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
         uint batch_index = batch % params.batch_shape[dim];
-        a_offset += uint64_t(batch_index) * params.a_batch_strides[dim];
-        b_offset += uint64_t(batch_index) * params.b_batch_strides[dim];
+        a_offset += batch_index * params.a_batch_strides[dim];
+        b_offset += batch_index * params.b_batch_strides[dim];
         batch /= params.batch_shape[dim];
     }
     uint first_row = tile.y * TILE;
     uint first_col = tile.x * TILE;
     uint n_rows = min(TILE, params.rows - first_row);
     uint n_cols = min(TILE, params.cols - first_col);
-    a_offset += uint64_t(first_row) * params.a_strides[0];
-    b_offset += uint64_t(first_col) * params.b_strides[1];
+    a_offset += first_row * params.a_strides[0];
+    b_offset += first_col * params.b_strides[1];
 
     uint invocation = gl_LocalInvocationIndex;
     uint row_block = invocation / (TILE / 4);
@@ -99,9 +103,9 @@ void main() {
                 uint row = block_row * 4 + i;
                 values[i] = vec4(0.0);
                 if (row < n_rows) {
-                    uint64_t offset = a_offset + uint64_t(row) * params.a_strides[0]
-                        + uint64_t(k + block_col) * a_col_stride;
-                    values[i] = load4(a, offset, remaining(n_depth, block_col), a_col_stride);
+                    uint offset = a_offset + row * params.a_strides[0]
+                        + (k + block_col) * a_col_stride;
+                    values[i] = load_a4(offset, remaining(n_depth, block_col), a_col_stride);
                 }
             }
             for (uint i = 0; i < 4; i++) {
@@ -114,9 +118,9 @@ void main() {
             uint col = i % (TILE / 4) * 4;
             vec4 value = vec4(0.0);
             if (row < n_depth) {
-                uint64_t offset = b_offset + uint64_t(k + row) * params.b_strides[0]
-                    + uint64_t(col) * b_col_stride;
-                value = load4(b, offset, remaining(n_cols, col), b_col_stride);
+                uint offset = b_offset + (k + row) * params.b_strides[0]
+                    + col * b_col_stride;
+                value = load_b4(offset, remaining(n_cols, col), b_col_stride);
             }
             b_block[i] = value;
         }
@@ -132,14 +136,14 @@ void main() {
         }
     }
 
-    uint64_t out_offset =
-        (uint64_t(tile.z) * params.rows + first_row) * params.cols + first_col;
+    uint out_offset =
+        (tile.z * params.rows + first_row) * params.cols + first_col;
     for (uint r = 0; r < 4; r++) {
         uint row = row_block * 4 + r;
         for (uint c = 0; c < 4; c++) {
             uint col = col_block * 4 + c;
             if (row < n_rows && col < n_cols) {
-                store(result, out_offset + uint64_t(row) * params.cols + col, acc[r][c]);
+                store(result, out_offset + row * params.cols + col, acc[r][c]);
             }
         }
     }

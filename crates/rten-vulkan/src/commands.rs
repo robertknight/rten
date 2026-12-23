@@ -27,6 +27,9 @@ const MAX_ROW_WORKGROUP_SIZE: usize = 256;
 const MATMUL_TILE: usize = 32;
 const MATMUL_WORKGROUP_SIZE: u32 = 64;
 
+/// Size of the elements in all buffers used by kernels.
+const ELEMENT_SIZE: usize = 4;
+
 /// Number of timestamps in each query pool.
 const QUERIES_PER_POOL: usize = 1024;
 
@@ -381,10 +384,23 @@ impl<'a> VulkanCommands<'a> {
         }
 
         let mut args = Vec::with_capacity(MAX_PUSH_CONSTANTS);
+        let mut descriptors = Vec::with_capacity(buffers.len());
         for slice in buffers {
-            let address = vulkan_buffer(slice).address(slice.byte_offset);
-            args.extend(address.to_ne_bytes());
+            let (descriptor, start) = vulkan_buffer(slice).descriptor(slice.byte_offset)?;
+            assert!(start.is_multiple_of(ELEMENT_SIZE));
+            args.extend(((start / ELEMENT_SIZE) as u32).to_ne_bytes());
+            descriptors.push(descriptor);
         }
+        let writes: Vec<_> = descriptors
+            .iter()
+            .enumerate()
+            .map(|(i, descriptor)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(descriptor))
+            })
+            .collect();
         args.extend_from_slice(params);
         for size in grid {
             args.extend(size.to_ne_bytes());
@@ -394,11 +410,18 @@ impl<'a> VulkanCommands<'a> {
         let pipeline = self.device.pipeline(kernel, workgroup_size)?;
         let layout = self.device.pipeline_layout();
         let commands = self.begin_command()?;
-        // Safety: The arguments match the kernel's push constants. The caller keeps
-        // the buffers alive until the command has completed.
+        // Safety: The arguments match the kernel's bindings and push constants. The
+        // caller keeps the buffers alive until the command has completed.
         unsafe {
             let device = &context.device;
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+            context.push_descriptor.cmd_push_descriptor_set(
+                commands,
+                vk::PipelineBindPoint::COMPUTE,
+                layout,
+                0,
+                &writes,
+            );
             device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &args);
             device.cmd_dispatch(commands, width as u32, height as u32, 1);
         }
