@@ -586,6 +586,37 @@ fn check_softmax(device: &dyn Device, len: usize) {
     assert!(result[len..].iter().all(|x| x.is_nan()));
 }
 
+/// Test that matrix multiplication is only less accurate when TF32 is enabled.
+pub fn test_tf32(device: &dyn Device) {
+    let n = 64;
+    let (a_data, b_data) = (values(n * n, 1), values(n * n, 2));
+    let a = device.tensor(&a_data, &[n, n]).unwrap();
+    let b = device.tensor(&b_data, &[n, n]).unwrap();
+    let expected: Vec<f32> = (0..n * n)
+        .map(|i| {
+            (0..n)
+                .map(|k| a_data[i / n * n + k] * b_data[k * n + i % n])
+                .sum()
+        })
+        .collect();
+    for (tf32, tolerance) in [(true, 1e-1), (false, 1e-4)] {
+        let result = eval(device, |enc| {
+            enc.set_tf32(tf32);
+            enc.matmul(&a, &b, 1.)
+        });
+        assert!(max_diff(&result.unwrap(), &expected) < tolerance);
+    }
+
+    // The setting doesn't affect later encoders.
+    let result = eval(device, |enc| {
+        enc.set_tf32(true);
+        enc.matmul(&a, &b, 1.)
+    });
+    result.unwrap();
+    let result = eval(device, |enc| enc.matmul(&a, &b, 1.)).unwrap();
+    assert!(max_diff(&result, &expected) < 1e-4);
+}
+
 /// Test measuring the time spent on labeled operations.
 pub fn test_timings(device: &dyn Device) {
     let x = device

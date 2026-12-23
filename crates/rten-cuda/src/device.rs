@@ -349,6 +349,11 @@ mod tests {
     }
 
     #[test]
+    fn test_tf32() {
+        testing::test_tf32(&*DEVICE);
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn bench_matmul_few_rows() {
         testing::bench_matmul_few_rows(&*DEVICE);

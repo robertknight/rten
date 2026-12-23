@@ -157,6 +157,13 @@ pub trait Commands {
     /// Temporary buffers can be allocated from `pool`.
     fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
 
+    /// Set whether [`matmul`](Self::matmul) can round its inputs to the TF32 format,
+    /// if this is faster.
+    ///
+    /// This is disabled by default, and has no effect if the backend doesn't
+    /// support it.
+    fn set_tf32(&mut self, _enabled: bool) {}
+
     /// Set the label for commands recorded after this call.
     fn set_label(&mut self, label: Option<u32>);
 

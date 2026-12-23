@@ -107,6 +107,9 @@ fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
 pub struct GpuExecutor {
     device: Arc<dyn Device>,
 
+    /// Whether matrix multiplications can use TF32.
+    tf32: bool,
+
     /// Operators which can run on the GPU.
     ops: FxHashMap<NodeId, GpuOp>,
 
@@ -174,6 +177,7 @@ impl GpuExecutor {
         }
         Ok(GpuExecutor {
             device,
+            tf32: false,
             ops,
             constants,
             pools: Mutex::new(Vec::new()),
@@ -196,14 +200,21 @@ impl GpuExecutor {
         executor.always_use_gpu = true;
         Ok(executor)
     }
+
+    /// Set whether matrix multiplications can use TF32.
+    pub fn set_tf32(&mut self, enabled: bool) {
+        self.tf32 = enabled;
+    }
 }
 
 impl Accelerator for GpuExecutor {
     fn start_run(&self, profile: bool) -> Result<Box<dyn AcceleratorRun + '_>, AcceleratorError> {
         let pool = self.pools.lock().unwrap().pop().unwrap_or_default();
+        let mut encoder = Encoder::new(self.device.as_ref(), pool)?;
+        encoder.set_tf32(self.tf32);
         Ok(Box::new(GpuRun {
             executor: self,
-            encoder: Encoder::new(self.device.as_ref(), pool)?,
+            encoder,
             tensors: FxHashMap::default(),
             profile,
             debug: debug_enabled(),

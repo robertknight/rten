@@ -66,6 +66,10 @@ struct Args {
     #[argh(option)]
     gpu: Option<String>,
 
+    /// use the TF32 format for matrix multiplications and convolutions, if the GPU supports it. This is faster but less accurate.
+    #[argh(switch)]
+    gpu_tf32: bool,
+
     /// number of times to evaluate model. If zero, the model will be loaded and optimized, but not run.
     #[argh(option, short = 'n', default = "1")]
     n_iters: u32,
@@ -472,20 +476,22 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
     not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
     allow(unused_variables)
 )]
-fn enable_gpu(model_opts: &mut ModelOptions, backend: &str) -> Result<(), String> {
+fn enable_gpu(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
     #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     use rten::{GpuBackend, GpuOptions};
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    let options = GpuOptions::new().tf32(tf32);
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
         #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-        "auto" => model_opts.gpu(GpuOptions::new()),
+        "auto" => model_opts.gpu(options),
         #[cfg(feature = "cuda")]
-        "cuda" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Cuda)),
+        "cuda" => model_opts.gpu(options.backend(GpuBackend::Cuda)),
         #[cfg(feature = "metal")]
-        "metal" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Metal)),
+        "metal" => model_opts.gpu(options.backend(GpuBackend::Metal)),
         #[cfg(feature = "vulkan")]
-        "vulkan" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Vulkan)),
+        "vulkan" => model_opts.gpu(options.backend(GpuBackend::Vulkan)),
         "auto" => {
             return Err(
                 "`--gpu auto` requires the \"cuda\", \"metal\" or \"vulkan\" crate feature"
@@ -579,7 +585,7 @@ fn main() {
     model_opts.prepack_weights(args.prepack);
 
     if let Some(backend) = &args.gpu
-        && let Err(err) = enable_gpu(&mut model_opts, backend)
+        && let Err(err) = enable_gpu(&mut model_opts, backend, args.gpu_tf32)
     {
         eprintln!("{err}");
         std::process::exit(1);

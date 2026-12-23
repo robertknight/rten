@@ -103,6 +103,15 @@ impl<'a> Encoder<'a> {
         })
     }
 
+    /// Set whether matrix multiplications can round their inputs to the TF32
+    /// format, if this is faster.
+    ///
+    /// This is disabled by default, and has no effect if the backend doesn't
+    /// support it.
+    pub fn set_tf32(&mut self, enabled: bool) {
+        self.commands.set_tf32(enabled);
+    }
+
     /// Create a tensor by copying elements from `data`.
     ///
     /// Panics if the length of `data` does not match the shape.

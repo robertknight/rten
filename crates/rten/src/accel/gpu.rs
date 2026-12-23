@@ -96,6 +96,7 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
 #[derive(Clone, Debug, Default)]
 pub struct GpuOptions {
     backend: Option<GpuBackend>,
+    tf32: bool,
 }
 
 impl GpuOptions {
@@ -113,6 +114,18 @@ impl GpuOptions {
         self.backend = Some(backend);
         self
     }
+
+    /// Set whether matrix multiplications and convolutions can use the TF32 format.
+    ///
+    /// This is faster, but less accurate. It rounds inputs to about 3 significant
+    /// digits. The default is false.
+    ///
+    /// This only affects the CUDA backend, with GPUs based on the Ampere
+    /// architecture or later.
+    pub fn tf32(mut self, enable: bool) -> Self {
+        self.tf32 = enable;
+        self
+    }
 }
 
 /// Run operators in `graph` on a GPU where possible.
@@ -124,7 +137,10 @@ pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) {
         None => automatic_device(),
     };
     match executor::GpuExecutor::new(connect, graph) {
-        Ok(Some(executor)) => graph.set_accelerator(Some(Arc::new(executor))),
+        Ok(Some(mut executor)) => {
+            executor.set_tf32(options.tf32);
+            graph.set_accelerator(Some(Arc::new(executor)))
+        }
         Ok(None) => {}
         Err(err) => {
             if executor::debug_enabled() {

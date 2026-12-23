@@ -126,6 +126,9 @@ pub(crate) struct CudaCommands<'a> {
     /// This is only `None` while dropping.
     queue: Option<Queue>,
     timer: Timer<cuda::CUevent>,
+
+    /// Whether matrix multiplications can use TF32.
+    tf32: bool,
 }
 
 /// Return the `transpose` and leading dimension arguments for a cuBLAS matrix,
@@ -171,6 +174,7 @@ impl<'a> CudaCommands<'a> {
             device,
             queue: Some(queue),
             timer: Timer::default(),
+            tf32: false,
         }
     }
 
@@ -325,6 +329,14 @@ impl Commands for CudaCommands<'_> {
         let inner_batch_size = to_int(inner_batch)?;
         let out_size = params.rows as usize * params.cols as usize;
 
+        let math_mode = if self.tf32 {
+            blas::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH
+        } else {
+            blas::cublasMath_t::CUBLAS_DEFAULT_MATH
+        };
+        // Safety: The handle is valid.
+        check_blas(unsafe { blas::cublasSetMathMode(self.queue().blas, math_mode) })?;
+
         self.begin_command()?;
         for outer in 0..outer_shape.iter().product() {
             let indices = [0, outer % outer_shape[0], outer / outer_shape[0]];
@@ -380,6 +392,10 @@ impl Commands for CudaCommands<'_> {
     fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
         conv_with_im2col(self, device, op, pool)
+    }
+
+    fn set_tf32(&mut self, enabled: bool) {
+        self.tf32 = enabled;
     }
 
     fn set_label(&mut self, label: Option<u32>) {
