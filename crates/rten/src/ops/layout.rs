@@ -110,7 +110,7 @@ fn checked_product(shape: &[usize]) -> Option<usize> {
 }
 
 /// Return the tensor shape resulting from broadcasting `input_shape` with `shape`.
-fn expand_output_shape(
+pub(crate) fn expand_output_shape(
     input_shape: &[usize],
     shape: &NdTensorView<i32, 1>,
 ) -> Result<SmallVec<[usize; 4]>, OpError> {
@@ -243,7 +243,8 @@ impl Operator for Expand {
     }
 }
 
-fn flattened_shape(shape: &[usize], axis: isize) -> Result<[usize; 2], OpError> {
+/// Return the output shape for a [`Flatten`] operator.
+pub(crate) fn flattened_shape(shape: &[usize], axis: isize) -> Result<[usize; 2], OpError> {
     let outer_dims = if axis == shape.len() as isize {
         shape.len()
     } else {
@@ -329,7 +330,7 @@ impl_infer_shapes!(
 /// Handling of zeros in the target shape depends on `allow_zero`. If false,
 /// the corresponding input dimension is copied, otherwise the zero is
 /// preserved in the output shape.
-fn resolve_shape(
+pub(crate) fn resolve_shape(
     input_shape: &[usize],
     shape: &NdTensorView<i32, 1>,
     allow_zero: bool,

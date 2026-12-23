@@ -140,7 +140,7 @@ fn col2im(
 /// See formulae in https://onnx.ai/onnx/operators/onnx__ConvTranspose.html.
 ///
 /// Returns a tuple of (out_shape, padding).
-fn conv_transpose_output_size_and_padding(
+pub(crate) fn conv_transpose_output_size_and_padding(
     input_shape: [usize; 2],
     kernel_shape: [usize; 2],
     padding: Padding,
