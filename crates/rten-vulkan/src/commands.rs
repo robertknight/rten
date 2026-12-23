@@ -24,8 +24,8 @@ const MIN_ROW_WORKGROUP_SIZE: usize = 32;
 const MAX_ROW_WORKGROUP_SIZE: usize = 256;
 
 /// Size of the tiles computed by each workgroup in the `matmul` kernel.
-const MATMUL_TILE: usize = 32;
-const MATMUL_WORKGROUP_SIZE: u32 = 64;
+const MATMUL_TILE: usize = 64;
+const MATMUL_WORKGROUP_SIZE: u32 = 128;
 
 /// Size of the elements in all buffers used by kernels.
 const ELEMENT_SIZE: usize = 4;

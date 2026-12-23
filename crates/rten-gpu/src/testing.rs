@@ -83,6 +83,7 @@ pub fn test_matmul(device: &dyn Device) {
         (1, 64, 64, 96),
         (2, 33, 17, 31),
         (3, 7, 100, 130),
+        (2, 70, 40, 65),
     ] {
         for flags in 0..8 {
             cases.push(Case {
