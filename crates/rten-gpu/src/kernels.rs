@@ -10,7 +10,7 @@ use crate::interface::{
     SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
 };
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
-use crate::tensor::{Tensor, broadcast_shapes};
+use crate::tensor::{Tensor, broadcast_shapes, checked_len};
 
 /// Maximum number of dimensions in elementwise operations.
 pub const MAX_DIMS: usize = 5;
@@ -264,7 +264,7 @@ impl Encoder<'_> {
 
     /// Change the shape of a tensor, copying the input if necessary.
     pub fn reshape(&mut self, a: &Tensor, shape: &[usize]) -> Result<Tensor, GpuError> {
-        if a.len() != shape.iter().product() {
+        if Some(a.len()) != checked_len(shape) {
             return Err(GpuError::InvalidArgument("shape has different length"));
         }
         Ok(self.contiguous(a)?.with_shape(shape))
@@ -518,7 +518,10 @@ impl Encoder<'_> {
                 b_batch_strides,
             },
         };
-        self.commands.matmul(&op, &mut self.pool)
+        self.use_tensors(&[a, b, out])?;
+        // Safety: The buffers are kept alive. The shapes and strides are those of the
+        // tensors.
+        unsafe { self.commands.matmul(&op, &mut self.pool) }
     }
 
     /// Copy a matmul input if the backend doesn't support its strides.
@@ -607,7 +610,10 @@ impl Encoder<'_> {
             groups: to_u32(groups)?,
             params,
         };
-        self.commands.conv(&op, &mut self.pool)?;
+        self.use_tensors(&[&a, &weights, &out])?;
+        // Safety: The buffers are kept alive. The parameters match the shapes of the
+        // tensors, which are contiguous.
+        unsafe { self.commands.conv(&op, &mut self.pool) }?;
         Ok(out)
     }
 

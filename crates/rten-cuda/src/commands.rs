@@ -265,8 +265,14 @@ impl<'a> CudaCommands<'a> {
     }
 }
 
-impl Commands for CudaCommands<'_> {
-    fn upload(&mut self, data: &[u8], pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError> {
+// Safety: `finish`, `cancel` and `drop` wait for submitted commands, and `read` copies
+// to the whole destination.
+unsafe impl Commands for CudaCommands<'_> {
+    unsafe fn upload(
+        &mut self,
+        data: &[u8],
+        pool: &mut BufferPool,
+    ) -> Result<Arc<dyn Buffer>, GpuError> {
         let buffer = pool.alloc(self.device, data.len())?;
         if data.is_empty() {
             return Ok(buffer);
@@ -283,7 +289,7 @@ impl Commands for CudaCommands<'_> {
         Ok(buffer)
     }
 
-    fn dispatch(
+    unsafe fn dispatch(
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
@@ -318,7 +324,7 @@ impl Commands for CudaCommands<'_> {
         matrix_layout(rows, cols, strides).is_some()
     }
 
-    fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         const ERROR: GpuError = GpuError::Unsupported("matrix strides");
         let params = &op.params;
         // cuBLAS reports an error if the leading dimension of the output is zero.
@@ -402,9 +408,10 @@ impl Commands for CudaCommands<'_> {
         Ok(())
     }
 
-    fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
-        conv_with_im2col(self, device, op, pool)
+        // Safety: The caller ensures that this is safe.
+        unsafe { conv_with_im2col(self, device, op, pool) }
     }
 
     fn set_tf32(&mut self, enabled: bool) {
@@ -434,7 +441,11 @@ impl Commands for CudaCommands<'_> {
         self.timer.take_timings()
     }
 
-    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
+    unsafe fn read(
+        &mut self,
+        src: BufferSlice,
+        dest: &mut [MaybeUninit<u8>],
+    ) -> Result<(), GpuError> {
         let buffer = src.downcast::<CudaBuffer>();
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
         // Safety: The source and destination are valid for this length, and

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::GpuError;
 use crate::device::{Buffer, BufferSlice};
@@ -18,6 +19,26 @@ pub(crate) fn as_bytes<T: Element>(data: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data)) }
 }
 
+/// Tracks whether a group of operations, which an encoder waits for together, has
+/// completed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Batch(Arc<AtomicBool>);
+
+impl Batch {
+    /// Record that all of the operations completed successfully.
+    pub fn set_complete(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn is_same(&self, other: &Batch) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A strided view of a buffer which the GPU can access.
 ///
 /// Cloning a tensor or changing its layout doesn't copy the elements.
@@ -25,10 +46,24 @@ pub(crate) fn as_bytes<T: Element>(data: &[T]) -> &[u8] {
 pub struct Tensor {
     buffer: Arc<dyn Buffer>,
 
+    /// Operations which write to the buffer, or `None` if it was initialized when it
+    /// was created.
+    batch: Option<Batch>,
+
     /// Offset of the first element.
     offset: usize,
     shape: Vec<usize>,
     strides: Vec<usize>,
+}
+
+/// Return the number of elements in a tensor, or `None` if its size in bytes would
+/// exceed `isize::MAX`.
+pub(crate) fn checked_len(shape: &[usize]) -> Option<usize> {
+    const MAX_LEN: usize = isize::MAX as usize / 4;
+    shape
+        .iter()
+        .try_fold(1usize, |len, size| len.checked_mul(*size))
+        .filter(|len| *len <= MAX_LEN)
 }
 
 /// Return the strides of a tensor whose elements are contiguous.
@@ -41,11 +76,19 @@ fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
 impl Tensor {
     /// Create a tensor which uses the start of a buffer.
     ///
+    /// `batch` contains the operations which write to the buffer, if it is not
+    /// already initialized.
+    ///
     /// Panics if the buffer is too small.
-    pub(crate) fn from_buffer(buffer: Arc<dyn Buffer>, shape: &[usize]) -> Tensor {
-        assert!(shape.iter().product::<usize>() * 4 <= buffer.byte_len());
+    pub(crate) fn from_buffer(
+        buffer: Arc<dyn Buffer>,
+        shape: &[usize],
+        batch: Option<Batch>,
+    ) -> Tensor {
+        assert!(checked_len(shape).is_some_and(|len| len * 4 <= buffer.byte_len()));
         Tensor {
             buffer,
+            batch,
             offset: 0,
             shape: shape.to_vec(),
             strides: contiguous_strides(shape),
@@ -116,7 +159,10 @@ impl Tensor {
     pub fn slice(&self, dim: usize, start: usize, end: usize) -> Tensor {
         assert!(start <= end && end <= self.shape[dim]);
         let mut result = self.clone();
-        result.offset += start * self.strides[dim];
+        // Keep the offset inside the buffer if the result is empty.
+        if start < end {
+            result.offset += start * self.strides[dim];
+        }
         result.shape[dim] = end - start;
         result
     }
@@ -135,7 +181,7 @@ impl Tensor {
     ///
     /// Panics if the product is different.
     pub fn split_dim(&self, dim: usize, sizes: &[usize]) -> Tensor {
-        assert_eq!(self.shape[dim], sizes.iter().product::<usize>());
+        assert_eq!(Some(self.shape[dim]), checked_len(sizes));
         let strides = contiguous_strides(sizes)
             .into_iter()
             .map(|stride| stride * self.strides[dim]);
@@ -181,7 +227,7 @@ impl Tensor {
     /// Panics if the tensor is not contiguous or the number of elements would
     /// change.
     pub(crate) fn with_shape(&self, shape: &[usize]) -> Tensor {
-        assert!(self.is_contiguous() && self.len() == shape.iter().product());
+        assert!(self.is_contiguous() && Some(self.len()) == checked_len(shape));
         Tensor {
             shape: shape.to_vec(),
             strides: contiguous_strides(shape),
@@ -192,6 +238,9 @@ impl Tensor {
     /// Return the strides to use when broadcasting this tensor to `shape`.
     pub(crate) fn broadcast_strides(&self, shape: &[usize]) -> Result<Vec<usize>, GpuError> {
         const ERROR: GpuError = GpuError::InvalidArgument("shapes can't be broadcast");
+        if checked_len(shape).is_none() {
+            return Err(GpuError::Unsupported("tensor is too large"));
+        }
         let n_pad = shape.len().checked_sub(self.ndim()).ok_or(ERROR)?;
         let mut strides = vec![0; n_pad];
         for (dim, &size) in self.shape.iter().enumerate() {
@@ -204,6 +253,15 @@ impl Tensor {
             });
         }
         Ok(strides)
+    }
+
+    pub(crate) fn buffer(&self) -> &Arc<dyn Buffer> {
+        &self.buffer
+    }
+
+    /// Return the operations which write to this tensor, if they have not completed.
+    pub(crate) fn pending_batch(&self) -> Option<&Batch> {
+        self.batch.as_ref().filter(|batch| !batch.is_complete())
     }
 
     /// Return the tensor's buffer, starting from the first element.

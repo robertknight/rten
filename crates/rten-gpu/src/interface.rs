@@ -11,8 +11,8 @@ use crate::kernels::MAX_DIMS;
 ///
 /// # Safety
 ///
-/// Types must have the same layout as the type in kernels, and must not contain
-/// padding.
+/// Types must have the same layout as the type in kernels, and must consist of 4-byte
+/// values without padding.
 pub unsafe trait Params: Copy {
     /// Return the declaration of a variable with this type in kernels.
     fn declare(name: &str) -> String;
@@ -80,8 +80,11 @@ macro_rules! params {
             $($(#[$field_meta])* $field_vis $field: $type),*
         }
 
+        // Attributes could change the layout.
+        const _: () = assert!(size_of::<$name>() == 0 $(+ size_of::<$type>())*);
+
         // Safety: Fields have the same order and types in kernels. There is no
-        // padding because all `Params` types consist of 4-byte values.
+        // padding because the size is the total size of the fields.
         unsafe impl $crate::Params for $name {
             fn declare(name: &str) -> String {
                 format!("{} {name}", stringify!($name))
@@ -277,7 +280,11 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
     }
 
     /// Record a command to run this kernel. This does nothing if the grid is empty.
-    pub fn dispatch(
+    ///
+    /// # Safety
+    ///
+    /// See [`Commands::dispatch`].
+    pub unsafe fn dispatch(
         &self,
         commands: &mut dyn Commands,
         variant: i32,
@@ -293,7 +300,8 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
             name: self.name,
             variant,
         };
-        commands.dispatch(kernel, &buffers, params.as_bytes(), grid)
+        // Safety: The caller ensures that this is safe.
+        unsafe { commands.dispatch(kernel, &buffers, params.as_bytes(), grid) }
     }
 
     fn signature(&self) -> KernelSignature {

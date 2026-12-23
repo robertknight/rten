@@ -1,10 +1,11 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 
 use crate::GpuError;
 use crate::device::{Buffer, Commands, Device, Grid};
 use crate::interface::{KernelDef, Params};
-use crate::tensor::{Element, Tensor, as_bytes};
+use crate::tensor::{Batch, Element, Tensor, as_bytes, checked_len};
 
 /// Buffers for temporary values which can be reused by later operations.
 ///
@@ -38,6 +39,13 @@ impl BufferPool {
         self.buffers.is_empty()
     }
 
+    /// Return true if a buffer was allocated from this pool.
+    fn contains(&self, buffer: &Arc<dyn Buffer>) -> bool {
+        self.buffers
+            .iter()
+            .any(|pb| std::ptr::addr_eq(Arc::as_ptr(&pb.buffer), Arc::as_ptr(buffer)))
+    }
+
     /// Return a buffer with at least the given size.
     ///
     /// The buffer may still be used by commands which have not completed, so it
@@ -56,6 +64,8 @@ impl BufferPool {
             .filter(|pb| (byte_len..=byte_len.max(4096) * 2).contains(&pb.buffer.byte_len()))
             .min_by_key(|pb| pb.buffer.byte_len());
         if let Some(unused) = unused {
+            // Pair with the release when other threads dropped their references.
+            fence(Ordering::Acquire);
             unused.last_used = self.generation;
             return Ok(unused.buffer.clone());
         }
@@ -79,17 +89,30 @@ impl BufferPool {
     }
 }
 
+const NOT_COMPLETE: GpuError =
+    GpuError::InvalidArgument("operations which write to the tensor have not completed");
+
 /// Records operations to run on the GPU.
+///
+/// The results of operations can be used by later operations in the same encoder.
+/// They can only be read, or used by other encoders, after calling
+/// [`finish`](Self::finish).
 ///
 /// Operations run in the order they are recorded. The GPU can start running them
 /// before [`finish`](Self::finish) is called.
 pub struct Encoder<'a> {
     device: &'a dyn Device,
 
-    // This is dropped before `pool`, so that commands which use the pool's
-    // buffers complete before they are freed.
+    // This is dropped before `pool` and `retained`, so that commands complete before
+    // the buffers which they use are freed.
     pub(crate) commands: Box<dyn Commands + 'a>,
     pub(crate) pool: BufferPool,
+
+    /// Buffers used by pending operations, which may not be kept alive by `pool`.
+    retained: Vec<Arc<dyn Buffer>>,
+
+    /// Operations recorded since the last call to [`finish`](Self::finish).
+    batch: Batch,
 }
 
 impl<'a> Encoder<'a> {
@@ -102,6 +125,8 @@ impl<'a> Encoder<'a> {
             device,
             commands: device.commands()?,
             pool,
+            retained: Vec::new(),
+            batch: Batch::default(),
         })
     }
 
@@ -118,22 +143,49 @@ impl<'a> Encoder<'a> {
     ///
     /// Panics if the length of `data` does not match the shape.
     pub fn tensor<T: Element>(&mut self, data: &[T], shape: &[usize]) -> Result<Tensor, GpuError> {
-        assert_eq!(data.len(), shape.iter().product::<usize>());
-        let buffer = self.commands.upload(as_bytes(data), &mut self.pool)?;
-        Ok(Tensor::from_buffer(buffer, shape))
+        assert_eq!(Some(data.len()), checked_len(shape));
+        // Safety: The buffer is kept alive by `pool` or `retained`.
+        let buffer = unsafe { self.commands.upload(as_bytes(data), &mut self.pool) }?;
+        if !self.pool.contains(&buffer) {
+            self.retained.push(buffer.clone());
+        }
+        Ok(Tensor::from_buffer(buffer, shape, Some(self.batch.clone())))
     }
 
     /// Allocate a tensor for the output of an operation.
     ///
     /// The content is unspecified until an operation writes to it.
     pub(crate) fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
-        let len: usize = shape.iter().product();
+        let len = checked_len(shape).ok_or(GpuError::Unsupported("tensor is too large"))?;
         let buffer = self.pool.alloc(self.device, len * size_of::<f32>())?;
-        Ok(Tensor::from_buffer(buffer, shape))
+        Ok(Tensor::from_buffer(buffer, shape, Some(self.batch.clone())))
     }
 
-    /// Record a kernel. This does nothing if the grid is empty, and fails if a tensor is
-    /// too large.
+    /// Prepare to record a command which uses some tensors.
+    ///
+    /// This keeps their buffers alive until the command has completed. It fails if a
+    /// tensor is too large, or is the result of an operation in another encoder which
+    /// has not completed.
+    pub(crate) fn use_tensors(&mut self, tensors: &[&Tensor]) -> Result<(), GpuError> {
+        for tensor in tensors {
+            // Kernels use 32-bit integers for the indices of elements.
+            if tensor.max_index() > u32::MAX as usize {
+                return Err(GpuError::Unsupported("tensor is too large"));
+            }
+            match tensor.pending_batch() {
+                // The buffer is in `pool` or `retained`.
+                Some(batch) if batch.is_same(&self.batch) => {}
+                Some(_) => return Err(NOT_COMPLETE),
+                None => self.retained.push(tensor.buffer().clone()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a kernel. This does nothing if the grid is empty, and fails if
+    /// [`use_tensors`](Self::use_tensors) does.
+    ///
+    /// The kernel must only access elements of `tensors`, given `params` and `grid`.
     pub(crate) fn dispatch<P: Params, const N: usize>(
         &mut self,
         kernel: &KernelDef<P, N>,
@@ -142,15 +194,11 @@ impl<'a> Encoder<'a> {
         params: &P,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        // Kernels use 32-bit integers for the indices of elements.
-        if tensors
-            .iter()
-            .any(|tensor| tensor.max_index() > u32::MAX as usize)
-        {
-            return Err(GpuError::Unsupported("tensor is too large"));
-        }
+        self.use_tensors(&tensors)?;
         let buffers = tensors.map(|tensor| tensor.data());
-        kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid)
+        // Safety: `use_tensors` keeps the buffers alive. Callers only pass parameters
+        // for which the kernel's accesses are inside the tensors.
+        unsafe { kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid) }
     }
 
     /// Set the label for operations recorded after this call.
@@ -176,17 +224,23 @@ impl<'a> Encoder<'a> {
     /// More operations can be recorded afterwards. Returns the time the GPU
     /// spent running the operations, in seconds.
     pub fn finish(&mut self) -> Result<f64, GpuError> {
-        self.commands.finish()
+        let time = self.commands.finish()?;
+        self.retained.clear();
+        std::mem::take(&mut self.batch).set_complete();
+        Ok(time)
     }
 
     /// Append the elements of a tensor to `dest` in row-major order.
     ///
-    /// The caller must wait for operations which write to the tensor to complete
-    /// first, by calling [`finish`](Self::finish).
+    /// Call [`finish`](Self::finish) first to wait for operations which write to the
+    /// tensor. This fails if they have not completed.
     ///
     /// Panics if the tensor is not contiguous.
     pub fn read<T: Element>(&mut self, tensor: &Tensor, dest: &mut Vec<T>) -> Result<(), GpuError> {
         assert!(tensor.is_contiguous());
+        if tensor.pending_batch().is_some() {
+            return Err(NOT_COMPLETE);
+        }
         let len = tensor.len();
         dest.reserve(len);
         let uninit = &mut dest.spare_capacity_mut()[..len];
@@ -198,7 +252,9 @@ impl<'a> Encoder<'a> {
             )
         };
         map_pages(bytes);
-        self.commands.read(tensor.data(), bytes)?;
+        // Safety: Operations which write to the tensor have completed, and it is not
+        // modified afterwards.
+        unsafe { self.commands.read(tensor.data(), bytes) }?;
         // Safety: `read` initialized the elements, and `Element` types can have
         // any bit pattern.
         unsafe { dest.set_len(dest.len() + len) };
@@ -214,6 +270,9 @@ impl<'a> Encoder<'a> {
     /// The encoder continues with an empty pool.
     pub fn take_pool(&mut self) -> BufferPool {
         self.commands.cancel();
+        self.retained.clear();
+        // Results of operations which were discarded can't be used.
+        self.batch = Batch::default();
         std::mem::take(&mut self.pool)
     }
 }

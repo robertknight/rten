@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::GpuError;
 use crate::encoder::BufferPool;
 use crate::interface::{MatMulParams, WindowParams};
-use crate::tensor::{Element, Tensor, as_bytes};
+use crate::tensor::{Element, Tensor, as_bytes, checked_len};
 
 /// Memory that the GPU can access.
 pub trait Buffer: Any + Debug + Send + Sync {
@@ -49,7 +49,12 @@ impl<'a> BufferSlice<'a> {
 }
 
 /// A connection to a GPU.
-pub trait Device: Debug + Send + Sync {
+///
+/// # Safety
+///
+/// Buffers must not be used by anything else when they are allocated, and must be
+/// initialized if they are created from data.
+pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
@@ -68,14 +73,11 @@ pub trait Device: Debug + Send + Sync {
 impl dyn Device + '_ {
     /// Create a tensor by copying elements from `data`.
     ///
-    /// The tensor must not be dropped until all operations which use it have
-    /// completed.
-    ///
     /// Panics if the length of `data` does not match the shape.
     pub fn tensor<T: Element>(&self, data: &[T], shape: &[usize]) -> Result<Tensor, GpuError> {
-        assert_eq!(data.len(), shape.iter().product::<usize>());
+        assert_eq!(Some(data.len()), checked_len(shape));
         let buffer = self.alloc_with_data(as_bytes(data))?;
-        Ok(Tensor::from_buffer(buffer, shape))
+        Ok(Tensor::from_buffer(buffer, shape, None))
     }
 }
 
@@ -139,21 +141,46 @@ pub struct Conv<'a> {
 /// recorded. They can start running at any time. Errors which happen while they
 /// run are reported by [`finish`](Self::finish).
 ///
-/// The caller must not free buffers until commands which use them have
-/// completed. Dropping this must wait for submitted commands to complete.
-pub trait Commands {
+/// # Safety
+///
+/// Callers rely on these properties to avoid undefined behavior:
+///
+/// - Commands only access the buffers that they are given and those which are
+///   allocated by the implementation.
+/// - Submitted commands have completed after a successful call to
+///   [`finish`](Self::finish), and after calling [`cancel`](Self::cancel) or dropping
+///   this.
+/// - A successful call to [`read`](Self::read) initializes the destination.
+pub unsafe trait Commands {
     /// Copy data, which can be empty, to the GPU.
     ///
     /// The new buffer can be used by commands which are recorded after this. It
     /// is allocated from `pool` if the copy happens in order with other
     /// commands, or is a new buffer otherwise.
-    fn upload(&mut self, data: &[u8], pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError>;
+    ///
+    /// # Safety
+    ///
+    /// The new buffer must not be freed until the copy has completed.
+    unsafe fn upload(
+        &mut self,
+        data: &[u8],
+        pool: &mut BufferPool,
+    ) -> Result<Arc<dyn Buffer>, GpuError>;
 
     /// Run a kernel. This does nothing if the grid is empty.
     ///
     /// The buffers are the kernel's first arguments, followed by `params`, which
     /// contains the kernel's parameter struct.
-    fn dispatch(
+    ///
+    /// # Safety
+    ///
+    /// - Buffers must not be freed until the command has completed. They must not be
+    ///   used at the same time by other [`Commands`], unless both only read them.
+    /// - The number and types of buffers, and the type of `params`, must match the
+    ///   kernel.
+    /// - Elements that the kernel accesses, given `params` and the grid, must be inside
+    ///   the buffers.
+    unsafe fn dispatch(
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
@@ -169,12 +196,24 @@ pub trait Commands {
     ///
     /// Fails if [`supports_matrix`](Self::supports_matrix) returns false for an
     /// input. Temporary buffers can be allocated from `pool`.
-    fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
+    ///
+    /// # Safety
+    ///
+    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
+    /// The matrices must be inside the buffers. `pool` must not be dropped until the
+    /// command has completed.
+    unsafe fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
 
     /// Compute a convolution. This does nothing if the output is empty.
     ///
     /// Temporary buffers can be allocated from `pool`.
-    fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
+    ///
+    /// # Safety
+    ///
+    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
+    /// The input, weights and output must be inside the buffers. `pool` must not be
+    /// dropped until the command has completed.
+    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
 
     /// Set whether [`matmul`](Self::matmul) can round its inputs to the TF32 format,
     /// if this is faster.
@@ -201,10 +240,18 @@ pub trait Commands {
 
     /// Copy data from the GPU.
     ///
-    /// The caller must wait for commands which write to the buffer to complete
-    /// first, by calling [`finish`](Self::finish). This initializes all of `dest`
-    /// if it succeeds, and does nothing if `dest` is empty.
+    /// This initializes all of `dest` if it succeeds, and does nothing if `dest` is
+    /// empty.
     ///
     /// Panics if `dest` is larger than `src`.
-    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError>;
+    ///
+    /// # Safety
+    ///
+    /// Commands which write to the buffer must have completed. See
+    /// [`finish`](Self::finish).
+    unsafe fn read(
+        &mut self,
+        src: BufferSlice,
+        dest: &mut [MaybeUninit<u8>],
+    ) -> Result<(), GpuError>;
 }

@@ -8,7 +8,7 @@ use rten_gpu::{
 };
 
 use crate::context::{Context, HostBuffer, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error};
-use crate::device::{VulkanDevice, vulkan_buffer};
+use crate::device::VulkanDevice;
 
 /// Number of commands to record before starting to run them.
 ///
@@ -342,6 +342,9 @@ impl<'a> VulkanCommands<'a> {
     /// Wait for submitted commands, and measure the time they took.
     fn wait(&mut self) -> Result<f64, GpuError> {
         let period = self.device.context().limits.timestamp_period as f64 * 1e-9;
+        // If commands could not be submitted, discard them before their command buffer is
+        // reset.
+        self.current = None;
         let queue = self.queue.as_mut().expect("queue should exist");
         let result = queue.wait();
         let is_complete = result.is_ok();
@@ -389,7 +392,10 @@ impl<'a> VulkanCommands<'a> {
         let mut args = Vec::with_capacity(MAX_PUSH_CONSTANTS);
         let mut descriptors = Vec::with_capacity(buffers.len());
         for slice in buffers {
-            let (descriptor, start) = vulkan_buffer(slice).descriptor(slice.byte_offset)?;
+            let (descriptor, start) = slice
+                .downcast::<VulkanBuffer>()
+                .check_context(context)
+                .descriptor(slice.byte_offset)?;
             assert!(start.is_multiple_of(ELEMENT_SIZE));
             args.extend(((start / ELEMENT_SIZE) as u32).to_ne_bytes());
             descriptors.push(descriptor);
@@ -438,6 +444,7 @@ impl<'a> VulkanCommands<'a> {
         dest: &VulkanBuffer,
         byte_offset: usize,
     ) -> Result<(), GpuError> {
+        dest.check_context(self.device.context());
         assert!(byte_offset + data.len() <= dest.byte_len());
         if data.is_empty() {
             return Ok(());
@@ -466,14 +473,20 @@ impl<'a> VulkanCommands<'a> {
     }
 }
 
-impl Commands for VulkanCommands<'_> {
-    fn upload(&mut self, data: &[u8], pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError> {
+// Safety: `finish`, `cancel` and `drop` wait for submitted commands, and `read` copies
+// to the whole destination.
+unsafe impl Commands for VulkanCommands<'_> {
+    unsafe fn upload(
+        &mut self,
+        data: &[u8],
+        pool: &mut BufferPool,
+    ) -> Result<Arc<dyn Buffer>, GpuError> {
         let buffer = pool.alloc(self.device, data.len())?;
         self.copy_to_buffer(data, buffer.downcast(), 0)?;
         Ok(buffer)
     }
 
-    fn dispatch(
+    unsafe fn dispatch(
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
@@ -518,7 +531,7 @@ impl Commands for VulkanCommands<'_> {
         true
     }
 
-    fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let params = &op.params;
         let grid = [
             (params.cols as usize).div_ceil(MATMUL_TILE),
@@ -539,9 +552,10 @@ impl Commands for VulkanCommands<'_> {
         )
     }
 
-    fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
-        conv_with_im2col(self, device, op, pool)
+        // Safety: The caller ensures that this is safe.
+        unsafe { conv_with_im2col(self, device, op, pool) }
     }
 
     fn set_label(&mut self, label: Option<u32>) {
@@ -574,8 +588,14 @@ impl Commands for VulkanCommands<'_> {
         self.timer.take_timings()
     }
 
-    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
-        let buffer = vulkan_buffer(&src);
+    unsafe fn read(
+        &mut self,
+        src: BufferSlice,
+        dest: &mut [MaybeUninit<u8>],
+    ) -> Result<(), GpuError> {
+        let buffer = src
+            .downcast::<VulkanBuffer>()
+            .check_context(self.device.context());
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
 
         let copy = |ptr: *mut u8, dest: &mut [MaybeUninit<u8>]| {

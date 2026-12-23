@@ -29,6 +29,9 @@ macro_rules! device_tests {
             test_empty_commands
             test_empty_inputs
             test_invalid_windows
+            test_drop_inputs
+            test_incomplete_operations
+            test_invalid_shapes
         );
     };
     ($run:path: $($test:ident)*) => {
@@ -677,8 +680,8 @@ pub fn test_empty_commands(device: &dyn Device) {
 
     for size in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let (params, grid) = (FillParams { value: 1. }, Grid::Elements(size));
-        FILL.dispatch(commands.as_mut(), 0, [out.data()], &params, grid)
-            .unwrap();
+        // Safety: The grid is empty.
+        unsafe { FILL.dispatch(commands.as_mut(), 0, [out.data()], &params, grid) }.unwrap();
     }
     let (params, grid) = (
         ReduceParams { row_len: 4 },
@@ -688,9 +691,8 @@ pub fn test_empty_commands(device: &dyn Device) {
         },
     );
     let buffers = [input.data(), out.data()];
-    REDUCE
-        .dispatch(commands.as_mut(), 0, buffers, &params, grid)
-        .unwrap();
+    // Safety: The grid is empty.
+    unsafe { REDUCE.dispatch(commands.as_mut(), 0, buffers, &params, grid) }.unwrap();
 
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let op = MatMul {
@@ -708,7 +710,8 @@ pub fn test_empty_commands(device: &dyn Device) {
                 ..Default::default()
             },
         };
-        commands.matmul(&op, &mut pool).unwrap();
+        // Safety: The output is empty.
+        unsafe { commands.matmul(&op, &mut pool) }.unwrap();
     }
 
     for [batch, out_channels, out_h] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
@@ -735,12 +738,15 @@ pub fn test_empty_commands(device: &dyn Device) {
                 pad_left: 0,
             },
         };
-        commands.conv(&op, &mut pool).unwrap();
+        // Safety: The output is empty.
+        unsafe { commands.conv(&op, &mut pool) }.unwrap();
     }
 
-    commands.upload(&[], &mut pool).unwrap();
+    // Safety: The buffer is kept alive by `pool`.
+    unsafe { commands.upload(&[], &mut pool) }.unwrap();
     commands.finish().unwrap();
-    commands.read(out.data(), &mut []).unwrap();
+    // Safety: Commands have completed.
+    unsafe { commands.read(out.data(), &mut []) }.unwrap();
     drop(commands);
 
     assert_eq!(eval(device, |_| Ok(out.clone())).unwrap(), [5.; 4]);
@@ -859,6 +865,94 @@ pub fn test_invalid_windows(device: &dyn Device) {
     check(eval(device, |enc| {
         enc.conv(&no_channels, &no_outputs, 0, &window([1, 1]))
     }));
+}
+
+/// Test dropping the inputs of operations before they have completed.
+pub fn test_drop_inputs(device: &dyn Device) {
+    let n = 256;
+    let data = values(n * n, 1);
+    let expected: Vec<f32> = data.iter().map(|x| -x).collect();
+    let mut other = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut results = Vec::new();
+    for _ in 0..20 {
+        let x = device.tensor(&data, &[n, n]).unwrap();
+        results.push(encoder.unary(UnaryOp::Neg, &x).unwrap());
+        drop(x);
+
+        // Use a buffer from a different encoder's pool, which must not be reused by
+        // that encoder yet.
+        let x = other.tensor(&data, &[n, n]).unwrap();
+        let x = other.unary(UnaryOp::Identity, &x).unwrap();
+        other.finish().unwrap();
+        results.push(encoder.unary(UnaryOp::Neg, &x).unwrap());
+        drop(x);
+        for _ in 0..3 {
+            let zeros = other.tensor(&vec![0f32; n * n], &[n, n]).unwrap();
+            other.unary(UnaryOp::Identity, &zeros).unwrap();
+        }
+    }
+    drop(other);
+
+    encoder.finish().unwrap();
+    for result in results {
+        let mut data: Vec<f32> = Vec::new();
+        encoder.read(&result, &mut data).unwrap();
+        assert!(data == expected);
+    }
+}
+
+/// Test that the results of operations can't be accessed before they are ready.
+pub fn test_incomplete_operations(device: &dyn Device) {
+    let x = device.tensor(&[1f32, 2.], &[2]).unwrap();
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut other = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut data: Vec<f32> = Vec::new();
+
+    let y = encoder.unary(UnaryOp::Neg, &x).unwrap();
+    let is_invalid = |err| matches!(err, GpuError::InvalidArgument(_));
+    assert!(is_invalid(encoder.read(&y, &mut data).unwrap_err()));
+    assert!(is_invalid(other.read(&y, &mut data).unwrap_err()));
+    assert!(is_invalid(other.unary(UnaryOp::Neg, &y).unwrap_err()));
+
+    encoder.finish().unwrap();
+    encoder.read(&y, &mut data).unwrap();
+    assert_eq!(data, [-1., -2.]);
+    let z = other.unary(UnaryOp::Neg, &y).unwrap();
+    other.finish().unwrap();
+    data.clear();
+    other.read(&z, &mut data).unwrap();
+    assert_eq!(data, [1., 2.]);
+
+    // Operations which may have been discarded never complete.
+    let y = encoder.unary(UnaryOp::Neg, &x).unwrap();
+    encoder.take_pool();
+    encoder.finish().unwrap();
+    assert!(is_invalid(encoder.read(&y, &mut data).unwrap_err()));
+}
+
+/// Test shapes for which the number of elements overflows.
+pub fn test_invalid_shapes(device: &dyn Device) {
+    // The products wrap to 0 and 4.
+    let huge = [1 << (usize::BITS / 2); 2];
+    let wraps_to_4 = [(1 << (usize::BITS - 2)) + 1, 4];
+
+    let panics = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    let x = device.tensor(&[1f32; 4], &[4]).unwrap();
+    let scalar = device.tensor(&[1f32], &[]).unwrap();
+    assert!(panics(&|| drop(device.tensor::<f32>(&[], &huge))));
+    assert!(panics(&|| drop(x.split_dim(0, &wraps_to_4))));
+    assert!(scalar.broadcast(&huge).is_err());
+
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    assert!(encoder.reshape(&x, &wraps_to_4).is_err());
+
+    // Slices without elements have an offset inside the buffer.
+    let x = device.tensor(&[1f32; 6], &[2, 3]).unwrap();
+    let x = x.slice(0, 2, 2).slice(1, 3, 3).permute(&[1, 0]);
+    let x = x.unsqueeze(0);
+    let result = eval(device, |enc| enc.reduce(ReduceOp::Sum, &x, 2)).unwrap();
+    assert_eq!(result, [0.]);
 }
 
 /// Print the speed of matmuls with few output rows.

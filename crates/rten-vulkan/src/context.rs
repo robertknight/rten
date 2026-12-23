@@ -67,6 +67,7 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
         let properties = instance.get_physical_device_properties(device);
         if properties.api_version < vk::API_VERSION_1_3
             || properties.limits.max_compute_work_group_invocations < 256
+            || properties.limits.max_compute_work_group_size[0] < 256
         {
             return None;
         }
@@ -364,6 +365,17 @@ impl VulkanBuffer {
             }
             Ok(result)
         }
+    }
+
+    /// Return the buffer, after checking that it can be used with a context.
+    ///
+    /// Panics if the buffer was created by a different one.
+    pub fn check_context(&self, context: &Arc<Context>) -> &VulkanBuffer {
+        assert!(
+            Arc::ptr_eq(&self.context, context),
+            "buffer should be from the same device"
+        );
+        self
     }
 
     /// Describe the part of the buffer from an offset to the end, for use by shaders.

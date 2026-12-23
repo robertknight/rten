@@ -178,7 +178,8 @@ impl MetalDevice {
     }
 }
 
-impl Device for MetalDevice {
+// Safety: Buffers are newly allocated, and are initialized from `data`.
+unsafe impl Device for MetalDevice {
     fn name(&self) -> String {
         self.device.name().to_string()
     }
@@ -396,14 +397,20 @@ impl MetalCommands<'_> {
     }
 }
 
-impl Commands for MetalCommands<'_> {
-    fn upload(&mut self, data: &[u8], _pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError> {
+// Safety: `finish`, `cancel` and `drop` wait for submitted commands, and `read` copies
+// to the whole destination.
+unsafe impl Commands for MetalCommands<'_> {
+    unsafe fn upload(
+        &mut self,
+        data: &[u8],
+        _pool: &mut BufferPool,
+    ) -> Result<Arc<dyn Buffer>, GpuError> {
         // The CPU writes to the buffer immediately, so this can't reuse one which
         // is needed by an earlier command.
         self.device.alloc_with_data(data)
     }
 
-    fn dispatch(
+    unsafe fn dispatch(
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
@@ -424,7 +431,7 @@ impl Commands for MetalCommands<'_> {
         true
     }
 
-    fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let params = MatMulKernelParams {
             matmul: op.params,
             window: WindowParams::default(),
@@ -463,7 +470,7 @@ impl Commands for MetalCommands<'_> {
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
-    fn conv(&mut self, op: &Conv, _pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn conv(&mut self, op: &Conv, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let &Conv {
             batch,
             groups,
@@ -523,7 +530,11 @@ impl Commands for MetalCommands<'_> {
         std::mem::take(&mut self.timings)
     }
 
-    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
+    unsafe fn read(
+        &mut self,
+        src: BufferSlice,
+        dest: &mut [MaybeUninit<u8>],
+    ) -> Result<(), GpuError> {
         let buffer = src.downcast::<MetalBuffer>();
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
         // Safety: The buffer uses shared storage, so `contents` is valid for

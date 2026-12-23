@@ -3,10 +3,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
-use rten_gpu::{Buffer, BufferSlice, Commands, Device, GpuError, Kernel};
+use rten_gpu::{Buffer, Commands, Device, GpuError, Kernel};
 
 use crate::commands::{Queue, VulkanCommands};
-use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error};
+use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, vk_error};
 
 macro_rules! shaders {
     ($($name:literal),* $(,)?) => {
@@ -185,8 +185,12 @@ impl VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         let device = &self.context.device;
-        // Safety: Commands which use these have completed.
+        // Safety: Commands which use these have completed. Usually they already have,
+        // but the wait is needed if `VulkanCommands` was leaked. The lock prevents the
+        // queue being used by other threads.
         unsafe {
+            let queue = self.context.queue.lock().unwrap();
+            let _ = device.queue_wait_idle(*queue);
             for pipeline in self.pipelines.lock().unwrap().values() {
                 device.destroy_pipeline(*pipeline, None);
             }
@@ -196,7 +200,8 @@ impl Drop for VulkanDevice {
     }
 }
 
-impl Device for VulkanDevice {
+// Safety: Buffers are newly allocated, and are initialized from `data`.
+unsafe impl Device for VulkanDevice {
     fn name(&self) -> String {
         self.context.name.clone()
     }
@@ -228,16 +233,11 @@ impl Device for VulkanDevice {
     }
 }
 
-/// Return the buffer that a slice refers to.
-pub(crate) fn vulkan_buffer<'a>(slice: &BufferSlice<'a>) -> &'a VulkanBuffer {
-    slice.downcast()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
-    use rten_gpu::{Device, kernel_signatures, testing};
+    use rten_gpu::{BufferPool, Device, Encoder, UnaryOp, kernel_signatures, testing};
 
     use super::{SHADERS, VulkanDevice};
     use crate::context::Context;
@@ -260,6 +260,15 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+
+    #[test]
+    #[should_panic(expected = "buffer should be from the same device")]
+    fn test_buffer_from_other_device() {
+        let devices = devices();
+        let x = (&devices[0] as &dyn Device).tensor(&[1f32], &[1]).unwrap();
+        let mut encoder = Encoder::new(&devices[1], BufferPool::new()).unwrap();
+        let _ = encoder.unary(UnaryOp::Exp, &x);
+    }
 
     #[test]
     fn test_all_kernels_have_shaders() {

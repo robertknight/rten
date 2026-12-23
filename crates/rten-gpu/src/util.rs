@@ -181,7 +181,11 @@ impl<M: HostMemory> Staging<M> {
 /// This creates a matrix for each group, with a column for each output position that
 /// contains the input elements for that position. It does nothing if the output is
 /// empty.
-pub fn conv_with_im2col(
+///
+/// # Safety
+///
+/// See [`Commands::conv`].
+pub unsafe fn conv_with_im2col(
     commands: &mut dyn Commands,
     device: &dyn Device,
     op: &Conv,
@@ -222,7 +226,9 @@ pub fn conv_with_im2col(
         kernel_len as usize,
         batch as usize * window.in_channels as usize,
     ]);
-    IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid)?;
+    // Safety: The grid covers the elements of `columns`, which is kept alive by `pool`.
+    // The caller ensures that the input is valid.
+    unsafe { IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid) }?;
 
     let matmul = MatMul {
         a: op.weights,
@@ -240,5 +246,7 @@ pub fn conv_with_im2col(
             b_batch_strides: [to_u32(matrix_len)?, to_u32(image_len)?, 0],
         },
     };
-    commands.matmul(&matmul, pool)
+    // Safety: The parameters match the size of `columns`. The caller ensures that the
+    // other buffers are valid.
+    unsafe { commands.matmul(&matmul, pool) }
 }

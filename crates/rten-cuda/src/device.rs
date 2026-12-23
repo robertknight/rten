@@ -287,7 +287,8 @@ impl Drop for CudaDevice {
     }
 }
 
-impl Device for CudaDevice {
+// Safety: Buffers are newly allocated, and are initialized from `data`.
+unsafe impl Device for CudaDevice {
     fn name(&self) -> String {
         self.name.clone()
     }
