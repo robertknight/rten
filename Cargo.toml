@@ -6,6 +6,7 @@ members = [
   "crates/rten-capi",
   "crates/rten-cli",
   "crates/rten-gpu",
+  "crates/rten-metal",
   "crates/rten-fft",
   "crates/rten-gemm",
   "crates/rten-generate",
