@@ -143,18 +143,23 @@ fn matrix_layout(
 ) -> Option<(blas::cublasOperation_t, usize)> {
     use blas::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
 
+    // The strides of an empty matrix don't matter.
+    if rows == 0 || cols == 0 {
+        return Some((CUBLAS_OP_N, cols.max(1)));
+    }
+
     // The stride of a dimension with one element doesn't matter.
-    if col_stride == 1 || cols <= 1 {
-        if rows <= 1 {
-            return Some((CUBLAS_OP_N, cols.max(1)));
-        } else if row_stride >= cols.max(1) {
+    if col_stride == 1 || cols == 1 {
+        if rows == 1 {
+            return Some((CUBLAS_OP_N, cols));
+        } else if row_stride >= cols {
             return Some((CUBLAS_OP_N, row_stride));
         }
     }
-    if row_stride == 1 || rows <= 1 {
-        if cols <= 1 {
-            return Some((CUBLAS_OP_T, rows.max(1)));
-        } else if col_stride >= rows.max(1) {
+    if row_stride == 1 || rows == 1 {
+        if cols == 1 {
+            return Some((CUBLAS_OP_T, rows));
+        } else if col_stride >= rows {
             return Some((CUBLAS_OP_T, col_stride));
         }
     }
@@ -194,7 +199,8 @@ impl<'a> CudaCommands<'a> {
         self.timer.end_section(|| queue.record_event())
     }
 
-    /// Run a kernel with a given number of blocks and threads in each block.
+    /// Run a kernel with a given number of blocks, which can be zero, and threads in
+    /// each block.
     fn launch(
         &mut self,
         kernel: Kernel,
@@ -204,6 +210,9 @@ impl<'a> CudaCommands<'a> {
         blocks: u32,
         block_size: usize,
     ) -> Result<(), GpuError> {
+        if blocks == 0 {
+            return Ok(());
+        }
         let function = self.device.kernel(kernel.name)?;
         self.begin_command()?;
 
@@ -312,6 +321,10 @@ impl Commands for CudaCommands<'_> {
     fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         const ERROR: GpuError = GpuError::Unsupported("matrix strides");
         let params = &op.params;
+        // cuBLAS reports an error if the leading dimension of the output is zero.
+        if params.rows == 0 || params.cols == 0 || params.batch_size() == 0 {
+            return Ok(());
+        }
         let layout = |rows: u32, cols: u32, strides: [u32; 2]| {
             let strides = strides.map(|stride| stride as usize);
             let (trans, stride) =

@@ -12,6 +12,8 @@ use crate::tensor::{Element, Tensor, as_bytes};
 
 /// Memory that the GPU can access.
 pub trait Buffer: Any + Debug + Send + Sync {
+    /// Return the size of the buffer. This can be larger than the size that was
+    /// requested.
     fn byte_len(&self) -> usize;
 }
 
@@ -31,6 +33,9 @@ impl dyn Buffer + '_ {
 #[derive(Copy, Clone)]
 pub struct BufferSlice<'a> {
     pub buffer: &'a dyn Buffer,
+
+    /// Offset of the first element. This must be a multiple of the element size,
+    /// which is 4 bytes for all types.
     pub byte_offset: usize,
 }
 
@@ -48,10 +53,12 @@ pub trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
-    /// Allocate a buffer. The content is unspecified.
+    /// Allocate a buffer with at least the given size, which can be zero.
+    ///
+    /// The content is unspecified.
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError>;
 
-    /// Allocate a buffer and copy `data` to it.
+    /// Allocate a buffer and copy `data`, which can be empty, to the start of it.
     fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<dyn Buffer>, GpuError>;
 
     /// Start recording commands.
@@ -83,19 +90,24 @@ pub struct Kernel {
 }
 
 /// Describes how the work done by a kernel is divided.
+///
+/// A grid is empty if `count` or any of the sizes in `Elements` is zero. Kernels
+/// don't run if the grid is empty, so it must cover everything that they write.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Grid {
     /// Each thread computes one element of a grid with this width, height and
     /// depth.
     Elements([usize; 3]),
 
-    /// A group of threads works together on each row.
+    /// A group of threads works together on each row. Rows can have a length of
+    /// zero.
     Rows { count: usize, row_len: usize },
 }
 
 /// A batch of matrix multiplications which compute `out = a @ b * alpha`.
 ///
-/// The output is contiguous.
+/// The output is written contiguously. If the depth is zero, it is filled with
+/// zeros.
 #[derive(Copy, Clone)]
 pub struct MatMul<'a> {
     pub a: BufferSlice<'a>,
@@ -106,13 +118,17 @@ pub struct MatMul<'a> {
 
 /// A 2D convolution.
 ///
-/// The input, weights and output are contiguous.
+/// The input and weights must be contiguous, and the output is written
+/// contiguously. The number of weights must fit in a `u32`.
 #[derive(Copy, Clone)]
 pub struct Conv<'a> {
     pub input: BufferSlice<'a>,
     pub weights: BufferSlice<'a>,
     pub out: BufferSlice<'a>,
     pub batch: u32,
+
+    /// Number of groups. This must not be zero, and must divide the number of input
+    /// and output channels.
     pub groups: u32,
     pub params: WindowParams,
 }
@@ -126,17 +142,17 @@ pub struct Conv<'a> {
 /// The caller must not free buffers until commands which use them have
 /// completed. Dropping this must wait for submitted commands to complete.
 pub trait Commands {
-    /// Copy data to the GPU.
+    /// Copy data, which can be empty, to the GPU.
     ///
     /// The new buffer can be used by commands which are recorded after this. It
     /// is allocated from `pool` if the copy happens in order with other
     /// commands, or is a new buffer otherwise.
     fn upload(&mut self, data: &[u8], pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError>;
 
-    /// Run a kernel.
+    /// Run a kernel. This does nothing if the grid is empty.
     ///
     /// The buffers are the kernel's first arguments, followed by `params`, which
-    /// contains the kernel's parameter struct. The grid is not empty.
+    /// contains the kernel's parameter struct.
     fn dispatch(
         &mut self,
         kernel: Kernel,
@@ -149,10 +165,13 @@ pub trait Commands {
     /// size and `[row, column]` strides.
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
 
-    /// Multiply matrices. The output is not empty.
+    /// Multiply matrices. This does nothing if the output is empty.
+    ///
+    /// Fails if [`supports_matrix`](Self::supports_matrix) returns false for an
+    /// input. Temporary buffers can be allocated from `pool`.
     fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
 
-    /// Compute a convolution. The output is not empty.
+    /// Compute a convolution. This does nothing if the output is empty.
     ///
     /// Temporary buffers can be allocated from `pool`.
     fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
@@ -172,7 +191,8 @@ pub trait Commands {
     /// Returns the time that the GPU spent on them, in seconds.
     fn finish(&mut self) -> Result<f64, GpuError>;
 
-    /// Discard commands which have not been submitted and wait for the others.
+    /// Wait for commands which have been submitted to complete. Other commands may
+    /// be discarded.
     fn cancel(&mut self);
 
     /// Return the label and GPU time in seconds of labeled commands which
@@ -181,7 +201,10 @@ pub trait Commands {
 
     /// Copy data from the GPU.
     ///
-    /// Commands which write to the buffer must have completed. This initializes
-    /// all of `dest` if it succeeds.
+    /// The caller must wait for commands which write to the buffer to complete
+    /// first, by calling [`finish`](Self::finish). This initializes all of `dest`
+    /// if it succeeds, and does nothing if `dest` is empty.
+    ///
+    /// Panics if `dest` is larger than `src`.
     fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError>;
 }

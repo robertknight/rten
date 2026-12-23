@@ -35,6 +35,7 @@ impl PoolOp {
 /// Values for each dimension are in the order `[y, x]`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Window {
+    /// Distance between positions of the window. Operations fail if this is zero.
     pub strides: [usize; 2],
     pub dilations: [usize; 2],
 
@@ -52,6 +53,10 @@ impl WindowParams {
         kernel_size: [usize; 2],
         window: &Window,
     ) -> Result<WindowParams, GpuError> {
+        // Kernels can divide by the strides.
+        if window.strides.contains(&0) {
+            return Err(GpuError::InvalidArgument("stride is zero"));
+        }
         // Kernels calculate offsets within each image as 32-bit integers.
         to_u32(in_channels * in_h * in_w)?;
         to_u32(window.out_size.iter().product())?;
@@ -372,8 +377,10 @@ impl Encoder<'_> {
     /// Normalize the last `n_dims` dimensions of a tensor to have a mean of zero
     /// and standard deviation of one, then multiply by `scale` and add `bias`.
     ///
-    /// The shapes of `scale` and `bias` must match the normalized dimensions. If
-    /// `rms` is true, values are divided by their root mean square instead.
+    /// If `rms` is true, values are divided by their root mean square instead.
+    ///
+    /// Fails if `scale` or `bias` is not contiguous, or its shape doesn't match the
+    /// normalized dimensions.
     ///
     /// Panics if `n_dims` exceeds the number of dimensions.
     pub fn layer_norm(
@@ -418,6 +425,9 @@ impl Encoder<'_> {
 
     /// Reduce the last `n_dims` dimensions to one value, and remove them.
     ///
+    /// If these dimensions are empty, the values are zero for [`ReduceOp::Sum`] and
+    /// [`ReduceOp::L2`], and unspecified for other operations.
+    ///
     /// Panics if `n_dims` exceeds the number of dimensions.
     pub fn reduce(&mut self, op: ReduceOp, a: &Tensor, n_dims: usize) -> Result<Tensor, GpuError> {
         let a = self.contiguous(a)?;
@@ -438,7 +448,8 @@ impl Encoder<'_> {
     /// Multiply the matrices in the last two dimensions of `a` and `b`, and
     /// scale the result by `alpha`.
     ///
-    /// Other dimensions are broadcast together.
+    /// Other dimensions are broadcast together. The result is filled with zeros if
+    /// the dimension that is summed over is empty.
     pub fn matmul(&mut self, a: &Tensor, b: &Tensor, alpha: f32) -> Result<Tensor, GpuError> {
         let ([a_batch @ .., rows, depth], [b_batch @ .., b_rows, cols]) = (a.shape(), b.shape())
         else {
@@ -453,7 +464,7 @@ impl Encoder<'_> {
         // If there is one `b` matrix, combine batches of `a` into one matrix.
         // This avoids partial tiles at the end of each batch.
         if b.ndim() == 2 && a.ndim() > 2 && a.is_contiguous() {
-            let total_rows = a.len() / depth;
+            let total_rows = a_batch.iter().product::<usize>() * rows;
             self.matmul_into(
                 &a.with_shape(&[total_rows, *depth]),
                 b,
@@ -473,9 +484,6 @@ impl Encoder<'_> {
         out: &Tensor,
         alpha: f32,
     ) -> Result<(), GpuError> {
-        if out.is_empty() {
-            return Ok(());
-        }
         let a = &self.supported_matrix(a)?;
         let b = &self.supported_matrix(b)?;
 
@@ -530,7 +538,7 @@ impl Encoder<'_> {
 
     /// Convolve an `[N, C, H, W]` input with `[O, C / groups, H, W]` kernels.
     ///
-    /// Panics if `groups` is zero.
+    /// Fails if `groups` is zero or doesn't divide the number of channels.
     pub fn conv(
         &mut self,
         a: &Tensor,
@@ -545,7 +553,10 @@ impl Encoder<'_> {
         else {
             return Err(GpuError::InvalidArgument("conv inputs are not 4D"));
         };
-        if group_in_channels * groups != in_channels || !out_channels.is_multiple_of(groups) {
+        if groups == 0
+            || group_in_channels * groups != in_channels
+            || !out_channels.is_multiple_of(groups)
+        {
             return Err(GpuError::InvalidArgument("conv channels don't match"));
         }
         let a = self.contiguous(a)?;
@@ -586,19 +597,17 @@ impl Encoder<'_> {
             return Ok(out);
         }
 
-        if !out.is_empty() {
-            // Backends can calculate offsets in the weights as 32-bit integers.
-            to_u32(weights.len())?;
-            let op = Conv {
-                input: a.data(),
-                weights: weights.data(),
-                out: out.data(),
-                batch: to_u32(batch)?,
-                groups: to_u32(groups)?,
-                params,
-            };
-            self.commands.conv(&op, &mut self.pool)?;
-        }
+        // Backends can calculate offsets in the weights as 32-bit integers.
+        to_u32(weights.len())?;
+        let op = Conv {
+            input: a.data(),
+            weights: weights.data(),
+            out: out.data(),
+            batch: to_u32(batch)?,
+            groups: to_u32(groups)?,
+            params,
+        };
+        self.commands.conv(&op, &mut self.pool)?;
         Ok(out)
     }
 

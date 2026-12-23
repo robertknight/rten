@@ -66,13 +66,15 @@ impl<E> Timer<E> {
         self.label
     }
 
-    /// Set the label for the next command. The current section must have ended.
+    /// Set the label for the next command. The caller must end the current section
+    /// first.
     pub fn set_label(&mut self, label: Option<u32>) {
         debug_assert!(self.start.is_none());
         self.label = label;
     }
 
-    /// Update the timings after all commands have completed.
+    /// Update the timings. The caller must end the current section and wait for all
+    /// commands to complete first.
     ///
     /// `elapsed` returns the time in seconds between two events, which are not
     /// used again. This returns the total time.
@@ -130,8 +132,10 @@ impl<M: HostMemory> Staging<M> {
 
     /// Copy data to host memory and return its location.
     ///
-    /// This is valid until [`reset`](Self::reset) is called. `alloc` is used to
-    /// allocate more memory with at least the given size.
+    /// This is valid until [`reset`](Self::reset) is called. If more memory is
+    /// needed, `alloc` is called with the minimum size to allocate.
+    ///
+    /// Panics if `alloc` returns less memory than this.
     pub fn push(
         &mut self,
         data: &[u8],
@@ -162,7 +166,8 @@ impl<M: HostMemory> Staging<M> {
         Ok((buffer, offset))
     }
 
-    /// Allow the memory to be reused. Copies from it must have completed.
+    /// Allow the memory to be reused. The caller must wait for copies from it to
+    /// complete first.
     pub fn reset(&mut self) {
         // Keep the largest buffer.
         self.buffers.sort_by_key(|buffer| buffer.byte_len());
@@ -174,7 +179,8 @@ impl<M: HostMemory> Staging<M> {
 /// Compute a convolution using a matrix multiplication.
 ///
 /// This creates a matrix for each group, with a column for each output position that
-/// contains the input elements for that position.
+/// contains the input elements for that position. It does nothing if the output is
+/// empty.
 pub fn conv_with_im2col(
     commands: &mut dyn Commands,
     device: &dyn Device,
@@ -190,6 +196,9 @@ pub fn conv_with_im2col(
     } = op;
     let rows = window.out_channels / groups;
     let cols = window.out_h * window.out_w;
+    if batch == 0 || rows == 0 || cols == 0 {
+        return Ok(());
+    }
     let kernel_len = window.kernel_h * window.kernel_w;
     let depth = window.in_channels / groups * kernel_len;
 

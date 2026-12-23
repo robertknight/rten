@@ -358,7 +358,7 @@ impl<'a> VulkanCommands<'a> {
         result.and(reset).and(time)
     }
 
-    /// Run a kernel with a given number of workgroups.
+    /// Run a kernel with a given number of workgroups, which can be zero.
     fn launch(
         &mut self,
         kernel: Kernel,
@@ -369,6 +369,9 @@ impl<'a> VulkanCommands<'a> {
         workgroup_size: u32,
     ) -> Result<(), GpuError> {
         const ERROR: GpuError = GpuError::Unsupported("tensor is too large");
+        if n_workgroups == 0 {
+            return Ok(());
+        }
         let context = self.device.context();
 
         // Kernels use 32-bit invocation indices.
@@ -589,6 +592,10 @@ impl Commands for VulkanCommands<'_> {
             return Ok(());
         }
 
+        // Copies recorded in a command buffer can't be empty.
+        if dest.is_empty() {
+            return Ok(());
+        }
         let context = self.device.context();
         let staging = context.alloc_host(dest.len())?;
         let commands = self.begin_command()?;

@@ -276,7 +276,7 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
         }
     }
 
-    /// Record a command to run this kernel. The grid must not be empty.
+    /// Record a command to run this kernel. This does nothing if the grid is empty.
     pub fn dispatch(
         &self,
         commands: &mut dyn Commands,

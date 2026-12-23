@@ -282,6 +282,7 @@ fn mtl_size([width, height, depth]: [usize; 3]) -> MTLSize {
 }
 
 impl MetalCommands<'_> {
+    /// Run a kernel. This does nothing if the grid is empty.
     fn dispatch_threads(
         &mut self,
         kernel: Kernel,
@@ -289,10 +290,13 @@ impl MetalCommands<'_> {
         params: &[u8],
         grid: ThreadGrid,
     ) -> Result<(), GpuError> {
-        let workgroup_size = match grid {
-            ThreadGrid::Threads(_) => 0,
-            ThreadGrid::Groups(_, threads) => threads as u32,
+        let (size, workgroup_size) = match grid {
+            ThreadGrid::Threads(size) => (size, 0),
+            ThreadGrid::Groups(groups, threads) => (groups, threads as u32),
         };
+        if size.contains(&0) {
+            return Ok(());
+        }
         let pipeline = self.device.pipeline(kernel, workgroup_size)?;
         let current = match &mut self.current {
             Some(current) => current,

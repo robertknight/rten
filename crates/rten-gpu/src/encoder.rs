@@ -7,6 +7,8 @@ use crate::interface::{KernelDef, Params};
 use crate::tensor::{Element, Tensor, as_bytes};
 
 /// Buffers for temporary values which can be reused by later operations.
+///
+/// A pool must only be used with one device.
 #[derive(Debug, Default)]
 pub struct BufferPool {
     buffers: Vec<PoolBuffer>,
@@ -140,13 +142,6 @@ impl<'a> Encoder<'a> {
         params: &P,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let is_empty = match grid {
-            Grid::Elements(size) => size.contains(&0),
-            Grid::Rows { count, .. } => count == 0,
-        };
-        if is_empty {
-            return Ok(());
-        }
         // Kernels use 32-bit integers for the indices of elements.
         if tensors
             .iter()
@@ -186,16 +181,13 @@ impl<'a> Encoder<'a> {
 
     /// Append the elements of a tensor to `dest` in row-major order.
     ///
-    /// Operations which write to the tensor must have completed, by calling
-    /// [`finish`](Self::finish).
+    /// The caller must wait for operations which write to the tensor to complete
+    /// first, by calling [`finish`](Self::finish).
     ///
     /// Panics if the tensor is not contiguous.
     pub fn read<T: Element>(&mut self, tensor: &Tensor, dest: &mut Vec<T>) -> Result<(), GpuError> {
         assert!(tensor.is_contiguous());
         let len = tensor.len();
-        if len == 0 {
-            return Ok(());
-        }
         dest.reserve(len);
         let uninit = &mut dest.spare_capacity_mut()[..len];
         // Safety: `uninit` is valid for this many bytes.
@@ -213,8 +205,11 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    /// Discard operations which have not been submitted, wait for the others and
-    /// return the buffer pool.
+    /// Wait for operations which have been submitted to complete and return the
+    /// buffer pool.
+    ///
+    /// Operations which have not been submitted may be discarded. Call
+    /// [`finish`](Self::finish) first if their results are needed.
     ///
     /// The encoder continues with an empty pool.
     pub fn take_pool(&mut self) -> BufferPool {

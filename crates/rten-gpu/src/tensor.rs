@@ -167,6 +167,8 @@ impl Tensor {
     }
 
     /// Insert a dimension of size one.
+    ///
+    /// Panics if `dim` is greater than the number of dimensions.
     pub fn unsqueeze(&self, dim: usize) -> Tensor {
         let mut result = self.clone();
         result.shape.insert(dim, 1);
