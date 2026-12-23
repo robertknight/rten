@@ -62,6 +62,8 @@ pub fn load(storage: Arc<ConstantStorage>, options: &ModelOptions) -> Result<Mod
         None, /* capture_env */
     )?;
 
+    let graph = options.accelerate_graph(graph);
+
     let mut weight_cache = WeightCache::new();
     if options.prepack_weights {
         graph.prepack_weights(&mut weight_cache);

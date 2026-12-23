@@ -90,6 +90,26 @@ pub struct TransformInputs {
     transforms: Vec<TransformIndex>,
 }
 
+impl TransformInputs {
+    /// Return the operator that is evaluated with the transformed inputs.
+    #[cfg(feature = "gpu")]
+    pub fn inner(&self) -> &dyn Operator {
+        self.inner.as_ref()
+    }
+
+    /// Return the index and permutation of each input that is permuted, in the
+    /// order that the permutations are applied.
+    ///
+    /// The permutation is `None` if the order of dimensions is reversed.
+    #[cfg(feature = "gpu")]
+    pub fn permutations(&self) -> impl Iterator<Item = (usize, Option<&[usize]>)> {
+        self.transforms.iter().map(|t| {
+            let Transform::Permute(PermuteInput { perm }) = &t.transform;
+            (t.input_index, perm.as_deref())
+        })
+    }
+}
+
 impl Operator for TransformInputs {
     fn name(&self) -> &str {
         &self.name

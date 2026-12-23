@@ -1,0 +1,706 @@
+//! Runs operators on the GPU.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rten_gpu::Tensor as GpuTensor;
+use rten_gpu::{BufferPool as GpuBufferPool, Device, Encoder};
+use rten_tensor::Tensor;
+use rten_tensor::prelude::*;
+use rustc_hash::FxHashMap;
+
+use super::operators::{GpuOp, InputValues, OpSupport, convert_op, unsupported};
+use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues};
+use crate::buffer_pool::{AutoReturn, BufferPool};
+use crate::env::env_flag;
+use crate::graph::{Graph, Node, NodeId, OperatorNode, TypedConstant};
+use crate::operator::{InputList, OpRunContext};
+use crate::value::{DataType, Value, ValueType, ValueView};
+
+/// Return true if debug info should be printed.
+pub fn debug_enabled() -> bool {
+    env_flag("RTEN_ACCEL_DEBUG", false)
+}
+
+/// Return true if an operator uses the values of inputs which contain floats.
+fn uses_float_values(graph: &Graph, op_node: &OperatorNode) -> bool {
+    let is_float = |id: &NodeId| {
+        let dtype = graph.get_node(*id).and_then(|node| node.dtype());
+        dtype == Some(ValueType::Tensor(DataType::Float))
+    };
+    !op_node.operator().uses_only_shape() && op_node.input_ids().iter().flatten().any(is_float)
+}
+
+/// Supported operators in a graph, and the number of unsupported ones for each
+/// operator name and reason.
+type SupportedOps<'a> = (FxHashMap<NodeId, GpuOp>, BTreeMap<(&'a str, String), usize>);
+
+/// Find operators which can run on the GPU.
+fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
+    let mut ops = FxHashMap::default();
+    let mut unsupported = BTreeMap::new();
+    for (op_id, node) in graph.iter() {
+        let Some(op_node) = node.as_operator() else {
+            continue;
+        };
+        if !uses_float_values(graph, op_node) {
+            continue;
+        }
+        match convert_op(graph, op_node) {
+            Ok(op) => {
+                ops.insert(op_id, op);
+            }
+            Err(err) => {
+                *unsupported
+                    .entry((op_node.operator().name(), err.0))
+                    .or_default() += 1;
+            }
+        }
+    }
+    promote_light_ops(graph, &mut ops);
+    (ops, unsupported)
+}
+
+/// Mark light operators as worth running on the GPU if they compute an input of
+/// an operator which is.
+///
+/// Running these on the CPU would only move the point where data is copied to
+/// the GPU. This excludes operators whose outputs are also needed by the CPU.
+fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
+    let mut queue: Vec<NodeId> = ops
+        .iter()
+        .filter(|(_, op)| op.support == OpSupport::Heavy)
+        .map(|(id, _)| *id)
+        .collect();
+    while let Some(op_id) = queue.pop() {
+        let sources: Vec<(NodeId, &OperatorNode)> = ops[&op_id]
+            .inputs
+            .iter()
+            .filter_map(|input| graph.get_source_node(input.id))
+            .collect();
+        for (source_id, source_node) in sources {
+            let used_by_cpu = source_node
+                .output_ids()
+                .iter()
+                .flatten()
+                .flat_map(|id| graph.get_consumers(*id).unwrap_or_default())
+                .any(|consumer_id| {
+                    let only_uses_shape = graph
+                        .get_node(*consumer_id)
+                        .and_then(|node| node.as_operator())
+                        .is_some_and(|op_node| op_node.operator().uses_only_shape());
+                    !only_uses_shape && !ops.contains_key(consumer_id)
+                });
+            if let Some(source) = ops.get_mut(&source_id)
+                && source.support == OpSupport::Light
+                && !used_by_cpu
+            {
+                source.support = OpSupport::Heavy;
+                queue.push(source_id);
+            }
+        }
+    }
+}
+
+/// Runs operators in a graph using the kernels in rten-gpu.
+pub struct GpuExecutor {
+    device: Arc<dyn Device>,
+
+    /// Operators which can run on the GPU.
+    ops: FxHashMap<NodeId, GpuOp>,
+
+    /// Constants used by `ops`.
+    constants: FxHashMap<NodeId, GpuTensor>,
+
+    /// Buffers for temporary values. Each concurrent run uses its own pool.
+    pools: Mutex<Vec<GpuBufferPool>>,
+
+    /// Run operators on the GPU even if this is not worthwhile.
+    always_use_gpu: bool,
+}
+
+impl std::fmt::Debug for GpuExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuExecutor")
+            .field("device", &self.device.name())
+            .field("n_ops", &self.ops.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuExecutor {
+    /// Create an executor for a graph, whose nodes must not change afterwards.
+    ///
+    /// Returns `None` if there are no operators that are worth running on the
+    /// GPU. In that case `connect` is not called.
+    pub fn new(
+        connect: impl FnOnce() -> Result<Arc<dyn Device>, AcceleratorError>,
+        graph: &Graph,
+    ) -> Result<Option<GpuExecutor>, AcceleratorError> {
+        let (ops, unsupported) = supported_ops(graph);
+        if debug_enabled() {
+            eprintln!("GPU: {} operators supported", ops.len());
+            for ((op_name, reason), count) in unsupported {
+                eprintln!("  {count} {op_name} unsupported: {reason}");
+            }
+        }
+        if !ops.values().any(|op| op.support == OpSupport::Heavy) {
+            return Ok(None);
+        }
+
+        let device = connect()?;
+        if debug_enabled() {
+            eprintln!("GPU: using {}", device.name());
+        }
+        Self::with_ops(device, graph, ops).map(Some)
+    }
+
+    /// Create an executor which runs `ops`, and copy their weights to the GPU.
+    fn with_ops(
+        device: Arc<dyn Device>,
+        graph: &Graph,
+        ops: FxHashMap<NodeId, GpuOp>,
+    ) -> Result<GpuExecutor, AcceleratorError> {
+        let mut constants = FxHashMap::default();
+        for input in ops.values().flat_map(|op| &op.inputs) {
+            if let Some(Node::Constant(constant)) = graph.get_node(input.id)
+                && let Some(view) = TypedConstant::<f32>::as_typed_view(constant)
+                && !constants.contains_key(&input.id)
+            {
+                let tensor = device.tensor(view.to_contiguous().data(), view.shape())?;
+                constants.insert(input.id, tensor);
+            }
+        }
+        Ok(GpuExecutor {
+            device,
+            ops,
+            constants,
+            pools: Mutex::new(Vec::new()),
+            always_use_gpu: false,
+        })
+    }
+
+    /// Create an executor which runs as many operators as possible on the GPU,
+    /// and fails if the GPU can't run an operator with floating point inputs.
+    #[cfg(test)]
+    pub fn new_for_testing(
+        device: Arc<dyn Device>,
+        graph: &Graph,
+    ) -> Result<GpuExecutor, AcceleratorError> {
+        let (ops, unsupported) = supported_ops(graph);
+        if let Some(((_, reason), _)) = unsupported.into_iter().next() {
+            return Err(AcceleratorError(reason));
+        }
+        let mut executor = Self::with_ops(device, graph, ops)?;
+        executor.always_use_gpu = true;
+        Ok(executor)
+    }
+}
+
+impl Accelerator for GpuExecutor {
+    fn start_run(&self, profile: bool) -> Result<Box<dyn AcceleratorRun + '_>, AcceleratorError> {
+        let pool = self.pools.lock().unwrap().pop().unwrap_or_default();
+        Ok(Box::new(GpuRun {
+            executor: self,
+            encoder: Encoder::new(self.device.as_ref(), pool)?,
+            tensors: FxHashMap::default(),
+            profile,
+            debug: debug_enabled(),
+            verify: env_flag("RTEN_ACCEL_VERIFY", false),
+            stats: Stats::default(),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    /// Time in seconds that the GPU spent running operators.
+    gpu_time: f64,
+
+    n_ops: usize,
+
+    /// Number of times that the CPU waited for the GPU.
+    n_waits: usize,
+
+    /// Number of values copied from the GPU.
+    n_reads: usize,
+}
+
+struct GpuRun<'a> {
+    executor: &'a GpuExecutor,
+    encoder: Encoder<'a>,
+
+    /// Values in GPU memory, other than constants.
+    tensors: FxHashMap<NodeId, GpuTensor>,
+
+    /// Record the time taken by each operator.
+    profile: bool,
+
+    debug: bool,
+    verify: bool,
+    stats: Stats,
+}
+
+impl GpuRun<'_> {
+    /// Get a value or constant, copying it to the GPU if necessary.
+    fn tensor(
+        &mut self,
+        id: NodeId,
+        host_values: &HostValues,
+        pool: &BufferPool,
+    ) -> Result<GpuTensor, AcceleratorError> {
+        let existing = self.executor.constants.get(&id);
+        if let Some(tensor) = existing.or_else(|| self.tensors.get(&id)) {
+            return Ok(tensor.clone());
+        }
+        let Some(ValueView::FloatTensor(view)) = host_values(id) else {
+            return unsupported("expected float input");
+        };
+        let data = view.to_contiguous_in(pool).auto_return(pool);
+        let tensor = self.encoder.tensor(data.data(), data.shape())?;
+        // Keep the tensor in case it is used again.
+        self.tensors.insert(id, tensor.clone());
+        Ok(tensor)
+    }
+
+    fn encode(
+        &mut self,
+        op: &GpuOp,
+        op_node: &OperatorNode,
+        host_values: &HostValues,
+        pool: &BufferPool,
+    ) -> Result<(), AcceleratorError> {
+        let tensors = op
+            .inputs
+            .iter()
+            .map(|input| {
+                let tensor = self.tensor(input.id, host_values, pool)?;
+                Ok(match &input.perm {
+                    Some(perm) => tensor.permute(perm),
+                    None => tensor,
+                })
+            })
+            .collect::<Result<Vec<_>, AcceleratorError>>()?;
+        let inputs = InputValues {
+            tensors,
+            host_values,
+        };
+        let outputs = (op.encode)(&inputs, &mut self.encoder)?;
+        for (id, output) in op_node.output_ids().iter().zip(outputs) {
+            if let Some(id) = id {
+                self.tensors.insert(*id, output);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run an operator on the CPU, using the same inputs as the GPU, and print
+    /// the largest difference between the results.
+    fn print_diff(
+        &mut self,
+        op_node: &OperatorNode,
+        host_values: &HostValues,
+        pool: &BufferPool,
+    ) -> Result<(), AcceleratorError> {
+        let input_ids: Vec<NodeId> = op_node.input_ids().iter().copied().flatten().collect();
+        let gpu_inputs: FxHashMap<NodeId, Value> =
+            self.read(&input_ids, pool)?.into_iter().collect();
+        let mut inputs = InputList::new();
+        for id in op_node.input_ids() {
+            inputs.push_optional(id.and_then(|id| match gpu_inputs.get(&id) {
+                Some(value) => Some(value.as_view()),
+                None => host_values(id),
+            }));
+        }
+        let ctx = OpRunContext::new(pool, &inputs, op_node.output_mask());
+        let expected = op_node.operator().run(&ctx)?;
+
+        for (id, expected) in op_node.output_ids().iter().zip(expected) {
+            let Some(id) = id else {
+                continue;
+            };
+            let actual = self.read(&[*id], pool)?.pop().map(|(_, value)| value);
+            let actual: Option<Tensor<f32>> = actual.and_then(|value| value.into_tensor());
+            let (Some(actual), Some(expected)) = (actual, expected.into_tensor::<f32>()) else {
+                continue;
+            };
+            let result = if actual.shape() == expected.shape() {
+                let (max_diff, nan_mismatches) = max_difference(&actual, &expected);
+                let max_value = expected.iter().fold(0f32, |max, x| max.max(x.abs()));
+                format!(
+                    "max difference from CPU {max_diff}, max value {max_value}, {nan_mismatches} NaN mismatches"
+                )
+            } else {
+                format!(
+                    "shape {:?} differs from CPU shape {:?}",
+                    actual.shape(),
+                    expected.shape()
+                )
+            };
+            eprintln!(
+                "GPU: {} ({}): {result}",
+                op_node.operator().name(),
+                op_node.name().unwrap_or_default(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Return the largest difference between corresponding elements in two tensors,
+/// and the number of elements where only one is NaN.
+fn max_difference(a: &Tensor<f32>, b: &Tensor<f32>) -> (f32, usize) {
+    let mut max_diff = 0f32;
+    let mut nan_mismatches = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x.is_nan() != y.is_nan() {
+            nan_mismatches += 1;
+        } else if x != y && !x.is_nan() {
+            max_diff = max_diff.max((x - y).abs());
+        }
+    }
+    (max_diff, nan_mismatches)
+}
+
+impl AcceleratorRun for GpuRun<'_> {
+    fn run_op(
+        &mut self,
+        op_id: NodeId,
+        op_node: &OperatorNode,
+        host_values: &HostValues,
+        pool: &BufferPool,
+    ) -> Result<bool, AcceleratorError> {
+        let executor = self.executor;
+        let Some(op) = executor.ops.get(&op_id) else {
+            return Ok(false);
+        };
+
+        // Don't copy values to the GPU for a small amount of work.
+        let worthwhile = op.support == OpSupport::Heavy
+            || executor.always_use_gpu
+            || op
+                .inputs
+                .iter()
+                .any(|input| self.tensors.contains_key(&input.id));
+        if !worthwhile {
+            return Ok(false);
+        }
+
+        if self.profile {
+            self.encoder.set_label(Some(op_id.as_u32()));
+        }
+        let result = self.encode(op, op_node, host_values, pool);
+        if self.profile {
+            self.encoder.set_label(None);
+        }
+        match result {
+            Ok(()) => {}
+            // Report failures in tests, as using the CPU would hide them.
+            Err(err) if cfg!(test) => return Err(err),
+            Err(err) => {
+                if self.debug {
+                    eprintln!(
+                        "GPU: using CPU for {} because {err}",
+                        op_node.name().unwrap_or_default()
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        self.stats.n_ops += 1;
+        if self.verify {
+            self.print_diff(op_node, host_values, pool)?;
+        }
+        Ok(true)
+    }
+
+    fn shape(&self, id: NodeId) -> Option<&[usize]> {
+        self.tensors.get(&id).map(|tensor| tensor.shape())
+    }
+
+    fn read(
+        &mut self,
+        ids: &[NodeId],
+        pool: &BufferPool,
+    ) -> Result<Vec<(NodeId, Value)>, AcceleratorError> {
+        let mut tensors = Vec::new();
+        for id in ids {
+            if let Some(tensor) = self.tensors.get(id) {
+                tensors.push((*id, self.encoder.contiguous(tensor)?));
+            }
+        }
+        if tensors.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.stats.gpu_time += self.encoder.finish()?;
+        self.stats.n_waits += 1;
+        self.stats.n_reads += tensors.len();
+        tensors
+            .into_iter()
+            .map(|(id, tensor)| {
+                let mut data: Vec<f32> = pool.alloc(tensor.len());
+                self.encoder.read(&tensor, &mut data)?;
+                Ok((id, Tensor::from_data(tensor.shape(), data).into()))
+            })
+            .collect()
+    }
+
+    fn take_timings(&mut self) -> Result<Vec<(NodeId, Duration)>, AcceleratorError> {
+        self.stats.gpu_time += self.encoder.finish()?;
+        let mut times: BTreeMap<u32, f64> = BTreeMap::new();
+        for (label, seconds) in self.encoder.take_timings() {
+            *times.entry(label).or_default() += seconds;
+        }
+        Ok(times
+            .into_iter()
+            .map(|(label, seconds)| (NodeId::from_u32(label), Duration::from_secs_f64(seconds)))
+            .collect())
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        self.tensors.remove(&id);
+    }
+}
+
+impl Drop for GpuRun<'_> {
+    fn drop(&mut self) {
+        if self.debug {
+            let Stats {
+                gpu_time,
+                n_ops,
+                n_waits,
+                n_reads,
+            } = self.stats;
+            eprintln!(
+                "GPU: ran {n_ops} operators. GPU time {:.2}ms, {n_waits} waits, {n_reads} values read",
+                gpu_time * 1000.,
+            );
+        }
+
+        // Release this run's buffers, so they can be reused by the next one.
+        self.tensors.clear();
+        let mut pools = self.executor.pools.lock().unwrap();
+        pools.push(self.encoder.take_pool());
+
+        // Trim all unused pools, so that memory is freed after a period when there
+        // were more concurrent runs.
+        pools.retain_mut(|pool| {
+            pool.trim();
+            !pool.is_empty()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rten_gpu::Device;
+    use rten_tensor::Tensor;
+    use rten_tensor::prelude::*;
+    use rten_tensor::rng::XorShiftRng;
+    use rten_tensor::test_util::expect_equal_with_tolerance;
+
+    use super::{GpuExecutor, OpSupport};
+    use crate::accel::test_ops::{check_op_case, op_cases};
+    use crate::graph::builder::{Expr, OutputMeta};
+    use crate::graph::{Dimension, Graph, NodeId};
+    use crate::operator::Operator;
+    use crate::ops;
+    use crate::value::{DataType, Value, ValueType};
+
+    /// Return a device for each backend that is enabled.
+    fn devices() -> Vec<Arc<dyn Device>> {
+        vec![
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            crate::accel::gpu::GpuBackend::Metal
+                .shared_device()
+                .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn test_ops() {
+        for device in devices() {
+            for case in op_cases() {
+                let name = case.name;
+                let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph)
+                    .unwrap_or_else(|err| panic!("{name}: {err}"));
+                check_op_case(Arc::new(executor), case);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gather_indices() {
+        for device in devices() {
+            check_gather_indices(device);
+        }
+    }
+
+    fn check_gather_indices(device: Arc<dyn Device>) {
+        let weights = Tensor::from([[1f32, 2.], [3., 4.], [5., 6.]]);
+        let indices = Expr::value_with_info(
+            "indices",
+            ValueType::Tensor(DataType::Int32),
+            &[Dimension::Symbolic("n".to_string())],
+        );
+        let shape = vec![Dimension::Symbolic("n".to_string()), Dimension::Fixed(2)];
+        let rows = Expr::constant(weights).apply(
+            ops::Gather { axis: 0 },
+            std::slice::from_ref(&indices),
+            &[OutputMeta::Meta((DataType::Float, shape))],
+        );
+        let mut graph = Expr::make_graph([indices], [rows]);
+        let executor = GpuExecutor::new_for_testing(device, &graph).unwrap();
+        graph.set_accelerator(Some(Arc::new(executor)));
+
+        let run = |indices: &[i32]| {
+            let inputs = vec![(graph.input_ids()[0], Tensor::from(indices.to_vec()).into())];
+            graph.run(inputs, graph.output_ids(), None, None)
+        };
+
+        let mut outputs = run(&[2, -3]).unwrap();
+        let output: Tensor<f32> = Value::try_into(outputs.remove(0)).unwrap();
+        assert_eq!(output, Tensor::from([[5., 6.], [1., 2.]]));
+
+        // Invalid indices are not passed to the GPU.
+        for invalid in [3, -4] {
+            let err = run(&[0, invalid]).unwrap_err().to_string();
+            assert!(err.contains("invalid index"), "unexpected error {err}");
+        }
+    }
+
+    #[test]
+    fn test_requires_heavy_operator() {
+        for device in devices() {
+            check_requires_heavy_operator(device);
+        }
+    }
+
+    fn check_requires_heavy_operator(device: Arc<dyn Device>) {
+        let n = Dimension::Symbolic("n".to_string());
+        for (cols, expected) in [(4, false), (1024, true)] {
+            let x = Expr::value_with_info(
+                "x",
+                ValueType::Tensor(DataType::Float),
+                &[n.clone(), Dimension::Fixed(64)],
+            );
+            let weights = Expr::constant(Tensor::<f32>::zeros(&[64, cols]));
+            let output = x.binary(ops::MatMul {}, weights);
+            let graph = Expr::make_graph([x], [output]);
+            let executor = GpuExecutor::new(|| Ok(device.clone()), &graph).unwrap();
+            assert_eq!(executor.is_some(), expected);
+        }
+    }
+
+    /// Test a graph which moves values between the GPU and CPU.
+    #[test]
+    fn test_mixed_graph() {
+        for device in devices() {
+            check_mixed_graph(device);
+        }
+    }
+
+    fn check_mixed_graph(device: Arc<dyn Device>) {
+        let mut graph = Graph::new();
+        let float = Some(ValueType::Tensor(DataType::Float));
+        let int = Some(ValueType::Tensor(DataType::Int32));
+        let n = Dimension::Symbolic("n".to_string());
+        let shape = |cols| Some(vec![n.clone(), Dimension::Fixed(cols)]);
+        let value = |graph: &mut Graph, name, shape, dtype| {
+            graph.add_value(Some(name), shape, dtype).unwrap()
+        };
+        let x = value(&mut graph, "x", shape(64), float);
+        let scaled = value(&mut graph, "scaled", shape(64), float);
+        let hidden = value(&mut graph, "hidden", shape(1024), float);
+        let dims = value(&mut graph, "dims", Some(vec![Dimension::Fixed(2)]), int);
+        let rounded = value(&mut graph, "rounded", shape(1024), float);
+        let branch = value(&mut graph, "branch", shape(1024), float);
+        let sum = value(&mut graph, "sum", shape(1024), float);
+
+        let half = graph
+            .add_constant(Some("half"), Tensor::from(0.5f32).into_arc())
+            .unwrap();
+        let weights = Tensor::<f32>::rand(&[64, 1024], &mut XorShiftRng::new(1234));
+        let weights = graph
+            .add_constant(Some("weights"), weights.into_arc())
+            .unwrap();
+        let cond = graph
+            .add_constant(Some("cond"), Tensor::from(1i32).into_arc())
+            .unwrap();
+        let subgraph = || {
+            let mut subgraph = Graph::new();
+            let hidden = subgraph.add_value(Some("hidden"), None, None).unwrap();
+            let (_, output) = subgraph
+                .add_simple_op("neg", ops::Neg {}, &[hidden])
+                .unwrap();
+            subgraph.set_captures(&[hidden]);
+            subgraph.set_output_ids(&[output]);
+            subgraph
+        };
+        let if_op = ops::If {
+            then_branch: subgraph(),
+            else_branch: subgraph(),
+        };
+
+        let mut add_op = |name, op: Arc<dyn Operator + Send + Sync>, inputs: &[NodeId], output| {
+            let inputs: Vec<_> = inputs.iter().copied().map(Some).collect();
+            graph
+                .add_op(Some(name), op, &inputs, &[Some(output)])
+                .unwrap()
+        };
+        let scale_op = add_op("scale", Arc::new(ops::Mul {}), &[x, half], scaled);
+        let matmul_op = add_op(
+            "matmul",
+            Arc::new(ops::MatMul {}),
+            &[scaled, weights],
+            hidden,
+        );
+        let shape_op = ops::Shape {
+            start: None,
+            end: None,
+        };
+        add_op("shape", Arc::new(shape_op), &[hidden], dims);
+        // These operators run on the CPU.
+        add_op("round", Arc::new(ops::Round {}), &[hidden], rounded);
+        add_op("if", Arc::new(if_op), &[cond], branch);
+        let add_id = add_op("add", Arc::new(ops::Add {}), &[rounded, branch], sum);
+        graph.set_input_ids(&[x]);
+        graph.set_output_ids(&[sum, dims]);
+
+        let executor = GpuExecutor::new(|| Ok(device), &graph).unwrap().unwrap();
+        let support = |op_id| executor.ops.get(&op_id).map(|op| op.support);
+        // This computes the input for a heavy operator.
+        assert_eq!(support(scale_op), Some(OpSupport::Heavy));
+        assert_eq!(support(matmul_op), Some(OpSupport::Heavy));
+        assert_eq!(support(add_id), Some(OpSupport::Light));
+        assert_eq!(executor.ops.len(), 3);
+        let executor = Arc::new(executor);
+
+        let input = Tensor::<f32>::rand(&[3, 64], &mut XorShiftRng::new(5678));
+        let mut run = |outputs: &[NodeId], accelerator| {
+            graph.set_accelerator(accelerator);
+            graph
+                .run(vec![(x, input.view().into())], outputs, None, None)
+                .unwrap()
+        };
+        // `hidden` and `scaled` are intermediate values.
+        let outputs = [sum, dims, hidden, scaled];
+        let expected = run(&outputs, None);
+        for _ in 0..2 {
+            let actual = run(&outputs, Some(executor.clone()));
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.into_iter().zip(&expected) {
+                match (actual, expected) {
+                    (Value::FloatTensor(actual), Value::FloatTensor(expected)) => {
+                        expect_equal_with_tolerance(&actual, expected, 1e-4, 0.).unwrap();
+                    }
+                    (actual, expected) => assert_eq!(&actual, expected),
+                }
+            }
+        }
+    }
+}

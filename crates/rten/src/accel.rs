@@ -19,6 +19,13 @@ use crate::buffer_pool::BufferPool;
 use crate::graph::{NodeId, OperatorNode};
 use crate::value::{Value, ValueView};
 
+#[cfg(feature = "gpu")]
+// This is unused if no backends are enabled.
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+pub mod gpu;
+#[cfg(all(test, feature = "gpu"))]
+mod test_ops;
+
 /// Errors running operators on an accelerator.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcceleratorError(pub String);

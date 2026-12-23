@@ -1,0 +1,650 @@
+//! Graphs for testing that accelerators give the same results as the CPU.
+
+use std::sync::Arc;
+
+use rten_tensor::Tensor;
+use rten_tensor::prelude::*;
+use rten_tensor::test_util::expect_equal_with_tolerance;
+
+use super::Accelerator;
+use crate::graph::builder::{Expr, OutputMeta};
+use crate::graph::{Dimension, Graph};
+use crate::infer_shapes::{InferShapeOptions, Shape, infer_shapes};
+use crate::ops;
+use crate::ops::transform_inputs::TransformInputsBuilder;
+use crate::value::{DataType, ValueType};
+
+fn float_input(name: &str, shape: &[Dimension]) -> Expr {
+    Expr::value_with_info(name, ValueType::Tensor(DataType::Float), shape)
+}
+
+fn seq_dim() -> Dimension {
+    Dimension::Symbolic("seq".to_string())
+}
+
+/// Set the shapes and types of values in the graph.
+fn add_shapes(graph: &mut Graph) {
+    let result = infer_shapes(graph, InferShapeOptions::default()).unwrap();
+    for (id, shape) in result.shapes {
+        if let Shape::Shape(shape) = shape {
+            graph.update_value_shape(id, shape);
+        }
+    }
+    for (id, value_type) in result.types {
+        graph.update_value_type(id, value_type);
+    }
+}
+
+/// Return a tensor with values in `[-1, 1]`.
+fn test_tensor(shape: &[usize], seed: usize) -> Tensor {
+    let len: usize = shape.iter().product();
+    let data: Vec<f32> = (0..len)
+        .map(|i| ((i * 7919 + seed * 104_729) % 2003) as f32 / 1001. - 1.)
+        .collect();
+    Tensor::from_data(shape, data)
+}
+
+/// Size of inputs' fixed dimensions. This is a multiple of 16.
+const N_COLS: usize = 96;
+
+/// Sizes of the flexible dimension to test.
+const SIZES: [usize; 3] = [1, 5, 128];
+
+/// A graph which tests one operator.
+pub struct Case {
+    pub name: &'static str,
+
+    /// Graph with inputs named `x`, with shape `[seq, N_COLS]`, and/or `y`, with
+    /// shape `[seq, 2, N_COLS / 2]`.
+    pub graph: Graph,
+}
+
+/// Create graphs which test each supported operator.
+pub fn op_cases() -> Vec<Case> {
+    let half = N_COLS as i32 / 2;
+    let a = float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]);
+    let b = float_input(
+        "y",
+        &[seq_dim(), Dimension::Fixed(2), Dimension::Fixed(N_COLS / 2)],
+    );
+
+    let ints = |values: &[i32]| Expr::constant(Tensor::from(values.to_vec()));
+    let floats = |shape: &[usize]| Expr::constant(test_tensor(shape, 3));
+
+    let mut cases = Vec::new();
+    let mut add_case = |name, inputs: &[&Expr], outputs: &[Expr]| {
+        let inputs: Vec<Expr> = inputs.iter().map(|input| (*input).clone()).collect();
+        let mut graph = Expr::make_graph(inputs, outputs);
+        add_shapes(&mut graph);
+        cases.push(Case { name, graph });
+    };
+
+    macro_rules! unary_case {
+        ($op:expr) => {{
+            add_case(stringify!($op), &[&a], &[a.unary($op)]);
+        }};
+    }
+    unary_case!(ops::Erf {});
+    unary_case!(ops::Exp {});
+    unary_case!(ops::Gelu { approximate: false });
+    unary_case!(ops::Gelu { approximate: true });
+    unary_case!(ops::Identity {});
+    unary_case!(ops::Neg {});
+    unary_case!(ops::Sigmoid {});
+    unary_case!(ops::Silu {});
+    unary_case!(ops::Tanh {});
+    unary_case!(ops::Transpose { perm: None });
+    unary_case!(ops::Softmax {
+        axis: -1,
+        flush_nans_to_zero: false
+    });
+    unary_case!(ops::ReduceMean {
+        axes: Some(vec![-1]),
+        keep_dims: true,
+        noop_with_empty_axes: false,
+    });
+
+    add_case(
+        "Sqrt",
+        &[&a],
+        &[(a.clone() * a.clone()).unary(ops::Sqrt {})],
+    );
+    unary_case!(ops::Relu {});
+    add_case("Add", &[&a], &[a.clone() + floats(&[N_COLS])]);
+    add_case("Sub", &[&a], &[Expr::constant(1.) - a.clone()]);
+    add_case("Mul", &[&a], &[a.clone() * a.clone()]);
+    add_case("Div", &[&a], &[a.clone() / Expr::constant(3.)]);
+
+    add_case(
+        "MatMul constant",
+        &[&a],
+        &[a.binary(ops::MatMul {}, floats(&[N_COLS, 32]))],
+    );
+    add_case(
+        "FusedMatMul constant with alpha and bias",
+        &[&a],
+        &[a.apply(
+            ops::FusedMatMul { alpha: Some(0.5) },
+            &[floats(&[N_COLS, 32]), floats(&[32])],
+            &[OutputMeta::Meta((
+                DataType::Float,
+                vec![seq_dim(), Dimension::Fixed(32)],
+            ))],
+        )],
+    );
+    let transposed_matmul = TransformInputsBuilder::new()
+        .permute(1, Some(vec![1, 0]))
+        .build(Arc::new(ops::MatMul {}));
+    add_case(
+        "MatMul with transposed input",
+        &[&a],
+        &[a.apply(
+            transposed_matmul,
+            std::slice::from_ref(&a),
+            &[OutputMeta::Meta((
+                DataType::Float,
+                vec![seq_dim(), seq_dim()],
+            ))],
+        )],
+    );
+
+    for (name, bias) in [
+        ("LayerNormalization", false),
+        ("LayerNormalization with bias", true),
+    ] {
+        let mut params = vec![floats(&[N_COLS])];
+        if bias {
+            params.push(floats(&[N_COLS]));
+        }
+        let op = ops::LayerNormalization {
+            axis: -1,
+            epsilon: Some(1e-5),
+        };
+        add_case(name, &[&a], &[a.apply(op, &params, &[OutputMeta::NoMeta])]);
+    }
+
+    let reshape =
+        |x: &Expr, shape: &[i32]| x.binary(ops::Reshape { allow_zero: false }, ints(shape));
+    add_case("Reshape", &[&a], &[reshape(&a, &[-1, 2, half])]);
+    add_case(
+        "Unsqueeze",
+        &[&a],
+        &[a.binary(ops::Unsqueeze {}, ints(&[1]))],
+    );
+    add_case(
+        "Concat",
+        &[&a],
+        &[a.binary(ops::Concat { axis: -1 }, a.unary(ops::Neg {}))],
+    );
+    add_case(
+        "Slice",
+        &[&a],
+        &[a.apply(
+            ops::Slice {},
+            &[ints(&[-32]), ints(&[i32::MAX]), ints(&[1])],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    let split = a.apply(
+        ops::Split {
+            axis: -1,
+            num_outputs: None,
+        },
+        &[ints(&[32, N_COLS as i32 - 32])],
+        &[OutputMeta::NoMeta, OutputMeta::NoMeta],
+    );
+    add_case("Split", &[&a], &[split.output(0), split.output(1)]);
+
+    let selected = b
+        .unary(ops::Tanh {})
+        .apply(
+            ops::Slice {},
+            &[ints(&[1]), ints(&[2]), ints(&[1])],
+            &[OutputMeta::NoMeta],
+        )
+        .binary(ops::Squeeze {}, ints(&[1]))
+        .apply(
+            ops::Slice {},
+            &[ints(&[half / 2]), ints(&[half]), ints(&[1])],
+            &[OutputMeta::NoMeta],
+        );
+    add_case(
+        "Slice, Squeeze, Slice",
+        &[&a, &b],
+        &[a.unary(ops::Tanh {}), selected],
+    );
+    add_case(
+        "Gather scalar",
+        &[&a, &b],
+        &[
+            a.unary(ops::Tanh {}),
+            b.binary(ops::Gather { axis: 1 }, Expr::constant(-1)),
+        ],
+    );
+
+    unary_case!(ops::Abs {});
+    unary_case!(ops::Cos {});
+    unary_case!(ops::Sin {});
+    unary_case!(ops::Ceil {});
+    unary_case!(ops::Floor {});
+    unary_case!(ops::Softplus {});
+    unary_case!(ops::LeakyRelu { alpha: 0.1 });
+    unary_case!(ops::Elu { alpha: 0.5 });
+    unary_case!(ops::Swish { alpha: 1.5 });
+    unary_case!(ops::HardSigmoid {
+        alpha: 0.2,
+        beta: 0.5
+    });
+    unary_case!(ops::Flatten { axis: 0 });
+    let positive = a.unary(ops::Exp {});
+    add_case("Log", &[&a], &[positive.unary(ops::Log {})]);
+    add_case("Reciprocal", &[&a], &[positive.unary(ops::Reciprocal {})]);
+    add_case(
+        "Clip",
+        &[&a],
+        &[a.apply(
+            ops::Clip {},
+            &[Expr::constant(-0.5), Expr::constant(0.25)],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    // The first input contains negative values.
+    add_case("Pow", &[&a], &[a.binary(ops::Pow {}, Expr::constant(2.))]);
+    add_case("Min", &[&a], &[a.binary(ops::Min {}, floats(&[N_COLS]))]);
+    add_case("Max", &[&a], &[a.binary(ops::Max {}, floats(&[N_COLS]))]);
+
+    macro_rules! reduce_case {
+        ($op:ident) => {
+            add_case(
+                stringify!($op),
+                &[&b],
+                &[b.unary(ops::$op {
+                    axes: Some(vec![1]),
+                    keep_dims: false,
+                    noop_with_empty_axes: false,
+                })],
+            )
+        };
+    }
+    reduce_case!(ReduceSum);
+    reduce_case!(ReduceL2);
+    reduce_case!(ReduceMax);
+
+    add_case(
+        "RMSNormalization",
+        &[&a],
+        &[a.binary(
+            ops::RMSNormalization {
+                axis: -1,
+                epsilon: Some(1e-5),
+            },
+            floats(&[N_COLS]),
+        )],
+    );
+    add_case(
+        "InstanceNormalization",
+        &[&b],
+        &[b.apply(
+            ops::InstanceNormalization { epsilon: None },
+            &[floats(&[2]), floats(&[2])],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    add_case(
+        "Gemm",
+        &[&a],
+        &[a.apply(
+            ops::Gemm {
+                alpha: 0.5,
+                beta: 2.,
+                transpose_a: false,
+                transpose_b: true,
+            },
+            &[floats(&[32, N_COLS]), floats(&[32])],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    add_case(
+        "Einsum",
+        &[&b],
+        &[b.binary(
+            ops::Einsum {
+                equation: "shw,hkw->ksh".to_string(),
+            },
+            floats(&[2, 7, N_COLS / 2]),
+        )],
+    );
+    for transpose_rhs in [false, true] {
+        let lhs = reshape(&a, &[-1, 4, 2, half / 4]);
+        let rhs = if transpose_rhs {
+            reshape(&a, &[-1, 2, 4, half / 4])
+        } else {
+            reshape(&a, &[-1, 2, half / 4, 4])
+        };
+        let shape = vec![
+            seq_dim(),
+            Dimension::Fixed(4),
+            Dimension::Fixed(2),
+            Dimension::Fixed(4),
+        ];
+        add_case(
+            "GroupedQueryAttentionMatMul",
+            &[&a],
+            &[lhs.apply(
+                ops::GroupedQueryAttentionMatMul {
+                    repeats: 2,
+                    alpha: Some(0.5),
+                    transpose_rhs,
+                },
+                &[rhs],
+                &[OutputMeta::Meta((DataType::Float, shape))],
+            )],
+        );
+    }
+
+    // Convert the input to an `[N, C, H, W]` image, and to a `[1, C, W]`
+    // sequence with a dynamic length.
+    let image = reshape(&a, &[-1, 4, 4, half / 8]);
+    let sequence = a
+        .unary(ops::Transpose { perm: None })
+        .binary(ops::Unsqueeze {}, ints(&[0]));
+
+    struct ConvCase {
+        kernel: [usize; 2],
+        groups: usize,
+        strides: [usize; 2],
+        dilations: [usize; 2],
+        padding: ops::Padding,
+        out_channels: usize,
+        bias: bool,
+    }
+    let default = || ConvCase {
+        kernel: [3, 3],
+        groups: 1,
+        strides: [1, 1],
+        dilations: [1, 1],
+        padding: [1, 1, 1, 1].into(),
+        out_channels: 40,
+        bias: false,
+    };
+    let conv_cases = [
+        default(),
+        // Pointwise
+        ConvCase {
+            kernel: [1, 1],
+            padding: [0, 0, 0, 0].into(),
+            bias: true,
+            ..default()
+        },
+        // Pointwise with stride
+        ConvCase {
+            kernel: [1, 1],
+            strides: [2, 2],
+            padding: [0, 0, 0, 0].into(),
+            ..default()
+        },
+        ConvCase {
+            strides: [2, 1],
+            padding: [2, 0, 1, 3].into(),
+            bias: true,
+            ..default()
+        },
+        ConvCase {
+            dilations: [1, 2],
+            padding: ops::Padding::Same,
+            ..default()
+        },
+        // Grouped
+        ConvCase {
+            groups: 2,
+            ..default()
+        },
+        // Depthwise
+        ConvCase {
+            groups: 4,
+            strides: [1, 2],
+            out_channels: 8,
+            bias: true,
+            ..default()
+        },
+    ];
+    for case in conv_cases {
+        let [kernel_h, kernel_w] = case.kernel;
+        let mut params = vec![floats(&[
+            case.out_channels,
+            4 / case.groups,
+            kernel_h,
+            kernel_w,
+        ])];
+        if case.bias {
+            params.push(floats(&[case.out_channels]));
+        }
+        let op = ops::Conv {
+            groups: case.groups,
+            strides: case.strides.to_vec(),
+            dilations: case.dilations.to_vec(),
+            padding: case.padding,
+        };
+        let output = image.apply(op, &params, &[OutputMeta::NoMeta]);
+        add_case("Conv", &[&a], &[output]);
+    }
+    for (groups, channels) in [(1, N_COLS), (N_COLS, 1)] {
+        let op = ops::Conv {
+            groups,
+            strides: vec![1],
+            dilations: vec![3],
+            padding: [3, 3].into(),
+        };
+        let output = sequence.binary(op, floats(&[N_COLS, channels, 3]));
+        add_case("Conv 1D", &[&a], &[output]);
+    }
+
+    let conv_transpose = |x: &Expr, kernel: &[usize], strides: &[usize], padding: &[usize]| {
+        let op = ops::ConvTranspose {
+            groups: 1,
+            dilations: vec![1; strides.len()],
+            strides: strides.to_vec(),
+            padding: padding.into(),
+            output_padding: None,
+        };
+        x.apply(
+            op,
+            &[floats(kernel), floats(&[kernel[1]])],
+            &[OutputMeta::NoMeta],
+        )
+    };
+    add_case(
+        "ConvTranspose",
+        &[&a],
+        &[conv_transpose(
+            &image,
+            &[4, 5, 3, 4],
+            &[1, 2],
+            &[1, 0, 0, 1],
+        )],
+    );
+    add_case(
+        "ConvTranspose 1D",
+        &[&a],
+        &[conv_transpose(&sequence, &[N_COLS, 5, 8], &[4], &[2, 2])],
+    );
+
+    for ceil_mode in [false, true] {
+        let op = ops::MaxPool {
+            kernel_size: [3, 3].into(),
+            padding: [1, 1, 1, 1].into(),
+            strides: [2, 2].into(),
+            ceil_mode,
+        };
+        add_case("MaxPool", &[&a], &[image.unary(op)]);
+    }
+    for count_include_pad in [false, true] {
+        let op = ops::AveragePool {
+            kernel_size: [2, 3].into(),
+            padding: [1, 1, 0, 1].into(),
+            count_include_pad,
+            strides: [1, 2].into(),
+            ceil_mode: false,
+        };
+        add_case("AveragePool", &[&a], &[image.unary(op)]);
+    }
+    add_case(
+        "GlobalAveragePool",
+        &[&a],
+        &[image.unary(ops::GlobalAveragePool {})],
+    );
+
+    add_case(
+        "Pad",
+        &[&b],
+        &[b.apply(
+            ops::Pad {
+                mode: ops::PadMode::Constant,
+            },
+            &[ints(&[0, 1, -3, 2, 0, 5]), Expr::constant(0.5)],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    add_case(
+        "Expand",
+        &[&b],
+        &[b.binary(ops::Unsqueeze {}, ints(&[1]))
+            .binary(ops::Expand {}, ints(&[3, 1, 1]))],
+    );
+    add_case("Tile", &[&b], &[b.binary(ops::Tile {}, ints(&[2, 1, 3]))]);
+    for (start, end, step) in [
+        (1, i32::MAX, 3),
+        (-1, i32::MIN, -1),
+        (20, 3, -4),
+        (i32::MAX, -9, -2),
+    ] {
+        add_case(
+            "Slice with steps",
+            &[&a],
+            &[a.apply(
+                ops::Slice {},
+                &[ints(&[start]), ints(&[end]), ints(&[1]), ints(&[step])],
+                &[OutputMeta::NoMeta],
+            )],
+        );
+    }
+    let empty = Expr::constant(Tensor::<f32>::zeros(&[0]));
+    add_case(
+        "Resize with scales",
+        &[&a],
+        &[image.apply(
+            ops::Resize {
+                mode: ops::ResizeMode::Nearest,
+                coord_mode: ops::CoordTransformMode::Asymmetric,
+                nearest_mode: ops::NearestMode::Floor,
+            },
+            &[
+                empty.clone(),
+                Expr::constant(Tensor::from(vec![1f32, 1., 2., 1.5])),
+            ],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    add_case(
+        "Resize with sizes",
+        &[&b],
+        &[reshape(&b, &[1, 2, -1, half]).apply(
+            ops::Resize {
+                mode: ops::ResizeMode::Nearest,
+                coord_mode: ops::CoordTransformMode::HalfPixel,
+                nearest_mode: ops::NearestMode::RoundPreferFloor,
+            },
+            &[empty.clone(), empty, ints(&[1, 2, 7, 11])],
+            &[OutputMeta::NoMeta],
+        )],
+    );
+    add_case(
+        "Gather last axis",
+        &[&b],
+        &[b.binary(
+            ops::Gather { axis: 1 },
+            Expr::constant(Tensor::from([[0, 1, -1], [1, 1, 0]])),
+        )],
+    );
+    let uneven_split = a.apply(
+        ops::Split {
+            axis: -1,
+            num_outputs: Some(5),
+        },
+        &[],
+        &[const { OutputMeta::NoMeta }; 5],
+    );
+    add_case(
+        "Split with uneven outputs",
+        &[&a],
+        &[uneven_split.output(0), uneven_split.output(4)],
+    );
+
+    // Operators on integers, which run on the CPU, combined with ones that run
+    // on the GPU.
+    let shape = a.unary(ops::Shape {
+        start: None,
+        end: None,
+    });
+    let seq_len = shape.binary(ops::Gather { axis: 0 }, Expr::constant(0));
+    let positions = Expr::constant(0).apply(
+        ops::Range {},
+        &[seq_len, Expr::constant(1)],
+        &[OutputMeta::NoMeta],
+    );
+    let is_odd = positions
+        .binary(ops::Mod { fmod: false }, Expr::constant(2))
+        .binary(ops::Unsqueeze {}, ints(&[1]));
+    let selected = is_odd.apply(
+        ops::Where {},
+        &[a.unary(ops::Neg {}), a.clone()],
+        &[OutputMeta::Meta((
+            DataType::Float,
+            vec![seq_dim(), Dimension::Fixed(N_COLS)],
+        ))],
+    );
+    add_case("Where with computed condition", &[&a], &[selected]);
+
+    cases
+}
+
+/// Run a test case and compare the results with the CPU.
+pub fn check_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }: Case) {
+    let input_names: Vec<Option<String>> = graph
+        .input_ids()
+        .iter()
+        .map(|id| graph.get_node(*id).unwrap().name().map(|s| s.to_string()))
+        .collect();
+    let mut run = |tensors: &[Tensor], accelerator| -> Vec<Tensor<f32>> {
+        graph.set_accelerator(accelerator);
+        let inputs = graph.input_ids().iter().copied();
+        let inputs = inputs
+            .zip(tensors.iter().map(|x| x.view().into()))
+            .collect();
+        let outputs = graph
+            .run(inputs, graph.output_ids(), None, None)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        outputs
+            .into_iter()
+            .map(|output| output.try_into().unwrap())
+            .collect()
+    };
+
+    for size in SIZES {
+        let tensors: Vec<Tensor> = input_names
+            .iter()
+            .map(|name| match name.as_deref() {
+                Some("x") => test_tensor(&[size, N_COLS], 1),
+                _ => test_tensor(&[size, 2, N_COLS / 2], 2),
+            })
+            .collect();
+
+        let outputs = run(&tensors, Some(accelerator.clone()));
+        let expected = run(&tensors, None);
+        assert_eq!(outputs.len(), expected.len());
+        for (output, expected) in outputs.into_iter().zip(expected) {
+            expect_equal_with_tolerance(&output, &expected, 1e-4, 0.)
+                .unwrap_or_else(|err| panic!("{name}: {err} for size {size}"));
+        }
+    }
+}

@@ -60,6 +60,12 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
+    /// run supported parts of the model on a GPU using "metal", or "auto" to use the first backend that is available.
+    ///
+    /// Each backend requires the crate feature with the same name.
+    #[argh(option)]
+    gpu: Option<String>,
+
     /// number of times to evaluate model. If zero, the model will be loaded and optimized, but not run.
     #[argh(option, short = 'n', default = "1")]
     n_iters: u32,
@@ -461,6 +467,36 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
         .collect()
 }
 
+/// Run supported parts of the model on a GPU, using the backend with a given name.
+#[cfg_attr(not(feature = "metal"), allow(unused_variables))]
+fn enable_gpu(model_opts: &mut ModelOptions, backend: &str) -> Result<(), String> {
+    #[cfg(feature = "metal")]
+    use rten::{GpuBackend, GpuOptions};
+
+    #[allow(unreachable_patterns)] // If all backends are enabled
+    match backend {
+        #[cfg(feature = "metal")]
+        "auto" => model_opts.gpu(GpuOptions::new()),
+        #[cfg(feature = "metal")]
+        "metal" => model_opts.gpu(GpuOptions::new().backend(GpuBackend::Metal)),
+        "auto" => {
+            return Err("`--gpu auto` requires the \"metal\" crate feature".to_string());
+        }
+        "metal" => {
+            return Err(format!(
+                "`--gpu {backend}` requires the \"{backend}\" crate feature"
+            ));
+        }
+        _ => {
+            return Err(
+                "Invalid --gpu argument. Valid options are \"auto\" or \"metal\"".to_string(),
+            );
+        }
+    };
+    #[allow(unreachable_code)] // If no backends are enabled
+    Ok(())
+}
+
 /// Tool for inspecting converted ONNX models and running them with randomly
 /// generated inputs.
 ///
@@ -530,6 +566,13 @@ fn main() {
         InferShapesMode::Strict => rten::ShapeInferenceMode::Strict,
     });
     model_opts.prepack_weights(args.prepack);
+
+    if let Some(backend) = &args.gpu
+        && let Err(err) = enable_gpu(&mut model_opts, backend)
+    {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
 
     let model = if args.mmap {
         unsafe { model_opts.load_mmap(model_path) }

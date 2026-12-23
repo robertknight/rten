@@ -1,0 +1,129 @@
+//! Accelerator which runs operators on a GPU.
+//!
+//! This is independent of the type of GPU. It uses the interfaces in
+//! [`rten_gpu`], which are implemented by a separate crate for each backend.
+
+use std::sync::{Arc, Mutex};
+
+use rten_gpu::{Device, GpuError};
+
+use super::AcceleratorError;
+use crate::graph::Graph;
+
+mod executor;
+mod operators;
+
+/// Specifies how to access the GPU.
+///
+/// Each backend is enabled by the crate feature with the same name.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum GpuBackend {
+    /// Use the GPU in Apple Silicon Macs.
+    #[cfg(feature = "metal")]
+    Metal,
+}
+
+impl GpuBackend {
+    /// Backends to try if one is not specified, in order of preference.
+    const AUTOMATIC: &[GpuBackend] = &[
+        #[cfg(feature = "metal")]
+        Self::Metal,
+    ];
+
+    /// Return a connection to the GPU which is shared by all models.
+    fn shared_device(self) -> Result<Arc<dyn Device>, AcceleratorError> {
+        static DEVICES: Mutex<Vec<(GpuBackend, Arc<dyn Device>)>> = Mutex::new(Vec::new());
+
+        let mut devices = DEVICES.lock().unwrap();
+        if let Some((_, device)) = devices.iter().find(|(backend, _)| *backend == self) {
+            return Ok(device.clone());
+        }
+        let device = self.connect()?;
+        devices.push((self, device.clone()));
+        Ok(device)
+    }
+
+    fn connect(self) -> Result<Arc<dyn Device>, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
+            #[cfg(all(feature = "metal", not(target_os = "macos")))]
+            Self::Metal => Err(GpuError::Unsupported("Metal is only available on macOS")),
+        }
+    }
+}
+
+/// Return a connection to the GPU using the first backend that is available.
+fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
+    let mut errors = Vec::new();
+    for backend in GpuBackend::AUTOMATIC {
+        let error = match backend.shared_device() {
+            Ok(device) if !device.has_known_issues() => return Ok(device),
+            Ok(device) => format!("not used automatically for {}", device.name()),
+            Err(err) => err.to_string(),
+        };
+        errors.push(format!("{backend:?}: {error}"));
+    }
+    Err(AcceleratorError(format!(
+        "no GPU backend is available ({})",
+        errors.join(", ")
+    )))
+}
+
+/// Options for running models on a GPU.
+///
+/// See [`ModelOptions::gpu`](crate::ModelOptions::gpu).
+#[derive(Clone, Debug, Default)]
+pub struct GpuOptions {
+    backend: Option<GpuBackend>,
+}
+
+impl GpuOptions {
+    /// Create options which choose a backend automatically.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set which backend to use.
+    ///
+    /// By default, this is the first backend which is available on the current
+    /// system, out of those which are enabled by crate features.
+    pub fn backend(mut self, backend: GpuBackend) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+}
+
+/// Run operators in `graph` on a GPU where possible.
+///
+/// This has no effect if the GPU can't be used.
+pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) {
+    let connect = || match options.backend {
+        Some(backend) => backend.shared_device(),
+        None => automatic_device(),
+    };
+    match executor::GpuExecutor::new(connect, graph) {
+        Ok(Some(executor)) => graph.set_accelerator(Some(Arc::new(executor))),
+        Ok(None) => {}
+        Err(err) => {
+            if executor::debug_enabled() {
+                eprintln!("GPU: {err}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{GpuBackend, automatic_device};
+
+    #[test]
+    fn test_automatic_device() {
+        let expected = GpuBackend::Metal;
+        let device = automatic_device().unwrap();
+        assert!(Arc::ptr_eq(&device, &expected.shared_device().unwrap()));
+    }
+}

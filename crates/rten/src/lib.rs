@@ -192,6 +192,8 @@ mod wasm_api;
 
 pub mod ops;
 
+#[cfg(feature = "gpu")]
+pub use accel::gpu::{GpuBackend, GpuOptions};
 pub use buffer_pool::{BufferPool, ExtractBuffer, PoolRef};
 pub use graph::{Dimension, NodeId, RunError, RunErrorKind, RunOptions};
 pub use model::{

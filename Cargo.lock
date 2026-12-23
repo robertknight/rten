@@ -804,6 +804,8 @@ dependencies = [
  "rten-bench",
  "rten-fft",
  "rten-gemm",
+ "rten-gpu",
+ "rten-metal",
  "rten-model-file",
  "rten-onnx",
  "rten-parallel",

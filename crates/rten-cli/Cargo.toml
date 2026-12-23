@@ -27,6 +27,7 @@ features = ["serde"]
 rten-testing = { path = "../rten-testing" }
 
 [features]
+metal = ["rten/metal"]
 rten_format = ["rten/rten_format"]
 
 [lints.clippy]

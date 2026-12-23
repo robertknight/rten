@@ -67,6 +67,8 @@ pub fn load(
         Graph::new()
     };
 
+    let graph = options.accelerate_graph(graph);
+
     let mut weight_cache = WeightCache::new();
     if options.prepack_weights {
         graph.prepack_weights(&mut weight_cache);
