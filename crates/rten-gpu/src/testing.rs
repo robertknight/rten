@@ -1,0 +1,755 @@
+//! Tests and benchmarks which are run by each backend.
+
+use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+use crate::{BinaryOp, BufferPool, Device, Encoder, GpuError, PoolOp, Tensor, UnaryOp, Window};
+
+/// Define a test for each function in this module which should pass on all devices.
+///
+/// `$run` is a function that takes a `fn(&dyn Device)` and calls it with each
+/// device to test.
+#[macro_export]
+macro_rules! device_tests {
+    ($run:path) => {
+        $crate::device_tests!(
+            $run:
+            test_layout
+            test_matmul
+            test_binary
+            test_elementwise
+            test_rows
+            test_windows
+            test_select
+            test_softmax
+            test_timings
+            test_gather_and_concat
+        );
+    };
+    ($run:path: $($test:ident)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $run($crate::testing::$test);
+            }
+        )*
+    };
+}
+
+fn values(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| ((i * 7919 + seed * 104_729) % 2003) as f32 / 1001. - 1.)
+        .collect()
+}
+
+fn eval(
+    device: &dyn Device,
+    op: impl FnOnce(&mut Encoder) -> Result<Tensor, GpuError>,
+) -> Result<Vec<f32>, GpuError> {
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let out = op(&mut encoder)?;
+    let out = encoder.contiguous(&out)?;
+    encoder.finish()?;
+    let mut data = Vec::new();
+    encoder.read(&out, &mut data)?;
+    Ok(data)
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max)
+}
+
+/// Test matmuls with various sizes, strides and batches.
+pub fn test_matmul(device: &dyn Device) {
+    struct Case {
+        batch: usize,
+        rows: usize,
+        depth: usize,
+        cols: usize,
+        transpose_a: bool,
+        transpose_b: bool,
+        /// Use the same `b` matrix for all batches.
+        single_b: bool,
+    }
+
+    let mut cases = Vec::new();
+    for (batch, rows, depth, cols) in [
+        (1, 1, 1, 1),
+        (1, 1, 576, 300),
+        (2, 4, 37, 129),
+        (1, 32, 16, 32),
+        (1, 64, 64, 96),
+        (2, 33, 17, 31),
+        (3, 7, 100, 130),
+    ] {
+        for flags in 0..8 {
+            cases.push(Case {
+                batch,
+                rows,
+                depth,
+                cols,
+                transpose_a: flags & 1 != 0,
+                transpose_b: flags & 2 != 0,
+                single_b: flags & 4 != 0,
+            });
+        }
+    }
+
+    for case in cases {
+        let Case {
+            batch,
+            rows,
+            depth,
+            cols,
+            transpose_a,
+            transpose_b,
+            single_b,
+        } = case;
+
+        let make = |batch: Option<usize>, rows, cols, transpose, seed| {
+            let data = values(batch.unwrap_or(1) * rows * cols, seed);
+            let (d0, d1) = if transpose {
+                (cols, rows)
+            } else {
+                (rows, cols)
+            };
+            let shape: Vec<usize> = batch.into_iter().chain([d0, d1]).collect();
+            let tensor = device.tensor(&data, &shape).unwrap();
+            let tensor = match (transpose, batch) {
+                (true, Some(_)) => tensor.permute(&[0, 2, 1]),
+                (true, None) => tensor.permute(&[1, 0]),
+                (false, _) => tensor,
+            };
+            let get = move |b: usize, r: usize, c: usize| {
+                let index = if transpose {
+                    c * rows + r
+                } else {
+                    r * cols + c
+                };
+                data[b * rows * cols + index]
+            };
+            (tensor, get)
+        };
+        let (a, get_a) = make(Some(batch), rows, depth, transpose_a, 1);
+        let (b, get_b) = make((!single_b).then_some(batch), depth, cols, transpose_b, 2);
+
+        let result = eval(device, |enc| enc.matmul(&a, &b, 0.5)).unwrap();
+
+        let mut expected = Vec::new();
+        for i in 0..batch {
+            for r in 0..rows {
+                for c in 0..cols {
+                    let b_index = if single_b { 0 } else { i };
+                    expected.push(
+                        (0..depth)
+                            .map(|k| get_a(i, r, k) * get_b(b_index, k, c) * 0.5)
+                            .sum(),
+                    );
+                }
+            }
+        }
+        let diff = max_diff(&result, &expected);
+        assert!(
+            diff < 1e-4,
+            "{batch}x{rows}x{depth}x{cols} {transpose_a} {transpose_b} {single_b}: {diff}"
+        );
+    }
+}
+
+/// Test a binary operation with transposed and broadcast inputs.
+pub fn test_binary(device: &dyn Device) {
+    let a_data = values(24, 1);
+    let b_data = values(12, 2);
+    let a = device
+        .tensor(&a_data, &[4, 3, 2])
+        .unwrap()
+        .permute(&[2, 0, 1]);
+    let b = device.tensor(&b_data, &[4, 3]).unwrap();
+
+    let result = eval(device, |enc| enc.binary(BinaryOp::Sub, &a, &b)).unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..2 {
+        for j in 0..4 {
+            for k in 0..3 {
+                expected.push(a_data[(j * 3 + k) * 2 + i] - b_data[j * 3 + k]);
+            }
+        }
+    }
+    assert_eq!(result, expected);
+
+    let invalid = device.tensor(&b_data, &[2, 6]).unwrap();
+    let result = eval(device, |enc| enc.binary(BinaryOp::Sub, &a, &invalid));
+    assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+}
+
+/// Compute the error function.
+fn erf(x: f64) -> f64 {
+    if x.abs() > 6. {
+        return x.signum();
+    }
+    // Sum a series whose terms have the same sign, so there is no cancellation.
+    let mut term = x;
+    let mut sum = x;
+    for n in 1..200 {
+        term *= 2. * x * x / (2 * n + 1) as f64;
+        sum += term;
+    }
+    std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp() * sum
+}
+
+/// Compute the expected result of a unary operation.
+fn unary_reference(op: UnaryOp, x: f64) -> f64 {
+    match op {
+        UnaryOp::Identity => x,
+        UnaryOp::Erf => erf(x),
+        UnaryOp::Exp => x.exp(),
+        UnaryOp::Gelu => 0.5 * x * (1. + erf(x * std::f64::consts::FRAC_1_SQRT_2)),
+        UnaryOp::ApproxGelu => {
+            let y = (2. / std::f64::consts::PI).sqrt() * (x + 0.044715 * x.powi(3));
+            0.5 * x * (1. + y.tanh())
+        }
+        UnaryOp::Neg => -x,
+        UnaryOp::Relu => x.max(0.),
+        UnaryOp::Sigmoid => 1. / (1. + (-x).exp()),
+        UnaryOp::Silu => x / (1. + (-x).exp()),
+        UnaryOp::Sqrt => x.sqrt(),
+        UnaryOp::Tanh => x.tanh(),
+        UnaryOp::Abs => x.abs(),
+        UnaryOp::Cos => x.cos(),
+        UnaryOp::Sin => x.sin(),
+        UnaryOp::Log => x.ln(),
+        UnaryOp::Reciprocal => 1. / x,
+        UnaryOp::Ceil => x.ceil(),
+        UnaryOp::Floor => x.floor(),
+        UnaryOp::Softplus => x.max(0.) + (-x.abs()).exp().ln_1p(),
+        UnaryOp::LeakyRelu { alpha } => x.max(0.) + alpha as f64 * x.min(0.),
+        UnaryOp::Clip { min, max } => x.clamp(min as f64, max as f64),
+        UnaryOp::HardSigmoid { alpha, beta } => (alpha as f64 * x + beta as f64).clamp(0., 1.),
+        UnaryOp::Elu { alpha } if x < 0. => alpha as f64 * x.exp_m1(),
+        UnaryOp::Elu { .. } => x,
+        UnaryOp::Swish { alpha } => x / (1. + (-alpha as f64 * x).exp()),
+    }
+}
+
+/// Compute the expected result of a binary operation.
+fn binary_reference(op: BinaryOp, x: f64, y: f64) -> f64 {
+    match op {
+        BinaryOp::Add => x + y,
+        BinaryOp::Sub => x - y,
+        BinaryOp::Mul => x * y,
+        BinaryOp::Div => x / y,
+        BinaryOp::Pow => x.powf(y),
+        BinaryOp::Min => x.min(y),
+        BinaryOp::Max => x.max(y),
+    }
+}
+
+/// Check the results of elementwise operations.
+pub fn test_elementwise(device: &dyn Device) {
+    let mut x: Vec<f32> = (-400..=400).map(|i| i as f32 * 0.05).collect();
+    // Range reduction in `sin` and `cos` is accurate up to this size.
+    x.extend((0..800).map(|i| i as f32 * 10.123));
+    x.extend([1e-5, 1000.3, -5000.7, 1e10, -1e10, f32::NEG_INFINITY]);
+
+    let check = |name: &str, inputs: [f32; 2], actual: f32, expected: f64| {
+        // Results are unspecified if there are infinities or NaNs, except that
+        // attention masks can contain negative infinity.
+        let expected = expected as f32;
+        let is_mask = inputs.contains(&f32::NEG_INFINITY) && ["Identity", "Add"].contains(&name);
+        if is_mask {
+            assert_eq!(actual, expected, "{name}{inputs:?}");
+            return;
+        }
+        if !expected.is_finite() || !inputs.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        // Vulkan allows large errors in some functions.
+        let tolerance = 2e-6 + 2e-5 * expected.abs();
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{name}{inputs:?}: {actual} vs {expected}"
+        );
+    };
+
+    let a = device.tensor(&x, &[x.len()]).unwrap();
+    for op in UnaryOp::ALL {
+        let result = eval(device, |enc| enc.unary(op, &a)).unwrap();
+        for (x, actual) in x.iter().zip(result) {
+            // These are not accurate for large inputs.
+            if matches!(op, UnaryOp::Sin | UnaryOp::Cos) && x.abs() > 8192. {
+                continue;
+            }
+            let expected = unary_reference(op, *x as f64);
+            check(&format!("{op:?}"), [*x, 0.], actual, expected);
+        }
+    }
+
+    let y = [-3., -2., -0.5, 0., 0.5, 1., 2., 3., f32::NEG_INFINITY];
+    let a = device.tensor(&x, &[x.len(), 1]).unwrap();
+    let b = device.tensor(&y, &[1, y.len()]).unwrap();
+    for op in BinaryOp::ALL {
+        let result = eval(device, |enc| enc.binary(op, &a, &b)).unwrap();
+        for (i, actual) in result.into_iter().enumerate() {
+            let inputs = [x[i / y.len()], y[i % y.len()]];
+            let expected = binary_reference(op, inputs[0] as f64, inputs[1] as f64);
+            check(&format!("{op:?}"), inputs, actual, expected);
+        }
+    }
+}
+
+/// Check the results of operations on rows.
+pub fn test_rows(device: &dyn Device) {
+    for len in [1, 31, 70, 600, 3000] {
+        check_rows(device, len);
+    }
+}
+
+fn check_rows(device: &dyn Device, len: usize) {
+    let n_rows = 3;
+    let data = values(n_rows * len, 1);
+    let (scale_data, bias_data) = (values(len, 2), values(len, 3));
+    let a = device.tensor(&data, &[n_rows, len]).unwrap();
+    let scale = device.tensor(&scale_data, &[len]).unwrap();
+    let bias = device.tensor(&bias_data, &[len]).unwrap();
+
+    let check = |name: &str, actual: &[f32], compute_row: &dyn Fn(&[f64]) -> Vec<f64>| {
+        let data: Vec<f64> = data.iter().map(|x| *x as f64).collect();
+        let expected: Vec<f64> = data.chunks(len).flat_map(compute_row).collect();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            // Rounding errors in sums increase with the length.
+            let tolerance = (1e-5 + 1e-8 * len as f64) * expected.abs().max(1.);
+            assert!(
+                (*actual as f64 - expected).abs() <= tolerance,
+                "{name} length {len} index {i}: {actual} vs {expected}"
+            );
+        }
+    };
+    let mean = |row: &[f64]| row.iter().sum::<f64>() / len as f64;
+    let square = |row: &[f64]| row.iter().map(|x| x * x).collect::<Vec<_>>();
+
+    for op in ReduceOp::ALL {
+        let result = eval(device, |enc| enc.reduce(op, &a, 1)).unwrap();
+        check(&format!("{op:?}"), &result, &|row| {
+            vec![match op {
+                ReduceOp::Mean => mean(row),
+                ReduceOp::Sum => row.iter().sum(),
+                ReduceOp::L2 => square(row).iter().sum::<f64>().sqrt(),
+                ReduceOp::Max => row.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            }]
+        });
+    }
+
+    let epsilon = 1e-3;
+    for op in LayerNormOp::all() {
+        let result = eval(device, |enc| {
+            let scale = op.has_scale.then_some(&scale);
+            let bias = op.has_bias.then_some(&bias);
+            enc.layer_norm(&a, 1, scale, bias, epsilon, op.rms)
+        })
+        .unwrap();
+        check(&format!("{op:?}"), &result, &|row| {
+            let center = if op.rms { 0. } else { mean(row) };
+            let centered: Vec<f64> = row.iter().map(|x| x - center).collect();
+            let std_dev = (mean(&square(&centered)) + epsilon as f64).sqrt();
+            let normalize = |(i, x): (usize, &f64)| {
+                let scale = if op.has_scale { scale_data[i] } else { 1. };
+                let bias = if op.has_bias { bias_data[i] } else { 0. };
+                x / std_dev * scale as f64 + bias as f64
+            };
+            centered.iter().enumerate().map(normalize).collect()
+        });
+    }
+
+    // Use a column of a larger tensor for the bias, so that it has a stride.
+    let mut strided_data = vec![f32::NAN; len * 2];
+    for (i, value) in bias_data.iter().enumerate() {
+        strided_data[i * 2] = *value;
+    }
+    let strided_bias = device
+        .tensor(&strided_data, &[len, 2])
+        .unwrap()
+        .permute(&[1, 0])
+        .slice(0, 0, 1);
+    for op in SoftmaxOp::all() {
+        let result = eval(device, |enc| {
+            enc.softmax(&a, op.has_bias.then_some(&strided_bias), op.flush_nans)
+        })
+        .unwrap();
+        check(&format!("{op:?}"), &result, &|row| {
+            let bias = |i: usize| if op.has_bias { bias_data[i] } else { 0. };
+            let exp = |(i, x): (usize, &f64)| (x + bias(i) as f64).exp();
+            let exp: Vec<f64> = row.iter().enumerate().map(exp).collect();
+            let sum: f64 = exp.iter().sum();
+            exp.iter().map(|x| x / sum).collect()
+        });
+    }
+}
+
+/// Test selecting elements using a condition that is broadcast.
+pub fn test_select(device: &dyn Device) {
+    let (a_data, b_data) = (values(12, 1), values(3, 2));
+    let a = device.tensor(&a_data, &[3, 4]).unwrap().permute(&[1, 0]);
+    let b = device.tensor(&b_data, &[3]).unwrap();
+    let cond_data = [0i32, 1, -1, 0];
+    let cond = device.tensor(&cond_data, &[4, 1]).unwrap();
+
+    let result = eval(device, |enc| enc.select(&cond, &a, &b)).unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..4 {
+        for j in 0..3 {
+            expected.push(if cond_data[i] != 0 {
+                a_data[j * 4 + i]
+            } else {
+                b_data[j]
+            });
+        }
+    }
+    assert_eq!(result, expected);
+}
+
+/// Test operations which apply a sliding window to an image.
+pub fn test_windows(device: &dyn Device) {
+    let (batch, channels, in_h, in_w) = (2, 3, 9, 11);
+    let data = values(batch * channels * in_h * in_w, 1);
+    let a = device
+        .tensor(&data, &[batch, channels, in_h, in_w])
+        .unwrap();
+    let pixel = |image: usize, y: isize, x: isize| {
+        let is_inside = (0..in_h as isize).contains(&y) && (0..in_w as isize).contains(&x);
+        is_inside.then(|| data[(image * in_h + y as usize) * in_w + x as usize])
+    };
+
+    // Computes an output element, given its image's index and the indices and values
+    // of the elements in the window.
+    type ComputeOutput<'a> = dyn Fn(usize, &[(usize, f32)]) -> f32 + 'a;
+
+    struct Case {
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        dilations: [usize; 2],
+        pad: usize,
+    }
+    let cases = [
+        Case {
+            kernel: [1, 1],
+            strides: [1, 1],
+            dilations: [1, 1],
+            pad: 0,
+        },
+        Case {
+            kernel: [3, 2],
+            strides: [2, 1],
+            dilations: [1, 1],
+            pad: 1,
+        },
+        Case {
+            kernel: [2, 3],
+            strides: [1, 2],
+            dilations: [3, 2],
+            pad: 2,
+        },
+    ];
+    let check = |name: &str, actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{name} index {i}: {actual} vs {expected}"
+            );
+        }
+    };
+
+    for case in cases {
+        let Case {
+            kernel,
+            strides,
+            dilations,
+            pad,
+        } = case;
+        let out_size = |in_size: usize, dim: usize| {
+            (in_size + 2 * pad - dilations[dim] * (kernel[dim] - 1) - 1) / strides[dim] + 1
+        };
+        let window = Window {
+            strides,
+            dilations,
+            pad_start: [pad; 2],
+            out_size: [out_size(in_h, 0), out_size(in_w, 1)],
+        };
+
+        // Call `compute` for each output, with the elements of the window that are
+        // inside the input and their indices in the kernel.
+        let expected = |images: Vec<usize>, compute: &ComputeOutput| {
+            let mut result = Vec::new();
+            for (out_index, image) in images.into_iter().enumerate() {
+                for out_y in 0..window.out_size[0] {
+                    for out_x in 0..window.out_size[1] {
+                        let mut elements = Vec::new();
+                        for k in 0..kernel[0] * kernel[1] {
+                            let y = out_y * strides[0] + k / kernel[1] * dilations[0];
+                            let x = out_x * strides[1] + k % kernel[1] * dilations[1];
+                            let (y, x) = (y as isize - pad as isize, x as isize - pad as isize);
+                            elements.extend(pixel(image, y, x).map(|value| (k, value)));
+                        }
+                        result.push(compute(out_index, &elements));
+                    }
+                }
+            }
+            result
+        };
+
+        if dilations == [1, 1] {
+            let images: Vec<usize> = (0..batch * channels).collect();
+            for op in PoolOp::ALL {
+                let result = eval(device, |enc| enc.pool(op, &a, kernel, &window)).unwrap();
+                let expected = expected(images.clone(), &|_, elements| {
+                    let values = elements.iter().map(|(_, value)| *value);
+                    match op {
+                        PoolOp::Max => values.fold(f32::NEG_INFINITY, f32::max),
+                        PoolOp::Average => values.sum::<f32>() / elements.len() as f32,
+                        PoolOp::AverageWithPadding => {
+                            values.sum::<f32>() / (kernel[0] * kernel[1]) as f32
+                        }
+                    }
+                });
+                check(&format!("{op:?} {kernel:?}"), &result, &expected);
+            }
+        }
+
+        // Depthwise convolution with two outputs for each input channel.
+        let out_channels = channels * 2;
+        let kernel_len = kernel[0] * kernel[1];
+        let weights_data = values(out_channels * kernel_len, 2);
+        let weights = device
+            .tensor(&weights_data, &[out_channels, 1, kernel[0], kernel[1]])
+            .unwrap();
+        let result = eval(device, |enc| enc.conv(&a, &weights, channels, &window)).unwrap();
+        let images = (0..batch * out_channels).map(|i| i / 2).collect();
+        let expected = expected(images, &|out_index, elements| {
+            let weights = &weights_data[out_index % out_channels * kernel_len..];
+            elements.iter().map(|(k, value)| weights[*k] * value).sum()
+        });
+        check(&format!("depthwise {kernel:?}"), &result, &expected);
+    }
+}
+
+/// Test softmax with infinities, which are used in attention masks.
+pub fn test_softmax(device: &dyn Device) {
+    for len in [1, 70, 600, 3000] {
+        check_softmax(device, len);
+    }
+}
+
+fn check_softmax(device: &dyn Device, len: usize) {
+    let mut data = values(len * 2, 1);
+    data[len..].fill(f32::NEG_INFINITY);
+    let a = device.tensor(&data, &[2, len]).unwrap();
+    let mut bias_data = values(len, 2);
+    if len > 1 {
+        bias_data[len / 2] = f32::NEG_INFINITY;
+    }
+    let bias = device.tensor(&bias_data, &[1, len]).unwrap();
+
+    let result = eval(device, |enc| enc.softmax(&a, Some(&bias), true)).unwrap();
+
+    let exp: Vec<f32> = (0..len).map(|i| (data[i] + bias_data[i]).exp()).collect();
+    let sum: f32 = exp.iter().sum();
+    let expected: Vec<f32> = exp.iter().map(|x| x / sum).collect();
+    assert!(max_diff(&result[..len], &expected) < 1e-6);
+    if len > 1 {
+        assert_eq!(result[len / 2], 0.);
+    }
+    assert_eq!(result[len..], vec![0.; len]);
+
+    let result = eval(device, |enc| enc.softmax(&a, None, false)).unwrap();
+    assert!(result[len..].iter().all(|x| x.is_nan()));
+}
+
+/// Test measuring the time spent on labeled operations.
+pub fn test_timings(device: &dyn Device) {
+    let x = device
+        .tensor(&vec![1.; 1 << 20], &[1 << 10, 1 << 10])
+        .unwrap();
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+
+    // Record more operations than fit in one command buffer.
+    for _ in 0..100 {
+        encoder.unary(UnaryOp::Exp, &x).unwrap();
+    }
+    encoder.set_label(Some(5));
+    encoder.matmul(&x, &x, 1.).unwrap();
+    encoder.set_label(Some(3));
+    encoder.unary(UnaryOp::Exp, &x).unwrap();
+    encoder.set_label(None);
+    encoder.unary(UnaryOp::Exp, &x).unwrap();
+
+    let total = encoder.finish().unwrap();
+    let timings = encoder.take_timings();
+    let labels: Vec<u32> = timings.iter().map(|(label, _)| *label).collect();
+    assert_eq!(labels, [5, 3]);
+    assert!(timings.iter().all(|(_, time)| *time > 0.));
+    assert!(timings.iter().map(|(_, time)| time).sum::<f64>() < total);
+    assert!(encoder.take_timings().is_empty());
+}
+
+/// Test operations on rows and columns.
+pub fn test_gather_and_concat(device: &dyn Device) {
+    let a = device.tensor(&[0f32, 1., 2., 3., 4., 5.], &[3, 2]).unwrap();
+    let result = eval(device, |enc| {
+        let rows = enc.gather(&a, &[2, 0], &[2])?;
+        let negated = enc.unary(UnaryOp::Neg, &rows)?;
+        enc.concat(&[rows, negated], 1)
+    });
+    assert_eq!(result.unwrap(), [4., 5., -4., -5., 0., 1., 0., -1.]);
+
+    for index in [3, -1] {
+        let result = eval(device, |enc| enc.gather(&a, &[0, index], &[2]));
+        assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+    }
+}
+
+/// Print the speed of matmuls with few output rows.
+pub fn bench_matmul_few_rows(device: &dyn Device) {
+    for (depth, cols) in [(576, 576), (576, 1536), (1536, 576), (576, 49152)] {
+        for transpose in [false, true] {
+            // Use different matrices, so they are not in the GPU's cache.
+            let n = (100_000_000 / (depth * cols * 4)).max(1);
+            let shape = if transpose {
+                [cols, depth]
+            } else {
+                [depth, cols]
+            };
+            let bs: Vec<_> = (0..n)
+                .map(|_| device.tensor(&vec![0.5f32; depth * cols], &shape).unwrap())
+                .map(|b| if transpose { b.permute(&[1, 0]) } else { b })
+                .collect();
+            for rows in [1, 4, 16] {
+                let a = device
+                    .tensor(&vec![1f32; rows * depth], &[rows, depth])
+                    .unwrap();
+                let mut best = f64::MAX;
+                for _ in 0..8 {
+                    let mut enc = Encoder::new(device, BufferPool::new()).unwrap();
+                    for b in &bs {
+                        enc.matmul(&a, b, 1.).unwrap();
+                    }
+                    best = best.min(enc.finish().unwrap());
+                }
+                let bytes = (n * depth * cols * 4) as f64;
+                println!(
+                    "{depth}x{cols} transpose {transpose} rows {rows}: {:.0} GB/s",
+                    bytes / best / 1e9
+                );
+            }
+        }
+    }
+}
+
+/// Print the speed of matmuls from transformer models.
+pub fn bench_matmul(device: &dyn Device) {
+    struct Case {
+        a_shape: Vec<usize>,
+        b_shape: Vec<usize>,
+    }
+
+    for Case { a_shape, b_shape } in [
+        Case {
+            a_shape: vec![512, 768],
+            b_shape: vec![768, 2304],
+        },
+        Case {
+            a_shape: vec![512, 768],
+            b_shape: vec![768, 50368],
+        },
+        Case {
+            a_shape: vec![12, 512, 512],
+            b_shape: vec![12, 512, 64],
+        },
+        Case {
+            a_shape: vec![12, 512, 64],
+            b_shape: vec![12, 64, 512],
+        },
+    ] {
+        let tensor = |shape: &[usize], seed| {
+            let data = values(shape.iter().product(), seed);
+            device.tensor(&data, shape).unwrap()
+        };
+        let a = tensor(&a_shape, 1);
+        let b = tensor(&b_shape, 2);
+        let flops = 2 * a.len() * b_shape[b_shape.len() - 1];
+        let n_ops = (20_000_000_000 / flops).clamp(2, 60);
+        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+        let time = (0..5)
+            .map(|_| {
+                for _ in 0..n_ops {
+                    encoder.matmul(&a, &b, 1.).unwrap();
+                }
+                encoder.finish().unwrap() / n_ops as f64
+            })
+            .fold(f64::MAX, f64::min);
+        println!(
+            "matmul {a_shape:?} x {b_shape:?}: {:.3} ms, {:.2} TFLOPS",
+            time * 1000.,
+            flops as f64 / time / 1e12
+        );
+    }
+}
+
+/// Test operations which only change the layout of a tensor.
+pub fn test_layout(device: &dyn Device) {
+    let data: Vec<f32> = (0..24).map(|x| x as f32).collect();
+    let tensor = device.tensor(&data, &[2, 3, 4]).unwrap();
+    assert_eq!(tensor.strides(), [12, 4, 1]);
+    assert!(tensor.is_contiguous());
+
+    let permuted = tensor.permute(&[2, 0, 1]);
+    assert_eq!(permuted.shape(), [4, 2, 3]);
+    assert_eq!(permuted.strides(), [1, 12, 4]);
+    assert!(!permuted.is_contiguous());
+
+    let sliced = tensor.slice(1, 1, 2).squeeze(1);
+    assert_eq!(sliced.shape(), [2, 4]);
+    assert_eq!(sliced.strides(), [12, 1]);
+
+    let row = sliced.slice(0, 1, 2);
+    assert!(row.is_contiguous());
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut values: Vec<f32> = Vec::new();
+    encoder.read(&row, &mut values).unwrap();
+    assert_eq!(values, [16., 17., 18., 19.]);
+}
+
+/// Test using a device from several threads.
+pub fn test_concurrent_encoders(device: &dyn Device) {
+    let len = 10_000;
+    let data = values(len, 1);
+    let x = device.tensor(&data, &[len]).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let (x, data) = (&x, &data);
+            scope.spawn(move || {
+                let mut pool = BufferPool::new();
+                for _ in 0..20 {
+                    let mut encoder = Encoder::new(device, pool).unwrap();
+                    let mut sum = x.clone();
+                    // Reuse buffers which are needed by earlier operations.
+                    for j in 0..10 {
+                        let y = encoder.tensor(&vec![(i * j) as f32; len], &[len]).unwrap();
+                        sum = encoder.binary(BinaryOp::Add, &sum, &y).unwrap();
+                    }
+                    encoder.finish().unwrap();
+                    let mut result = Vec::new();
+                    encoder.read(&sum, &mut result).unwrap();
+                    let expected: Vec<f32> = data.iter().map(|x| x + (i * 45) as f32).collect();
+                    assert!(max_diff(&result, &expected) < 1e-3);
+                    drop(sum);
+                    pool = encoder.take_pool();
+                }
+            });
+        }
+    });
+}

@@ -1,0 +1,668 @@
+//! Operations implemented by the kernels in each backend.
+
+use crate::GpuError;
+use crate::device::{Conv, Grid, MatMul};
+use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
+use crate::encoder::Encoder;
+use crate::interface::{
+    BINARY, CONV_DEPTHWISE, CONV_TRANSPOSE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
+    GatherParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE, ReduceParams, SELECT,
+    SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
+};
+use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+use crate::tensor::{Tensor, broadcast_shapes};
+
+/// Maximum number of dimensions in elementwise operations.
+pub const MAX_DIMS: usize = 5;
+
+/// Operations applied to each position of a sliding window.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum PoolOp {
+    Max = 0,
+    /// Mean of the elements in the window that are inside the input.
+    Average = 1,
+    /// Mean of all the elements in the window, including padding.
+    AverageWithPadding = 2,
+}
+
+impl PoolOp {
+    #[cfg(feature = "testing")]
+    pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
+}
+
+/// How a sliding window is moved over the last two dimensions of an input.
+///
+/// Values for each dimension are in the order `[y, x]`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Window {
+    pub strides: [usize; 2],
+    pub dilations: [usize; 2],
+
+    /// Padding before the start of each dimension.
+    pub pad_start: [usize; 2],
+
+    /// Size of the output.
+    pub out_size: [usize; 2],
+}
+
+impl WindowParams {
+    fn new(
+        [in_channels, in_h, in_w]: [usize; 3],
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        window: &Window,
+    ) -> Result<WindowParams, GpuError> {
+        // Kernels calculate offsets within each image as 32-bit integers.
+        to_u32(in_channels * in_h * in_w)?;
+        to_u32(window.out_size.iter().product())?;
+        Ok(WindowParams {
+            in_channels: to_u32(in_channels)?,
+            out_channels: to_u32(out_channels)?,
+            in_h: to_u32(in_h)?,
+            in_w: to_u32(in_w)?,
+            out_h: to_u32(window.out_size[0])?,
+            out_w: to_u32(window.out_size[1])?,
+            kernel_h: to_u32(kernel_size[0])?,
+            kernel_w: to_u32(kernel_size[1])?,
+            stride_y: to_u32(window.strides[0])?,
+            stride_x: to_u32(window.strides[1])?,
+            dilation_y: to_u32(window.dilations[0])?,
+            dilation_x: to_u32(window.dilations[1])?,
+            pad_top: to_u32(window.pad_start[0])?,
+            pad_left: to_u32(window.pad_start[1])?,
+        })
+    }
+}
+
+fn to_u32(value: usize) -> Result<u32, GpuError> {
+    u32::try_from(value).map_err(|_| GpuError::Unsupported("tensor is too large"))
+}
+
+/// Merge adjacent dimensions which can be iterated over as if they were one, and
+/// convert the result to kernel parameters.
+///
+/// `strides` contains the strides of each tensor that is accessed. The returned
+/// shape and strides have the innermost dimension first, and are padded to `N`
+/// dimensions.
+fn merge_dims<const N: usize, const T: usize>(
+    shape: &[usize],
+    strides: [&[usize]; T],
+) -> Result<([u32; N], [[u32; N]; T]), GpuError> {
+    let mut merged_shape: Vec<usize> = Vec::new();
+    let mut merged_strides: Vec<[usize; T]> = Vec::new();
+    for dim in (0..shape.len()).rev() {
+        let size = shape[dim];
+        if size == 1 {
+            continue;
+        }
+        let dim_strides = strides.map(|strides| strides[dim]);
+        if let (Some(inner_size), Some(inner_strides)) =
+            (merged_shape.last_mut(), merged_strides.last())
+            && (0..T).all(|i| dim_strides[i] == inner_strides[i] * *inner_size)
+        {
+            *inner_size *= size;
+            continue;
+        }
+        merged_shape.push(size);
+        merged_strides.push(dim_strides);
+    }
+    if merged_shape.len() > N {
+        return Err(GpuError::Unsupported("too many dimensions"));
+    }
+
+    let mut out_shape = [1; N];
+    let mut out_strides = [[0; N]; T];
+    for (dim, (size, strides)) in merged_shape.into_iter().zip(merged_strides).enumerate() {
+        out_shape[dim] = to_u32(size)?;
+        for (out, stride) in out_strides.iter_mut().zip(strides) {
+            out[dim] = to_u32(stride)?;
+        }
+    }
+    Ok((out_shape, out_strides))
+}
+
+/// Return the size of the grid for an elementwise operation.
+fn elementwise_grid(shape: &[u32; MAX_DIMS]) -> Grid {
+    let [x, y, rest @ ..] = shape.map(|size| size as usize);
+    Grid::Elements([x, y, rest.iter().product()])
+}
+
+impl Encoder<'_> {
+    /// Apply an operation to each element of a tensor.
+    pub fn unary(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
+        let out = self.alloc(a.shape())?;
+        self.unary_into(op, a, &out)?;
+        Ok(out)
+    }
+
+    fn unary_into(&mut self, op: UnaryOp, a: &Tensor, out: &Tensor) -> Result<(), GpuError> {
+        let (shape, [out_strides, a_strides]) =
+            merge_dims(out.shape(), [out.strides(), a.strides()])?;
+        let params = ElementwiseParams {
+            shape: shape.into(),
+            out_strides: out_strides.into(),
+            a_strides: a_strides.into(),
+            b_strides: Dims::default(),
+            args: op.args(),
+        };
+        self.dispatch(
+            &UNARY,
+            op.code(),
+            [a, out],
+            &params,
+            elementwise_grid(&shape),
+        )
+    }
+
+    /// Apply an operation to pairs of elements from two tensors, which are
+    /// broadcast together.
+    pub fn binary(&mut self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
+        let out_shape = broadcast_shapes(a.shape(), b.shape())?;
+        let out = self.alloc(&out_shape)?;
+        let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
+            &out_shape,
+            [
+                out.strides(),
+                &a.broadcast_strides(&out_shape)?,
+                &b.broadcast_strides(&out_shape)?,
+            ],
+        )?;
+        let params = ElementwiseParams {
+            shape: shape.into(),
+            out_strides: out_strides.into(),
+            a_strides: a_strides.into(),
+            b_strides: b_strides.into(),
+            args: [0.; N_ARGS],
+        };
+        self.dispatch(
+            &BINARY,
+            op.code(),
+            [a, b, &out],
+            &params,
+            elementwise_grid(&shape),
+        )?;
+        Ok(out)
+    }
+
+    /// Select elements from `a` where `cond` is non-zero, or `b` otherwise.
+    ///
+    /// `cond` contains integers. The inputs are broadcast together.
+    pub fn select(&mut self, cond: &Tensor, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
+        let out_shape = broadcast_shapes(cond.shape(), &broadcast_shapes(a.shape(), b.shape())?)?;
+        let out = self.alloc(&out_shape)?;
+        let (shape, [cond_strides, a_strides, b_strides, out_strides]) = merge_dims(
+            &out_shape,
+            [
+                &cond.broadcast_strides(&out_shape)?,
+                &a.broadcast_strides(&out_shape)?,
+                &b.broadcast_strides(&out_shape)?,
+                out.strides(),
+            ],
+        )?;
+        let params = SelectParams {
+            shape: shape.into(),
+            cond_strides: cond_strides.into(),
+            a_strides: a_strides.into(),
+            b_strides: b_strides.into(),
+            out_strides: out_strides.into(),
+        };
+        let grid = elementwise_grid(&shape);
+        self.dispatch(&SELECT, 0, [cond, a, b, &out], &params, grid)?;
+        Ok(out)
+    }
+
+    /// Add elements equal to `value` to the start and end of each dimension.
+    ///
+    /// Panics if the length of `padding` is not the number of dimensions.
+    pub fn pad(
+        &mut self,
+        a: &Tensor,
+        padding: &[(usize, usize)],
+        value: f32,
+    ) -> Result<Tensor, GpuError> {
+        assert_eq!(padding.len(), a.ndim());
+        if padding.iter().all(|pad| *pad == (0, 0)) {
+            return Ok(a.clone());
+        }
+        let out_shape: Vec<usize> = a
+            .shape()
+            .iter()
+            .zip(padding)
+            .map(|(size, (start, end))| start + size + end)
+            .collect();
+        let out = self.alloc(&out_shape)?;
+        self.dispatch(
+            &FILL,
+            0,
+            [&out],
+            &FillParams { value },
+            Grid::Elements([out.len(), 1, 1]),
+        )?;
+        let inner = padding
+            .iter()
+            .enumerate()
+            .fold(out.clone(), |out, (dim, (start, _))| {
+                out.slice(dim, *start, start + a.shape()[dim])
+            });
+        self.unary_into(UnaryOp::Identity, a, &inner)?;
+        Ok(out)
+    }
+
+    /// Return a tensor with contiguous elements, copying the input if necessary.
+    pub fn contiguous(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+        if a.is_contiguous() {
+            Ok(a.clone())
+        } else {
+            self.unary(UnaryOp::Identity, a)
+        }
+    }
+
+    /// Change the shape of a tensor, copying the input if necessary.
+    pub fn reshape(&mut self, a: &Tensor, shape: &[usize]) -> Result<Tensor, GpuError> {
+        if a.len() != shape.iter().product() {
+            return Err(GpuError::InvalidArgument("shape has different length"));
+        }
+        Ok(self.contiguous(a)?.with_shape(shape))
+    }
+
+    /// Join tensors along a dimension.
+    ///
+    /// Panics if there are no inputs or `dim` is out of bounds.
+    pub fn concat(&mut self, inputs: &[Tensor], dim: usize) -> Result<Tensor, GpuError> {
+        let mut out_shape = inputs[0].shape().to_vec();
+        out_shape[dim] = 0;
+        for input in inputs {
+            let matches = input.ndim() == out_shape.len()
+                && (0..out_shape.len()).all(|i| i == dim || input.shape()[i] == out_shape[i]);
+            if !matches {
+                return Err(GpuError::InvalidArgument("concat shapes don't match"));
+            }
+            out_shape[dim] += input.shape()[dim];
+        }
+
+        let out = self.alloc(&out_shape)?;
+        let mut start = 0;
+        for input in inputs {
+            let end = start + input.shape()[dim];
+            self.unary_into(UnaryOp::Identity, input, &out.slice(dim, start, end))?;
+            start = end;
+        }
+        Ok(out)
+    }
+
+    /// Select entries from the first dimension of a tensor.
+    ///
+    /// The first dimension is replaced by the dimensions in `index_shape`. This
+    /// fails if an index is negative or not less than the dimension's size.
+    ///
+    /// Panics if the length of `indices` does not match `index_shape`.
+    pub fn gather(
+        &mut self,
+        a: &Tensor,
+        indices: &[i32],
+        index_shape: &[usize],
+    ) -> Result<Tensor, GpuError> {
+        let Some(&size) = a.shape().first() else {
+            return Err(GpuError::InvalidArgument("gather input is a scalar"));
+        };
+        // The kernel doesn't check indices.
+        let is_valid = |index: i32| usize::try_from(index).is_ok_and(|index| index < size);
+        if !indices.iter().all(|index| is_valid(*index)) {
+            return Err(GpuError::InvalidArgument("gather index is out of range"));
+        }
+        let indices = self.tensor(indices, index_shape)?;
+        let a = self.contiguous(a)?;
+        let entry_shape = &a.shape()[1..];
+        let row_len: usize = entry_shape.iter().product();
+        let out = self.alloc(&[index_shape, entry_shape].concat())?;
+        let params = GatherParams {
+            row_len: to_u32(row_len)?,
+        };
+        let grid = Grid::Elements([row_len, indices.len(), 1]);
+        self.dispatch(&GATHER, 0, [&a, &indices, &out], &params, grid)?;
+        Ok(out)
+    }
+
+    /// Compute `softmax(a + bias)` over the last dimension.
+    ///
+    /// `bias` is broadcast to the shape of `a`. If `flush_nans_to_zero` is true,
+    /// NaNs in the output are replaced by zeros.
+    pub fn softmax(
+        &mut self,
+        a: &Tensor,
+        bias: Option<&Tensor>,
+        flush_nans_to_zero: bool,
+    ) -> Result<Tensor, GpuError> {
+        let (row_len, outer_shape) = a
+            .shape()
+            .split_last()
+            .ok_or(GpuError::InvalidArgument("softmax input is a scalar"))?;
+        let bias_strides = match bias {
+            Some(bias) => bias.broadcast_strides(a.shape())?,
+            None => vec![0; a.ndim()],
+        };
+        let (bias_stride, bias_outer_strides) = bias_strides.split_last().unwrap();
+        let (merged_shape, [bias_outer_strides]) = merge_dims(outer_shape, [bias_outer_strides])?;
+        let params = SoftmaxParams {
+            row_len: to_u32(*row_len)?,
+            bias_stride: to_u32(*bias_stride)?,
+            outer_shape: merged_shape,
+            bias_outer_strides,
+        };
+
+        let a = self.contiguous(a)?;
+        let out = self.alloc(a.shape())?;
+        let op = SoftmaxOp {
+            has_bias: bias.is_some(),
+            flush_nans: flush_nans_to_zero,
+        };
+        self.dispatch(
+            &SOFTMAX,
+            op.code(),
+            [&a, bias.unwrap_or(&a), &out],
+            &params,
+            Grid::Rows {
+                count: outer_shape.iter().product(),
+                row_len: *row_len,
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Normalize the last `n_dims` dimensions of a tensor to have a mean of zero
+    /// and standard deviation of one, then multiply by `scale` and add `bias`.
+    ///
+    /// The shapes of `scale` and `bias` must match the normalized dimensions. If
+    /// `rms` is true, values are divided by their root mean square instead.
+    ///
+    /// Panics if `n_dims` exceeds the number of dimensions.
+    pub fn layer_norm(
+        &mut self,
+        a: &Tensor,
+        n_dims: usize,
+        scale: Option<&Tensor>,
+        bias: Option<&Tensor>,
+        epsilon: f32,
+        rms: bool,
+    ) -> Result<Tensor, GpuError> {
+        let (outer_shape, row_shape) = a.shape().split_at(a.ndim() - n_dims);
+        let is_param = |param: &Tensor| param.is_contiguous() && param.shape() == row_shape;
+        if !scale.is_none_or(is_param) || !bias.is_none_or(is_param) {
+            return Err(GpuError::Unsupported("layer norm scale or bias shape"));
+        }
+        let n_rows: usize = outer_shape.iter().product();
+        let row_len: usize = row_shape.iter().product();
+        let a = self.contiguous(a)?;
+        let out = self.alloc(a.shape())?;
+        let params = LayerNormParams {
+            row_len: to_u32(row_len)?,
+            epsilon,
+        };
+        let op = LayerNormOp {
+            has_scale: scale.is_some(),
+            has_bias: bias.is_some(),
+            rms,
+        };
+        self.dispatch(
+            &LAYER_NORM,
+            op.code(),
+            [&a, scale.unwrap_or(&a), bias.unwrap_or(&a), &out],
+            &params,
+            Grid::Rows {
+                count: n_rows,
+                row_len,
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Reduce the last `n_dims` dimensions to one value, and remove them.
+    ///
+    /// Panics if `n_dims` exceeds the number of dimensions.
+    pub fn reduce(&mut self, op: ReduceOp, a: &Tensor, n_dims: usize) -> Result<Tensor, GpuError> {
+        let a = self.contiguous(a)?;
+        let (outer_shape, reduced_shape) = a.shape().split_at(a.ndim() - n_dims);
+        let out = self.alloc(outer_shape)?;
+        let row_len = reduced_shape.iter().product();
+        let params = ReduceParams {
+            row_len: to_u32(row_len)?,
+        };
+        let grid = Grid::Rows {
+            count: out.len(),
+            row_len,
+        };
+        self.dispatch(&REDUCE, op.code(), [&a, &out], &params, grid)?;
+        Ok(out)
+    }
+
+    /// Multiply the matrices in the last two dimensions of `a` and `b`, and
+    /// scale the result by `alpha`.
+    ///
+    /// Other dimensions are broadcast together.
+    pub fn matmul(&mut self, a: &Tensor, b: &Tensor, alpha: f32) -> Result<Tensor, GpuError> {
+        let ([a_batch @ .., rows, depth], [b_batch @ .., b_rows, cols]) = (a.shape(), b.shape())
+        else {
+            return Err(GpuError::Unsupported("matmul with vector input"));
+        };
+        if depth != b_rows {
+            return Err(GpuError::InvalidArgument("matmul shapes don't match"));
+        }
+        let batch_shape = broadcast_shapes(a_batch, b_batch)?;
+        let out = self.alloc(&[&batch_shape, &[*rows, *cols][..]].concat())?;
+
+        // If there is one `b` matrix, combine batches of `a` into one matrix.
+        // This avoids partial tiles at the end of each batch.
+        if b.ndim() == 2 && a.ndim() > 2 && a.is_contiguous() {
+            let total_rows = a.len() / depth;
+            self.matmul_into(
+                &a.with_shape(&[total_rows, *depth]),
+                b,
+                &out.with_shape(&[total_rows, *cols]),
+                alpha,
+            )?;
+        } else {
+            self.matmul_into(a, b, &out, alpha)?;
+        }
+        Ok(out)
+    }
+
+    fn matmul_into(
+        &mut self,
+        a: &Tensor,
+        b: &Tensor,
+        out: &Tensor,
+        alpha: f32,
+    ) -> Result<(), GpuError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let a = &self.supported_matrix(a)?;
+        let b = &self.supported_matrix(b)?;
+
+        let ([.., depth], [batch_shape @ .., rows, cols]) = (a.shape(), out.shape()) else {
+            unreachable!("inputs have at least two dims");
+        };
+        let a_strides = a.broadcast_strides(&[batch_shape, &[*rows, *depth][..]].concat())?;
+        let b_strides = b.broadcast_strides(&[batch_shape, &[*depth, *cols][..]].concat())?;
+        let (
+            [a_batch_strides @ .., a_row_stride, a_col_stride],
+            [b_batch_strides @ .., b_row_stride, b_col_stride],
+        ) = (a_strides.as_slice(), b_strides.as_slice())
+        else {
+            unreachable!("inputs have at least two dims");
+        };
+        let (merged_batch, [a_batch_strides, b_batch_strides]) =
+            merge_dims(batch_shape, [a_batch_strides, b_batch_strides])?;
+
+        let op = MatMul {
+            a: a.data(),
+            b: b.data(),
+            out: out.data(),
+            params: MatMulParams {
+                alpha,
+                rows: to_u32(*rows)?,
+                cols: to_u32(*cols)?,
+                depth: to_u32(*depth)?,
+                a_strides: [to_u32(*a_row_stride)?, to_u32(*a_col_stride)?],
+                b_strides: [to_u32(*b_row_stride)?, to_u32(*b_col_stride)?],
+                batch_shape: merged_batch,
+                a_batch_strides,
+                b_batch_strides,
+            },
+        };
+        self.commands.matmul(&op, &mut self.pool)
+    }
+
+    /// Copy a matmul input if the backend doesn't support its strides.
+    fn supported_matrix(&mut self, x: &Tensor) -> Result<Tensor, GpuError> {
+        let (&[.., rows, cols], &[.., row_stride, col_stride]) = (x.shape(), x.strides()) else {
+            unreachable!("inputs have at least two dims");
+        };
+        if self
+            .commands
+            .supports_matrix(rows, cols, [row_stride, col_stride])
+        {
+            Ok(x.clone())
+        } else {
+            self.contiguous(x)
+        }
+    }
+
+    /// Convolve an `[N, C, H, W]` input with `[O, C / groups, H, W]` kernels.
+    ///
+    /// Panics if `groups` is zero.
+    pub fn conv(
+        &mut self,
+        a: &Tensor,
+        weights: &Tensor,
+        groups: usize,
+        window: &Window,
+    ) -> Result<Tensor, GpuError> {
+        let (
+            &[batch, in_channels, in_h, in_w],
+            &[out_channels, group_in_channels, kernel_h, kernel_w],
+        ) = (a.shape(), weights.shape())
+        else {
+            return Err(GpuError::InvalidArgument("conv inputs are not 4D"));
+        };
+        if group_in_channels * groups != in_channels || !out_channels.is_multiple_of(groups) {
+            return Err(GpuError::InvalidArgument("conv channels don't match"));
+        }
+        let a = self.contiguous(a)?;
+        let weights = self.contiguous(weights)?;
+        let [out_h, out_w] = window.out_size;
+        let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
+        let params = WindowParams::new(
+            [in_channels, in_h, in_w],
+            out_channels,
+            [kernel_h, kernel_w],
+            window,
+        )?;
+
+        if group_in_channels == 1 && groups > 1 {
+            self.dispatch(
+                &CONV_DEPTHWISE,
+                0,
+                [&a, &weights, &out],
+                &params,
+                Grid::Elements([out_w, out_h, batch * out_channels]),
+            )?;
+            return Ok(out);
+        }
+
+        let is_pointwise = [kernel_h, kernel_w] == [1, 1]
+            && window.strides == [1, 1]
+            && window.pad_start == [0, 0]
+            && window.out_size == [in_h, in_w];
+        if is_pointwise {
+            let group_out_channels = out_channels / groups;
+            let in_len = in_h * in_w;
+            self.matmul_into(
+                &weights.with_shape(&[groups, group_out_channels, group_in_channels]),
+                &a.with_shape(&[batch, groups, group_in_channels, in_len]),
+                &out.with_shape(&[batch, groups, group_out_channels, in_len]),
+                1.,
+            )?;
+            return Ok(out);
+        }
+
+        if !out.is_empty() {
+            // Backends can calculate offsets in the weights as 32-bit integers.
+            to_u32(weights.len())?;
+            let op = Conv {
+                input: a.data(),
+                weights: weights.data(),
+                out: out.data(),
+                batch: to_u32(batch)?,
+                groups: to_u32(groups)?,
+                params,
+            };
+            self.commands.conv(&op, &mut self.pool)?;
+        }
+        Ok(out)
+    }
+
+    /// Compute the transposed convolution of an `[N, C, H, W]` input with
+    /// `[C, O, H, W]` kernels.
+    pub fn conv_transpose(
+        &mut self,
+        a: &Tensor,
+        weights: &Tensor,
+        window: &Window,
+    ) -> Result<Tensor, GpuError> {
+        let (
+            &[batch, in_channels, in_h, in_w],
+            &[kernel_channels, out_channels, kernel_h, kernel_w],
+        ) = (a.shape(), weights.shape())
+        else {
+            return Err(GpuError::InvalidArgument("conv inputs are not 4D"));
+        };
+        if kernel_channels != in_channels {
+            return Err(GpuError::InvalidArgument("conv channels don't match"));
+        }
+        if window.dilations != [1, 1] {
+            return Err(GpuError::Unsupported("dilated transposed conv"));
+        }
+        let a = self.contiguous(a)?;
+        let weights = self.contiguous(weights)?;
+        let [out_h, out_w] = window.out_size;
+        let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
+        let params = WindowParams::new(
+            [in_channels, in_h, in_w],
+            out_channels,
+            [kernel_h, kernel_w],
+            window,
+        )?;
+        self.dispatch(
+            &CONV_TRANSPOSE,
+            0,
+            [&a, &weights, &out],
+            &params,
+            Grid::Elements([out_w, out_h, batch * out_channels]),
+        )?;
+        Ok(out)
+    }
+
+    /// Apply pooling to the last two dimensions of an `[N, C, H, W]` input.
+    pub fn pool(
+        &mut self,
+        op: PoolOp,
+        a: &Tensor,
+        kernel_size: [usize; 2],
+        window: &Window,
+    ) -> Result<Tensor, GpuError> {
+        let &[batch, channels, in_h, in_w] = a.shape() else {
+            return Err(GpuError::InvalidArgument("pool input is not 4D"));
+        };
+        if window.dilations != [1, 1] {
+            return Err(GpuError::Unsupported("dilated pooling"));
+        }
+        let a = self.contiguous(a)?;
+        let [out_h, out_w] = window.out_size;
+        let out = self.alloc(&[batch, channels, out_h, out_w])?;
+        let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
+        let grid = Grid::Elements([out_w, out_h, batch * channels]);
+        self.dispatch(&POOL, op as i32, [&a, &out], &params, grid)?;
+        Ok(out)
+    }
+}

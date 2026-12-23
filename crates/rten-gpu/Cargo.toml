@@ -1,0 +1,16 @@
+[package]
+name = "rten-gpu"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Backend-independent parts of rten's GPU support"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[features]
+# Tests which can be run for each backend.
+testing = []
+
+[lints.clippy]
+uninlined_format_args = "allow"

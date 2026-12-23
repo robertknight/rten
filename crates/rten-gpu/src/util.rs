@@ -1,0 +1,235 @@
+//! Utilities for implementing [`Commands`].
+
+use crate::GpuError;
+use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul};
+use crate::encoder::BufferPool;
+use crate::interface::{IM2COL, MatMulParams};
+
+/// Measures the time spent on commands with each label.
+///
+/// `E` identifies an event which records the time when the GPU reaches it.
+pub struct Timer<E> {
+    /// Label for the next command.
+    label: Option<u32>,
+
+    /// Event recorded before the first command with the current label.
+    start: Option<E>,
+
+    /// Events recorded before and after commands with the same label.
+    sections: Vec<(E, E, Option<u32>)>,
+
+    /// Labels and times in seconds of completed commands.
+    timings: Vec<(u32, f64)>,
+}
+
+impl<E> Default for Timer<E> {
+    fn default() -> Self {
+        Timer {
+            label: None,
+            start: None,
+            sections: Vec::new(),
+            timings: Vec::new(),
+        }
+    }
+}
+
+impl<E> Timer<E> {
+    /// Prepare to record a command, using `record` to record an event if needed.
+    pub fn begin_command(
+        &mut self,
+        record: impl FnOnce() -> Result<E, GpuError>,
+    ) -> Result<(), GpuError> {
+        if self.start.is_none() {
+            self.start = Some(record()?);
+        }
+        Ok(())
+    }
+
+    /// End the current section, if there are any commands in it.
+    pub fn end_section(
+        &mut self,
+        record: impl FnOnce() -> Result<E, GpuError>,
+    ) -> Result<(), GpuError> {
+        if let Some(start) = self.start.take() {
+            self.sections.push((start, record()?, self.label));
+        }
+        Ok(())
+    }
+
+    /// Return true if there are any commands in the current section.
+    pub fn in_section(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Return the label for the next command.
+    pub fn label(&self) -> Option<u32> {
+        self.label
+    }
+
+    /// Set the label for the next command. The current section must have ended.
+    pub fn set_label(&mut self, label: Option<u32>) {
+        debug_assert!(self.start.is_none());
+        self.label = label;
+    }
+
+    /// Update the timings after all commands have completed.
+    ///
+    /// `elapsed` returns the time in seconds between two events, which are not
+    /// used again. This returns the total time.
+    pub fn complete(
+        &mut self,
+        mut elapsed: impl FnMut(E, E) -> Result<f64, GpuError>,
+    ) -> Result<f64, GpuError> {
+        let mut total = Ok(0.);
+        for (start, end, label) in self.sections.drain(..) {
+            let seconds = elapsed(start, end);
+            if let (Ok(seconds), Some(label)) = (&seconds, label) {
+                self.timings.push((label, *seconds));
+            }
+            total = total.and_then(|total| Ok(total + seconds?));
+        }
+        total
+    }
+
+    /// Return the timings since the last call.
+    pub fn take_timings(&mut self) -> Vec<(u32, f64)> {
+        std::mem::take(&mut self.timings)
+    }
+}
+
+/// Memory that is accessible from the CPU, which the GPU can copy from.
+///
+/// # Safety
+///
+/// `ptr` must return a pointer to `byte_len` bytes that are valid for writes
+/// until this is dropped.
+pub unsafe trait HostMemory: Sized {
+    fn ptr(&self) -> *mut u8;
+    fn byte_len(&self) -> usize;
+}
+
+/// Holds data that is being copied to the GPU.
+pub struct Staging<M> {
+    buffers: Vec<M>,
+
+    /// Number of bytes used in the last entry of `buffers`.
+    used: usize,
+}
+
+impl<M> Default for Staging<M> {
+    fn default() -> Self {
+        Staging {
+            buffers: Vec::new(),
+            used: 0,
+        }
+    }
+}
+
+impl<M: HostMemory> Staging<M> {
+    const MIN_BUFFER_SIZE: usize = 1 << 20;
+
+    /// Copy data to host memory and return its location.
+    ///
+    /// This is valid until [`reset`](Self::reset) is called. `alloc` is used to
+    /// allocate more memory with at least the given size.
+    pub fn push(
+        &mut self,
+        data: &[u8],
+        alloc: impl FnOnce(usize) -> Result<M, GpuError>,
+    ) -> Result<(&M, usize), GpuError> {
+        let has_space = self
+            .buffers
+            .last()
+            .is_some_and(|buffer| buffer.byte_len() - self.used >= data.len());
+        if !has_space {
+            // Only the largest buffer is kept by `reset`. Increase the size each
+            // time, so that similar runs later will fit in one buffer.
+            let prev_size = self.buffers.last().map_or(0, |buffer| buffer.byte_len());
+            let min_size = Self::MIN_BUFFER_SIZE.max(prev_size * 2);
+            let buffer = alloc(data.len().max(min_size))?;
+            assert!(buffer.byte_len() >= data.len());
+            self.buffers.push(buffer);
+            self.used = 0;
+        }
+        let buffer = self.buffers.last().unwrap();
+        let offset = self.used;
+        // Safety: There is enough unused space after `offset`.
+        unsafe {
+            let dest = buffer.ptr().add(offset);
+            dest.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        }
+        self.used += data.len();
+        Ok((buffer, offset))
+    }
+
+    /// Allow the memory to be reused. Copies from it must have completed.
+    pub fn reset(&mut self) {
+        // Keep the largest buffer.
+        self.buffers.sort_by_key(|buffer| buffer.byte_len());
+        self.buffers.drain(..self.buffers.len().saturating_sub(1));
+        self.used = 0;
+    }
+}
+
+/// Compute a convolution using a matrix multiplication.
+///
+/// This creates a matrix for each group, with a column for each output position that
+/// contains the input elements for that position.
+pub fn conv_with_im2col(
+    commands: &mut dyn Commands,
+    device: &dyn Device,
+    op: &Conv,
+    pool: &mut BufferPool,
+) -> Result<(), GpuError> {
+    const ERROR: GpuError = GpuError::Unsupported("tensor is too large");
+    let &Conv {
+        batch,
+        groups,
+        params: window,
+        ..
+    } = op;
+    let rows = window.out_channels / groups;
+    let cols = window.out_h * window.out_w;
+    let kernel_len = window.kernel_h * window.kernel_w;
+    let depth = window.in_channels / groups * kernel_len;
+
+    let matrix_len = depth as usize * cols as usize;
+    let image_len = matrix_len * groups as usize;
+
+    // The kernel uses 32-bit integers for the indices of elements.
+    let to_u32 = |value: usize| u32::try_from(value).map_err(|_| ERROR);
+    to_u32(image_len * batch as usize)?;
+    let input_shape = [batch, window.in_channels, window.in_h, window.in_w];
+    to_u32(input_shape.map(|size| size as usize).iter().product())?;
+
+    let byte_len = image_len * batch as usize * size_of::<f32>();
+    let columns = pool.alloc(device, byte_len)?;
+    let columns = BufferSlice {
+        buffer: columns.as_ref(),
+        byte_offset: 0,
+    };
+    let grid = Grid::Elements([
+        cols as usize,
+        kernel_len as usize,
+        batch as usize * window.in_channels as usize,
+    ]);
+    IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid)?;
+
+    let matmul = MatMul {
+        a: op.weights,
+        b: columns,
+        out: op.out,
+        params: MatMulParams {
+            alpha: 1.,
+            rows,
+            cols,
+            depth,
+            a_strides: [depth, 1],
+            b_strides: [cols, 1],
+            batch_shape: [groups, batch, 1],
+            a_batch_strides: [rows * depth, 0, 0],
+            b_batch_strides: [to_u32(matrix_len)?, to_u32(image_len)?, 0],
+        },
+    };
+    commands.matmul(&matmul, pool)
+}

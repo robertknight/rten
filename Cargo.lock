@@ -753,6 +753,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rten-gpu"
+version = "0.28.0"
+
+[[package]]
 name = "rten-imageio"
 version = "0.28.0"
 dependencies = [

@@ -1,0 +1,186 @@
+//! Interfaces that are implemented by each backend.
+
+use std::any::Any;
+use std::fmt::Debug;
+use std::mem::MaybeUninit;
+use std::sync::Arc;
+
+use crate::GpuError;
+use crate::encoder::BufferPool;
+use crate::interface::{MatMulParams, WindowParams};
+use crate::tensor::{Element, Tensor, as_bytes};
+
+/// Memory that the GPU can access.
+pub trait Buffer: Any + Debug + Send + Sync {
+    fn byte_len(&self) -> usize;
+}
+
+impl dyn Buffer + '_ {
+    /// Return the buffer as the type used by a backend.
+    ///
+    /// Panics if the buffer was created by a different backend.
+    pub fn downcast<B: Buffer>(&self) -> &B {
+        let buffer: &dyn Any = self;
+        buffer
+            .downcast_ref()
+            .expect("buffer should be from the same backend")
+    }
+}
+
+/// The part of a buffer from an offset to the end.
+#[derive(Copy, Clone)]
+pub struct BufferSlice<'a> {
+    pub buffer: &'a dyn Buffer,
+    pub byte_offset: usize,
+}
+
+impl<'a> BufferSlice<'a> {
+    /// Return the buffer as the type used by a backend.
+    ///
+    /// Panics if the buffer was created by a different backend.
+    pub fn downcast<B: Buffer>(&self) -> &'a B {
+        self.buffer.downcast()
+    }
+}
+
+/// A connection to a GPU.
+pub trait Device: Debug + Send + Sync {
+    /// Return the name of the GPU.
+    fn name(&self) -> String;
+
+    /// Return true if the device has known problems, so it should only be used if
+    /// the user asks for this backend.
+    fn has_known_issues(&self) -> bool {
+        false
+    }
+
+    /// Allocate a buffer. The content is unspecified.
+    fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError>;
+
+    /// Allocate a buffer and copy `data` to it.
+    fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<dyn Buffer>, GpuError>;
+
+    /// Start recording commands.
+    fn commands(&self) -> Result<Box<dyn Commands + '_>, GpuError>;
+}
+
+impl dyn Device + '_ {
+    /// Create a tensor by copying elements from `data`.
+    ///
+    /// The tensor must not be dropped until all operations which use it have
+    /// completed.
+    ///
+    /// Panics if the length of `data` does not match the shape.
+    pub fn tensor<T: Element>(&self, data: &[T], shape: &[usize]) -> Result<Tensor, GpuError> {
+        assert_eq!(data.len(), shape.iter().product::<usize>());
+        let buffer = self.alloc_with_data(as_bytes(data))?;
+        Ok(Tensor::from_buffer(buffer, shape))
+    }
+}
+
+/// Identifies a kernel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Kernel {
+    pub name: &'static str,
+
+    /// Selects between versions of the kernel. The meaning is specific to each
+    /// kernel.
+    pub variant: i32,
+}
+
+/// Describes how the work done by a kernel is divided.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Grid {
+    /// Each thread computes one element of a grid with this width, height and
+    /// depth.
+    Elements([usize; 3]),
+
+    /// A group of threads works together on each row.
+    Rows { count: usize, row_len: usize },
+}
+
+/// A batch of matrix multiplications which compute `out = a @ b * alpha`.
+///
+/// The output is contiguous.
+#[derive(Copy, Clone)]
+pub struct MatMul<'a> {
+    pub a: BufferSlice<'a>,
+    pub b: BufferSlice<'a>,
+    pub out: BufferSlice<'a>,
+    pub params: MatMulParams,
+}
+
+/// A 2D convolution.
+///
+/// The input, weights and output are contiguous.
+#[derive(Copy, Clone)]
+pub struct Conv<'a> {
+    pub input: BufferSlice<'a>,
+    pub weights: BufferSlice<'a>,
+    pub out: BufferSlice<'a>,
+    pub batch: u32,
+    pub groups: u32,
+    pub params: WindowParams,
+}
+
+/// Records commands and submits them to the GPU.
+///
+/// Commands behave as if they run one at a time, in the order that they are
+/// recorded. They can start running at any time. Errors which happen while they
+/// run are reported by [`finish`](Self::finish).
+///
+/// The caller must not free buffers until commands which use them have
+/// completed. Dropping this must wait for submitted commands to complete.
+pub trait Commands {
+    /// Copy data to the GPU.
+    ///
+    /// The new buffer can be used by commands which are recorded after this. It
+    /// is allocated from `pool` if the copy happens in order with other
+    /// commands, or is a new buffer otherwise.
+    fn upload(&mut self, data: &[u8], pool: &mut BufferPool) -> Result<Arc<dyn Buffer>, GpuError>;
+
+    /// Run a kernel.
+    ///
+    /// The buffers are the kernel's first arguments, followed by `params`, which
+    /// contains the kernel's parameter struct. The grid is not empty.
+    fn dispatch(
+        &mut self,
+        kernel: Kernel,
+        buffers: &[BufferSlice],
+        params: &[u8],
+        grid: Grid,
+    ) -> Result<(), GpuError>;
+
+    /// Return true if [`matmul`](Self::matmul) supports matrices with a given
+    /// size and `[row, column]` strides.
+    fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
+
+    /// Multiply matrices. The output is not empty.
+    fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
+
+    /// Compute a convolution. The output is not empty.
+    ///
+    /// Temporary buffers can be allocated from `pool`.
+    fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
+
+    /// Set the label for commands recorded after this call.
+    fn set_label(&mut self, label: Option<u32>);
+
+    /// Wait for the commands recorded so far to complete.
+    ///
+    /// Returns the time that the GPU spent on them, in seconds.
+    fn finish(&mut self) -> Result<f64, GpuError>;
+
+    /// Discard commands which have not been submitted and wait for the others.
+    fn cancel(&mut self);
+
+    /// Return the label and GPU time in seconds of labeled commands which
+    /// completed since the last call.
+    fn take_timings(&mut self) -> Vec<(u32, f64)>;
+
+    /// Copy data from the GPU.
+    ///
+    /// Commands which write to the buffer must have completed. This initializes
+    /// all of `dest` if it succeeds.
+    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError>;
+}

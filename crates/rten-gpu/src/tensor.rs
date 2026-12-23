@@ -1,0 +1,231 @@
+use std::sync::Arc;
+
+use crate::GpuError;
+use crate::device::{Buffer, BufferSlice};
+
+/// Types of element that can be stored in a [`Tensor`].
+///
+/// # Safety
+///
+/// Must be a 4-byte type without padding, for which all bit patterns are valid.
+pub unsafe trait Element: Copy {}
+unsafe impl Element for f32 {}
+unsafe impl Element for i32 {}
+
+pub(crate) fn as_bytes<T: Element>(data: &[T]) -> &[u8] {
+    // Safety: `data` is valid for this many bytes, and `Element` types don't
+    // contain padding.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data)) }
+}
+
+/// A strided view of a buffer which the GPU can access.
+///
+/// Cloning a tensor or changing its layout doesn't copy the elements.
+#[derive(Clone, Debug)]
+pub struct Tensor {
+    buffer: Arc<dyn Buffer>,
+
+    /// Offset of the first element.
+    offset: usize,
+    shape: Vec<usize>,
+    strides: Vec<usize>,
+}
+
+/// Return the strides of a tensor whose elements are contiguous.
+fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+    (0..shape.len())
+        .map(|dim| shape[dim + 1..].iter().product())
+        .collect()
+}
+
+impl Tensor {
+    /// Create a tensor which uses the start of a buffer.
+    ///
+    /// Panics if the buffer is too small.
+    pub(crate) fn from_buffer(buffer: Arc<dyn Buffer>, shape: &[usize]) -> Tensor {
+        assert!(shape.iter().product::<usize>() * 4 <= buffer.byte_len());
+        Tensor {
+            buffer,
+            offset: 0,
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+        }
+    }
+
+    /// Return the size of each dimension.
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    /// Return the offset between adjacent elements in each dimension.
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Return the number of elements.
+    pub fn len(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return the largest index of an element, relative to the first one.
+    pub(crate) fn max_index(&self) -> usize {
+        self.shape
+            .iter()
+            .zip(&self.strides)
+            .map(|(size, stride)| size.saturating_sub(1) * stride)
+            .sum()
+    }
+
+    /// Return true if elements are stored in row-major order without gaps.
+    pub fn is_contiguous(&self) -> bool {
+        let mut expected = 1;
+        self.shape
+            .iter()
+            .zip(&self.strides)
+            .rev()
+            .all(|(&size, &stride)| {
+                let matches = size == 1 || stride == expected;
+                expected *= size;
+                matches
+            })
+    }
+
+    /// Reorder dimensions.
+    ///
+    /// Panics if `perm` is not a permutation of the tensor's dimensions.
+    pub fn permute(&self, perm: &[usize]) -> Tensor {
+        assert!(perm.len() == self.ndim() && (0..self.ndim()).all(|dim| perm.contains(&dim)));
+        Tensor {
+            shape: perm.iter().map(|&dim| self.shape[dim]).collect(),
+            strides: perm.iter().map(|&dim| self.strides[dim]).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Select elements `start..end` of a dimension.
+    ///
+    /// Panics if the range is out of bounds.
+    pub fn slice(&self, dim: usize, start: usize, end: usize) -> Tensor {
+        assert!(start <= end && end <= self.shape[dim]);
+        let mut result = self.clone();
+        result.offset += start * self.strides[dim];
+        result.shape[dim] = end - start;
+        result
+    }
+
+    /// Select every `step`-th element of a dimension, starting with the first.
+    ///
+    /// Panics if `step` is zero.
+    pub fn step_by(&self, dim: usize, step: usize) -> Tensor {
+        let mut result = self.clone();
+        result.shape[dim] = self.shape[dim].div_ceil(step);
+        result.strides[dim] *= step;
+        result
+    }
+
+    /// Replace a dimension with several whose sizes have the same product.
+    ///
+    /// Panics if the product is different.
+    pub fn split_dim(&self, dim: usize, sizes: &[usize]) -> Tensor {
+        assert_eq!(self.shape[dim], sizes.iter().product::<usize>());
+        let strides = contiguous_strides(sizes)
+            .into_iter()
+            .map(|stride| stride * self.strides[dim]);
+        let mut result = self.clone();
+        result.shape.splice(dim..=dim, sizes.iter().copied());
+        result.strides.splice(dim..=dim, strides);
+        result
+    }
+
+    /// Repeat dimensions of size one, and add leading dimensions, to match
+    /// `shape`.
+    pub fn broadcast(&self, shape: &[usize]) -> Result<Tensor, GpuError> {
+        Ok(Tensor {
+            shape: shape.to_vec(),
+            strides: self.broadcast_strides(shape)?,
+            ..self.clone()
+        })
+    }
+
+    /// Remove a dimension of size one.
+    ///
+    /// Panics if the dimension has a different size.
+    pub fn squeeze(&self, dim: usize) -> Tensor {
+        assert_eq!(self.shape[dim], 1);
+        let mut result = self.clone();
+        result.shape.remove(dim);
+        result.strides.remove(dim);
+        result
+    }
+
+    /// Insert a dimension of size one.
+    pub fn unsqueeze(&self, dim: usize) -> Tensor {
+        let mut result = self.clone();
+        result.shape.insert(dim, 1);
+        result.strides.insert(dim, 0);
+        result
+    }
+
+    /// Change the shape of a contiguous tensor.
+    ///
+    /// Panics if the tensor is not contiguous or the number of elements would
+    /// change.
+    pub(crate) fn with_shape(&self, shape: &[usize]) -> Tensor {
+        assert!(self.is_contiguous() && self.len() == shape.iter().product());
+        Tensor {
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+            ..self.clone()
+        }
+    }
+
+    /// Return the strides to use when broadcasting this tensor to `shape`.
+    pub(crate) fn broadcast_strides(&self, shape: &[usize]) -> Result<Vec<usize>, GpuError> {
+        const ERROR: GpuError = GpuError::InvalidArgument("shapes can't be broadcast");
+        let n_pad = shape.len().checked_sub(self.ndim()).ok_or(ERROR)?;
+        let mut strides = vec![0; n_pad];
+        for (dim, &size) in self.shape.iter().enumerate() {
+            strides.push(if size == shape[n_pad + dim] {
+                self.strides[dim]
+            } else if size == 1 {
+                0
+            } else {
+                return Err(ERROR);
+            });
+        }
+        Ok(strides)
+    }
+
+    /// Return the tensor's buffer, starting from the first element.
+    pub(crate) fn data(&self) -> BufferSlice<'_> {
+        BufferSlice {
+            buffer: self.buffer.as_ref(),
+            byte_offset: self.offset * 4,
+        }
+    }
+}
+
+/// Return the shape that results from broadcasting two shapes together.
+pub(crate) fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, GpuError> {
+    let ndim = a.len().max(b.len());
+    let size = |shape: &[usize], dim: usize| {
+        let n_pad = ndim - shape.len();
+        if dim < n_pad { 1 } else { shape[dim - n_pad] }
+    };
+    (0..ndim)
+        .map(|dim| match (size(a, dim), size(b, dim)) {
+            (a, b) if a == b => Ok(a),
+            (1, b) => Ok(b),
+            (a, 1) => Ok(a),
+            _ => Err(GpuError::InvalidArgument("shapes can't be broadcast")),
+        })
+        .collect()
+}
