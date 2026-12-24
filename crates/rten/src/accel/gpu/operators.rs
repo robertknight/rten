@@ -91,6 +91,22 @@ pub struct GpuInput {
     pub perm: Option<Vec<usize>>,
 }
 
+/// Reorder dimensions or a permutation. Returns `None` if `perm` is out of range.
+fn permute_dims<T: Clone>(dims: &[T], perm: &[usize]) -> Option<Vec<T>> {
+    perm.iter().map(|&dim| dims.get(dim).cloned()).collect()
+}
+
+/// Check that a parameter, such as a bias, is a vector with the expected length.
+///
+/// This doesn't allow vectors with one element to be broadcast.
+fn check_vector(param: &GpuTensor, len: usize) -> Result<()> {
+    if param.shape() == [len] {
+        Ok(())
+    } else {
+        unsupported("scale or bias has wrong shape")
+    }
+}
+
 type EncodeFn = Box<dyn Fn(&InputValues, &mut Encoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
 
 /// Create an [`EncodeFn`] for an operator with one output.
@@ -253,7 +269,8 @@ impl<'a> OpBuilder<'a> {
             .and_then(|node| node.shape())
             .ok_or_else(|| AcceleratorError::unsupported("unknown shape"))?;
         Ok(match &operand.perm {
-            Some(perm) => perm.iter().map(|&dim| shape[dim].clone()).collect(),
+            Some(perm) => permute_dims(&shape, perm)
+                .ok_or_else(|| AcceleratorError::unsupported("invalid permutation"))?,
             None => shape.into_owned(),
         })
     }
@@ -298,7 +315,8 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
                 return unsupported("missing input");
             };
             operand.perm = Some(match &operand.perm {
-                Some(prev) => perm.iter().map(|&dim| prev[dim]).collect(),
+                Some(prev) => permute_dims(prev, &perm)
+                    .ok_or_else(|| AcceleratorError::unsupported("invalid permutation"))?,
                 None => perm,
             });
         }
@@ -460,7 +478,11 @@ fn matmul(alpha: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
     Ok(one_output(move |inputs, encoder| {
         let result = encoder.matmul(inputs.float(x), inputs.float(y), alpha)?;
         match bias {
-            Some(bias) => Ok(encoder.binary(BinaryOp::Add, &result, inputs.float(bias))?),
+            Some(bias) => {
+                let bias = inputs.float(bias);
+                check_vector(bias, result.shape()[result.ndim() - 1])?;
+                Ok(encoder.binary(BinaryOp::Add, &result, bias)?)
+            }
             None => Ok(result),
         }
     }))
@@ -484,22 +506,23 @@ fn gemm(op: &ops::Gemm, node: &mut OpBuilder) -> Result<EncodeFn> {
             if transpose {
                 x.permute(&[1, 0])
             } else {
-                x.clone()
+                Ok(x.clone())
             }
         };
         let result = encoder.matmul(
-            &transpose(x, transpose_a),
-            &transpose(y, transpose_b),
+            &transpose(x, transpose_a)?,
+            &transpose(y, transpose_b)?,
             alpha,
         )?;
         match bias {
             Some(bias) if beta != 0. => {
-                let bias = inputs.float(bias);
+                // The bias can't change the shape of the output.
+                let bias = inputs.float(bias).broadcast(result.shape())?;
                 let bias = if beta != 1. {
                     let beta = encoder.tensor(&[beta], &[])?;
-                    encoder.binary(BinaryOp::Mul, bias, &beta)?
+                    encoder.binary(BinaryOp::Mul, &bias, &beta)?
                 } else {
-                    bias.clone()
+                    bias
                 };
                 Ok(encoder.binary(BinaryOp::Add, &result, &bias)?)
             }
@@ -519,7 +542,7 @@ fn grouped_matmul(op: &ops::GroupedQueryAttentionMatMul, node: &mut OpBuilder) -
             return unsupported("inputs are not 4D");
         };
         let y = if transpose_rhs {
-            y.permute(&[0, 1, 3, 2])
+            y.permute(&[0, 1, 3, 2])?
         } else {
             y.clone()
         };
@@ -527,7 +550,11 @@ fn grouped_matmul(op: &ops::GroupedQueryAttentionMatMul, node: &mut OpBuilder) -
         if groups * repeats != heads {
             return unsupported("repeated axis size mismatch");
         }
-        let result = encoder.matmul(&x.split_dim(1, &[groups, repeats]), &y.unsqueeze(2), alpha)?;
+        let result = encoder.matmul(
+            &x.split_dim(1, &[groups, repeats])?,
+            &y.unsqueeze(2)?,
+            alpha,
+        )?;
         Ok(encoder.reshape(&result, &[batch, heads, seq, y.shape()[3]])?)
     }))
 }
@@ -613,7 +640,7 @@ fn einsum(op: &ops::Einsum, node: &mut OpBuilder) -> Result<EncodeFn> {
         if x.ndim() != einsum.a_perm.len() || y.ndim() != einsum.b_perm.len() {
             return unsupported("equation doesn't match input shapes");
         }
-        let (x, y) = (x.permute(&einsum.a_perm), y.permute(&einsum.b_perm));
+        let (x, y) = (x.permute(&einsum.a_perm)?, y.permute(&einsum.b_perm)?);
         let (batch, x_dims) = x.shape().split_at(einsum.n_batch);
         let (rows, x_sum) = x_dims.split_at(x_dims.len() - einsum.n_sum);
         let (y_batch, y_dims) = y.shape().split_at(einsum.n_batch);
@@ -627,7 +654,7 @@ fn einsum(op: &ops::Einsum, node: &mut OpBuilder) -> Result<EncodeFn> {
         let result = encoder.matmul(&a, &b, 1.)?;
         Ok(encoder
             .reshape(&result, &[batch, rows, cols].concat())?
-            .permute(&einsum.out_perm))
+            .permute(&einsum.out_perm)?)
     }))
 }
 
@@ -675,11 +702,11 @@ fn conv_window(
 }
 
 /// Add a height dimension to the input or kernel of a 1D convolution.
-fn expand_1d_to_2d(x: &GpuTensor) -> GpuTensor {
+fn expand_1d_to_2d(x: &GpuTensor) -> Result<GpuTensor> {
     if x.ndim() == 3 {
-        x.unsqueeze(2)
+        Ok(x.unsqueeze(2)?)
     } else {
-        x.clone()
+        Ok(x.clone())
     }
 }
 
@@ -691,7 +718,8 @@ fn add_channel_bias(
 ) -> Result<GpuTensor> {
     match bias {
         Some(bias) => {
-            let bias = bias.unsqueeze(1).unsqueeze(2);
+            check_vector(bias, result.shape()[1])?;
+            let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
             Ok(encoder.binary(BinaryOp::Add, &result, &bias)?)
         }
         None => Ok(result),
@@ -710,8 +738,8 @@ fn conv(op: &ops::Conv, node: &mut OpBuilder) -> Result<EncodeFn> {
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.float(x);
         let is_1d = x.ndim() == 3;
-        let x = expand_1d_to_2d(x);
-        let weights = expand_1d_to_2d(inputs.float(weights));
+        let x = expand_1d_to_2d(x)?;
+        let weights = expand_1d_to_2d(inputs.float(weights))?;
         let &[_, _, kernel_h, kernel_w] = weights.shape() else {
             return unsupported("kernel has unsupported shape");
         };
@@ -725,7 +753,7 @@ fn conv(op: &ops::Conv, node: &mut OpBuilder) -> Result<EncodeFn> {
         )?;
         let result = encoder.conv(&x, &weights, groups, &window)?;
         let result = add_channel_bias(result, bias.map(|bias| inputs.float(bias)), encoder)?;
-        Ok(if is_1d { result.squeeze(2) } else { result })
+        Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
 }
 
@@ -740,8 +768,8 @@ fn conv_transpose(op: &ops::ConvTranspose, node: &mut OpBuilder) -> Result<Encod
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.float(x);
         let is_1d = x.ndim() == 3;
-        let x = expand_1d_to_2d(x);
-        let weights = expand_1d_to_2d(inputs.float(weights));
+        let x = expand_1d_to_2d(x)?;
+        let weights = expand_1d_to_2d(inputs.float(weights))?;
         let (&[_, _, in_h, in_w], &[_, _, kernel_h, kernel_w]) = (x.shape(), weights.shape())
         else {
             return unsupported("input has unsupported shape");
@@ -774,7 +802,7 @@ fn conv_transpose(op: &ops::ConvTranspose, node: &mut OpBuilder) -> Result<Encod
         };
         let result = encoder.conv_transpose(&x, &weights, &window)?;
         let result = add_channel_bias(result, bias.map(|bias| inputs.float(bias)), encoder)?;
-        Ok(if is_1d { result.squeeze(2) } else { result })
+        Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
 }
 
@@ -801,7 +829,7 @@ fn pool(
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.float(x);
         let is_1d = x.ndim() == 3;
-        let x = expand_1d_to_2d(x);
+        let x = expand_1d_to_2d(x)?;
         let window = conv_window(
             x.shape(),
             kernel_size,
@@ -826,7 +854,7 @@ fn pool(
             }
         }
         let result = encoder.pool(op, &x, kernel_size, &window)?;
-        Ok(if is_1d { result.squeeze(2) } else { result })
+        Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
 }
 
@@ -839,7 +867,7 @@ fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
             .checked_sub(2)
             .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
         let result = encoder.reduce(ReduceOp::Mean, x, n_dims)?;
-        Ok((0..n_dims).fold(result, |result, _| result.unsqueeze(2)))
+        Ok((0..n_dims).try_fold(result, |result, _| result.unsqueeze(2))?)
     }))
 }
 
@@ -862,8 +890,8 @@ fn softmax(
         if axis != last {
             let mut perm: Vec<usize> = (0..x.ndim()).collect();
             perm.swap(axis, last);
-            let result = encoder.softmax(&x.permute(&perm), None, flush_nans_to_zero)?;
-            Ok(result.permute(&perm))
+            let result = encoder.softmax(&x.permute(&perm)?, None, flush_nans_to_zero)?;
+            Ok(result.permute(&perm)?)
         } else {
             let bias = bias.map(|bias| inputs.float(bias));
             Ok(encoder.softmax(x, bias, flush_nans_to_zero)?)
@@ -908,10 +936,14 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
             .ndim()
             .checked_sub(2)
             .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
-        let expand = |x: &GpuTensor| (0..n_dims).fold(x.clone(), |x, _| x.unsqueeze(1));
+        let channels = x.shape()[1];
+        let expand = |param: &GpuTensor| -> Result<GpuTensor> {
+            check_vector(param, channels)?;
+            Ok((0..n_dims).try_fold(param.clone(), |param, _| param.unsqueeze(1))?)
+        };
         let result = encoder.layer_norm(x, n_dims, None, None, epsilon, false)?;
-        let result = encoder.binary(BinaryOp::Mul, &result, &expand(inputs.float(scale)))?;
-        Ok(encoder.binary(BinaryOp::Add, &result, &expand(inputs.float(bias)))?)
+        let result = encoder.binary(BinaryOp::Mul, &result, &expand(inputs.float(scale))?)?;
+        Ok(encoder.binary(BinaryOp::Add, &result, &expand(inputs.float(bias))?)?)
     }))
 }
 
@@ -944,9 +976,9 @@ fn reduce(
             .filter(|dim| !axes.contains(dim))
             .chain(axes.iter().copied())
             .collect();
-        let result = encoder.reduce(op, &x.permute(&perm), axes.len())?;
+        let result = encoder.reduce(op, &x.permute(&perm)?, axes.len())?;
         if keep_dims {
-            Ok(axes.iter().fold(result, |x, axis| x.unsqueeze(*axis)))
+            Ok(axes.iter().try_fold(result, |x, axis| x.unsqueeze(*axis))?)
         } else {
             Ok(result)
         }
@@ -1004,13 +1036,13 @@ fn gather_axis(
     let perm: Vec<usize> = std::iter::once(axis)
         .chain((0..x.ndim()).filter(|dim| *dim != axis))
         .collect();
-    let result = encoder.gather(&x.permute(&perm), indices, index_shape)?;
+    let result = encoder.gather(&x.permute(&perm)?, indices, index_shape)?;
     let n_index_dims = index_shape.len();
     let perm: Vec<usize> = (n_index_dims..n_index_dims + axis)
         .chain(0..n_index_dims)
         .chain(n_index_dims + axis..result.ndim())
         .collect();
-    Ok(result.permute(&perm))
+    Ok(result.permute(&perm)?)
 }
 
 fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
@@ -1028,7 +1060,7 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
             .map_err(|_| AcceleratorError::unsupported("invalid index"))?;
         if indices.ndim() == 0 {
             let index = resolved[0] as usize;
-            Ok(x.slice(axis, index, index + 1).squeeze(axis))
+            Ok(x.slice(axis, index, index + 1)?.squeeze(axis)?)
         } else {
             gather_axis(x, axis, &resolved, indices.shape(), encoder)
         }
@@ -1056,7 +1088,7 @@ fn pad(op: &ops::Pad, node: &mut OpBuilder) -> Result<EncodeFn> {
             let start = start.min(&0).unsigned_abs() as usize;
             let end = size.checked_sub(end.min(&0).unsigned_abs() as usize);
             match end {
-                Some(end) if start <= end => inner = inner.slice(dim, start, end),
+                Some(end) if start <= end => inner = inner.slice(dim, start, end)?,
                 _ => return unsupported("padding removes too many elements"),
             }
         }
@@ -1165,8 +1197,8 @@ fn slice(node: &mut OpBuilder) -> Result<EncodeFn> {
             let range = range.resolve_clamped(size);
             if step > 0 {
                 result = result
-                    .slice(axis, range.start, range.end)
-                    .step_by(axis, step as usize);
+                    .slice(axis, range.start, range.end)?
+                    .step_by(axis, step as usize)?;
             } else {
                 // `range` counts backwards from the last index.
                 let indices: Vec<i32> = range
@@ -1208,7 +1240,7 @@ fn split(op: &ops::Split, node: &mut OpBuilder) -> Result<EncodeFn> {
         Ok(ranges
             .into_iter()
             .map(|range| x.slice(axis, range.start, range.end))
-            .collect())
+            .collect::<std::result::Result<_, _>>()?)
     }))
 }
 
@@ -1220,13 +1252,10 @@ fn squeeze(node: &mut OpBuilder) -> Result<EncodeFn> {
             Some(axes) => ops::resolve_axes(x.ndim(), inputs.int_vec(axes)?.iter())?.to_vec(),
             None => (0..x.ndim()).filter(|dim| x.shape()[*dim] == 1).collect(),
         };
-        if axes.iter().any(|axis| x.shape()[*axis] != 1) {
-            return unsupported("size of squeezed axis is not one");
-        }
         Ok(axes
             .iter()
             .rev()
-            .fold(x.clone(), |x, axis| x.squeeze(*axis)))
+            .try_fold(x.clone(), |x, axis| x.squeeze(*axis))?)
     }))
 }
 
@@ -1253,11 +1282,10 @@ fn transpose(op: &ops::Transpose, node: &mut OpBuilder) -> Result<EncodeFn> {
     let perm = op.perm.clone();
     Ok(one_output(move |inputs, _encoder| {
         let x = inputs.float(x);
-        match &perm {
-            Some(perm) if perm.len() != x.ndim() => unsupported("permutation has wrong length"),
-            Some(perm) => Ok(x.permute(perm)),
-            None => Ok(x.permute(&(0..x.ndim()).rev().collect::<Vec<_>>())),
-        }
+        Ok(match &perm {
+            Some(perm) => x.permute(perm)?,
+            None => x.permute(&(0..x.ndim()).rev().collect::<Vec<_>>())?,
+        })
     }))
 }
 
@@ -1272,7 +1300,7 @@ fn unsqueeze(node: &mut OpBuilder) -> Result<EncodeFn> {
         }
         Ok(resolved
             .iter()
-            .fold(x.clone(), |x, axis| x.unsqueeze(*axis)))
+            .try_fold(x.clone(), |x, axis| x.unsqueeze(*axis))?)
     }))
 }
 

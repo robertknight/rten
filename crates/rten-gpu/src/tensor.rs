@@ -141,54 +141,71 @@ impl Tensor {
             })
     }
 
+    /// Return the size of a dimension.
+    fn size(&self, dim: usize) -> Result<usize, GpuError> {
+        self.shape
+            .get(dim)
+            .copied()
+            .ok_or(GpuError::InvalidArgument("dimension is out of range"))
+    }
+
     /// Reorder dimensions.
     ///
-    /// Panics if `perm` is not a permutation of the tensor's dimensions.
-    pub fn permute(&self, perm: &[usize]) -> Tensor {
-        assert!(perm.len() == self.ndim() && (0..self.ndim()).all(|dim| perm.contains(&dim)));
-        Tensor {
+    /// Fails if `perm` is not a permutation of the tensor's dimensions.
+    pub fn permute(&self, perm: &[usize]) -> Result<Tensor, GpuError> {
+        if perm.len() != self.ndim() || !(0..self.ndim()).all(|dim| perm.contains(&dim)) {
+            return Err(GpuError::InvalidArgument("invalid permutation"));
+        }
+        Ok(Tensor {
             shape: perm.iter().map(|&dim| self.shape[dim]).collect(),
             strides: perm.iter().map(|&dim| self.strides[dim]).collect(),
             ..self.clone()
-        }
+        })
     }
 
     /// Select elements `start..end` of a dimension.
     ///
-    /// Panics if the range is out of bounds.
-    pub fn slice(&self, dim: usize, start: usize, end: usize) -> Tensor {
-        assert!(start <= end && end <= self.shape[dim]);
+    /// Fails if the range is out of bounds.
+    pub fn slice(&self, dim: usize, start: usize, end: usize) -> Result<Tensor, GpuError> {
+        if start > end || end > self.size(dim)? {
+            return Err(GpuError::InvalidArgument("slice is out of range"));
+        }
         let mut result = self.clone();
         // Keep the offset inside the buffer if the result is empty.
         if start < end {
             result.offset += start * self.strides[dim];
         }
         result.shape[dim] = end - start;
-        result
+        Ok(result)
     }
 
     /// Select every `step`-th element of a dimension, starting with the first.
     ///
-    /// Panics if `step` is zero.
-    pub fn step_by(&self, dim: usize, step: usize) -> Tensor {
+    /// Fails if `step` is zero.
+    pub fn step_by(&self, dim: usize, step: usize) -> Result<Tensor, GpuError> {
+        if step == 0 {
+            return Err(GpuError::InvalidArgument("step is zero"));
+        }
         let mut result = self.clone();
-        result.shape[dim] = self.shape[dim].div_ceil(step);
+        result.shape[dim] = self.size(dim)?.div_ceil(step);
         result.strides[dim] *= step;
-        result
+        Ok(result)
     }
 
     /// Replace a dimension with several whose sizes have the same product.
     ///
-    /// Panics if the product is different.
-    pub fn split_dim(&self, dim: usize, sizes: &[usize]) -> Tensor {
-        assert_eq!(Some(self.shape[dim]), checked_len(sizes));
+    /// Fails if the product is different.
+    pub fn split_dim(&self, dim: usize, sizes: &[usize]) -> Result<Tensor, GpuError> {
+        if Some(self.size(dim)?) != checked_len(sizes) {
+            return Err(GpuError::InvalidArgument("sizes don't match dimension"));
+        }
         let strides = contiguous_strides(sizes)
             .into_iter()
             .map(|stride| stride * self.strides[dim]);
         let mut result = self.clone();
         result.shape.splice(dim..=dim, sizes.iter().copied());
         result.strides.splice(dim..=dim, strides);
-        result
+        Ok(result)
     }
 
     /// Repeat dimensions of size one, and add leading dimensions, to match
@@ -203,23 +220,28 @@ impl Tensor {
 
     /// Remove a dimension of size one.
     ///
-    /// Panics if the dimension has a different size.
-    pub fn squeeze(&self, dim: usize) -> Tensor {
-        assert_eq!(self.shape[dim], 1);
+    /// Fails if the dimension has a different size.
+    pub fn squeeze(&self, dim: usize) -> Result<Tensor, GpuError> {
+        if self.size(dim)? != 1 {
+            return Err(GpuError::InvalidArgument("size of dimension is not one"));
+        }
         let mut result = self.clone();
         result.shape.remove(dim);
         result.strides.remove(dim);
-        result
+        Ok(result)
     }
 
     /// Insert a dimension of size one.
     ///
-    /// Panics if `dim` is greater than the number of dimensions.
-    pub fn unsqueeze(&self, dim: usize) -> Tensor {
+    /// Fails if `dim` is greater than the number of dimensions.
+    pub fn unsqueeze(&self, dim: usize) -> Result<Tensor, GpuError> {
+        if dim > self.ndim() {
+            return Err(GpuError::InvalidArgument("dimension is out of range"));
+        }
         let mut result = self.clone();
         result.shape.insert(dim, 1);
         result.strides.insert(dim, 0);
-        result
+        Ok(result)
     }
 
     /// Change the shape of a contiguous tensor.

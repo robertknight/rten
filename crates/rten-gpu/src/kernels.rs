@@ -83,6 +83,15 @@ fn to_u32(value: usize) -> Result<u32, GpuError> {
     u32::try_from(value).map_err(|_| GpuError::Unsupported("tensor is too large"))
 }
 
+/// Split a shape into the last `n_dims` dimensions and the ones before them.
+fn split_last_dims(shape: &[usize], n_dims: usize) -> Result<(&[usize], &[usize]), GpuError> {
+    let n_outer = shape
+        .len()
+        .checked_sub(n_dims)
+        .ok_or(GpuError::InvalidArgument("input has too few dimensions"))?;
+    Ok(shape.split_at(n_outer))
+}
+
 /// Merge adjacent dimensions which can be iterated over as if they were one, and
 /// convert the result to kernel parameters.
 ///
@@ -218,14 +227,16 @@ impl Encoder<'_> {
 
     /// Add elements equal to `value` to the start and end of each dimension.
     ///
-    /// Panics if the length of `padding` is not the number of dimensions.
+    /// Fails if the length of `padding` is not the number of dimensions.
     pub fn pad(
         &mut self,
         a: &Tensor,
         padding: &[(usize, usize)],
         value: f32,
     ) -> Result<Tensor, GpuError> {
-        assert_eq!(padding.len(), a.ndim());
+        if padding.len() != a.ndim() {
+            return Err(GpuError::InvalidArgument("padding has wrong length"));
+        }
         if padding.iter().all(|pad| *pad == (0, 0)) {
             return Ok(a.clone());
         }
@@ -243,12 +254,10 @@ impl Encoder<'_> {
             &FillParams { value },
             Grid::Elements([out.len(), 1, 1]),
         )?;
-        let inner = padding
-            .iter()
-            .enumerate()
-            .fold(out.clone(), |out, (dim, (start, _))| {
-                out.slice(dim, *start, start + a.shape()[dim])
-            });
+        let mut inner = out.clone();
+        for (dim, (start, _)) in padding.iter().enumerate() {
+            inner = inner.slice(dim, *start, start + a.shape()[dim])?;
+        }
         self.unary_into(UnaryOp::Identity, a, &inner)?;
         Ok(out)
     }
@@ -272,9 +281,12 @@ impl Encoder<'_> {
 
     /// Join tensors along a dimension.
     ///
-    /// Panics if there are no inputs or `dim` is out of bounds.
+    /// Fails if there are no inputs or `dim` is out of bounds.
     pub fn concat(&mut self, inputs: &[Tensor], dim: usize) -> Result<Tensor, GpuError> {
-        let mut out_shape = inputs[0].shape().to_vec();
+        let Some(first) = inputs.first().filter(|first| dim < first.ndim()) else {
+            return Err(GpuError::InvalidArgument("invalid concat inputs"));
+        };
+        let mut out_shape = first.shape().to_vec();
         out_shape[dim] = 0;
         for input in inputs {
             let matches = input.ndim() == out_shape.len()
@@ -289,7 +301,7 @@ impl Encoder<'_> {
         let mut start = 0;
         for input in inputs {
             let end = start + input.shape()[dim];
-            self.unary_into(UnaryOp::Identity, input, &out.slice(dim, start, end))?;
+            self.unary_into(UnaryOp::Identity, input, &out.slice(dim, start, end)?)?;
             start = end;
         }
         Ok(out)
@@ -380,9 +392,7 @@ impl Encoder<'_> {
     /// If `rms` is true, values are divided by their root mean square instead.
     ///
     /// Fails if `scale` or `bias` is not contiguous, or its shape doesn't match the
-    /// normalized dimensions.
-    ///
-    /// Panics if `n_dims` exceeds the number of dimensions.
+    /// normalized dimensions, or if `n_dims` exceeds the number of dimensions.
     pub fn layer_norm(
         &mut self,
         a: &Tensor,
@@ -392,7 +402,7 @@ impl Encoder<'_> {
         epsilon: f32,
         rms: bool,
     ) -> Result<Tensor, GpuError> {
-        let (outer_shape, row_shape) = a.shape().split_at(a.ndim() - n_dims);
+        let (outer_shape, row_shape) = split_last_dims(a.shape(), n_dims)?;
         let is_param = |param: &Tensor| param.is_contiguous() && param.shape() == row_shape;
         if !scale.is_none_or(is_param) || !bias.is_none_or(is_param) {
             return Err(GpuError::Unsupported("layer norm scale or bias shape"));
@@ -428,10 +438,10 @@ impl Encoder<'_> {
     /// If these dimensions are empty, the values are zero for [`ReduceOp::Sum`] and
     /// [`ReduceOp::L2`], and unspecified for other operations.
     ///
-    /// Panics if `n_dims` exceeds the number of dimensions.
+    /// Fails if `n_dims` exceeds the number of dimensions.
     pub fn reduce(&mut self, op: ReduceOp, a: &Tensor, n_dims: usize) -> Result<Tensor, GpuError> {
         let a = self.contiguous(a)?;
-        let (outer_shape, reduced_shape) = a.shape().split_at(a.ndim() - n_dims);
+        let (outer_shape, reduced_shape) = split_last_dims(a.shape(), n_dims)?;
         let out = self.alloc(outer_shape)?;
         let row_len = reduced_shape.iter().product();
         let params = ReduceParams {

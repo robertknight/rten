@@ -35,6 +35,7 @@ macro_rules! device_tests {
             test_read_waits
             test_incomplete_operations
             test_invalid_shapes
+            test_invalid_layouts
         );
     };
     ($run:path: $($test:ident)*) => {
@@ -132,8 +133,8 @@ pub fn test_matmul(device: &dyn Device) {
             let shape: Vec<usize> = batch.into_iter().chain([d0, d1]).collect();
             let tensor = device.tensor(&data, &shape).unwrap();
             let tensor = match (transpose, batch) {
-                (true, Some(_)) => tensor.permute(&[0, 2, 1]),
-                (true, None) => tensor.permute(&[1, 0]),
+                (true, Some(_)) => tensor.permute(&[0, 2, 1]).unwrap(),
+                (true, None) => tensor.permute(&[1, 0]).unwrap(),
                 (false, _) => tensor,
             };
             let get = move |b: usize, r: usize, c: usize| {
@@ -179,7 +180,8 @@ pub fn test_binary(device: &dyn Device) {
     let a = device
         .tensor(&a_data, &[4, 3, 2])
         .unwrap()
-        .permute(&[2, 0, 1]);
+        .permute(&[2, 0, 1])
+        .unwrap();
     let b = device.tensor(&b_data, &[4, 3]).unwrap();
 
     let result = eval(device, |enc| enc.binary(BinaryOp::Sub, &a, &b)).unwrap();
@@ -387,7 +389,9 @@ fn check_rows(device: &dyn Device, len: usize) {
         .tensor(&strided_data, &[len, 2])
         .unwrap()
         .permute(&[1, 0])
-        .slice(0, 0, 1);
+        .unwrap()
+        .slice(0, 0, 1)
+        .unwrap();
     for op in SoftmaxOp::all() {
         let result = eval(device, |enc| {
             enc.softmax(&a, op.has_bias.then_some(&strided_bias), op.flush_nans)
@@ -406,7 +410,11 @@ fn check_rows(device: &dyn Device, len: usize) {
 /// Test selecting elements using a condition that is broadcast.
 pub fn test_select(device: &dyn Device) {
     let (a_data, b_data) = (values(12, 1), values(3, 2));
-    let a = device.tensor(&a_data, &[3, 4]).unwrap().permute(&[1, 0]);
+    let a = device
+        .tensor(&a_data, &[3, 4])
+        .unwrap()
+        .permute(&[1, 0])
+        .unwrap();
     let b = device.tensor(&b_data, &[3]).unwrap();
     let cond_data = [0i32, 1, -1, 0];
     let cond = device.tensor(&cond_data, &[4, 1]).unwrap();
@@ -563,7 +571,7 @@ pub fn test_softmax(device: &dyn Device) {
     let bias_data = values(3 * 4, 2);
     let a = device.tensor(&a_data, &[2, 3, 4]).unwrap();
     let bias = device.tensor(&bias_data, &[3, 1, 4]).unwrap();
-    let bias = bias.slice(0, 1, 3);
+    let bias = bias.slice(0, 1, 3).unwrap();
     let result = eval(device, |enc| enc.softmax(&a, Some(&bias), false)).unwrap();
     let mut expected = Vec::new();
     for (row, x) in a_data.chunks(4).enumerate() {
@@ -790,8 +798,8 @@ pub fn test_empty_inputs(device: &dyn Device) {
             out_len: 30,
         },
         Case {
-            a: empty(&[0, 6]).permute(&[1, 0]),
-            b: empty(&[5, 0]).permute(&[1, 0]),
+            a: empty(&[0, 6]).permute(&[1, 0]).unwrap(),
+            b: empty(&[5, 0]).permute(&[1, 0]).unwrap(),
             out_len: 30,
         },
         // The output is empty.
@@ -982,7 +990,7 @@ pub fn test_invalid_shapes(device: &dyn Device) {
     let x = device.tensor(&[1f32; 4], &[4]).unwrap();
     let scalar = device.tensor(&[1f32], &[]).unwrap();
     assert!(panics(&|| drop(device.tensor::<f32>(&[], &huge))));
-    assert!(panics(&|| drop(x.split_dim(0, &wraps_to_4))));
+    assert!(x.split_dim(0, &wraps_to_4).is_err());
     assert!(scalar.broadcast(&huge).is_err());
 
     let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
@@ -990,8 +998,14 @@ pub fn test_invalid_shapes(device: &dyn Device) {
 
     // Slices without elements have an offset inside the buffer.
     let x = device.tensor(&[1f32; 6], &[2, 3]).unwrap();
-    let x = x.slice(0, 2, 2).slice(1, 3, 3).permute(&[1, 0]);
-    let x = x.unsqueeze(0);
+    let x = x
+        .slice(0, 2, 2)
+        .unwrap()
+        .slice(1, 3, 3)
+        .unwrap()
+        .permute(&[1, 0])
+        .unwrap();
+    let x = x.unsqueeze(0).unwrap();
     let result = eval(device, |enc| enc.reduce(ReduceOp::Sum, &x, 2)).unwrap();
     assert_eq!(result, [0.]);
 }
@@ -1009,7 +1023,13 @@ pub fn bench_matmul_few_rows(device: &dyn Device) {
             };
             let bs: Vec<_> = (0..n)
                 .map(|_| device.tensor(&vec![0.5f32; depth * cols], &shape).unwrap())
-                .map(|b| if transpose { b.permute(&[1, 0]) } else { b })
+                .map(|b| {
+                    if transpose {
+                        b.permute(&[1, 0]).unwrap()
+                    } else {
+                        b
+                    }
+                })
                 .collect();
             for rows in [1, 4, 16] {
                 let a = device
@@ -1090,21 +1110,49 @@ pub fn test_layout(device: &dyn Device) {
     assert_eq!(tensor.strides(), [12, 4, 1]);
     assert!(tensor.is_contiguous());
 
-    let permuted = tensor.permute(&[2, 0, 1]);
+    let permuted = tensor.permute(&[2, 0, 1]).unwrap();
     assert_eq!(permuted.shape(), [4, 2, 3]);
     assert_eq!(permuted.strides(), [1, 12, 4]);
     assert!(!permuted.is_contiguous());
 
-    let sliced = tensor.slice(1, 1, 2).squeeze(1);
+    let sliced = tensor.slice(1, 1, 2).unwrap().squeeze(1).unwrap();
     assert_eq!(sliced.shape(), [2, 4]);
     assert_eq!(sliced.strides(), [12, 1]);
 
-    let row = sliced.slice(0, 1, 2);
+    let row = sliced.slice(0, 1, 2).unwrap();
     assert!(row.is_contiguous());
     let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
     let mut values: Vec<f32> = Vec::new();
     encoder.read(&row, &mut values).unwrap();
     assert_eq!(values, [16., 17., 18., 19.]);
+}
+
+/// Test that invalid arguments are reported as errors.
+pub fn test_invalid_layouts(device: &dyn Device) {
+    let x = device.tensor(&[1f32; 6], &[1, 2, 3]).unwrap();
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    for result in [
+        x.permute(&[0, 1]),
+        x.permute(&[0, 0, 1]),
+        x.permute(&[0, 1, 3]),
+        x.slice(1, 1, 3),
+        x.slice(1, 2, 1),
+        x.slice(3, 0, 0),
+        x.step_by(1, 0),
+        x.step_by(3, 1),
+        x.split_dim(1, &[2, 2]),
+        x.split_dim(3, &[1]),
+        x.squeeze(1),
+        x.squeeze(3),
+        x.unsqueeze(4),
+        encoder.pad(&x, &[(1, 1)], 0.),
+        encoder.concat(&[], 0),
+        encoder.concat(std::slice::from_ref(&x), 3),
+        encoder.reduce(ReduceOp::Sum, &x, 4),
+        encoder.layer_norm(&x, 4, None, None, 1e-5, false),
+    ] {
+        assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+    }
 }
 
 /// Test using a device from several threads.

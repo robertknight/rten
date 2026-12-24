@@ -608,6 +608,120 @@ pub fn op_cases() -> Vec<Case> {
     cases
 }
 
+/// Create graphs which the CPU rejects when they are run, because an operator's inputs
+/// or attributes are invalid.
+pub fn invalid_op_cases() -> Vec<Case> {
+    let x = float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]);
+    let floats = |shape: &[usize]| Expr::constant(test_tensor(shape, 3));
+    let ints = |values: &[i32]| Expr::constant(Tensor::from(values.to_vec()));
+
+    let mut cases = Vec::new();
+    let mut add_case = |name, output: Expr| {
+        let graph = Expr::make_graph([x.clone()], [output]);
+        cases.push(Case { name, graph });
+    };
+    let output_shape = |ndim: usize| {
+        let dims = (0..ndim).map(|i| Dimension::Symbolic(format!("dim{i}")));
+        [OutputMeta::Meta((DataType::Float, dims.collect()))]
+    };
+
+    let mut add_transpose = |name, perm: &[usize]| {
+        let op = ops::Transpose {
+            perm: Some(perm.to_vec()),
+        };
+        add_case(name, x.unary(op));
+    };
+    add_transpose("Transpose with repeated dimension", &[0, 0]);
+    add_transpose("Transpose with invalid dimension", &[0, 2]);
+    add_transpose("Transpose with too few dimensions", &[0]);
+
+    let transposed_matmul = TransformInputsBuilder::new()
+        .permute(1, Some(vec![1, 1]))
+        .build(Arc::new(ops::MatMul {}));
+    add_case(
+        "MatMul with invalid input permutation",
+        x.apply(
+            transposed_matmul,
+            &[floats(&[N_COLS, N_COLS])],
+            &output_shape(2),
+        ),
+    );
+
+    let image = x.apply(
+        ops::Reshape { allow_zero: false },
+        &[ints(&[-1, 4, 4, N_COLS as i32 / 16])],
+        &output_shape(4),
+    );
+    // Vectors with one element are not broadcast.
+    for bias_shape in [&[][..], &[1], &[1, 8]] {
+        let conv = ops::Conv {
+            groups: 1,
+            strides: vec![1, 1],
+            dilations: vec![1, 1],
+            padding: [0, 0, 0, 0].into(),
+        };
+        let params = [floats(&[8, 4, 1, 1]), floats(bias_shape)];
+        add_case("Conv bias", image.apply(conv, &params, &output_shape(4)));
+
+        let conv_transpose = ops::ConvTranspose {
+            groups: 1,
+            strides: vec![1, 1],
+            dilations: vec![1, 1],
+            padding: [0, 0, 0, 0].into(),
+            output_padding: None,
+        };
+        let params = [floats(&[4, 8, 1, 1]), floats(bias_shape)];
+        add_case(
+            "ConvTranspose bias",
+            image.apply(conv_transpose, &params, &output_shape(4)),
+        );
+
+        for (name, scale_shape, bias_shape) in [
+            ("InstanceNormalization scale", bias_shape, &[4][..]),
+            ("InstanceNormalization bias", &[4], bias_shape),
+        ] {
+            let op = ops::InstanceNormalization { epsilon: None };
+            let params = [floats(scale_shape), floats(bias_shape)];
+            add_case(name, image.apply(op, &params, &output_shape(4)));
+        }
+
+        add_case(
+            "FusedMatMul bias",
+            x.apply(
+                ops::FusedMatMul { alpha: None },
+                &[floats(&[N_COLS, 8]), floats(bias_shape)],
+                &output_shape(2),
+            ),
+        );
+    }
+
+    // The bias can be broadcast to the output, but can't change its shape.
+    let gemm = ops::Gemm {
+        alpha: 1.,
+        beta: 1.,
+        transpose_a: false,
+        transpose_b: false,
+    };
+    let params = [floats(&[N_COLS, 8]), floats(&[2, 1, 8])];
+    add_case("Gemm bias", x.apply(gemm, &params, &output_shape(2)));
+
+    cases
+}
+
+/// Check that an accelerator doesn't run an operator which the CPU rejects.
+pub fn check_invalid_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }: Case) {
+    let input = test_tensor(&[5, N_COLS], 1);
+    let mut run = |accelerator| {
+        graph.set_accelerator(accelerator);
+        let inputs = vec![(graph.input_ids()[0], input.view().into())];
+        graph
+            .run(inputs, graph.output_ids(), None, None)
+            .map(|_| ())
+    };
+    assert!(run(None).is_err(), "{name}: CPU should fail");
+    assert!(run(Some(accelerator)).is_err(), "{name}: should fail");
+}
+
 /// Run a test case and compare the results with the CPU.
 pub fn check_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }: Case) {
     let input_names: Vec<Option<String>> = graph

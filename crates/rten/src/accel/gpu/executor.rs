@@ -293,7 +293,7 @@ impl GpuRun<'_> {
             .map(|input| {
                 let tensor = self.tensor(input.id, host_values, pool)?;
                 Ok(match &input.perm {
-                    Some(perm) => tensor.permute(perm),
+                    Some(perm) => tensor.permute(perm)?,
                     None => tensor,
                 })
             })
@@ -521,7 +521,9 @@ mod tests {
 
     use super::{GpuExecutor, OpSupport};
     use crate::accel::AcceleratorError;
-    use crate::accel::test_ops::{check_op_case, op_cases};
+    use crate::accel::test_ops::{
+        check_invalid_op_case, check_op_case, invalid_op_cases, op_cases,
+    };
     use crate::graph::builder::{Expr, OutputMeta};
     use crate::graph::{Dimension, Graph, NodeId};
     use crate::operator::Operator;
@@ -552,6 +554,18 @@ mod tests {
                 let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph)
                     .unwrap_or_else(|err| panic!("{name}: {err}"));
                 check_op_case(Arc::new(executor), case);
+            }
+        }
+    }
+
+    /// Test that operators which the CPU rejects fail instead of panicking or
+    /// succeeding.
+    #[test]
+    fn test_invalid_ops() {
+        for device in devices() {
+            for case in invalid_op_cases() {
+                let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph).unwrap();
+                check_invalid_op_case(Arc::new(executor), case);
             }
         }
     }
