@@ -1,10 +1,10 @@
 //! Shape and type inference for values in a graph.
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
 use rten_base::num::AsUsize;
+use rustc_hash::FxHashMap;
 
 use crate::env::env_flag;
 use crate::graph;
@@ -121,16 +121,19 @@ pub enum Shape {
 }
 
 /// Results of shape and type inference.
+///
+/// The maps use a hasher which isn't seeded, so that optimizing a graph gives the same result
+/// each time. Accelerators rely on this to find compiled programs for a model.
 #[derive(Debug)]
 pub struct InferResult {
     /// Unique constants.
     pub constants: Vec<Constant>,
 
     /// Map of value node ID to inferred shape or constant index.
-    pub shapes: HashMap<NodeId, Shape>,
+    pub shapes: FxHashMap<NodeId, Shape>,
 
     /// Map of value node ID to inferred type.
-    pub types: HashMap<NodeId, ValueType>,
+    pub types: FxHashMap<NodeId, ValueType>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,8 +190,10 @@ pub fn infer_shapes(graph: &Graph, opts: InferShapeOptions) -> Result<InferResul
     //
     // Reserve initial capacity assuming each operator produces one output,
     // which is the case for most operators.
-    let mut values: HashMap<NodeId, SymTensor> = HashMap::with_capacity(ops.len());
-    let mut types: HashMap<NodeId, ValueType> = HashMap::with_capacity(ops.len());
+    let mut values: FxHashMap<NodeId, SymTensor> =
+        FxHashMap::with_capacity_and_hasher(ops.len(), Default::default());
+    let mut types: FxHashMap<NodeId, ValueType> =
+        FxHashMap::with_capacity_and_hasher(ops.len(), Default::default());
 
     let debug = env_flag("RTEN_INFER_SHAPES_DEBUG", false);
 
@@ -329,11 +334,11 @@ pub fn infer_shapes(graph: &Graph, opts: InferShapeOptions) -> Result<InferResul
 
     // Unique constant values.
     let mut constants = Vec::new();
-    let mut constant_to_index = HashMap::new();
+    let mut constant_to_index = FxHashMap::default();
     let mut total_const_values = 0;
 
     // Map of value ID to shape.
-    let mut shapes = HashMap::with_capacity(values.len());
+    let mut shapes = FxHashMap::with_capacity_and_hasher(values.len(), Default::default());
 
     for (value_id, sym_value) in values {
         let shape = if let Some(val) = sym_value.to_constant() {
@@ -440,7 +445,7 @@ fn const_to_sym_vector(constant: &graph::Constant) -> Option<Vec<SymExpr>> {
 fn sym_tensor_from_input(
     input_id: NodeId,
     node: &Node,
-    values: &HashMap<NodeId, SymTensor>,
+    values: &FxHashMap<NodeId, SymTensor>,
 ) -> SymTensor {
     match node {
         Node::Constant(constant) => {
