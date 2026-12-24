@@ -57,6 +57,13 @@ jobs:
       uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
     - name: Test
       run: just test
+    - name: Test (Vulkan)
+      # This uses llvmpipe, which runs Vulkan shaders on the CPU.
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+        just test-gpu vulkan
+      if: ${{ matrix.os == 'ubuntu-latest' }}
     - name: Build (WASM)
       run: just wasm
       if: ${{ matrix.os == 'ubuntu-latest' }}
