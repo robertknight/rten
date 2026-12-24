@@ -1205,13 +1205,15 @@ impl Graph {
 
                 // Copy inputs which are only available on the accelerator.
                 if !only_uses_shape {
-                    let ids: SmallVec<[NodeId; 4]> = self
-                        .operator_dependencies(op_node)
-                        .filter(|id| {
-                            matches!(self.nodes.get(id), Some(Node::Value(_)))
-                                && host_value(*id).is_none()
-                        })
-                        .collect();
+                    let mut ids: SmallVec<[NodeId; 4]> = SmallVec::new();
+                    for id in self.operator_dependencies(op_node) {
+                        if matches!(self.nodes.get(&id), Some(Node::Value(_)))
+                            && host_value(id).is_none()
+                            && !ids.contains(&id)
+                        {
+                            ids.push(id);
+                        }
+                    }
                     let values = accelerator.read(&ids, pool).map_err(accelerator_error)?;
                     if !values.is_empty() {
                         temp_values.extend(values.into_iter());
