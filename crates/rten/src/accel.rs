@@ -27,6 +27,11 @@ mod ane;
 mod backend;
 #[cfg(any(feature = "ane", feature = "gpu"))]
 pub use backend::{Backend, BackendOptions, accelerate_graph};
+#[cfg(any(
+    feature = "gpu",
+    all(feature = "ane", target_os = "macos", target_arch = "aarch64")
+))]
+mod einsum;
 #[cfg(feature = "gpu")]
 // This is unused if no backends are enabled.
 #[cfg_attr(

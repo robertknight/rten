@@ -322,10 +322,14 @@ impl AneRun<'_> {
         let n_ops = recording.n_ops();
 
         // Values which are no longer needed have been removed from the recording.
-        let (ids, outputs): (Vec<NodeId>, Vec<Var>) = recording.outputs().into_iter().unzip();
-        if outputs.is_empty() {
+        let recorded = recording.outputs();
+        if recorded.is_empty() {
             return Ok(());
         }
+        let outputs: Vec<Var> = recorded
+            .iter()
+            .map(|(_, output)| output.var.clone())
+            .collect();
         let text = recording.text(&outputs);
         let (inputs, input_data): (Vec<Var>, Vec<Vec<u16>>) =
             recording.into_inputs().into_iter().unzip();
@@ -338,12 +342,12 @@ impl AneRun<'_> {
         compiled.program.run()?;
         let elapsed = Instant::now() - start;
 
-        for (index, (id, output)) in ids.into_iter().zip(&outputs).enumerate() {
-            let mut data = pool.alloc(output.len());
-            data.resize(output.len(), 0.);
+        for (index, (id, output)) in recorded.into_iter().enumerate() {
+            let mut data = pool.alloc(output.var.len());
+            data.resize(output.var.len(), 0.);
             f16_to_f32(compiled.program.output(index), &mut data);
             self.results
-                .insert(id, Tensor::from_data(output.shape(), data));
+                .insert(id, Tensor::from_data(&output.shape, data));
         }
         self.executor.return_program(compiled);
 
@@ -393,7 +397,7 @@ impl AcceleratorRun for AneRun<'_> {
 
     fn dtype_and_shape(&self, id: NodeId) -> Option<(DataType, &[usize])> {
         let shape = match self.recording.output(id) {
-            Some(var) => var.shape(),
+            Some(output) => output.shape.as_slice(),
             None => self.results.get(&id)?.shape(),
         };
         Some((DataType::Float, shape))

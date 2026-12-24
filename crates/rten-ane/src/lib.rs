@@ -10,6 +10,15 @@
 //! The shapes of all values are fixed when a program is compiled. Values use half
 //! precision (fp16), so those with a magnitude above 65504 overflow. The ANE can overflow
 //! at half of this in matrix multiplications and convolutions.
+//!
+//! The compiler has some problems that callers need to be aware of. These were seen with an
+//! M3 Pro and macOS 27.3:
+//!
+//! - A program can be rejected even if each of its operations compiles alone. This happens
+//!   for part of the D-FINE nano object detection model, for example.
+//! - The compiler runs in a system service. Once, this used 100% of a CPU core for more than
+//!   12 minutes while compiling small test programs, and other programs couldn't be compiled
+//!   until it finished. The cause is unknown.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
