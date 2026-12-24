@@ -62,13 +62,18 @@ impl<W: Write> WeightsWriter<W> {
         header[16..24].copy_from_slice(&(data_offset as u64).to_le_bytes());
         self.file.write_all(&header)?;
 
-        let mut halves = [0; 1024];
-        for chunk in data.chunks(halves.len()) {
+        const CHUNK_LEN: usize = 1024;
+        let mut halves = [0; CHUNK_LEN];
+        let mut bytes = [[0; size_of::<u16>()]; CHUNK_LEN];
+        for chunk in data.chunks(CHUNK_LEN) {
             let halves = &mut halves[..chunk.len()];
+            let bytes = &mut bytes[..chunk.len()];
             f32_to_f16(chunk, halves);
-            for half in halves {
-                self.file.write_all(&half.to_le_bytes())?;
+            for (bytes, half) in bytes.iter_mut().zip(halves) {
+                *bytes = half.to_le_bytes();
             }
+            // Write the whole chunk at once, as there is some overhead for each write.
+            self.file.write_all(bytes.as_flattened())?;
         }
 
         // Align the next header.
