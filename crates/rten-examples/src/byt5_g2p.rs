@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use argh::FromArgs;
 use rten::Model;
+use rten_examples::accelerated_model_options;
 use rten_generate::Generator;
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
@@ -54,7 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("WARNING: {} is an unrecognized language tag", lang_tag);
     }
 
-    let encoder = Model::load_file(&args.encoder_model)?;
+    let encoder = accelerated_model_options().load_file(&args.encoder_model)?;
     let decoder = Model::load_file(&args.decoder_model)?;
 
     // Per model card: "The tag must be prepended to the prompt as a prefix

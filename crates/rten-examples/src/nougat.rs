@@ -3,6 +3,7 @@ use std::io::prelude::*;
 
 use argh::FromArgs;
 use rten::{FloatOperators, Model};
+use rten_examples::accelerated_model_options;
 use rten_generate::metrics::Metrics;
 use rten_generate::{Generator, GeneratorUtils};
 use rten_imageio::read_image;
@@ -53,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Load the models. For faster load times/reduced memory, consider
     // converting the ONNX models either to external data or .rten format and
     // using `load_mmap`.
-    let encoder = Model::load_file(args.encoder_model)?;
+    let encoder = accelerated_model_options().load_file(args.encoder_model)?;
     let decoder = Model::load_file(args.decoder_model)?;
 
     let tokenizer = Tokenizer::from_file(&args.tokenizer_config)?;

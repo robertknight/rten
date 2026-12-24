@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::{FloatOperators, Model, Operators};
+use rten::{FloatOperators, Operators};
+use rten_examples::accelerated_model_options;
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::{IMAGENET_MEAN, IMAGENET_STD_DEV, normalize_image};
 use rten_tensor::Tensor;
@@ -42,7 +43,7 @@ struct Args {
 /// [depth_anything]: <https://github.com/LiheYoung/Depth-Anything>
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let mut image = read_image(&args.image)?;
     let [_, orig_height, orig_width] = image.shape();

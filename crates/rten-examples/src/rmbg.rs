@@ -1,9 +1,8 @@
 use std::error::Error;
 
 use argh::FromArgs;
-#[cfg(any(feature = "ane", feature = "metal"))]
-use rten::{Backend, BackendOptions};
-use rten::{FloatOperators, ModelOptions};
+use rten::FloatOperators;
+use rten_examples::accelerated_model_options;
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::normalize_image;
 use rten_tensor::prelude::*;
@@ -59,14 +58,7 @@ fn fill_mask(mut image: NdTensorViewMut<f32, 3>, mask: NdTensorView<bool, 2>, co
 /// instead to run it on the GPU.
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-
-    #[cfg_attr(not(any(feature = "ane", feature = "metal")), allow(unused_mut))]
-    let mut model_options = ModelOptions::with_all_ops();
-    #[cfg(feature = "ane")]
-    model_options.backend(BackendOptions::new().backend(Backend::Ane));
-    #[cfg(all(feature = "metal", not(feature = "ane")))]
-    model_options.backend(BackendOptions::new().backend(Backend::Metal));
-    let model = model_options.load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let mut image: NdTensor<f32, 3> = read_image(&args.image)?;
 

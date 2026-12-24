@@ -3,6 +3,7 @@ use std::io::prelude::*;
 
 use argh::FromArgs;
 use rten::{FloatOperators, Model};
+use rten_examples::accelerated_model_options;
 use rten_generate::{Generator, GeneratorUtils};
 use rten_imageio::read_image;
 use rten_tensor::NdTensor;
@@ -43,7 +44,7 @@ struct Args {
 /// ```
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let encoder_model = Model::load_file(args.encoder_model)?;
+    let encoder_model = accelerated_model_options().load_file(args.encoder_model)?;
     let decoder_model = Model::load_file(args.decoder_model)?;
     let tokenizer = Tokenizer::from_file(&args.tokenizer_config)?;
     let image = read_image(args.image_path)?.with_new_axis(0); // Add batch dim

@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::{Dimension, FloatOperators, Model, Operators};
+use rten::{Dimension, FloatOperators, Operators};
+use rten_examples::accelerated_model_options;
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::{IMAGENET_MEAN, IMAGENET_STD_DEV, normalize_image};
 use rten_tensor::prelude::*;
@@ -75,7 +76,7 @@ const PASCAL_VOC_LABELS: [(&str, Rgb); 21] = [
 /// [^1]: <https://arxiv.org/abs/1706.05587>
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let mut image = read_image(&args.image)?;
     normalize_image(image.view_mut(), IMAGENET_MEAN, IMAGENET_STD_DEV);

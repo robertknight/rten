@@ -5,7 +5,8 @@ use std::io::BufWriter;
 
 use argh::FromArgs;
 use hound::{SampleFormat, WavSpec, WavWriter};
-use rten::Model;
+use rten::{DataType, Value, ValueType};
+use rten_examples::accelerated_model_options;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, Tensor};
 
@@ -179,7 +180,7 @@ const BOS_ID: i32 = 0;
 /// sequence of phonemes. See [`Args::phonemes`].
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(&args.model)?;
+    let model = accelerated_model_options().load_file(&args.model)?;
 
     let phonemes = args
         .phonemes
@@ -218,7 +219,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let style = voice_data.slice((num_tokens..num_tokens + 1, ..));
 
     // Set playback rate of generated audio.
-    let speed = NdTensor::from([1.]);
+    // The type of this input depends on the model variant.
+    let speed_id = model.node_id("speed")?;
+    let speed: Value = match model.node_info(speed_id).and_then(|info| info.dtype()) {
+        Some(ValueType::Tensor(DataType::Int32)) => NdTensor::from([1i32]).into(),
+        _ => NdTensor::from([1f32]).into(),
+    };
 
     // nb. Some variants of the Kokoro model use the name `tokens` instead of
     // `input_ids` in the inputs and `audio` instead of `waveform` in the outputs.
@@ -226,7 +232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [
             (model.node_id("input_ids")?, tokens.into()),
             (model.node_id("style")?, style.into()),
-            (model.node_id("speed")?, speed.into()),
+            (speed_id, speed.into()),
         ]
         .into(),
         [model.node_id("waveform")?],

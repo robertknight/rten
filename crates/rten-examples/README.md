@@ -44,6 +44,22 @@ The general steps to run an example are:
    $ cargo run -p rten-examples -r --bin <example_name> -- <...args>
    ```
 
+### Using a GPU or the Apple Neural Engine
+
+On Apple Silicon Macs, most examples can run models on the GPU or Apple Neural
+Engine (ANE). To enable this, add `--features metal` or `--features ane`:
+
+```sh
+$ cargo run -r --features ane --bin <example_name> -- <...args>
+```
+
+Models are compiled the first time they are run on the ANE, which can take
+several seconds or more. This happens again if the size of the input changes, such
+as the number of tokens in a text input.
+
+Models which generate one token at a time always run on the CPU. This includes the
+decoders in examples which use separate encoder and decoder models.
+
 ## Reference implementations
 
 Some of the examples have reference implementations in Python using PyTorch and
