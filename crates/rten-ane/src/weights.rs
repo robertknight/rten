@@ -1,0 +1,90 @@
+//! Writes files which contain programs' weights.
+
+use std::io::{self, Write};
+
+use crate::f16::f32_to_f16;
+
+/// Size and alignment of the headers for the file and for each tensor.
+const HEADER_SIZE: usize = 64;
+
+const VERSION: u32 = 2;
+
+/// Identifies the start of a tensor's header.
+const TENSOR_MAGIC: u32 = 0xdead_beef;
+
+/// Identifies the type of a tensor's elements.
+const DTYPE_FLOAT16: u32 = 1;
+
+/// Writes the file that contains a program's weights.
+///
+/// The file has a header which contains the number of tensors. This is followed by each
+/// tensor, which has its own header.
+pub struct WeightsWriter<W: Write> {
+    file: W,
+
+    /// Number of tensors which haven't been added yet.
+    remaining: u32,
+
+    /// Size of the file so far.
+    len: usize,
+}
+
+impl<W: Write> WeightsWriter<W> {
+    /// Start writing a file which will contain `n_tensors` tensors.
+    pub fn new(mut file: W, n_tensors: u32) -> io::Result<Self> {
+        let mut header = [0; HEADER_SIZE];
+        header[0..4].copy_from_slice(&n_tensors.to_le_bytes());
+        header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        file.write_all(&header)?;
+        Ok(Self {
+            file,
+            remaining: n_tensors,
+            len: HEADER_SIZE,
+        })
+    }
+
+    /// Add a tensor, converting it to half precision, and return its offset.
+    ///
+    /// The offset can be passed to [`Builder::weight`](crate::Builder::weight).
+    ///
+    /// Panics if this is called more times than the number of tensors passed to
+    /// [`new`](Self::new).
+    pub fn add(&mut self, data: &[f32]) -> io::Result<u64> {
+        assert!(self.remaining > 0, "too many tensors");
+        let offset = self.len;
+        let data_offset = offset + HEADER_SIZE;
+        let size = data.len() * size_of::<u16>();
+
+        let mut header = [0; HEADER_SIZE];
+        header[0..4].copy_from_slice(&TENSOR_MAGIC.to_le_bytes());
+        header[4..8].copy_from_slice(&DTYPE_FLOAT16.to_le_bytes());
+        header[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+        header[16..24].copy_from_slice(&(data_offset as u64).to_le_bytes());
+        self.file.write_all(&header)?;
+
+        let mut halves = [0; 1024];
+        for chunk in data.chunks(halves.len()) {
+            let halves = &mut halves[..chunk.len()];
+            f32_to_f16(chunk, halves);
+            for half in halves {
+                self.file.write_all(&half.to_le_bytes())?;
+            }
+        }
+
+        // Align the next header.
+        let padded_size = size.next_multiple_of(HEADER_SIZE);
+        self.file
+            .write_all(&[0; HEADER_SIZE][..padded_size - size])?;
+        self.len = data_offset + padded_size;
+        self.remaining -= 1;
+        Ok(offset as u64)
+    }
+
+    /// Finish writing the file.
+    ///
+    /// Panics if some of the tensors haven't been added.
+    pub fn finish(mut self) -> io::Result<()> {
+        assert_eq!(self.remaining, 0, "missing tensors");
+        self.file.flush()
+    }
+}

@@ -1,0 +1,41 @@
+//! Experimental support for running programs on the Apple Neural Engine (ANE).
+//!
+//! Programs are written in MIL, the language that Core ML uses. [`Builder`] generates the
+//! text of a program, [`WeightsWriter`] writes the file which contains its weights and
+//! [`Program`] compiles and runs it.
+//!
+//! This uses the private `e5rt` API, which is part of macOS's Espresso framework. The API
+//! is undocumented and could change in any macOS release.
+//!
+//! The shapes of all values are fixed when a program is compiled. Values use half
+//! precision (fp16), so those with a magnitude above 65504 overflow. The ANE can overflow
+//! at half of this in matrix multiplications and convolutions.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use std::fmt;
+
+mod e5rt;
+mod f16;
+mod hash;
+mod mil;
+mod program;
+mod weights;
+
+pub use f16::{f16_to_f32, f32_to_f16};
+pub use hash::Sha256;
+pub use mil::{Builder, Mark, Var, bool_arg, float_arg, int_arg, ints_arg, string_arg};
+pub use program::{Program, is_available};
+pub use weights::WeightsWriter;
+
+/// An error from the ANE's compiler or runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error(pub String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Error {}

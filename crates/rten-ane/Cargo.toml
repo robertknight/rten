@@ -1,0 +1,12 @@
+[package]
+name = "rten-ane"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Experimental support for running programs on the Apple Neural Engine"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src", "/README.md"]
+
+[lints.clippy]
+uninlined_format_args = "allow"

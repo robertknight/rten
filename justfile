@@ -71,9 +71,9 @@ miri:
 
 # Run tests for all crates, with all features that work on stable Rust.
 test:
-    # GPU backends are excluded because their tests need a supported GPU. Use
+    # Accelerator backends are excluded because their tests need supported hardware. Use
     # `just test-gpu` for these.
-    cargo test --no-fail-fast --workspace --exclude rten-cuda --exclude rten-metal --exclude rten-vulkan --features rten/all-ops,rten/mmap,rten-generate/text-decoder,rten-tensor/serde,rten-serialize/npy,rten-serialize/npz
+    cargo test --no-fail-fast --workspace --exclude rten-ane --exclude rten-cuda --exclude rten-metal --exclude rten-vulkan --features rten/all-ops,rten/mmap,rten-generate/text-decoder,rten-tensor/serde,rten-serialize/npy,rten-serialize/npz
 
 # Run tests for a GPU backend ("cuda", "metal" or "vulkan"). Requires a supported GPU.
 test-gpu backend:
