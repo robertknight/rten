@@ -51,6 +51,18 @@ fn run(graph: &Graph, inputs: &[Tensor]) -> Vec<Tensor> {
 
 /// Check that a graph gives the same results on the ANE and CPU.
 fn check_graph(name: &str, graph: &mut Graph, executor: &Arc<AneExecutor>, inputs: &[Tensor]) {
+    check_graph_with_tolerance(name, graph, executor, inputs, 0.005);
+}
+
+/// Check that the results from the ANE and CPU differ by no more than `tolerance`, relative
+/// to the largest value.
+fn check_graph_with_tolerance(
+    name: &str,
+    graph: &mut Graph,
+    executor: &Arc<AneExecutor>,
+    inputs: &[Tensor],
+    tolerance: f32,
+) {
     graph.set_accelerator(None);
     let expected = run(graph, inputs);
     graph.set_accelerator(Some(executor.clone()));
@@ -61,7 +73,7 @@ fn check_graph(name: &str, graph: &mut Graph, executor: &Arc<AneExecutor>, input
         // Rounding errors depend on the size of intermediate values, so allow small values
         // to have errors in proportion to the largest one.
         let max = expected.iter().fold(1f32, |max, x| max.max(x.abs()));
-        expect_equal_with_tolerance(actual, expected, max * 0.005, 0.)
+        expect_equal_with_tolerance(actual, expected, max * tolerance, 0.)
             .unwrap_or_else(|err| panic!("{name}: {err}"));
     }
 }
@@ -293,6 +305,23 @@ fn test_ops() {
         [1, 4, 11, 8]
     );
 
+    let max_pool = |kernel_size: &[usize], padding, strides: &[usize], ceil_mode| ops::MaxPool {
+        kernel_size: kernel_size.into(),
+        padding,
+        strides: strides.into(),
+        ceil_mode,
+    };
+    let op = max_pool(&[3], [1, 0].into(), &[2], false);
+    unary_case!("1D max pool", op, [2, 4, 11]);
+    let op = max_pool(&[2, 2], [0, 0, 1, 1].into(), &[2, 2], false);
+    unary_case!("max pool with unused padding", op, [2, 4, 8, 6]);
+    let op = max_pool(&[3, 2], [1, 0, 0, 1].into(), &[1, 2], false);
+    unary_case!("max pool with uneven padding", op, [2, 4, 11, 9]);
+    let op = max_pool(&[3, 3], [0, 0, 0, 0].into(), &[2, 2], true);
+    unary_case!("max pool with ceil mode", op, [1, 4, 8, 7]);
+    let op = max_pool(&[3, 2], Padding::Same, &[2, 2], false);
+    unary_case!("max pool with same padding", op, [1, 4, 8, 7]);
+
     for Case {
         name,
         mut graph,
@@ -302,6 +331,59 @@ fn test_ops() {
         let executor = executor_for_testing(name, &graph);
         check_graph(name, &mut graph, &executor, &inputs);
         assert_eq!(n_programs(&executor), 1, "{name} did not use ANE");
+    }
+}
+
+#[test]
+fn test_resize() {
+    let x = float_input("x", 4);
+    let input = random(&[2, 3, 4, 7], 1234);
+    let empty = Expr::constant(Tensor::<f32>::zeros(&[0]));
+    let sizes = |sizes: [i32; 4]| [empty.clone(), Expr::constant(Tensor::from(sizes))];
+    let targets = [
+        ("larger", sizes([2, 3, 8, 14])),
+        ("much larger", sizes([2, 3, 32, 56])),
+        ("larger and smaller", sizes([2, 3, 9, 5])),
+        ("smaller", sizes([2, 3, 2, 7])),
+        (
+            "scales",
+            [
+                Expr::constant(Tensor::from([1f32, 1., 0.5, 2.])),
+                Expr::constant(Tensor::<i32>::zeros(&[0])),
+            ],
+        ),
+    ];
+    for coord_mode in [
+        ops::CoordTransformMode::HalfPixel,
+        ops::CoordTransformMode::PytorchHalfPixel,
+        ops::CoordTransformMode::Asymmetric,
+        ops::CoordTransformMode::AlignCorners,
+    ] {
+        for (name, [scales, sizes]) in &targets {
+            let resize = ops::Resize {
+                mode: ops::ResizeMode::Linear,
+                coord_mode,
+                nearest_mode: ops::NearestMode::default(),
+            };
+            let output = x.apply(
+                resize,
+                &[empty.clone(), scales.clone(), sizes.clone()],
+                &[OutputMeta::NoMeta],
+            );
+            let mut graph = Expr::make_graph([x.clone()], [output]);
+            let name = format!("{name}, {coord_mode:?}");
+            let executor = executor_for_testing(&name, &graph);
+            // Allow a larger error than for other operators, because the ANE is less
+            // accurate if the ratio between the sizes is not a power of two.
+            check_graph_with_tolerance(
+                &name,
+                &mut graph,
+                &executor,
+                std::slice::from_ref(&input),
+                0.01,
+            );
+            assert_eq!(n_programs(&executor), 1, "{name} did not use ANE");
+        }
     }
 }
 

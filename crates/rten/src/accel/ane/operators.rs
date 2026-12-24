@@ -17,6 +17,8 @@ use crate::graph::{Constant, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::Operator;
 use crate::ops::binary_elementwise::broadcast_shapes;
 use crate::ops::layout::resolve_shape;
+use crate::ops::pooling::{RoundMode, calc_output_size_and_padding};
+use crate::ops::resize::calc_output_size;
 use crate::ops::slice::slice_ranges;
 use crate::ops::split::SplitSizes;
 use crate::ops::transform_inputs::TransformInputs;
@@ -121,9 +123,13 @@ pub fn check_op(graph: &Graph, op_node: &OperatorNode) -> Result<OpSupport> {
     } else if let Some(softmax) = op.downcast_ref::<ops::AddSoftmax>() {
         is(!softmax.flush_nans_to_zero)?;
         (2, 2)
+    } else if let Some(resize) = op.downcast_ref::<ops::Resize>() {
+        is(matches!(resize.mode, ops::ResizeMode::Linear))?;
+        (1, 1)
     } else if op.downcast_ref::<ops::Reshape>().is_some()
         || op.downcast_ref::<ops::Transpose>().is_some()
         || op.downcast_ref::<ops::Gelu>().is_some()
+        || op.downcast_ref::<ops::MaxPool>().is_some()
         || op.downcast_ref::<ops::Neg>().is_some()
         || op.downcast_ref::<ops::Relu>().is_some()
         || op.downcast_ref::<ops::Slice>().is_some()
@@ -539,6 +545,10 @@ impl OpRecorder<'_, '_> {
         } else if op.downcast_ref::<ops::Neg>().is_some() {
             let x = self.float(0)?;
             self.scale(&x, -1.)
+        } else if let Some(op) = op.downcast_ref::<ops::MaxPool>() {
+            self.max_pool(op)
+        } else if let Some(op) = op.downcast_ref::<ops::Resize>() {
+            self.resize(op)
         } else if let Some(op) = op.downcast_ref::<ops::Concat>() {
             self.concat(op)
         } else if op.downcast_ref::<ops::Slice>().is_some() {
@@ -691,6 +701,129 @@ impl OpRecorder<'_, '_> {
             args.push(("bias", bias.name()));
         }
         Ok(self.op("conv", &shape, &args))
+    }
+
+    fn max_pool(&mut self, op: &ops::MaxPool) -> Result<Var> {
+        let x = self.float(0)?;
+        // Treat 1D inputs as images with a height of one.
+        let (in_size, kernel, strides, padding) =
+            match (x.shape(), op.kernel_size.as_slice(), op.strides.as_slice()) {
+                (&[_, _, w], &[kernel_w], &[stride_w]) => (
+                    [1, w],
+                    [1, kernel_w],
+                    [1, stride_w],
+                    op.padding.expand_1d_to_2d()?,
+                ),
+                (&[_, _, h, w], &[kernel_h, kernel_w], &[stride_h, stride_w]) => (
+                    [h, w],
+                    [kernel_h, kernel_w],
+                    [stride_h, stride_w],
+                    op.padding.clone(),
+                ),
+                _ => return unsupported("input has unsupported shape"),
+            };
+        let round_mode = if op.ceil_mode {
+            RoundMode::Ceil
+        } else {
+            RoundMode::Floor
+        };
+        let (out_h, out_w, [pad_top, pad_left, _, _]) = calc_output_size_and_padding(
+            in_size.into(),
+            kernel.into(),
+            strides.into(),
+            padding,
+            None,
+            round_mode,
+        )?;
+        if out_h == 0 || out_w == 0 {
+            return unsupported("output is empty");
+        }
+
+        let n_dims = op.kernel_size.len();
+        let mut shape = x.shape()[..2].to_vec();
+        let mut pads = Vec::new();
+        for (dim, (out_size, start)) in [(out_h, pad_top), (out_w, pad_left)]
+            .into_iter()
+            .enumerate()
+            .skip(2 - n_dims)
+        {
+            // Choose the end padding which gives the expected output size without rounding
+            // it, as the ANE's rounding modes have restrictions.
+            let padded_size = (out_size - 1) * strides[dim] + kernel[dim];
+            let end = padded_size.saturating_sub(in_size[dim] + start);
+            shape.push(out_size);
+            pads.extend([start, end]);
+        }
+        Ok(self.op(
+            "max_pool",
+            &shape,
+            &[
+                ("ceil_mode", &bool_arg(false)),
+                ("kernel_sizes", &ints_arg(&op.kernel_size)),
+                ("pad", &ints_arg(&pads)),
+                ("pad_type", &string_arg("custom")),
+                ("strides", &ints_arg(&op.strides)),
+                ("x", x.name()),
+            ],
+        ))
+    }
+
+    fn resize(&mut self, op: &ops::Resize) -> Result<Var> {
+        type Mode = ops::CoordTransformMode;
+
+        let x = self.float(0)?;
+        let scales = match self.input_id(2).and_then(|id| (self.host_values)(id)) {
+            Some(ValueView::FloatTensor(scales)) if !scales.is_empty() => Some(scales.to_vec()),
+            _ => None,
+        };
+        let geometry = match scales {
+            Some(scales) => {
+                calc_output_size(x.shape(), ops::ResizeTarget::Scales(scales[..].into()))?
+            }
+            None => {
+                let sizes = self.ints(3)?;
+                calc_output_size(x.shape(), ops::ResizeTarget::Sizes(sizes[..].into()))?
+            }
+        };
+        let (&[batch, channels, in_h, in_w], &[out_batch, out_channels, out_h, out_w]) =
+            (x.shape(), geometry.sizes.as_slice())
+        else {
+            return unsupported("linear resize is only supported for 4D inputs");
+        };
+        if [batch, channels] != [out_batch, out_channels] {
+            return unsupported("only the last two dimensions can be resized");
+        }
+        if out_h == 0 || out_w == 0 {
+            return unsupported("output is empty");
+        }
+
+        for (axis, in_size, out_size) in [(2, in_h, out_h), (3, in_w, out_w)] {
+            // The ANE calculates scales from the sizes.
+            let inv_scale = in_size as f32 / out_size as f32;
+            if (geometry.inv_scales[axis] - inv_scale).abs() > inv_scale * 1e-5
+                && !matches!(op.coord_mode, Mode::AlignCorners)
+            {
+                return unsupported("output size is not a multiple of the scale");
+            }
+            if out_size == 1 && in_size != 1 && !matches!(op.coord_mode, Mode::HalfPixel) {
+                return unsupported("coordinate mode is not supported if output size is one");
+            }
+        }
+        let sampling_mode = match op.coord_mode {
+            Mode::HalfPixel | Mode::PytorchHalfPixel => "UNALIGN_CORNERS",
+            Mode::Asymmetric => "DEFAULT",
+            Mode::AlignCorners => "STRICT_ALIGN_CORNERS",
+        };
+        Ok(self.op(
+            "resize_bilinear",
+            &geometry.sizes,
+            &[
+                ("sampling_mode", &string_arg(sampling_mode)),
+                ("target_size_height", &int_arg(out_h)),
+                ("target_size_width", &int_arg(out_w)),
+                ("x", x.name()),
+            ],
+        ))
     }
 
     fn layer_norm(&mut self, op: &ops::LayerNormalization) -> Result<Var> {
