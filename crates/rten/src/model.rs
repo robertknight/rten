@@ -756,7 +756,7 @@ impl ModelOptions {
     /// inference](Self::shape_inference) can prevent the GPU from being used.
     ///
     /// The rest of the model runs on the CPU, as does the whole model if no GPU is
-    /// available.
+    /// available. Loading fails if there is not enough GPU memory for the weights.
     #[cfg(feature = "gpu")]
     pub fn gpu(&mut self, options: GpuOptions) -> &mut Self {
         self.gpu = Some(options);
@@ -765,12 +765,13 @@ impl ModelOptions {
 
     /// Enable accelerators for an optimized graph.
     #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
-    fn accelerate_graph(&self, mut graph: Graph) -> Graph {
+    fn accelerate_graph(&self, mut graph: Graph) -> Result<Graph, LoadError> {
         #[cfg(feature = "gpu")]
         if let Some(options) = &self.gpu {
-            crate::accel::gpu::accelerate_graph(&mut graph, options);
+            crate::accel::gpu::accelerate_graph(&mut graph, options)
+                .map_err(LoadErrorImpl::AcceleratorError)?;
         }
-        graph
+        Ok(graph)
     }
 
     /// Provide the content of an external data file as a buffer.

@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+#[cfg(feature = "gpu")]
+use crate::accel::AcceleratorError;
 use crate::graph::DuplicateNodeName;
 use crate::optimize::OptimizeError;
 use crate::value::oversized_dim;
@@ -105,6 +107,12 @@ pub enum LoadErrorKind {
     /// The model file type is recognized, but support for this format was not
     /// enabled when the `rten` crate was built.
     FormatNotEnabled,
+
+    /// Failed to prepare an accelerator, such as a GPU, to run the model.
+    ///
+    /// For example, there was not enough memory for the weights. This is not used if
+    /// no accelerator is available, as the model runs on the CPU instead.
+    AcceleratorError,
 }
 
 /// The internal implementation of [`LoadError`].
@@ -141,6 +149,10 @@ pub(crate) enum LoadErrorImpl {
     /// features were not enabled.
     #[allow(unused)]
     FormatNotEnabled,
+
+    /// Preparing to run the graph on an accelerator failed.
+    #[cfg(feature = "gpu")]
+    AcceleratorError(AcceleratorError),
 }
 
 impl LoadErrorImpl {
@@ -164,6 +176,8 @@ impl LoadErrorImpl {
             #[cfg(feature = "onnx_format")]
             Self::ExternalDataError(_) => Kind::ExternalDataError,
             Self::FormatNotEnabled => Kind::FormatNotEnabled,
+            #[cfg(feature = "gpu")]
+            Self::AcceleratorError(_) => Kind::AcceleratorError,
         }
     }
 
@@ -180,6 +194,8 @@ impl LoadErrorImpl {
             #[cfg(feature = "onnx_format")]
             Self::ExternalDataError(err) => Some(err.as_ref()),
             Self::FormatNotEnabled => None,
+            #[cfg(feature = "gpu")]
+            Self::AcceleratorError(err) => Some(err),
         }
     }
 }
@@ -203,6 +219,8 @@ impl Display for LoadErrorImpl {
             Self::FormatNotEnabled => {
                 write!(f, "rten was built without support for this model format")
             }
+            #[cfg(feature = "gpu")]
+            Self::AcceleratorError(e) => write!(f, "accelerator error: {e}"),
         }
     }
 }

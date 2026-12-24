@@ -31,18 +31,30 @@ mod test_ops;
 
 /// Errors running operators on an accelerator.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AcceleratorError(pub String);
+#[allow(unused)] // Unused if no accelerators are enabled
+pub enum AcceleratorError {
+    /// The accelerator doesn't support an operator, or its inputs are invalid.
+    ///
+    /// The operator should be run on the CPU instead. If the inputs are invalid, this
+    /// reports the same error as when no accelerator is used.
+    Unsupported(String),
+
+    /// The accelerator failed. For example, it ran out of memory.
+    Failed(String),
+}
 
 impl AcceleratorError {
     #[allow(unused)] // Unused if no accelerators are enabled
-    pub fn new(details: impl Into<String>) -> Self {
-        Self(details.into())
+    pub fn unsupported(details: impl Into<String>) -> Self {
+        Self::Unsupported(details.into())
     }
 }
 
 impl fmt::Display for AcceleratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        match self {
+            Self::Unsupported(details) | Self::Failed(details) => details.fmt(f),
+        }
     }
 }
 
@@ -68,7 +80,8 @@ pub trait Accelerator: fmt::Debug + Send + Sync {
 pub trait AcceleratorRun {
     /// Run an operator, if the accelerator supports it and it is worthwhile.
     ///
-    /// Returns true if the operator was run and its outputs have been stored.
+    /// Returns true if the operator was run and its outputs have been stored, or
+    /// false if it should be run on the CPU. Fails if the accelerator does.
     fn run_op(
         &mut self,
         op_id: NodeId,

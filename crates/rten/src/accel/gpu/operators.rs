@@ -38,19 +38,25 @@ type Result<T> = std::result::Result<T, AcceleratorError>;
 
 impl From<GpuError> for AcceleratorError {
     fn from(err: GpuError) -> AcceleratorError {
-        AcceleratorError(err.to_string())
+        let details = err.to_string();
+        match err {
+            GpuError::InvalidArgument(_) | GpuError::Unsupported(_) => {
+                AcceleratorError::Unsupported(details)
+            }
+            GpuError::Framework(_) => AcceleratorError::Failed(details),
+        }
     }
 }
 
 impl From<OpError> for AcceleratorError {
     fn from(err: OpError) -> AcceleratorError {
-        AcceleratorError(err.to_string())
+        AcceleratorError::Unsupported(err.to_string())
     }
 }
 
 /// Return an error indicating that an operator can't run on the GPU.
 pub fn unsupported<T>(reason: &str) -> Result<T> {
-    Err(AcceleratorError::new(reason))
+    Err(AcceleratorError::unsupported(reason))
 }
 
 /// Describes when it is worthwhile to run an operator on the GPU.
@@ -137,7 +143,9 @@ impl InputValues<'_, '_> {
     fn sizes(&self, input: &IntInput) -> Result<Vec<usize>> {
         self.int_vec(input)?
             .into_iter()
-            .map(|size| usize::try_from(size).map_err(|_| AcceleratorError::new("invalid size")))
+            .map(|size| {
+                usize::try_from(size).map_err(|_| AcceleratorError::unsupported("invalid size"))
+            })
             .collect()
     }
 }
@@ -169,7 +177,7 @@ impl<'a> OpBuilder<'a> {
         self.operands
             .get(index)
             .and_then(|operand| operand.as_ref())
-            .ok_or_else(|| AcceleratorError::new("missing input"))
+            .ok_or_else(|| AcceleratorError::unsupported("missing input"))
     }
 
     /// Declare an input which contains floats.
@@ -233,7 +241,7 @@ impl<'a> OpBuilder<'a> {
         }
         self.constant_floats(index)
             .and_then(|value| value.item().copied())
-            .ok_or_else(|| AcceleratorError::new("parameter is not a constant scalar"))
+            .ok_or_else(|| AcceleratorError::unsupported("parameter is not a constant scalar"))
     }
 
     /// Return the inferred shape of an input.
@@ -243,7 +251,7 @@ impl<'a> OpBuilder<'a> {
             .graph
             .get_node(operand.id)
             .and_then(|node| node.shape())
-            .ok_or_else(|| AcceleratorError::new("unknown shape"))?;
+            .ok_or_else(|| AcceleratorError::unsupported("unknown shape"))?;
         Ok(match &operand.perm {
             Some(perm) => perm.iter().map(|&dim| shape[dim].clone()).collect(),
             None => shape.into_owned(),
@@ -829,7 +837,7 @@ fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
         let n_dims = x
             .ndim()
             .checked_sub(2)
-            .ok_or_else(|| AcceleratorError::new("input has too few dimensions"))?;
+            .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
         let result = encoder.reduce(ReduceOp::Mean, x, n_dims)?;
         Ok((0..n_dims).fold(result, |result, _| result.unsqueeze(2)))
     }))
@@ -899,7 +907,7 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
         let n_dims = x
             .ndim()
             .checked_sub(2)
-            .ok_or_else(|| AcceleratorError::new("input has too few dimensions"))?;
+            .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
         let expand = |x: &GpuTensor| (0..n_dims).fold(x.clone(), |x, _| x.unsqueeze(1));
         let result = encoder.layer_norm(x, n_dims, None, None, epsilon, false)?;
         let result = encoder.binary(BinaryOp::Mul, &result, &expand(inputs.float(scale)))?;
@@ -1017,7 +1025,7 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
             .iter()
             .map(|&index| Ok(ops::resolve_axis(size, index as isize)? as i32))
             .collect::<std::result::Result<Vec<i32>, OpError>>()
-            .map_err(|_| AcceleratorError::new("invalid index"))?;
+            .map_err(|_| AcceleratorError::unsupported("invalid index"))?;
         if indices.ndim() == 0 {
             let index = resolved[0] as usize;
             Ok(x.slice(axis, index, index + 1).squeeze(axis))

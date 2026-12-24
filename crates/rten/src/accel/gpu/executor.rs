@@ -53,7 +53,7 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
             }
             Err(err) => {
                 *unsupported
-                    .entry((op_node.operator().name(), err.0))
+                    .entry((op_node.operator().name(), err.to_string()))
                     .or_default() += 1;
             }
         }
@@ -136,9 +136,12 @@ impl GpuExecutor {
     /// Create an executor for a graph, whose nodes must not change afterwards.
     ///
     /// Returns `None` if there are no operators that are worth running on the
-    /// GPU. In that case `connect` is not called.
+    /// GPU, or if `connect` does because no GPU is available. In the first case
+    /// `connect` is not called.
+    ///
+    /// Fails if the weights can't be copied to the GPU.
     pub fn new(
-        connect: impl FnOnce() -> Result<Arc<dyn Device>, AcceleratorError>,
+        connect: impl FnOnce() -> Option<Arc<dyn Device>>,
         graph: &Graph,
     ) -> Result<Option<GpuExecutor>, AcceleratorError> {
         let (ops, unsupported) = supported_ops(graph);
@@ -152,7 +155,9 @@ impl GpuExecutor {
             return Ok(None);
         }
 
-        let device = connect()?;
+        let Some(device) = connect() else {
+            return Ok(None);
+        };
         if debug_enabled() {
             eprintln!("GPU: using {}", device.name());
         }
@@ -194,7 +199,7 @@ impl GpuExecutor {
     ) -> Result<GpuExecutor, AcceleratorError> {
         let (ops, unsupported) = supported_ops(graph);
         if let Some(((_, reason), _)) = unsupported.into_iter().next() {
-            return Err(AcceleratorError(reason));
+            return Err(AcceleratorError::Unsupported(reason));
         }
         let mut executor = Self::with_ops(device, graph, ops)?;
         executor.always_use_gpu = true;
@@ -407,9 +412,8 @@ impl AcceleratorRun for GpuRun<'_> {
         }
         match result {
             Ok(()) => {}
-            // Report failures in tests, as using the CPU would hide them.
-            Err(err) if cfg!(test) => return Err(err),
-            Err(err) => {
+            // In tests, report unsupported operators, as using the CPU would hide them.
+            Err(err @ AcceleratorError::Unsupported(_)) if !cfg!(test) => {
                 if self.debug {
                     eprintln!(
                         "GPU: using CPU for {} because {err}",
@@ -418,6 +422,7 @@ impl AcceleratorRun for GpuRun<'_> {
                 }
                 return Ok(false);
             }
+            Err(err) => return Err(err),
         }
         self.stats.n_ops += 1;
         if self.verify {
@@ -508,13 +513,14 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::Arc;
 
-    use rten_gpu::Device;
+    use rten_gpu::{Buffer, Commands, Device, GpuError};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;
     use rten_tensor::test_util::expect_equal_with_tolerance;
 
     use super::{GpuExecutor, OpSupport};
+    use crate::accel::AcceleratorError;
     use crate::accel::test_ops::{check_op_case, op_cases};
     use crate::graph::builder::{Expr, OutputMeta};
     use crate::graph::{Dimension, Graph, NodeId};
@@ -608,9 +614,56 @@ mod tests {
             let weights = Expr::constant(Tensor::<f32>::zeros(&[64, cols]));
             let output = x.binary(ops::MatMul {}, weights);
             let graph = Expr::make_graph([x], [output]);
-            let executor = GpuExecutor::new(|| Ok(device.clone()), &graph).unwrap();
+            let executor = GpuExecutor::new(|| Some(device.clone()), &graph).unwrap();
             assert_eq!(executor.is_some(), expected);
         }
+    }
+
+    /// A device which has run out of memory.
+    #[derive(Debug)]
+    struct FullDevice;
+
+    const OUT_OF_MEMORY: &str = "out of memory";
+
+    // Safety: This doesn't create any buffers.
+    unsafe impl Device for FullDevice {
+        fn name(&self) -> String {
+            "FullDevice".to_string()
+        }
+
+        fn alloc(&self, _byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
+            Err(GpuError::Framework(OUT_OF_MEMORY.to_string()))
+        }
+
+        fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<dyn Buffer>, GpuError> {
+            self.alloc(data.len())
+        }
+
+        fn commands(&self) -> Result<Box<dyn Commands + '_>, GpuError> {
+            Err(GpuError::Framework(OUT_OF_MEMORY.to_string()))
+        }
+    }
+
+    #[test]
+    fn test_device_unavailable_or_full() {
+        let x = Expr::value_with_info(
+            "x",
+            ValueType::Tensor(DataType::Float),
+            &[Dimension::Symbolic("n".to_string()), Dimension::Fixed(64)],
+        );
+        let weights = Expr::constant(Tensor::<f32>::zeros(&[64, 1024]));
+        let output = x.binary(ops::MatMul {}, weights);
+        let graph = Expr::make_graph([x], [output]);
+
+        // The CPU is used if there is no GPU.
+        assert!(GpuExecutor::new(|| None, &graph).unwrap().is_none());
+
+        // The CPU is not used if there is a GPU, but the weights don't fit.
+        let err = GpuExecutor::new(|| Some(Arc::new(FullDevice)), &graph).unwrap_err();
+        assert!(matches!(
+            err,
+            AcceleratorError::Failed(details) if details.contains(OUT_OF_MEMORY)
+        ));
     }
 
     /// Test a graph which moves values between the GPU and CPU.
@@ -688,7 +741,7 @@ mod tests {
         graph.set_input_ids(&[x]);
         graph.set_output_ids(&[sum, dims]);
 
-        let executor = GpuExecutor::new(|| Ok(device), &graph).unwrap().unwrap();
+        let executor = GpuExecutor::new(|| Some(device), &graph).unwrap().unwrap();
         let support = |op_id| executor.ops.get(&op_id).map(|op| op.support);
         // This computes the input for a heavy operator.
         assert_eq!(support(scale_op), Some(OpSupport::Heavy));

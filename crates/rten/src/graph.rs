@@ -1113,7 +1113,8 @@ impl Graph {
         // still come from the system allocator.
         let use_pool = env_flag("RTEN_USE_POOL", true);
 
-        let accelerator_error = |err| RunError::from(RunErrorImpl::AcceleratorError(err));
+        let accelerator_error =
+            |error| RunError::from(RunErrorImpl::AcceleratorError { name: None, error });
         let mut accelerator = self
             .accelerator
             .as_ref()
@@ -1163,7 +1164,12 @@ impl Graph {
 
                 let accelerated = accelerator
                     .run_op(op_node_id, op_node, &host_value, pool)
-                    .map_err(accelerator_error)?;
+                    .map_err(|error| {
+                        RunError::from(RunErrorImpl::AcceleratorError {
+                            name: Some(op_node.name().unwrap_or_default().to_string()),
+                            error,
+                        })
+                    })?;
                 if accelerated {
                     self.release_inputs(
                         op_node,

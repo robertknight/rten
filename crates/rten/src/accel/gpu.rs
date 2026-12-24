@@ -84,7 +84,7 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
             Err(err) => errors.push(format!("{backend:?}: {err}")),
         }
     }
-    Err(AcceleratorError(format!(
+    Err(AcceleratorError::Failed(format!(
         "no GPU backend is available ({})",
         errors.join(", ")
     )))
@@ -130,24 +130,27 @@ impl GpuOptions {
 
 /// Run operators in `graph` on a GPU where possible.
 ///
-/// This has no effect if the GPU can't be used.
-pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) {
-    let connect = || match options.backend {
-        Some(backend) => backend.shared_device(),
-        None => automatic_device(),
+/// This has no effect if no GPU is available. It fails if there is a problem after
+/// connecting to the GPU, such as not having enough memory for the weights.
+pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) -> Result<(), AcceleratorError> {
+    let connect = || {
+        let device = match options.backend {
+            Some(backend) => backend.shared_device(),
+            None => automatic_device(),
+        };
+        device
+            .inspect_err(|err| {
+                if executor::debug_enabled() {
+                    eprintln!("GPU: {err}");
+                }
+            })
+            .ok()
     };
-    match executor::GpuExecutor::new(connect, graph) {
-        Ok(Some(mut executor)) => {
-            executor.set_tf32(options.tf32);
-            graph.set_accelerator(Some(Arc::new(executor)))
-        }
-        Ok(None) => {}
-        Err(err) => {
-            if executor::debug_enabled() {
-                eprintln!("GPU: {err}");
-            }
-        }
+    if let Some(mut executor) = executor::GpuExecutor::new(connect, graph)? {
+        executor.set_tf32(options.tf32);
+        graph.set_accelerator(Some(Arc::new(executor)));
     }
+    Ok(())
 }
 
 #[cfg(all(
