@@ -491,19 +491,24 @@ impl Encoder<'_> {
                 b,
                 &out.with_shape(&[total_rows, *cols]),
                 alpha,
+                None,
             )?;
         } else {
-            self.matmul_into(a, b, &out, alpha)?;
+            self.matmul_into(a, b, &out, alpha, None)?;
         }
         Ok(out)
     }
 
+    /// Set `out` to `a @ b * alpha`, and add an element of `bias` to each row.
+    ///
+    /// `bias` must be contiguous, and must be `None` if the backend doesn't support it.
     fn matmul_into(
         &mut self,
         a: &Tensor,
         b: &Tensor,
         out: &Tensor,
         alpha: f32,
+        bias: Option<&Tensor>,
     ) -> Result<(), GpuError> {
         let a = &self.supported_matrix(a)?;
         let b = &self.supported_matrix(b)?;
@@ -527,6 +532,7 @@ impl Encoder<'_> {
             a: a.data(),
             b: b.data(),
             out: out.data(),
+            bias: bias.map(|bias| bias.data()),
             params: MatMulParams {
                 alpha,
                 rows: to_u32(*rows)?,
@@ -539,7 +545,7 @@ impl Encoder<'_> {
                 b_batch_strides,
             },
         };
-        self.use_tensors([a, b, out], [DataType::Float32; 3])?;
+        self.use_tensors([a, b, out, bias.unwrap_or(out)], [DataType::Float32; 4])?;
         // Safety: The buffers are kept alive. The shapes and strides are those of the
         // tensors.
         unsafe { self.commands.matmul(&op, &mut self.pool) }
@@ -562,14 +568,30 @@ impl Encoder<'_> {
 
     /// Convolve an `[N, C, H, W]` input with `[O, C / groups, H, W]` kernels.
     ///
+    /// `bias` contains a value to add to each output channel.
+    ///
     /// Fails if `groups` is zero or doesn't divide the number of channels.
     pub fn conv(
         &mut self,
         a: &Tensor,
         weights: &Tensor,
+        bias: Option<&Tensor>,
         groups: usize,
         window: &Window,
     ) -> Result<Tensor, GpuError> {
+        if let Some(bias) = bias {
+            if bias.shape() != &weights.shape()[..1] {
+                return Err(GpuError::InvalidArgument("conv bias has wrong shape"));
+            }
+            // Add the bias separately if the backend can't do this. `groups` is more than
+            // one for depthwise convolutions, which are done by a different kernel.
+            if groups != 1 || !self.commands.supports_bias() {
+                let result = self.conv(a, weights, None, groups, window)?;
+                let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
+                return self.binary(BinaryOp::Add, &result, &bias);
+            }
+        }
+
         let (
             &[batch, in_channels, in_h, in_w],
             &[out_channels, group_in_channels, kernel_h, kernel_w],
@@ -585,6 +607,7 @@ impl Encoder<'_> {
         }
         let a = self.contiguous(a)?;
         let weights = self.contiguous(weights)?;
+        let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
         let [out_h, out_w] = window.out_size;
         let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
         let params = WindowParams::new(
@@ -617,6 +640,7 @@ impl Encoder<'_> {
                 &a.with_shape(&[batch, groups, group_in_channels, in_len]),
                 &out.with_shape(&[batch, groups, group_out_channels, in_len]),
                 1.,
+                bias.as_ref(),
             )?;
             return Ok(out);
         }
@@ -627,11 +651,13 @@ impl Encoder<'_> {
             input: a.data(),
             weights: weights.data(),
             out: out.data(),
+            bias: bias.as_ref().map(|bias| bias.data()),
             batch: to_u32(batch)?,
             groups: to_u32(groups)?,
             params,
         };
-        self.use_tensors([&a, &weights, &out], [DataType::Float32; 3])?;
+        let bias = bias.as_ref().unwrap_or(&out);
+        self.use_tensors([&a, &weights, &out, bias], [DataType::Float32; 4])?;
         // Safety: The buffers are kept alive. The parameters match the shapes of the
         // tensors, which are contiguous.
         unsafe { self.commands.conv(&op, &mut self.pool) }?;

@@ -18,6 +18,7 @@ macro_rules! device_tests {
     ($run:path) => {
         $crate::device_tests!(
             $run:
+            test_conv
             test_layout
             test_matmul
             test_binary
@@ -557,7 +558,10 @@ pub fn test_windows(device: &dyn Device) {
         let weights = device
             .tensor(&weights_data, &[out_channels, 1, kernel[0], kernel[1]])
             .unwrap();
-        let result = eval(device, |enc| enc.conv(&a, &weights, channels, &window)).unwrap();
+        let result = eval(device, |enc| {
+            enc.conv(&a, &weights, None, channels, &window)
+        })
+        .unwrap();
         let images = (0..batch * out_channels).map(|i| i / 2).collect();
         let expected = expected(images, &|out_index, elements| {
             let weights = &weights_data[out_index % out_channels * kernel_len..];
@@ -718,6 +722,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             a: input.data(),
             b: input.data(),
             out: out.data(),
+            bias: None,
             params: MatMulParams {
                 alpha: 1.,
                 rows,
@@ -738,6 +743,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             input: input.data(),
             weights: input.data(),
             out: out.data(),
+            bias: None,
             batch,
             groups: 1,
             params: WindowParams {
@@ -768,6 +774,175 @@ pub fn test_empty_commands(device: &dyn Device) {
     drop(commands);
 
     assert_eq!(eval(device, |_| Ok(out.clone())).unwrap(), [5.; 4]);
+}
+
+/// Test convolutions which are not depthwise.
+pub fn test_conv(device: &dyn Device) {
+    #[derive(Copy, Clone, Debug)]
+    struct Case {
+        in_shape: [usize; 4],
+        out_channels: usize,
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        dilations: [usize; 2],
+        pad: [usize; 2],
+        groups: usize,
+    }
+
+    let default = Case {
+        in_shape: [1, 16, 9, 9],
+        out_channels: 24,
+        kernel: [3, 3],
+        strides: [1, 1],
+        dilations: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+    };
+    let cases = [
+        // More than one tile of the output.
+        Case {
+            in_shape: [2, 16, 12, 11],
+            out_channels: 40,
+            ..default
+        },
+        // Fewer than 8 channels or positions.
+        Case {
+            in_shape: [2, 3, 20, 20],
+            out_channels: 5,
+            ..default
+        },
+        Case {
+            in_shape: [1, 40, 2, 3],
+            ..default
+        },
+        Case {
+            in_shape: [2, 3, 15, 14],
+            kernel: [7, 7],
+            strides: [2, 2],
+            pad: [3, 3],
+            ..default
+        },
+        Case {
+            strides: [2, 1],
+            dilations: [1, 2],
+            pad: [0, 2],
+            ..default
+        },
+        // 1D convolution.
+        Case {
+            in_shape: [1, 16, 1, 50],
+            kernel: [1, 11],
+            pad: [0, 5],
+            ..default
+        },
+        // Pointwise convolutions, with and without strides.
+        Case {
+            in_shape: [2, 16, 7, 7],
+            kernel: [1, 1],
+            pad: [0, 0],
+            ..default
+        },
+        Case {
+            out_channels: 3,
+            kernel: [1, 1],
+            pad: [0, 0],
+            ..default
+        },
+        Case {
+            kernel: [1, 1],
+            strides: [2, 2],
+            pad: [0, 0],
+            ..default
+        },
+        Case {
+            in_shape: [2, 16, 9, 9],
+            groups: 2,
+            ..default
+        },
+        Case {
+            in_shape: [2, 16, 9, 9],
+            kernel: [1, 1],
+            pad: [0, 0],
+            groups: 4,
+            ..default
+        },
+    ];
+
+    for case in cases {
+        let [batch, channels, in_h, in_w] = case.in_shape;
+        let [kernel_h, kernel_w] = case.kernel;
+        let out_channels = case.out_channels;
+        let group_in = channels / case.groups;
+        let group_out = out_channels / case.groups;
+        let out_size = |in_size: usize, dim: usize| {
+            let extent = case.dilations[dim] * (case.kernel[dim] - 1) + 1;
+            (in_size + 2 * case.pad[dim] - extent) / case.strides[dim] + 1
+        };
+        let window = Window {
+            strides: case.strides,
+            dilations: case.dilations,
+            pad_start: case.pad,
+            out_size: [out_size(in_h, 0), out_size(in_w, 1)],
+        };
+
+        let x_data = values(batch * channels * in_h * in_w, 1);
+        let weights_shape = [out_channels, group_in, kernel_h, kernel_w];
+        let weights_data = values(weights_shape.iter().product(), 2);
+        let bias_data = values(out_channels, 3);
+        let x = device.tensor(&x_data, &case.in_shape).unwrap();
+        let weights = device.tensor(&weights_data, &weights_shape).unwrap();
+        let bias = device.tensor(&bias_data, &[out_channels]).unwrap();
+
+        for use_bias in [false, true] {
+            let mut expected = Vec::new();
+            for n in 0..batch {
+                for (out_c, bias) in bias_data.iter().enumerate() {
+                    let first_in = out_c / group_out * group_in;
+                    for out_y in 0..window.out_size[0] {
+                        for out_x in 0..window.out_size[1] {
+                            let mut sum = if use_bias { *bias } else { 0. };
+                            for k in 0..group_in * kernel_h * kernel_w {
+                                let in_c = first_in + k / (kernel_h * kernel_w);
+                                let ky = k / kernel_w % kernel_h;
+                                let kx = k % kernel_w;
+                                let y = out_y * case.strides[0] + ky * case.dilations[0];
+                                let x = out_x * case.strides[1] + kx * case.dilations[1];
+                                let y = y.wrapping_sub(case.pad[0]);
+                                let x = x.wrapping_sub(case.pad[1]);
+                                if y < in_h && x < in_w {
+                                    let index = ((n * channels + in_c) * in_h + y) * in_w + x;
+                                    let weight = out_c * group_in * kernel_h * kernel_w + k;
+                                    sum += weights_data[weight] * x_data[index];
+                                }
+                            }
+                            expected.push(sum);
+                        }
+                    }
+                }
+            }
+            let result = eval(device, |enc| {
+                let bias = use_bias.then_some(&bias);
+                enc.conv(&x, &weights, bias, case.groups, &window)
+            });
+            let diff = max_diff(&result.unwrap(), &expected);
+            assert!(diff < 1e-4, "{case:?} bias {use_bias}: {diff}");
+        }
+    }
+
+    // The bias must have an element for each output channel.
+    let x = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
+    let weights = device.tensor(&[1f32; 2], &[2, 1, 1, 1]).unwrap();
+    let bias = device.tensor(&[1f32; 3], &[3]).unwrap();
+    let window = Window {
+        strides: [1, 1],
+        dilations: [1, 1],
+        pad_start: [0, 0],
+        out_size: [2, 2],
+    };
+    let result = eval(device, |enc| {
+        enc.conv(&x, &weights, Some(&bias), 1, &window)
+    });
+    assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
 }
 
 /// Test operations whose inputs are empty.
@@ -849,12 +1024,12 @@ pub fn test_empty_inputs(device: &dyn Device) {
     };
     // Without input channels, the output is filled with zeros.
     let (x, weights) = (empty(&[1, 0, 3, 3]), empty(&[2, 0, 2, 2]));
-    let result = eval(&|enc| enc.conv(&x, &weights, 1, &window));
+    let result = eval(&|enc| enc.conv(&x, &weights, None, 1, &window));
     assert_eq!(result.unwrap(), [0.; 8]);
 
     let x = empty(&[0, 1, 3, 3]);
     let weights = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
-    let result = eval(&|enc| enc.conv(&x, &weights, 1, &window));
+    let result = eval(&|enc| enc.conv(&x, &weights, None, 1, &window));
     assert!(result.unwrap().is_empty());
 }
 
@@ -933,7 +1108,7 @@ pub fn test_invalid_windows(device: &dyn Device) {
     };
     for strides in [[0, 1], [1, 0]] {
         let window = window(strides);
-        check(eval(device, |enc| enc.conv(&x, &x, 1, &window)));
+        check(eval(device, |enc| enc.conv(&x, &x, None, 1, &window)));
         check(eval(device, |enc| enc.conv_transpose(&x, &x, &window)));
         check(eval(device, |enc| {
             enc.pool(PoolOp::Max, &x, [2, 2], &window)
@@ -942,7 +1117,7 @@ pub fn test_invalid_windows(device: &dyn Device) {
     let no_channels = device.tensor::<f32>(&[], &[1, 0, 2, 2]).unwrap();
     let no_outputs = device.tensor::<f32>(&[], &[0, 1, 1, 1]).unwrap();
     check(eval(device, |enc| {
-        enc.conv(&no_channels, &no_outputs, 0, &window([1, 1]))
+        enc.conv(&no_channels, &no_outputs, None, 0, &window([1, 1]))
     }));
 }
 
@@ -1208,7 +1383,7 @@ pub fn bench_conv(device: &dyn Device) {
         let time = (0..5)
             .map(|_| {
                 for _ in 0..n_ops {
-                    encoder.conv(&x, &weights, 1, &window).unwrap();
+                    encoder.conv(&x, &weights, None, 1, &window).unwrap();
                 }
                 encoder.finish().unwrap() / n_ops as f64
             })
@@ -1293,7 +1468,7 @@ pub fn test_dtypes(device: &dyn Device) {
         encoder.unary(UnaryOp::Neg, &ints),
         encoder.binary(BinaryOp::Add, &floats, &ints),
         encoder.matmul(&floats, &ints, 1.),
-        encoder.conv(&image(&floats), &image(&ints), 1, &window),
+        encoder.conv(&image(&floats), &image(&ints), None, 1, &window),
         encoder.select(&floats, &floats, &floats),
         encoder.select(&ints, &ints, &floats),
     ] {

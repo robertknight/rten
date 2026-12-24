@@ -234,6 +234,7 @@ pub unsafe fn conv_with_im2col(
         a: op.weights,
         b: columns,
         out: op.out,
+        bias: op.bias,
         params: MatMulParams {
             alpha: 1.,
             rows,

@@ -288,6 +288,11 @@ fn matmul_kernel(
     )
 }
 
+/// Return the `HAS_BIAS` flag for matmul kernels.
+fn bias_flag(bias: Option<BufferSlice>) -> i32 {
+    bias.is_some() as i32 * 32
+}
+
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 struct CurrentCommandBuffer {
@@ -471,6 +476,10 @@ unsafe impl Commands for MetalCommands<'_> {
         rows.min(cols) < MATMUL_BLOCK || strides.contains(&1)
     }
 
+    fn supports_bias(&self) -> bool {
+        true
+    }
+
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let params = MatMulKernelParams {
             matmul: op.params,
@@ -483,8 +492,9 @@ unsafe impl Commands for MetalCommands<'_> {
             b_strides: [b_row_stride, b_col_stride],
             ..
         } = op.params;
-        let buffers = [op.a, op.b, op.out];
-        let variant = op.params.contiguous_rows();
+        // Pass any buffer in place of the bias if there isn't one.
+        let buffers = [op.a, op.b, op.out, op.bias.unwrap_or(op.a)];
+        let variant = op.params.contiguous_rows() | bias_flag(op.bias);
         let batch = op.params.batch_size();
 
         if rows <= MAX_FEW_ROWS && (b_row_stride == 1 || b_col_stride == 1) {
@@ -534,8 +544,9 @@ unsafe impl Commands for MetalCommands<'_> {
             window,
         };
         let n_matrices = batch as usize * groups as usize;
-        let (kernel, grid) = matmul_kernel(1 | 4, rows, cols, depth, n_matrices);
-        let buffers = [op.weights, op.input, op.out];
+        let (kernel, grid) =
+            matmul_kernel(1 | 4 | bias_flag(op.bias), rows, cols, depth, n_matrices);
+        let buffers = [op.weights, op.input, op.out, op.bias.unwrap_or(op.weights)];
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 

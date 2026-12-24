@@ -628,7 +628,8 @@ fn expand_1d_to_2d(x: &GpuTensor) -> Result<GpuTensor> {
     }
 }
 
-/// Add a bias with an element for each channel to the output of a convolution.
+/// Add a bias with an element for each channel to the output of a transposed
+/// convolution.
 fn add_channel_bias(
     result: GpuTensor,
     bias: Option<&GpuTensor>,
@@ -669,8 +670,8 @@ fn conv(op: &ops::Conv, node: &mut OpBuilder) -> Result<EncodeFn> {
             &dilations,
             RoundMode::Floor,
         )?;
-        let result = encoder.conv(&x, &weights, groups, &window)?;
-        let result = add_channel_bias(result, bias.map(|bias| inputs.float(bias)), encoder)?;
+        let bias = bias.map(|bias| inputs.float(bias));
+        let result = encoder.conv(&x, &weights, bias, groups, &window)?;
         Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
 }

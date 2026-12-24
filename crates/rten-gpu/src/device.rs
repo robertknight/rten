@@ -106,15 +106,19 @@ pub enum Grid {
     Rows { count: usize, row_len: usize },
 }
 
-/// A batch of matrix multiplications which compute `out = a @ b * alpha`.
+/// A batch of matrix multiplications which compute `out = a @ b * alpha + bias`.
 ///
-/// The output is written contiguously. If the depth is zero, it is filled with
+/// The output is written contiguously. If the depth is zero, `a @ b` is filled with
 /// zeros.
 #[derive(Copy, Clone)]
 pub struct MatMul<'a> {
     pub a: BufferSlice<'a>,
     pub b: BufferSlice<'a>,
     pub out: BufferSlice<'a>,
+
+    /// Contiguous values to add to each row of the output. These are the same for
+    /// every matrix in the batch.
+    pub bias: Option<BufferSlice<'a>>,
     pub params: MatMulParams,
 }
 
@@ -127,6 +131,10 @@ pub struct Conv<'a> {
     pub input: BufferSlice<'a>,
     pub weights: BufferSlice<'a>,
     pub out: BufferSlice<'a>,
+
+    /// Contiguous values to add to each output channel. This must be `None` if there
+    /// are several groups.
+    pub bias: Option<BufferSlice<'a>>,
     pub batch: u32,
 
     /// Number of groups. This must not be zero, and must divide the number of input
@@ -195,6 +203,12 @@ pub unsafe trait Commands {
     /// size and `[row, column]` strides.
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
 
+    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a
+    /// bias. If not, callers must add it separately.
+    fn supports_bias(&self) -> bool {
+        false
+    }
+
     /// Multiply matrices. This does nothing if the output is empty.
     ///
     /// Fails if [`supports_matrix`](Self::supports_matrix) returns false for an
@@ -203,7 +217,7 @@ pub unsafe trait Commands {
     /// # Safety
     ///
     /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
-    /// The matrices must be inside the buffers. `pool` must not be dropped until the
+    /// The matrices and bias must be inside the buffers. `pool` must not be dropped until the
     /// command has completed.
     unsafe fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
 
@@ -214,8 +228,8 @@ pub unsafe trait Commands {
     /// # Safety
     ///
     /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
-    /// The input, weights and output must be inside the buffers. `pool` must not be
-    /// dropped until the command has completed.
+    /// The input, weights, output and bias must be inside the buffers. `pool` must not
+    /// be dropped until the command has completed.
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
 
     /// Set whether [`matmul`](Self::matmul) can round its inputs to the TF32 format,
