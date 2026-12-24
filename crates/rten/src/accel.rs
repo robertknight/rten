@@ -12,6 +12,7 @@
 //! accelerated operator on the CPU as well, and prints the largest difference
 //! between the results.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
@@ -29,36 +30,60 @@ pub mod gpu;
 #[cfg(all(test, feature = "gpu"))]
 mod test_ops;
 
-/// Errors running operators on an accelerator.
+/// A failure of an accelerator. For example, it ran out of memory.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(unused)] // Unused if no accelerators are enabled
-pub enum AcceleratorError {
-    /// The accelerator doesn't support an operator, or its inputs are invalid.
-    ///
-    /// The operator should be run on the CPU instead. If the inputs are invalid, this
-    /// reports the same error as when no accelerator is used.
-    Unsupported(String),
-
-    /// The accelerator failed. For example, it ran out of memory.
-    Failed(String),
-}
-
-impl AcceleratorError {
-    #[allow(unused)] // Unused if no accelerators are enabled
-    pub fn unsupported(details: impl Into<String>) -> Self {
-        Self::Unsupported(details.into())
-    }
-}
+pub struct AcceleratorError(pub String);
 
 impl fmt::Display for AcceleratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported(details) | Self::Failed(details) => details.fmt(f),
-        }
+        self.0.fmt(f)
     }
 }
 
 impl std::error::Error for AcceleratorError {}
+
+/// Reasons why an accelerator did not run an operator.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(unused)] // Unused if no accelerators are enabled
+pub enum RunOpError {
+    /// The accelerator doesn't support the operator, or its inputs are invalid.
+    ///
+    /// The CPU should run it instead. If the inputs are invalid, this reports the same
+    /// error as when no accelerator is used.
+    Unsupported(Cow<'static, str>),
+
+    /// The accelerator supports the operator, but running it on the CPU is expected to
+    /// be faster.
+    NotWorthwhile,
+
+    /// The accelerator failed, so the run can't continue.
+    Failed(AcceleratorError),
+}
+
+impl RunOpError {
+    #[allow(unused)] // Unused if no accelerators are enabled
+    pub fn unsupported(details: impl Into<Cow<'static, str>>) -> Self {
+        Self::Unsupported(details.into())
+    }
+}
+
+impl fmt::Display for RunOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(details) => details.fmt(f),
+            Self::NotWorthwhile => write!(f, "not worthwhile"),
+            Self::Failed(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RunOpError {}
+
+impl From<AcceleratorError> for RunOpError {
+    fn from(err: AcceleratorError) -> Self {
+        Self::Failed(err)
+    }
+}
 
 /// Function which returns a value that is in the CPU's memory, or `None` if it
 /// is only available on the accelerator.
@@ -78,17 +103,15 @@ pub trait Accelerator: fmt::Debug + Send + Sync {
 /// This stores the values that are in the accelerator's memory. Operators can
 /// run asynchronously, in which case errors may be reported by a later call.
 pub trait AcceleratorRun {
-    /// Run an operator, if the accelerator supports it and it is worthwhile.
-    ///
-    /// Returns true if the operator was run and its outputs have been stored, or
-    /// false if it should be run on the CPU. Fails if the accelerator does.
+    /// Run an operator and store its outputs, if the accelerator supports it and it is
+    /// worthwhile.
     fn run_op(
         &mut self,
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
         pool: &BufferPool,
-    ) -> Result<bool, AcceleratorError>;
+    ) -> Result<(), RunOpError>;
 
     /// Return the shape of a value, if it is in the accelerator's memory.
     fn shape(&self, id: NodeId) -> Option<&[usize]>;

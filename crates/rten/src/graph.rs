@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use smallvec::SmallVec;
 
-use crate::accel::{Accelerator, AcceleratorRun};
+use crate::accel::{Accelerator, AcceleratorRun, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
 use crate::operator::{InPlaceInputs, InputList, OpRunContext, Operator, PrepackedInput};
@@ -1113,8 +1113,7 @@ impl Graph {
         // still come from the system allocator.
         let use_pool = env_flag("RTEN_USE_POOL", true);
 
-        let accelerator_error =
-            |error| RunError::from(RunErrorImpl::AcceleratorError { name: None, error });
+        let accelerator_error = |error| RunError::accelerator_error(None, error);
         let mut accelerator = self
             .accelerator
             .as_ref()
@@ -1162,14 +1161,13 @@ impl Graph {
                     Vec::new()
                 };
 
-                let accelerated = accelerator
-                    .run_op(op_node_id, op_node, &host_value, pool)
-                    .map_err(|error| {
-                        RunError::from(RunErrorImpl::AcceleratorError {
-                            name: Some(op_node.name().unwrap_or_default().to_string()),
-                            error,
-                        })
-                    })?;
+                let accelerated = match accelerator.run_op(op_node_id, op_node, &host_value, pool) {
+                    Ok(()) => true,
+                    Err(RunOpError::Unsupported(_) | RunOpError::NotWorthwhile) => false,
+                    Err(RunOpError::Failed(error)) => {
+                        return Err(RunError::accelerator_error(Some(op_node), error));
+                    }
+                };
                 if accelerated {
                     self.release_inputs(
                         op_node,

@@ -11,7 +11,7 @@ use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::operators::{GpuOp, InputValues, OpSupport, convert_op, unsupported};
-use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues};
+use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::env::env_flag;
 use crate::graph::{Graph, Node, NodeId, OperatorNode, TypedConstant};
@@ -199,7 +199,7 @@ impl GpuExecutor {
     ) -> Result<GpuExecutor, AcceleratorError> {
         let (ops, unsupported) = supported_ops(graph);
         if let Some(((_, reason), _)) = unsupported.into_iter().next() {
-            return Err(AcceleratorError::Unsupported(reason));
+            return Err(AcceleratorError(reason));
         }
         let mut executor = Self::with_ops(device, graph, ops)?;
         executor.always_use_gpu = true;
@@ -265,7 +265,7 @@ impl GpuRun<'_> {
         id: NodeId,
         host_values: &HostValues,
         pool: &BufferPool,
-    ) -> Result<GpuTensor, AcceleratorError> {
+    ) -> Result<GpuTensor, RunOpError> {
         let existing = self.executor.constants.get(&id);
         if let Some(tensor) = existing.or_else(|| self.tensors.get(&id)) {
             return Ok(tensor.clone());
@@ -286,7 +286,7 @@ impl GpuRun<'_> {
         op_node: &OperatorNode,
         host_values: &HostValues,
         pool: &BufferPool,
-    ) -> Result<(), AcceleratorError> {
+    ) -> Result<(), RunOpError> {
         let tensors = op
             .inputs
             .iter()
@@ -297,7 +297,7 @@ impl GpuRun<'_> {
                     None => tensor,
                 })
             })
-            .collect::<Result<Vec<_>, AcceleratorError>>()?;
+            .collect::<Result<Vec<_>, RunOpError>>()?;
         let inputs = InputValues {
             tensors,
             host_values,
@@ -330,7 +330,10 @@ impl GpuRun<'_> {
             }));
         }
         let ctx = OpRunContext::new(pool, &inputs, op_node.output_mask());
-        let expected = op_node.operator().run(&ctx)?;
+        let expected = op_node
+            .operator()
+            .run(&ctx)
+            .map_err(|err| AcceleratorError(err.to_string()))?;
 
         for (id, expected) in op_node.output_ids().iter().zip(expected) {
             let Some(id) = id else {
@@ -386,10 +389,10 @@ impl AcceleratorRun for GpuRun<'_> {
         op_node: &OperatorNode,
         host_values: &HostValues,
         pool: &BufferPool,
-    ) -> Result<bool, AcceleratorError> {
+    ) -> Result<(), RunOpError> {
         let executor = self.executor;
         let Some(op) = executor.ops.get(&op_id) else {
-            return Ok(false);
+            return unsupported("operator not supported");
         };
 
         // Don't copy values to the GPU for a small amount of work.
@@ -400,7 +403,7 @@ impl AcceleratorRun for GpuRun<'_> {
                 .iter()
                 .any(|input| self.tensors.contains_key(&input.id));
         if !worthwhile {
-            return Ok(false);
+            return Err(RunOpError::NotWorthwhile);
         }
 
         if self.profile {
@@ -410,25 +413,25 @@ impl AcceleratorRun for GpuRun<'_> {
         if self.profile {
             self.encoder.set_label(None);
         }
-        match result {
-            Ok(()) => {}
-            // In tests, report unsupported operators, as using the CPU would hide them.
-            Err(err @ AcceleratorError::Unsupported(_)) if !cfg!(test) => {
-                if self.debug {
-                    eprintln!(
-                        "GPU: using CPU for {} because {err}",
-                        op_node.name().unwrap_or_default()
-                    );
-                }
-                return Ok(false);
+        if let Err(RunOpError::Unsupported(reason)) = &result {
+            // In tests, stop the run, as using the CPU would hide the problem.
+            if cfg!(test) {
+                return Err(AcceleratorError(reason.to_string()).into());
             }
-            Err(err) => return Err(err),
+            if self.debug {
+                eprintln!(
+                    "GPU: using CPU for {} because {reason}",
+                    op_node.name().unwrap_or_default()
+                );
+            }
         }
+        result?;
+
         self.stats.n_ops += 1;
         if self.verify {
             self.print_diff(op_node, host_values, pool)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn shape(&self, id: NodeId) -> Option<&[usize]> {
@@ -520,7 +523,6 @@ mod tests {
     use rten_tensor::test_util::expect_equal_with_tolerance;
 
     use super::{GpuExecutor, OpSupport};
-    use crate::accel::AcceleratorError;
     use crate::accel::test_ops::{
         check_invalid_op_case, check_op_case, invalid_op_cases, op_cases,
     };
@@ -674,10 +676,7 @@ mod tests {
 
         // The CPU is not used if there is a GPU, but the weights don't fit.
         let err = GpuExecutor::new(|| Some(Arc::new(FullDevice)), &graph).unwrap_err();
-        assert!(matches!(
-            err,
-            AcceleratorError::Failed(details) if details.contains(OUT_OF_MEMORY)
-        ));
+        assert!(err.to_string().contains(OUT_OF_MEMORY));
     }
 
     /// Test a graph which moves values between the GPU and CPU.

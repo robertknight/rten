@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use crate::accel::AcceleratorError;
+use crate::graph::OperatorNode;
 use crate::operator::{OpError, OpRunContext};
 use crate::value::ValueMeta;
 
@@ -67,6 +68,19 @@ impl RunError {
             name: name.to_string(),
             error,
             inputs,
+        }
+        .into()
+    }
+
+    /// Create an error for a failure of an accelerator, which was reported when
+    /// starting to run `op_node` if that is set.
+    pub(crate) fn accelerator_error(
+        op_node: Option<&OperatorNode>,
+        error: AcceleratorError,
+    ) -> Self {
+        RunErrorImpl::AcceleratorError {
+            name: op_node.map(|op_node| op_node.name().unwrap_or_default().to_string()),
+            error,
         }
         .into()
     }

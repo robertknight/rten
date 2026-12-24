@@ -5,13 +5,15 @@
 //! declares its inputs. It returns another function, which records the GPU
 //! commands for the operator each time the model is run.
 
+use std::borrow::Cow;
+
 use rten_gpu::Tensor as GpuTensor;
 use rten_gpu::{BinaryOp, Encoder, GpuError, PoolOp, ReduceOp, UnaryOp, Window};
 use rten_shape_inference::einsum_parser::EinsumExpr;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
-use crate::accel::{AcceleratorError, HostValues};
+use crate::accel::{AcceleratorError, HostValues, RunOpError};
 use crate::graph::{Constant, Dimension, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::{OpError, Operator};
 use crate::ops;
@@ -34,29 +36,34 @@ const MIN_HEAVY_WEIGHTS: usize = 1 << 16;
 /// used many more times.
 const MIN_HEAVY_CONV_WEIGHTS: usize = 1 << 14;
 
-type Result<T> = std::result::Result<T, AcceleratorError>;
+type Result<T> = std::result::Result<T, RunOpError>;
 
 impl From<GpuError> for AcceleratorError {
     fn from(err: GpuError) -> AcceleratorError {
-        let details = err.to_string();
+        AcceleratorError(err.to_string())
+    }
+}
+
+impl From<GpuError> for RunOpError {
+    fn from(err: GpuError) -> RunOpError {
         match err {
             GpuError::InvalidArgument(_) | GpuError::Unsupported(_) => {
-                AcceleratorError::Unsupported(details)
+                RunOpError::unsupported(err.to_string())
             }
-            GpuError::Framework(_) => AcceleratorError::Failed(details),
+            GpuError::Framework(_) => RunOpError::Failed(err.into()),
         }
     }
 }
 
-impl From<OpError> for AcceleratorError {
-    fn from(err: OpError) -> AcceleratorError {
-        AcceleratorError::Unsupported(err.to_string())
+impl From<OpError> for RunOpError {
+    fn from(err: OpError) -> RunOpError {
+        RunOpError::unsupported(err.to_string())
     }
 }
 
 /// Return an error indicating that an operator can't run on the GPU.
-pub fn unsupported<T>(reason: &str) -> Result<T> {
-    Err(AcceleratorError::unsupported(reason))
+pub fn unsupported<T>(reason: impl Into<Cow<'static, str>>) -> Result<T> {
+    Err(RunOpError::unsupported(reason))
 }
 
 /// Describes when it is worthwhile to run an operator on the GPU.
@@ -159,9 +166,7 @@ impl InputValues<'_, '_> {
     fn sizes(&self, input: &IntInput) -> Result<Vec<usize>> {
         self.int_vec(input)?
             .into_iter()
-            .map(|size| {
-                usize::try_from(size).map_err(|_| AcceleratorError::unsupported("invalid size"))
-            })
+            .map(|size| usize::try_from(size).map_err(|_| RunOpError::unsupported("invalid size")))
             .collect()
     }
 }
@@ -193,7 +198,7 @@ impl<'a> OpBuilder<'a> {
         self.operands
             .get(index)
             .and_then(|operand| operand.as_ref())
-            .ok_or_else(|| AcceleratorError::unsupported("missing input"))
+            .ok_or_else(|| RunOpError::unsupported("missing input"))
     }
 
     /// Declare an input which contains floats.
@@ -202,7 +207,7 @@ impl<'a> OpBuilder<'a> {
         let (id, perm) = (*id, perm.clone());
         match self.graph.get_node(id).and_then(|node| node.dtype()) {
             Some(ValueType::Tensor(DataType::Float)) => {}
-            Some(other) => return unsupported(&format!("unsupported type {other}")),
+            Some(other) => return unsupported(format!("unsupported type {other}")),
             None => return unsupported("unknown type"),
         }
         self.inputs.push(GpuInput { id, perm });
@@ -257,7 +262,7 @@ impl<'a> OpBuilder<'a> {
         }
         self.constant_floats(index)
             .and_then(|value| value.item().copied())
-            .ok_or_else(|| AcceleratorError::unsupported("parameter is not a constant scalar"))
+            .ok_or_else(|| RunOpError::unsupported("parameter is not a constant scalar"))
     }
 
     /// Return the inferred shape of an input.
@@ -267,10 +272,10 @@ impl<'a> OpBuilder<'a> {
             .graph
             .get_node(operand.id)
             .and_then(|node| node.shape())
-            .ok_or_else(|| AcceleratorError::unsupported("unknown shape"))?;
+            .ok_or_else(|| RunOpError::unsupported("unknown shape"))?;
         Ok(match &operand.perm {
             Some(perm) => permute_dims(&shape, perm)
-                .ok_or_else(|| AcceleratorError::unsupported("invalid permutation"))?,
+                .ok_or_else(|| RunOpError::unsupported("invalid permutation"))?,
             None => shape.into_owned(),
         })
     }
@@ -316,7 +321,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
             };
             operand.perm = Some(match &operand.perm {
                 Some(prev) => permute_dims(prev, &perm)
-                    .ok_or_else(|| AcceleratorError::unsupported("invalid permutation"))?,
+                    .ok_or_else(|| RunOpError::unsupported("invalid permutation"))?,
                 None => perm,
             });
         }
@@ -865,7 +870,7 @@ fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
         let n_dims = x
             .ndim()
             .checked_sub(2)
-            .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
+            .ok_or_else(|| RunOpError::unsupported("input has too few dimensions"))?;
         let result = encoder.reduce(ReduceOp::Mean, x, n_dims)?;
         Ok((0..n_dims).try_fold(result, |result, _| result.unsqueeze(2))?)
     }))
@@ -935,7 +940,7 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
         let n_dims = x
             .ndim()
             .checked_sub(2)
-            .ok_or_else(|| AcceleratorError::unsupported("input has too few dimensions"))?;
+            .ok_or_else(|| RunOpError::unsupported("input has too few dimensions"))?;
         let channels = x.shape()[1];
         let expand = |param: &GpuTensor| -> Result<GpuTensor> {
             check_vector(param, channels)?;
@@ -1057,7 +1062,7 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
             .iter()
             .map(|&index| Ok(ops::resolve_axis(size, index as isize)? as i32))
             .collect::<std::result::Result<Vec<i32>, OpError>>()
-            .map_err(|_| AcceleratorError::unsupported("invalid index"))?;
+            .map_err(|_| RunOpError::unsupported("invalid index"))?;
         if indices.ndim() == 0 {
             let index = resolved[0] as usize;
             Ok(x.slice(axis, index, index + 1)?.squeeze(axis)?)

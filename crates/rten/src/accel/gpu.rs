@@ -84,7 +84,7 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
             Err(err) => errors.push(format!("{backend:?}: {err}")),
         }
     }
-    Err(AcceleratorError::Failed(format!(
+    Err(AcceleratorError(format!(
         "no GPU backend is available ({})",
         errors.join(", ")
     )))
