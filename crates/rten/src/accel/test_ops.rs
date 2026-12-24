@@ -545,6 +545,7 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
+    let no_input = empty.clone();
     add_case(
         "Resize with sizes",
         &[&b],
@@ -558,6 +559,43 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
+    for (name, coord_mode, sizes) in [
+        (
+            "Linear resize",
+            ops::CoordTransformMode::HalfPixel,
+            [1, 2, 7, 11],
+        ),
+        (
+            "Linear resize, PyTorch half pixel",
+            ops::CoordTransformMode::PytorchHalfPixel,
+            [1, 2, 1, 11],
+        ),
+        (
+            "Linear resize, asymmetric",
+            ops::CoordTransformMode::Asymmetric,
+            [1, 2, 7, 2],
+        ),
+        (
+            "Linear resize, align corners",
+            ops::CoordTransformMode::AlignCorners,
+            [1, 2, 1, 11],
+        ),
+    ] {
+        let resize = ops::Resize {
+            mode: ops::ResizeMode::Linear,
+            coord_mode,
+            nearest_mode: ops::NearestMode::default(),
+        };
+        add_case(
+            name,
+            &[&b],
+            &[reshape(&b, &[1, 2, -1, half]).apply(
+                resize,
+                &[no_input.clone(), no_input.clone(), ints(&sizes)],
+                &[OutputMeta::NoMeta],
+            )],
+        );
+    }
     add_case(
         "Gather last axis",
         &[&b],

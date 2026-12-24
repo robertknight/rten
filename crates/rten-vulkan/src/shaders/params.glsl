@@ -39,6 +39,16 @@ struct WindowParams {
     uint pad_top;
     uint pad_left;
 };
+struct ResizeParams {
+    uint in_h;
+    uint in_w;
+    uint out_h;
+    uint out_w;
+    float scale_y;
+    float scale_x;
+    float offset_y;
+    float offset_x;
+};
 struct MatMulParams {
     float alpha;
     uint rows;

@@ -422,6 +422,39 @@ extern "C" __global__ void pool(
     result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = acc;
 }
 
+FUNCTION float resize_linear_lerp(float a_, float b, float weight) {
+    return a_ * (1.0f - weight) + b * weight;
+}
+
+extern "C" __global__ void resize_linear(
+    Floats a,
+    OutFloats result,
+    const ResizeParams params,
+    int variant,
+    Grid grid
+) {
+    Grid pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    uint max_y = params.in_h - 1u;
+    uint max_x = params.in_w - 1u;
+    float y = fminf(fmaxf(float(pos.y) * params.scale_y + params.offset_y, 0.0f), float(max_y));
+    float x = fminf(fmaxf(float(pos.x) * params.scale_x + params.offset_x, 0.0f), float(max_x));
+    uint y0 = min(uint(y), max_y);
+    uint x0 = min(uint(x), max_x);
+    uint y1 = min(y0 + 1u, max_y);
+    uint x1 = min(x0 + 1u, max_x);
+    uint image = pos.z * params.in_h * params.in_w;
+    uint row0 = image + y0 * params.in_w;
+    uint row1 = image + y1 * params.in_w;
+    float weight_x = x - float(x0);
+    float top = resize_linear_lerp(a[row0 + x0], a[row0 + x1], weight_x);
+    float bottom = resize_linear_lerp(a[row1 + x0], a[row1 + x1], weight_x);
+    float v0 = resize_linear_lerp(top, bottom, y - float(y0));
+    result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = v0;
+}
+
 extern "C" __global__ void im2col(
     Floats a,
     OutFloats result,

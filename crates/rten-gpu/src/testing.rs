@@ -6,7 +6,7 @@ use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::{
     BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Encoder, GpuError, Grid, MatMul,
-    MatMulParams, PoolOp, Tensor, UnaryOp, Window, WindowParams,
+    MatMulParams, PoolOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -24,6 +24,7 @@ macro_rules! device_tests {
             test_elementwise
             test_rows
             test_windows
+            test_resize_linear
             test_select
             test_softmax
             test_timings
@@ -53,6 +54,17 @@ fn values(len: usize, seed: usize) -> Vec<f32> {
     (0..len)
         .map(|i| ((i * 7919 + seed * 104_729) % 2003) as f32 / 1001. - 1.)
         .collect()
+}
+
+/// Check that results are close to the expected values.
+fn check_values(name: &str, actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "{name} index {i}: {actual} vs {expected}"
+        );
+    }
 }
 
 fn eval(
@@ -477,16 +489,6 @@ pub fn test_windows(device: &dyn Device) {
             pad: 2,
         },
     ];
-    let check = |name: &str, actual: &[f32], expected: &[f32]| {
-        assert_eq!(actual.len(), expected.len());
-        for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (actual - expected).abs() < 1e-5,
-                "{name} index {i}: {actual} vs {expected}"
-            );
-        }
-    };
-
     for case in cases {
         let Case {
             kernel,
@@ -539,7 +541,7 @@ pub fn test_windows(device: &dyn Device) {
                         }
                     }
                 });
-                check(&format!("{op:?} {kernel:?}"), &result, &expected);
+                check_values(&format!("{op:?} {kernel:?}"), &result, &expected);
             }
         }
 
@@ -556,7 +558,7 @@ pub fn test_windows(device: &dyn Device) {
             let weights = &weights_data[out_index % out_channels * kernel_len..];
             elements.iter().map(|(k, value)| weights[*k] * value).sum()
         });
-        check(&format!("depthwise {kernel:?}"), &result, &expected);
+        check_values(&format!("depthwise {kernel:?}"), &result, &expected);
     }
 }
 
@@ -849,6 +851,67 @@ pub fn test_empty_inputs(device: &dyn Device) {
     let weights = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
     let result = eval(&|enc| enc.conv(&x, &weights, 1, &window));
     assert!(result.unwrap().is_empty());
+}
+
+pub fn test_resize_linear(device: &dyn Device) {
+    let axis = |out_size, scale, offset| ResizeAxis {
+        out_size,
+        scale,
+        offset,
+    };
+    let cases = [
+        // Enlarge, with coordinates that are clamped at both ends.
+        ([5, 7], [axis(10, 0.5, -0.25), axis(21, 1. / 3., -1. / 3.)]),
+        // Shrink one dimension and enlarge the other.
+        ([9, 4], [axis(3, 3., 1.), axis(7, 0.5, 0.)]),
+        ([1, 1], [axis(3, 1., -2.), axis(2, 1., 0.)]),
+        ([3, 2], [axis(0, 1., 0.), axis(2, 1., 0.)]),
+    ];
+    let [batch, channels] = [2, 3];
+    for ([in_h, in_w], axes) in cases {
+        let data = values(batch * channels * in_h * in_w, 1);
+        // Transpose the input to test one that isn't contiguous.
+        let x = device
+            .tensor(&data, &[channels, batch, in_h, in_w])
+            .and_then(|x| x.permute(&[1, 0, 2, 3]))
+            .unwrap();
+        let result = eval(device, |enc| enc.resize_linear(&x, axes)).unwrap();
+
+        // Return the indices of the elements to combine, and the weight of the second.
+        let coords = |axis: ResizeAxis, i: usize, in_size: usize| {
+            let coord = (i as f32 * axis.scale + axis.offset).clamp(0., (in_size - 1) as f32);
+            let start = coord as usize;
+            (start, (start + 1).min(in_size - 1), coord.fract())
+        };
+        let mut expected = Vec::new();
+        for image in 0..batch * channels {
+            let image = image % channels * batch + image / channels;
+            for y in 0..axes[0].out_size {
+                let (y0, y1, weight_y) = coords(axes[0], y, in_h);
+                for x in 0..axes[1].out_size {
+                    let (x0, x1, weight_x) = coords(axes[1], x, in_w);
+                    let row = |y| {
+                        let row = &data[(image * in_h + y) * in_w..];
+                        row[x0] * (1. - weight_x) + row[x1] * weight_x
+                    };
+                    expected.push(row(y0) * (1. - weight_y) + row(y1) * weight_y);
+                }
+            }
+        }
+        check_values(&format!("{in_h}x{in_w} {axes:?}"), &result, &expected);
+    }
+
+    let x = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
+    let empty = device.tensor::<f32>(&[], &[1, 1, 0, 2]).unwrap();
+    let valid = axis(2, 1., 0.);
+    for (x, axes) in [
+        (&x, [axis(2, f32::NAN, 0.), valid]),
+        (&x, [valid, axis(2, 1., f32::INFINITY)]),
+        (&empty, [valid, valid]),
+    ] {
+        let result = eval(device, |enc| enc.resize_linear(x, axes));
+        assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+    }
 }
 
 /// Test that invalid arguments for convolutions and pooling are rejected.

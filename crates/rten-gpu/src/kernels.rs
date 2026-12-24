@@ -6,8 +6,8 @@ use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
     BINARY, CONV_DEPTHWISE, CONV_TRANSPOSE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
-    GatherParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE, ReduceParams, SELECT,
-    SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
+    GatherParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE, RESIZE_LINEAR,
+    ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
 };
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::tensor::{DataType, Tensor, broadcast_shapes, checked_len};
@@ -44,6 +44,17 @@ pub struct Window {
 
     /// Size of the output.
     pub out_size: [usize; 2],
+}
+
+/// How one dimension of an input is resized.
+///
+/// Element `i` of the output is sampled from coordinate `i * scale + offset` of the
+/// input, after clamping it to the range of valid coordinates.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ResizeAxis {
+    pub out_size: usize,
+    pub scale: f32,
+    pub offset: f32,
 }
 
 impl WindowParams {
@@ -688,6 +699,40 @@ impl Encoder<'_> {
         let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
         self.dispatch(&POOL, op as i32, [&a, &out], &params, grid)?;
+        Ok(out)
+    }
+
+    /// Resize the last two dimensions of an `[N, C, H, W]` input using bilinear
+    /// interpolation.
+    ///
+    /// `axes` describes how to resize the height and width.
+    pub fn resize_linear(&mut self, a: &Tensor, axes: [ResizeAxis; 2]) -> Result<Tensor, GpuError> {
+        let &[batch, channels, in_h, in_w] = a.shape() else {
+            return Err(GpuError::InvalidArgument("resize input is not 4D"));
+        };
+        let [y, x] = axes;
+        if in_h * in_w == 0 && y.out_size * x.out_size != 0 {
+            return Err(GpuError::InvalidArgument("resize input is empty"));
+        }
+        // The kernel can only clamp coordinates which are not NaN.
+        let is_finite = |axis: &ResizeAxis| axis.scale.is_finite() && axis.offset.is_finite();
+        if !axes.iter().all(is_finite) {
+            return Err(GpuError::InvalidArgument("resize scale is not finite"));
+        }
+        let a = self.contiguous(a)?;
+        let out = self.alloc(&[batch, channels, y.out_size, x.out_size])?;
+        let params = ResizeParams {
+            in_h: to_u32(in_h)?,
+            in_w: to_u32(in_w)?,
+            out_h: to_u32(y.out_size)?,
+            out_w: to_u32(x.out_size)?,
+            scale_y: y.scale,
+            scale_x: x.scale,
+            offset_y: y.offset,
+            offset_x: x.offset,
+        };
+        let grid = Grid::Elements([x.out_size, y.out_size, batch * channels]);
+        self.dispatch(&RESIZE_LINEAR, 0, [&a, &out], &params, grid)?;
         Ok(out)
     }
 }

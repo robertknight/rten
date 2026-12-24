@@ -1,5 +1,5 @@
 75ef42d86f82cb34 build.sh
 2a5e54a0f195fbda common.glsl
 0993804681193097 matmul.comp
-a655a7814dd25e56 params.glsl
-60bd7f4dd1d77225 wgsl_kernels.comp
+dc1b77c7f034ac08 params.glsl
+828e32c0e4dacbeb wgsl_kernels.comp

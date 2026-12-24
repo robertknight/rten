@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{BinaryOp, Encoder, GpuError, PoolOp, ReduceOp, UnaryOp, Window};
+use rten_gpu::{BinaryOp, Encoder, GpuError, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
 use rten_shape_inference::einsum_parser::EinsumExpr;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
@@ -20,7 +20,7 @@ use crate::ops;
 use crate::ops::conv_transpose::conv_transpose_output_size_and_padding;
 use crate::ops::layout::{expand_output_shape, flattened_shape, resolve_shape};
 use crate::ops::pooling::{RoundMode, calc_output_size_and_padding};
-use crate::ops::resize::{calc_output_size, nearest_input_coord};
+use crate::ops::resize::{calc_output_size, input_coord_transform, nearest_input_coord};
 use crate::ops::slice::slice_ranges;
 use crate::ops::split::SplitSizes;
 use crate::ops::transform_inputs::TransformInputs;
@@ -1122,15 +1122,12 @@ enum ResizeTarget {
 }
 
 fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
-    if !matches!(op.mode, ops::ResizeMode::Nearest) {
-        return unsupported("resize mode is not supported");
-    }
     let x = node.float(0)?;
     let target = match node.constant_floats(2) {
         Some(scales) if !scales.is_empty() => ResizeTarget::Scales(scales.to_vec()),
         _ => ResizeTarget::Sizes(node.int(3)?),
     };
-    let (coord_mode, nearest_mode) = (op.coord_mode, op.nearest_mode);
+    let (mode, coord_mode, nearest_mode) = (op.mode, op.coord_mode, op.nearest_mode);
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.float(x);
         let geometry = match &target {
@@ -1144,6 +1141,32 @@ fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
                 calc_output_size(x.shape(), ops::ResizeTarget::Sizes(sizes))?
             }
         };
+        if matches!(mode, ops::ResizeMode::Linear) {
+            let (&[batch, channels, ..], &[out_batch, out_channels, _, _]) =
+                (x.shape(), geometry.sizes.as_slice())
+            else {
+                return unsupported("linear resize is only supported for 4D inputs");
+            };
+            if [batch, channels] != [out_batch, out_channels] {
+                return unsupported("only the last two dimensions can be resized");
+            }
+            if x.shape() == geometry.sizes {
+                return Ok(x.clone());
+            }
+            let axes = [2, 3].map(|axis| {
+                let out_size = geometry.sizes[axis];
+                let inv_scale = geometry.inv_scales[axis];
+                let (scale, offset) =
+                    input_coord_transform(inv_scale, coord_mode, x.shape()[axis], out_size);
+                ResizeAxis {
+                    out_size,
+                    scale,
+                    offset,
+                }
+            });
+            return Ok(encoder.resize_linear(x, axes)?);
+        }
+
         let mut result = x.clone();
         for (axis, &out_size) in geometry.sizes.iter().enumerate() {
             let in_size = x.shape()[axis];
