@@ -4,14 +4,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::GpuError;
 use crate::device::{Buffer, BufferSlice};
 
+/// Identifies the type of elements in a [`Tensor`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum DataType {
+    Float32,
+    Int32,
+}
+
+impl DataType {
+    /// Return the size of an element in bytes.
+    pub(crate) const fn size(self) -> usize {
+        match self {
+            Self::Float32 | Self::Int32 => 4,
+        }
+    }
+}
+
 /// Types of element that can be stored in a [`Tensor`].
 ///
 /// # Safety
 ///
-/// Must be a 4-byte type without padding, for which all bit patterns are valid.
-pub unsafe trait Element: Copy {}
-unsafe impl Element for f32 {}
-unsafe impl Element for i32 {}
+/// Must be a type without padding, for which all bit patterns are valid. It must have
+/// the same size as `DTYPE`.
+pub unsafe trait Element: Copy {
+    const DTYPE: DataType;
+}
+
+unsafe impl Element for f32 {
+    const DTYPE: DataType = DataType::Float32;
+}
+
+unsafe impl Element for i32 {
+    const DTYPE: DataType = DataType::Int32;
+}
 
 pub(crate) fn as_bytes<T: Element>(data: &[T]) -> &[u8] {
     // Safety: `data` is valid for this many bytes, and `Element` types don't
@@ -50,16 +75,20 @@ pub struct Tensor {
     /// was created.
     batch: Option<Batch>,
 
+    dtype: DataType,
+
     /// Offset of the first element.
     offset: usize,
     shape: Vec<usize>,
     strides: Vec<usize>,
 }
 
-/// Return the number of elements in a tensor, or `None` if its size in bytes would
+/// Return the number of elements in a tensor, or `None` if its size in bytes could
 /// exceed `isize::MAX`.
+///
+/// This is the same for all data types, so it assumes the largest size of element.
 pub(crate) fn checked_len(shape: &[usize]) -> Option<usize> {
-    const MAX_LEN: usize = isize::MAX as usize / 4;
+    const MAX_LEN: usize = isize::MAX as usize / DataType::Float32.size();
     shape
         .iter()
         .try_fold(1usize, |len, size| len.checked_mul(*size))
@@ -82,17 +111,24 @@ impl Tensor {
     /// Panics if the buffer is too small.
     pub(crate) fn from_buffer(
         buffer: Arc<dyn Buffer>,
+        dtype: DataType,
         shape: &[usize],
         batch: Option<Batch>,
     ) -> Tensor {
-        assert!(checked_len(shape).is_some_and(|len| len * 4 <= buffer.byte_len()));
+        assert!(checked_len(shape).is_some_and(|len| len * dtype.size() <= buffer.byte_len()));
         Tensor {
             buffer,
             batch,
+            dtype,
             offset: 0,
             shape: shape.to_vec(),
             strides: contiguous_strides(shape),
         }
+    }
+
+    /// Return the type of the elements.
+    pub fn dtype(&self) -> DataType {
+        self.dtype
     }
 
     /// Return the size of each dimension.
@@ -290,7 +326,7 @@ impl Tensor {
     pub(crate) fn data(&self) -> BufferSlice<'_> {
         BufferSlice {
             buffer: self.buffer.as_ref(),
-            byte_offset: self.offset * 4,
+            byte_offset: self.offset * self.dtype.size(),
         }
     }
 }

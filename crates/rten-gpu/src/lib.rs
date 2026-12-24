@@ -39,7 +39,7 @@ pub use interface::{
 };
 pub use kernels::{MAX_DIMS, PoolOp, Window};
 pub use rows::ReduceOp;
-pub use tensor::{Element, Tensor};
+pub use tensor::{DataType, Element, Tensor};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

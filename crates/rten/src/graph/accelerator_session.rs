@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use rten_tensor::Tensor;
-use rten_tensor::prelude::*;
+use rten_tensor::TensorView;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -52,9 +51,6 @@ pub struct AcceleratorSession<'g> {
 
     /// Record the types and shapes of operators' inputs.
     collect_input_meta: bool,
-
-    /// Broadcast to create the inputs of operators which only use their shapes.
-    placeholder: Tensor<f32>,
 }
 
 impl<'g> AcceleratorSession<'g> {
@@ -76,7 +72,6 @@ impl<'g> AcceleratorSession<'g> {
             profile: profile.then(AcceleratorProfile::default),
             verbose: opts.verbose,
             collect_input_meta: opts.timing_by_shape || opts.verbose,
-            placeholder: Tensor::from_scalar(0.),
         }))
     }
 
@@ -107,9 +102,9 @@ impl<'g> AcceleratorSession<'g> {
                 .output_ids()
                 .iter()
                 .map(|id| {
-                    id.and_then(|id| self.run.shape(id))
+                    id.and_then(|id| self.run.dtype_and_shape(id))
+                        .map(|(_, shape)| shape.to_vec())
                         .unwrap_or_default()
-                        .to_vec()
                 })
                 .collect();
             self.graph
@@ -130,9 +125,9 @@ impl<'g> AcceleratorSession<'g> {
             .input_ids()
             .iter()
             .map(|&id| {
-                let meta = id.and_then(|id| match self.run.shape(id) {
-                    Some(shape) => Some(ValueMeta {
-                        dtype: ValueType::Tensor(DataType::Float),
+                let meta = id.and_then(|id| match self.run.dtype_and_shape(id) {
+                    Some((dtype, shape)) => Some(ValueMeta {
+                        dtype: ValueType::Tensor(dtype),
                         shape: shape.to_vec(),
                     }),
                     None => host_values(id).map(|value| value.to_meta()),
@@ -169,12 +164,23 @@ impl<'g> AcceleratorSession<'g> {
 
     /// Return a value to use in place of an operator's input, if the input is on the
     /// accelerator and the operator only uses its shape.
-    pub fn shape_only_input(&self, op_node: &OperatorNode, id: NodeId) -> Option<ValueView<'_>> {
+    ///
+    /// All of its elements are zero.
+    pub fn shape_only_input(
+        &self,
+        op_node: &OperatorNode,
+        id: NodeId,
+    ) -> Option<ValueView<'static>> {
         if !op_node.operator().uses_only_shape() {
             return None;
         }
-        let shape = self.run.shape(id)?;
-        Some(self.placeholder.broadcast(shape).into())
+        let (dtype, shape) = self.run.dtype_and_shape(id)?;
+        Some(match dtype {
+            DataType::Float => broadcast_scalar(&[0f32], shape).into(),
+            DataType::Int32 => broadcast_scalar(&[0i32], shape).into(),
+            DataType::Int8 => broadcast_scalar(&[0i8], shape).into(),
+            DataType::UInt8 => broadcast_scalar(&[0u8], shape).into(),
+        })
     }
 
     /// Remove a value which is no longer needed, if it is on the accelerator.
@@ -223,6 +229,11 @@ impl<'g> AcceleratorSession<'g> {
         }
         Ok(values)
     }
+}
+
+/// Return a view with a given shape, in which all elements refer to `value`.
+fn broadcast_scalar<T>(value: &'static [T; 1], shape: &[usize]) -> TensorView<'static, T> {
+    TensorView::from_data(&[][..], value.as_slice()).broadcast(shape)
 }
 
 impl AcceleratorProfile {

@@ -6,6 +6,7 @@ use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Grid, Kernel};
 use crate::elementwise::N_ARGS;
 use crate::kernels::MAX_DIMS;
+use crate::tensor::DataType;
 
 /// Types which can be passed to kernels as parameters.
 ///
@@ -243,6 +244,14 @@ pub enum BufferType {
 }
 
 impl BufferType {
+    /// Return the type of elements in the buffer.
+    pub(crate) fn dtype(self) -> DataType {
+        match self {
+            Self::Floats | Self::OutFloats => DataType::Float32,
+            Self::Ints => DataType::Int32,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Floats => "Floats",
@@ -302,6 +311,11 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
         };
         // Safety: The caller ensures that this is safe.
         unsafe { commands.dispatch(kernel, &buffers, params.as_bytes(), grid) }
+    }
+
+    /// Return the type of elements in each buffer.
+    pub fn dtypes(&self) -> [DataType; N] {
+        self.buffers.map(|buffer| buffer.dtype())
     }
 
     fn signature(&self) -> KernelSignature {

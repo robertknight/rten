@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crate::buffer_pool::BufferPool;
 use crate::graph::{NodeId, OperatorNode};
-use crate::value::{Value, ValueView};
+use crate::value::{DataType, Value, ValueView};
 
 #[cfg(feature = "gpu")]
 // This is unused if no backends are enabled.
@@ -113,8 +113,8 @@ pub trait AcceleratorRun {
         pool: &BufferPool,
     ) -> Result<(), RunOpError>;
 
-    /// Return the shape of a value, if it is in the accelerator's memory.
-    fn shape(&self, id: NodeId) -> Option<&[usize]>;
+    /// Return the type and shape of a tensor, if it is in the accelerator's memory.
+    fn dtype_and_shape(&self, id: NodeId) -> Option<(DataType, &[usize])>;
 
     /// Copy values to the CPU's memory.
     ///

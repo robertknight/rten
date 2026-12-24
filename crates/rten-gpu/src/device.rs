@@ -77,7 +77,7 @@ impl dyn Device + '_ {
     pub fn tensor<T: Element>(&self, data: &[T], shape: &[usize]) -> Result<Tensor, GpuError> {
         assert_eq!(Some(data.len()), checked_len(shape));
         let buffer = self.alloc_with_data(as_bytes(data))?;
-        Ok(Tensor::from_buffer(buffer, shape, None))
+        Ok(Tensor::from_buffer(buffer, T::DTYPE, shape, None))
     }
 }
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{BufferPool as GpuBufferPool, Device, Encoder};
+use rten_gpu::{BufferPool as GpuBufferPool, DataType as GpuDataType, Device, Element, Encoder};
 use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
@@ -311,6 +311,17 @@ impl GpuRun<'_> {
         Ok(())
     }
 
+    /// Copy a contiguous tensor to the CPU's memory.
+    fn read_tensor<T: Element>(
+        &mut self,
+        tensor: &GpuTensor,
+        pool: &BufferPool,
+    ) -> Result<Tensor<T>, AcceleratorError> {
+        let mut data: Vec<T> = pool.alloc(tensor.len());
+        self.encoder.read(tensor, &mut data)?;
+        Ok(Tensor::from_data(tensor.shape(), data))
+    }
+
     /// Run an operator on the CPU, using the same inputs as the GPU, and print
     /// the largest difference between the results.
     fn print_diff(
@@ -434,8 +445,13 @@ impl AcceleratorRun for GpuRun<'_> {
         Ok(())
     }
 
-    fn shape(&self, id: NodeId) -> Option<&[usize]> {
-        self.tensors.get(&id).map(|tensor| tensor.shape())
+    fn dtype_and_shape(&self, id: NodeId) -> Option<(DataType, &[usize])> {
+        let tensor = self.tensors.get(&id)?;
+        let dtype = match tensor.dtype() {
+            GpuDataType::Float32 => DataType::Float,
+            GpuDataType::Int32 => DataType::Int32,
+        };
+        Some((dtype, tensor.shape()))
     }
 
     fn read(
@@ -459,9 +475,11 @@ impl AcceleratorRun for GpuRun<'_> {
         tensors
             .into_iter()
             .map(|(id, tensor)| {
-                let mut data: Vec<f32> = pool.alloc(tensor.len());
-                self.encoder.read(&tensor, &mut data)?;
-                Ok((id, Tensor::from_data(tensor.shape(), data).into()))
+                let value = match tensor.dtype() {
+                    GpuDataType::Float32 => self.read_tensor::<f32>(&tensor, pool)?.into(),
+                    GpuDataType::Int32 => self.read_tensor::<i32>(&tensor, pool)?.into(),
+                };
+                Ok((id, value))
             })
             .collect()
     }

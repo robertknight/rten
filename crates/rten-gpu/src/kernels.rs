@@ -10,7 +10,7 @@ use crate::interface::{
     SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
 };
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
-use crate::tensor::{Tensor, broadcast_shapes, checked_len};
+use crate::tensor::{DataType, Tensor, broadcast_shapes, checked_len};
 
 /// Maximum number of dimensions in elementwise operations.
 pub const MAX_DIMS: usize = 5;
@@ -200,7 +200,7 @@ impl Encoder<'_> {
 
     /// Select elements from `a` where `cond` is non-zero, or `b` otherwise.
     ///
-    /// `cond` contains integers. The inputs are broadcast together.
+    /// `cond` must contain integers. The inputs are broadcast together.
     pub fn select(&mut self, cond: &Tensor, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(cond.shape(), &broadcast_shapes(a.shape(), b.shape())?)?;
         let out = self.alloc(&out_shape)?;
@@ -528,7 +528,7 @@ impl Encoder<'_> {
                 b_batch_strides,
             },
         };
-        self.use_tensors(&[a, b, out])?;
+        self.use_tensors([a, b, out], [DataType::Float32; 3])?;
         // Safety: The buffers are kept alive. The shapes and strides are those of the
         // tensors.
         unsafe { self.commands.matmul(&op, &mut self.pool) }
@@ -620,7 +620,7 @@ impl Encoder<'_> {
             groups: to_u32(groups)?,
             params,
         };
-        self.use_tensors(&[&a, &weights, &out])?;
+        self.use_tensors([&a, &weights, &out], [DataType::Float32; 3])?;
         // Safety: The buffers are kept alive. The parameters match the shapes of the
         // tensors, which are contiguous.
         unsafe { self.commands.conv(&op, &mut self.pool) }?;

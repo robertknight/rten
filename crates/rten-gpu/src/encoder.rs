@@ -5,7 +5,7 @@ use std::sync::atomic::{Ordering, fence};
 use crate::GpuError;
 use crate::device::{Buffer, Commands, Device, Grid};
 use crate::interface::{KernelDef, Params};
-use crate::tensor::{Batch, Element, Tensor, as_bytes, checked_len};
+use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// Buffers for temporary values which can be reused by later operations.
 ///
@@ -152,25 +152,43 @@ impl<'a> Encoder<'a> {
         if !self.pool.contains(&buffer) {
             self.retained.push(buffer.clone());
         }
-        Ok(Tensor::from_buffer(buffer, shape, Some(self.batch.clone())))
+        Ok(Tensor::from_buffer(
+            buffer,
+            T::DTYPE,
+            shape,
+            Some(self.batch.clone()),
+        ))
     }
 
-    /// Allocate a tensor for the output of an operation.
+    /// Allocate a tensor for the output of an operation, which contains floats.
     ///
     /// The content is unspecified until an operation writes to it.
     pub(crate) fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
         let len = checked_len(shape).ok_or(GpuError::Unsupported("tensor is too large"))?;
-        let buffer = self.pool.alloc(self.device, len * size_of::<f32>())?;
-        Ok(Tensor::from_buffer(buffer, shape, Some(self.batch.clone())))
+        let dtype = DataType::Float32;
+        let buffer = self.pool.alloc(self.device, len * dtype.size())?;
+        Ok(Tensor::from_buffer(
+            buffer,
+            dtype,
+            shape,
+            Some(self.batch.clone()),
+        ))
     }
 
     /// Prepare to record a command which uses some tensors.
     ///
     /// This keeps their buffers alive until the command has completed. It fails if a
-    /// tensor is too large, or is the result of an operation in another encoder which
-    /// has not completed.
-    pub(crate) fn use_tensors(&mut self, tensors: &[&Tensor]) -> Result<(), GpuError> {
-        for tensor in tensors {
+    /// tensor is too large, is the result of an operation in another encoder which has
+    /// not completed, or doesn't have the corresponding type in `dtypes`.
+    pub(crate) fn use_tensors<const N: usize>(
+        &mut self,
+        tensors: [&Tensor; N],
+        dtypes: [DataType; N],
+    ) -> Result<(), GpuError> {
+        for (tensor, dtype) in tensors.into_iter().zip(dtypes) {
+            if tensor.dtype() != dtype {
+                return Err(GpuError::Unsupported("tensor has unsupported type"));
+            }
             // Kernels use 32-bit integers for the indices of elements.
             if tensor.max_index() > u32::MAX as usize {
                 return Err(GpuError::Unsupported("tensor is too large"));
@@ -197,7 +215,7 @@ impl<'a> Encoder<'a> {
         params: &P,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        self.use_tensors(&tensors)?;
+        self.use_tensors(tensors, kernel.dtypes())?;
         let buffers = tensors.map(|tensor| tensor.data());
         // Safety: `use_tensors` keeps the buffers alive. Callers only pass parameters
         // for which the kernel's accesses are inside the tensors.
@@ -241,12 +259,16 @@ impl<'a> Encoder<'a> {
 
     /// Append the elements of a tensor to `dest` in row-major order.
     ///
-    /// This waits for the operations recorded so far. It fails if the tensor is the
-    /// result of an operation in another encoder which has not completed.
+    /// This waits for the operations recorded so far. It fails if the tensor has a
+    /// different type, or is the result of an operation in another encoder which has not
+    /// completed.
     ///
     /// Panics if the tensor is not contiguous.
     pub fn read<T: Element>(&mut self, tensor: &Tensor, dest: &mut Vec<T>) -> Result<(), GpuError> {
         assert!(tensor.is_contiguous());
+        if tensor.dtype() != T::DTYPE {
+            return Err(GpuError::InvalidArgument("tensor has a different type"));
+        }
         if tensor
             .pending_batch()
             .is_some_and(|batch| !batch.is_same(&self.batch))

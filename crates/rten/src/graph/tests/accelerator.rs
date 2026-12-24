@@ -108,11 +108,12 @@ impl AcceleratorRun for FakeRun<'_> {
         Ok(())
     }
 
-    fn shape(&self, id: NodeId) -> Option<&[usize]> {
-        match self.values.get(&id)? {
-            Value::FloatTensor(value) => Some(value.shape()),
-            _ => panic!("expected a float tensor"),
-        }
+    fn dtype_and_shape(&self, id: NodeId) -> Option<(DataType, &[usize])> {
+        Some(match self.values.get(&id)? {
+            Value::FloatTensor(value) => (DataType::Float, value.shape()),
+            Value::Int32Tensor(value) => (DataType::Int32, value.shape()),
+            _ => panic!("unexpected type"),
+        })
     }
 
     fn read(
@@ -303,6 +304,62 @@ fn test_accelerator_with_subgraph() {
             Event::Read(vec![relu]),
             Event::Remove(relu),
         ]
+    );
+}
+
+/// Test an operator which only uses the shape of an accelerated value that doesn't
+/// contain floats.
+#[test]
+fn test_accelerator_with_int_value() {
+    let mut graph = Graph::new();
+    let x = graph.add_value(Some("x"), None, None).unwrap();
+    let shape = || Shape {
+        start: None,
+        end: None,
+    };
+    let (shape_op, x_shape) = graph.add_simple_op("shape", shape(), &[x]).unwrap();
+    let (rank_op, rank) = graph.add_simple_op("rank", shape(), &[x_shape]).unwrap();
+    let accelerator = Arc::new(FakeAccelerator::new(&[(shape_op, Ok(()))]));
+    graph.set_accelerator(Some(accelerator.clone()));
+
+    let mut profiler = Profiler::with_capacity(0);
+    let opts = RunOptions {
+        timing_by_shape: true,
+        ..Default::default()
+    };
+    let outputs = graph
+        .run_plan(
+            vec![(x, Tensor::<f32>::zeros(&[3, 4, 5]).into())],
+            &[shape_op, rank_op],
+            &[rank, x_shape],
+            None, /* captures */
+            &BufferPool::new(),
+            None, /* weight_cache */
+            Some(&mut profiler),
+            &opts,
+        )
+        .unwrap();
+
+    assert_eq!(
+        outputs,
+        [
+            Value::from(Tensor::from([3i32])),
+            Value::from(Tensor::from([3i32, 4, 5])),
+        ]
+    );
+    assert_eq!(
+        accelerator.take_events(),
+        [Event::RunOp(shape_op), Event::Read(vec![x_shape])]
+    );
+    let expected_meta = ValueMeta {
+        dtype: ValueType::Tensor(DataType::Int32),
+        shape: vec![3],
+    };
+    let rank_record = &profiler.records()[0];
+    assert_eq!(rank_record.node_name, "rank");
+    assert_eq!(
+        rank_record.input_meta,
+        [(Some(x_shape), Some(expected_meta))]
     );
 }
 

@@ -5,8 +5,8 @@ use std::mem::MaybeUninit;
 use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::{
-    BinaryOp, BufferPool, BufferSlice, Conv, Device, Encoder, GpuError, Grid, MatMul, MatMulParams,
-    PoolOp, Tensor, UnaryOp, Window, WindowParams,
+    BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Encoder, GpuError, Grid, MatMul,
+    MatMulParams, PoolOp, Tensor, UnaryOp, Window, WindowParams,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -36,6 +36,7 @@ macro_rules! device_tests {
             test_incomplete_operations
             test_invalid_shapes
             test_invalid_layouts
+            test_dtypes
         );
     };
     ($run:path: $($test:ident)*) => {
@@ -1153,6 +1154,43 @@ pub fn test_invalid_layouts(device: &dyn Device) {
     ] {
         assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
     }
+}
+
+/// Test that the types of tensors are checked.
+pub fn test_dtypes(device: &dyn Device) {
+    let shape = [2, 2];
+    let floats = device.tensor(&[1f32, 2., 3., 4.], &shape).unwrap();
+    let ints = device.tensor(&[1i32, 0, 3, 4], &shape).unwrap();
+    assert_eq!(floats.dtype(), DataType::Float32);
+    assert_eq!(ints.dtype(), DataType::Int32);
+
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let image = |x: &Tensor| x.unsqueeze(0).unwrap().unsqueeze(0).unwrap();
+    let window = Window {
+        strides: [1, 1],
+        dilations: [1, 1],
+        pad_start: [0, 0],
+        out_size: [1, 1],
+    };
+    for result in [
+        encoder.unary(UnaryOp::Neg, &ints),
+        encoder.binary(BinaryOp::Add, &floats, &ints),
+        encoder.matmul(&floats, &ints, 1.),
+        encoder.conv(&image(&floats), &image(&ints), 1, &window),
+        encoder.select(&floats, &floats, &floats),
+        encoder.select(&ints, &ints, &floats),
+    ] {
+        assert!(matches!(result, Err(GpuError::Unsupported(_))));
+    }
+
+    // Changing the layout keeps the type.
+    let row = ints.slice(0, 1, 2).unwrap();
+    assert_eq!(row.dtype(), DataType::Int32);
+    let mut int_data: Vec<i32> = Vec::new();
+    encoder.read(&row, &mut int_data).unwrap();
+    assert_eq!(int_data, [3, 4]);
+    let err = encoder.read(&row, &mut Vec::<f32>::new()).unwrap_err();
+    assert!(matches!(err, GpuError::InvalidArgument(_)));
 }
 
 /// Test using a device from several threads.
