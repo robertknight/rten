@@ -2,4 +2,4 @@
 2a5e54a0f195fbda common.glsl
 0993804681193097 matmul.comp
 dc1b77c7f034ac08 params.glsl
-828e32c0e4dacbeb wgsl_kernels.comp
+c3115008e797f5dc wgsl_kernels.comp

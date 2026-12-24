@@ -228,6 +228,7 @@ pub fn op_cases() -> Vec<Case> {
     unary_case!(ops::Ceil {});
     unary_case!(ops::Floor {});
     unary_case!(ops::Softplus {});
+    unary_case!(ops::HardSwish {});
     unary_case!(ops::LeakyRelu { alpha: 0.1 });
     unary_case!(ops::Elu { alpha: 0.5 });
     unary_case!(ops::Swish { alpha: 1.5 });

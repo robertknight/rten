@@ -96,6 +96,7 @@ fn apply(x: f32) -> f32 {
         case UNARY_FLOOR: { return floor(x); }
         // This avoids overflow for large inputs.
         case UNARY_SOFTPLUS: { return max(x, 0.0) + log(1.0 + exp(-abs(x))); }
+        case UNARY_HARD_SWISH: { return x * min(max(x / 6.0 + 0.5, 0.0), 1.0); }
         case UNARY_LEAKY_RELU: { return select(x, x * arg0, x < 0.0); }
         case UNARY_CLIP: { return min(max(x, arg0), arg1); }
         case UNARY_HARD_SIGMOID: { return min(max(x * arg0 + arg1, 0.0), 1.0); }

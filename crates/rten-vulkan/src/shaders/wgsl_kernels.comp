@@ -139,18 +139,21 @@ FUNCTION float unary_apply(float x) {
             return max(x, 0.0f) + log(1.0f + exp(-abs(x)));
         }
         case 19: {
-            return x < 0.0f ? x * arg0 : x;
+            return x * min(max(x / 6.0f + 0.5f, 0.0f), 1.0f);
         }
         case 20: {
-            return min(max(x, arg0), arg1);
+            return x < 0.0f ? x * arg0 : x;
         }
         case 21: {
-            return min(max(x * arg0 + arg1, 0.0f), 1.0f);
+            return min(max(x, arg0), arg1);
         }
         case 22: {
-            return x < 0.0f ? arg0 * (exp(x) - 1.0f) : x;
+            return min(max(x * arg0 + arg1, 0.0f), 1.0f);
         }
         case 23: {
+            return x < 0.0f ? arg0 * (exp(x) - 1.0f) : x;
+        }
+        case 24: {
             return x / (1.0f + exp(-arg0 * x));
         }
         default: {

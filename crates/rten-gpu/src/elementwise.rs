@@ -28,6 +28,7 @@ pub enum UnaryOp {
     Ceil,
     Floor,
     Softplus,
+    HardSwish,
     LeakyRelu {
         alpha: f32,
     },
@@ -51,7 +52,7 @@ impl UnaryOp {
     /// All operations, with example values for arguments.
     ///
     /// The position is used to identify operations in kernels.
-    pub(crate) const ALL: [UnaryOp; 24] = [
+    pub(crate) const ALL: [UnaryOp; 25] = [
         Self::Identity,
         Self::Erf,
         Self::Exp,
@@ -71,6 +72,7 @@ impl UnaryOp {
         Self::Ceil,
         Self::Floor,
         Self::Softplus,
+        Self::HardSwish,
         Self::LeakyRelu { alpha: 0.1 },
         Self::Clip { min: -0.5, max: 2. },
         Self::HardSigmoid {

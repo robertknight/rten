@@ -351,6 +351,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         HardSigmoid(op) => {
             unary(UnaryOp::HardSigmoid { alpha: op.alpha, beta: op.beta }, node)
         },
+        HardSwish(_) => unary(UnaryOp::HardSwish, node),
         Identity(_) => unary(UnaryOp::Identity, node),
         LeakyRelu(op) => unary(UnaryOp::LeakyRelu { alpha: op.alpha }, node),
         Log(_) => unary(UnaryOp::Log, node),

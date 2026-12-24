@@ -256,6 +256,7 @@ fn unary_reference(op: UnaryOp, x: f64) -> f64 {
         UnaryOp::Softplus => x.max(0.) + (-x.abs()).exp().ln_1p(),
         UnaryOp::LeakyRelu { alpha } => x.max(0.) + alpha as f64 * x.min(0.),
         UnaryOp::Clip { min, max } => x.clamp(min as f64, max as f64),
+        UnaryOp::HardSwish => x * (x / 6. + 0.5).clamp(0., 1.),
         UnaryOp::HardSigmoid { alpha, beta } => (alpha as f64 * x + beta as f64).clamp(0., 1.),
         UnaryOp::Elu { alpha } if x < 0. => alpha as f64 * x.exp_m1(),
         UnaryOp::Elu { .. } => x,

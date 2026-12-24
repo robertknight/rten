@@ -126,18 +126,21 @@ FUNCTION float unary_apply(float x, const ElementwiseParams& params, int variant
             return fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
         }
         case 19: {
-            return x < 0.0f ? x * arg0 : x;
+            return x * fminf(fmaxf(x / 6.0f + 0.5f, 0.0f), 1.0f);
         }
         case 20: {
-            return fminf(fmaxf(x, arg0), arg1);
+            return x < 0.0f ? x * arg0 : x;
         }
         case 21: {
-            return fminf(fmaxf(x * arg0 + arg1, 0.0f), 1.0f);
+            return fminf(fmaxf(x, arg0), arg1);
         }
         case 22: {
-            return x < 0.0f ? arg0 * (expf(x) - 1.0f) : x;
+            return fminf(fmaxf(x * arg0 + arg1, 0.0f), 1.0f);
         }
         case 23: {
+            return x < 0.0f ? arg0 * (expf(x) - 1.0f) : x;
+        }
+        case 24: {
             return x / (1.0f + expf(-arg0 * x));
         }
         default: {
