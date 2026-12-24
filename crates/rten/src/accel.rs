@@ -34,6 +34,11 @@ pub use backend::{Backend, BackendOptions, accelerate_graph};
     allow(dead_code)
 )]
 mod gpu;
+#[cfg(any(
+    feature = "gpu",
+    all(feature = "ane", target_os = "macos", target_arch = "aarch64")
+))]
+mod support;
 #[cfg(all(test, feature = "gpu"))]
 mod test_ops;
 

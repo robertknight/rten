@@ -13,6 +13,7 @@ use rten_shape_inference::einsum_parser::EinsumExpr;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
+use crate::accel::support::OpSupport;
 use crate::accel::{AcceleratorError, HostValues, RunOpError};
 use crate::graph::{Constant, Dimension, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::{OpError, Operator};
@@ -58,18 +59,6 @@ impl From<GpuError> for RunOpError {
 /// Return an error indicating that an operator can't run on the GPU.
 pub fn unsupported<T>(reason: impl Into<Cow<'static, str>>) -> Result<T> {
     Err(RunOpError::unsupported(reason))
-}
-
-/// Describes when it is worthwhile to run an operator on the GPU.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum OpSupport {
-    /// The operator is only worth running on the GPU if an input is already
-    /// there.
-    Light,
-
-    /// The operator does enough work to make copying its inputs to the GPU
-    /// worthwhile.
-    Heavy,
 }
 
 /// An operator that can run on the GPU.

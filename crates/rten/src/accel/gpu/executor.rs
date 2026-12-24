@@ -10,7 +10,8 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::operators::{GpuOp, InputValues, OpSupport, convert_op, unsupported};
+use super::operators::{GpuOp, InputValues, convert_op, unsupported};
+use crate::accel::support::{OpSupport, promote_light_ops};
 use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::env::env_flag;
@@ -58,49 +59,8 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
             }
         }
     }
-    promote_light_ops(graph, &mut ops);
+    promote_light_ops(graph, &mut ops, |op| &mut op.support);
     (ops, unsupported)
-}
-
-/// Mark light operators as worth running on the GPU if they compute an input of
-/// an operator which is.
-///
-/// Running these on the CPU would only move the point where data is copied to
-/// the GPU. This excludes operators whose outputs are also needed by the CPU.
-fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
-    let mut queue: Vec<NodeId> = ops
-        .iter()
-        .filter(|(_, op)| op.support == OpSupport::Heavy)
-        .map(|(id, _)| *id)
-        .collect();
-    while let Some(op_id) = queue.pop() {
-        let sources: Vec<(NodeId, &OperatorNode)> = ops[&op_id]
-            .inputs
-            .iter()
-            .filter_map(|input| graph.get_source_node(input.id))
-            .collect();
-        for (source_id, source_node) in sources {
-            let used_by_cpu = source_node
-                .output_ids()
-                .iter()
-                .flatten()
-                .flat_map(|id| graph.get_consumers(*id).unwrap_or_default())
-                .any(|consumer_id| {
-                    let only_uses_shape = graph
-                        .get_node(*consumer_id)
-                        .and_then(|node| node.as_operator())
-                        .is_some_and(|op_node| op_node.operator().uses_only_shape());
-                    !only_uses_shape && !ops.contains_key(consumer_id)
-                });
-            if let Some(source) = ops.get_mut(&source_id)
-                && source.support == OpSupport::Light
-                && !used_by_cpu
-            {
-                source.support = OpSupport::Heavy;
-                queue.push(source_id);
-            }
-        }
-    }
 }
 
 /// Runs operators in a graph using the kernels in rten-gpu.

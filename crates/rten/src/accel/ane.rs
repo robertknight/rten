@@ -26,6 +26,7 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
+use super::support::{OpSupport, promote_light_ops};
 use super::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
@@ -34,7 +35,7 @@ use crate::timing::Instant;
 use crate::value::{DataType, Value};
 
 mod operators;
-use operators::{OpSupport, Recording, WeightOffsets, Weights, check_op};
+use operators::{Recording, WeightOffsets, Weights, check_op};
 
 /// Maximum number of compiled programs to keep for each graph.
 ///
@@ -187,6 +188,7 @@ fn supported_ops(graph: &Graph) -> FxHashMap<NodeId, OpSupport> {
             Err(_) => {}
         }
     }
+    promote_light_ops(graph, &mut ops, |support| support);
     ops
 }
 

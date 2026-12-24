@@ -12,6 +12,7 @@ use super::{
     AneExecutor, BUNDLE_DIR, MAX_PROGRAMS, WEIGHTS_FILE, Weights, is_worthwhile, supported_ops,
     weights_key,
 };
+use crate::accel::support::OpSupport;
 use crate::graph::builder::{Expr, OutputMeta};
 use crate::graph::{Dimension, Graph};
 use crate::infer_shapes::{InferShapeOptions, infer_shapes};
@@ -479,6 +480,35 @@ fn test_mixed_graph() {
     let executor = Arc::new(new_executor(&graph));
     check_graph("mixed", &mut graph, &executor, &[random(&[3, 256], 3)]);
     assert_eq!(n_programs(&executor), 2);
+}
+
+/// Test that programs start with light operators which compute the input of a heavy one,
+/// unless the CPU also needs their outputs.
+#[test]
+fn test_start_with_light_operators() {
+    let x = float_input("x", 2);
+    let weights = Expr::constant(random(&[256, 256], 1));
+    let scaled = x.binary(ops::Mul {}, Expr::constant(0.5));
+    let light = scaled.unary(ops::Relu {});
+    let heavy = light.binary(ops::MatMul {}, weights);
+    // This operator is not supported on the ANE.
+    let on_cpu = light.unary(ops::Identity {});
+
+    for (name, outputs, expected_heavy) in [
+        ("only used by ANE", vec![heavy.clone()], 3),
+        ("used by CPU", vec![heavy, on_cpu], 1),
+    ] {
+        let mut graph = Expr::make_graph([x.clone()], outputs);
+        set_types(&mut graph);
+        let ops = supported_ops(&graph);
+        assert_eq!(ops.len(), 3, "{name}");
+        let n_heavy = ops.values().filter(|op| **op == OpSupport::Heavy).count();
+        assert_eq!(n_heavy, expected_heavy, "{name}");
+
+        let executor = Arc::new(new_executor(&graph));
+        check_graph(name, &mut graph, &executor, &[random(&[3, 256], 3)]);
+        assert_eq!(n_programs(&executor), 1, "{name}");
+    }
 }
 
 /// Test that programs are only reused if the shapes and values used to compile them are the

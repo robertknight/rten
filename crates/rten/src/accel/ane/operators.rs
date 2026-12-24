@@ -12,6 +12,7 @@ use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, TensorView};
 use rustc_hash::FxHashMap;
 
+use crate::accel::support::OpSupport;
 use crate::accel::{HostValues, RunOpError};
 use crate::graph::{Constant, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::Operator;
@@ -44,17 +45,6 @@ type Result<T> = std::result::Result<T, RunOpError>;
 
 fn unsupported<T>(reason: &'static str) -> Result<T> {
     Err(RunOpError::unsupported(reason))
-}
-
-/// Describes when it is worthwhile to run an operator on the ANE.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum OpSupport {
-    /// The operator is only worth running on the ANE as part of a program which computes
-    /// one of its inputs.
-    Light,
-
-    /// The operator does enough work to start a new program.
-    Heavy,
 }
 
 /// An operator, after separating it from transformations of its inputs.
