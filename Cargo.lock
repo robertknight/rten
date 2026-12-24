@@ -838,6 +838,7 @@ dependencies = [
  "memmap2",
  "num_cpus",
  "rayon-core",
+ "rten-ane",
  "rten-base",
  "rten-bench",
  "rten-cuda",

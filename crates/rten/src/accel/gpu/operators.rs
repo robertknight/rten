@@ -55,12 +55,6 @@ impl From<GpuError> for RunOpError {
     }
 }
 
-impl From<OpError> for RunOpError {
-    fn from(err: OpError) -> RunOpError {
-        RunOpError::unsupported(err.to_string())
-    }
-}
-
 /// Return an error indicating that an operator can't run on the GPU.
 pub fn unsupported<T>(reason: impl Into<Cow<'static, str>>) -> Result<T> {
     Err(RunOpError::unsupported(reason))

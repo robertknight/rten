@@ -1,0 +1,566 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rten_tensor::Tensor;
+use rten_tensor::prelude::*;
+use rten_tensor::rng::XorShiftRng;
+use rten_tensor::test_util::expect_equal_with_tolerance;
+
+use super::{AneExecutor, BUNDLE_DIR, MAX_PROGRAMS, WEIGHTS_FILE, is_worthwhile, supported_ops};
+use crate::graph::builder::{Expr, OutputMeta};
+use crate::graph::{Dimension, Graph};
+use crate::infer_shapes::{InferShapeOptions, infer_shapes};
+use crate::ops;
+use crate::ops::Padding;
+use crate::ops::transform_inputs::TransformInputsBuilder;
+use crate::value::{DataType, Value, ValueType};
+
+fn float_input(name: &str, ndim: usize) -> Expr {
+    let shape: Vec<Dimension> = (0..ndim)
+        .map(|dim| Dimension::Symbolic(format!("{name}_{dim}")))
+        .collect();
+    Expr::value_with_info(name, ValueType::Tensor(DataType::Float), &shape)
+}
+
+fn random(shape: &[usize], seed: u64) -> Tensor {
+    let mut rng = XorShiftRng::new(seed);
+    let mut tensor = Tensor::<f32>::rand(shape, &mut rng);
+    tensor.apply(|x| x * 2. - 1.);
+    tensor
+}
+
+fn run(graph: &Graph, inputs: &[Tensor]) -> Vec<Tensor> {
+    let inputs = graph
+        .input_ids()
+        .iter()
+        .zip(inputs)
+        .map(|(id, input)| (*id, input.view().into()))
+        .collect();
+    graph
+        .run(inputs, graph.output_ids(), None, None)
+        .unwrap()
+        .into_iter()
+        .map(|output| Value::try_into(output).unwrap())
+        .collect()
+}
+
+/// Check that a graph gives the same results on the ANE and CPU.
+fn check_graph(name: &str, graph: &mut Graph, executor: &Arc<AneExecutor>, inputs: &[Tensor]) {
+    graph.set_accelerator(None);
+    let expected = run(graph, inputs);
+    graph.set_accelerator(Some(executor.clone()));
+    let actual = run(graph, inputs);
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert_eq!(actual.shape(), expected.shape(), "{name}");
+        // Rounding errors depend on the size of intermediate values, so allow small values
+        // to have errors in proportion to the largest one.
+        let max = expected.iter().fold(1f32, |max, x| max.max(x.abs()));
+        expect_equal_with_tolerance(actual, expected, max * 0.005, 0.)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+/// Return a directory for files used by this process's tests.
+///
+/// The system deletes this eventually. It isn't deleted when tests finish, because it is
+/// shared by all of them.
+fn test_cache_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rten-ane-tests-{}", std::process::id()))
+}
+
+fn new_executor(graph: &Graph) -> AneExecutor {
+    AneExecutor::new(graph, supported_ops(graph), &test_cache_dir()).unwrap()
+}
+
+/// Create an executor which runs all operators on the ANE.
+fn executor_for_testing(name: &str, graph: &Graph) -> Arc<AneExecutor> {
+    let mut executor = new_executor(graph);
+    let n_ops = graph
+        .iter()
+        .filter(|(_, node)| node.as_operator().is_some())
+        .count();
+    assert_eq!(executor.ops.len(), n_ops, "{name}");
+    executor.always_use_ane = true;
+    Arc::new(executor)
+}
+
+/// Set the types of values, which must be known for operators to be supported.
+fn set_types(graph: &mut Graph) {
+    let result = infer_shapes(graph, InferShapeOptions::default()).unwrap();
+    for (id, value_type) in result.types {
+        graph.update_value_type(id, value_type);
+    }
+}
+
+fn n_programs(executor: &AneExecutor) -> usize {
+    executor.programs.lock().unwrap().len()
+}
+
+#[test]
+fn test_ops() {
+    struct Case {
+        name: &'static str,
+        graph: Graph,
+        inputs: Vec<Tensor>,
+    }
+
+    let constant = |shape: &[usize]| Expr::constant(random(shape, 5678));
+    let ints = |values: &[i32]| Expr::constant(Tensor::from(values.to_vec()));
+    let mut cases = Vec::new();
+    let mut add_case = |name, inputs: &[&Expr], output: Expr, shapes: &[&[usize]]| {
+        let inputs: Vec<Expr> = inputs.iter().map(|input| (*input).clone()).collect();
+        cases.push(Case {
+            name,
+            graph: Expr::make_graph(inputs, [output]),
+            inputs: shapes
+                .iter()
+                .enumerate()
+                .map(|(i, shape)| random(shape, 1234 + i as u64))
+                .collect(),
+        });
+    };
+
+    macro_rules! unary_case {
+        ($name:expr, $op:expr, $shape:expr) => {{
+            let x = float_input("x", $shape.len());
+            add_case($name, &[&x], x.unary($op), &[&$shape]);
+        }};
+    }
+    macro_rules! binary_case {
+        ($name:expr, $op:expr, $rhs:expr, $shape:expr) => {{
+            let x = float_input("x", $shape.len());
+            add_case($name, &[&x], x.binary($op, $rhs), &[&$shape]);
+        }};
+    }
+    macro_rules! apply_case {
+        ($name:expr, $op:expr, $params:expr, $shape:expr) => {{
+            let x = float_input("x", $shape.len());
+            let output = x.apply($op, &$params, &[OutputMeta::NoMeta]);
+            add_case($name, &[&x], output, &[&$shape]);
+        }};
+    }
+
+    unary_case!("relu", ops::Relu {}, [2, 5]);
+    unary_case!("gelu", ops::Gelu { approximate: false }, [2, 5]);
+    unary_case!("approx gelu", ops::Gelu { approximate: true }, [2, 5]);
+    for (name, axis) in [("softmax", 1), ("softmax, last axis", -1)] {
+        let op = ops::Softmax {
+            axis,
+            flush_nans_to_zero: false,
+        };
+        unary_case!(name, op, [2, 5, 7]);
+    }
+    unary_case!("transpose", ops::Transpose { perm: None }, [2, 3, 5]);
+    let perm = Some(vec![1, 0, 2]);
+    unary_case!("transpose with perm", ops::Transpose { perm }, [2, 3, 5]);
+
+    binary_case!("add", ops::Add {}, constant(&[3, 1]), [2, 3, 5]);
+    binary_case!("add scalar", ops::Add {}, Expr::constant(2.5), [3, 5]);
+    binary_case!("sub", ops::Sub {}, constant(&[5]), [3, 5]);
+    binary_case!("mul", ops::Mul {}, constant(&[2, 1, 1]), [3, 5]);
+    let divisor = Expr::constant(Tensor::from([2f32, 3., -4., 5., 6.]));
+    binary_case!("div", ops::Div {}, divisor, [3, 5]);
+
+    let reshape = ops::Reshape { allow_zero: false };
+    binary_case!("reshape", reshape, ints(&[0, -1, 2]), [3, 8]);
+
+    unary_case!("neg", ops::Neg {}, [2, 5]);
+    unary_case!("squeeze", ops::Squeeze {}, [1, 3, 1, 5]);
+    binary_case!(
+        "squeeze with axes",
+        ops::Squeeze {},
+        ints(&[-2]),
+        [1, 3, 1, 5]
+    );
+    binary_case!("unsqueeze", ops::Unsqueeze {}, ints(&[-1, 0]), [3, 5]);
+
+    apply_case!(
+        "slice",
+        ops::Slice {},
+        [ints(&[1, -3]), ints(&[i32::MAX, -1])],
+        [4, 7]
+    );
+    apply_case!(
+        "slice with axes and steps",
+        ops::Slice {},
+        [ints(&[1, 0]), ints(&[7, 4]), ints(&[-1, 0]), ints(&[2, 3])],
+        [4, 3, 8]
+    );
+
+    let (x, y) = (float_input("x", 3), float_input("y", 3));
+    let shapes: &[&[usize]] = &[&[2, 3, 5], &[2, 4, 5]];
+    let output = x.apply(
+        ops::Concat { axis: -2 },
+        &[y.clone(), constant(&[2, 1, 5])],
+        &[OutputMeta::NoMeta],
+    );
+    add_case("concat", &[&x, &y], output, shapes);
+
+    let (x, y) = (float_input("x", 4), float_input("y", 4));
+    let shapes: &[&[usize]] = &[&[2, 1, 3, 5], &[1, 4, 5, 7]];
+    add_case(
+        "matmul",
+        &[&x, &y],
+        x.binary(ops::MatMul {}, y.clone()),
+        shapes,
+    );
+    let matmul = TransformInputsBuilder::new()
+        .permute(0, Some(vec![0, 2, 1, 3]))
+        .permute(1, None)
+        .build(Arc::new(ops::MatMul {}));
+    let shapes: &[&[usize]] = &[&[2, 3, 1, 5], &[7, 5, 4, 1]];
+    let output = x.binary(matmul, y.clone());
+    add_case("matmul with transposed inputs", &[&x, &y], output, shapes);
+
+    binary_case!(
+        "matmul, constant rhs",
+        ops::MatMul {},
+        constant(&[5, 7]),
+        [2, 3, 5]
+    );
+    binary_case!(
+        "matmul, constant 3D rhs",
+        ops::MatMul {},
+        constant(&[2, 5, 7]),
+        [2, 3, 5]
+    );
+    let x = float_input("x", 2);
+    let output = constant(&[3, 5]).binary(ops::MatMul {}, x.clone());
+    add_case("matmul, constant lhs", &[&x], output, &[&[5, 7]]);
+    let matmul = TransformInputsBuilder::new()
+        .permute(1, Some(vec![1, 0]))
+        .build(Arc::new(ops::MatMul {}));
+    binary_case!(
+        "matmul, transposed constant",
+        matmul,
+        constant(&[7, 5]),
+        [3, 5]
+    );
+    apply_case!(
+        "fused matmul",
+        ops::FusedMatMul { alpha: Some(0.5) },
+        [constant(&[5, 7]), constant(&[7])],
+        [2, 3, 5]
+    );
+
+    apply_case!(
+        "layer norm",
+        ops::LayerNormalization {
+            axis: -1,
+            epsilon: None
+        },
+        [constant(&[16]), constant(&[16])],
+        [2, 3, 16]
+    );
+    apply_case!(
+        "layer norm, two axes",
+        ops::LayerNormalization {
+            axis: 1,
+            epsilon: Some(1e-12)
+        },
+        [constant(&[3, 16])],
+        [2, 3, 16]
+    );
+
+    let conv = |groups, padding, strides: &[usize], dilations: &[usize]| ops::Conv {
+        groups,
+        padding,
+        strides: strides.to_vec(),
+        dilations: dilations.to_vec(),
+    };
+    apply_case!(
+        "1D conv",
+        conv(1, [1, 0].into(), &[2], &[1]),
+        [constant(&[6, 4, 3]), constant(&[6])],
+        [2, 4, 11]
+    );
+    apply_case!(
+        "2D conv",
+        conv(1, [0, 1, 2, 3].into(), &[1, 2], &[2, 1]),
+        [constant(&[6, 4, 3, 2])],
+        [2, 4, 11, 9]
+    );
+    apply_case!(
+        "2D depthwise conv, same padding",
+        conv(4, Padding::Same, &[2, 2], &[1, 1]),
+        [constant(&[4, 1, 3, 4]), constant(&[4])],
+        [1, 4, 11, 8]
+    );
+
+    for Case {
+        name,
+        mut graph,
+        inputs,
+    } in cases
+    {
+        let executor = executor_for_testing(name, &graph);
+        check_graph(name, &mut graph, &executor, &inputs);
+        assert_eq!(n_programs(&executor), 1, "{name} did not use ANE");
+    }
+}
+
+#[test]
+fn test_split() {
+    let cases = [
+        // The last output is smaller than the others.
+        (None, Some(4), 4),
+        (Some(vec![1, 4, 2]), None, 3),
+    ];
+    for (sizes, num_outputs, n_outputs) in cases {
+        let x = float_input("x", 3);
+        // Permute the input from [2, 7, 5] to [5, 2, 7].
+        let op = TransformInputsBuilder::new()
+            .permute(0, Some(vec![2, 0, 1]))
+            .build(Arc::new(ops::Split {
+                axis: -1,
+                num_outputs,
+            }));
+        let operands: Vec<Expr> = sizes
+            .into_iter()
+            .map(|sizes: Vec<i32>| Expr::constant(Tensor::from(sizes)))
+            .collect();
+        let split = x.apply(op, &operands, &vec![OutputMeta::NoMeta; n_outputs]);
+        let outputs: Vec<Expr> = (0..n_outputs).map(|i| split.output(i)).collect();
+        let mut graph = Expr::make_graph([x], outputs);
+        let executor = executor_for_testing("split", &graph);
+        check_graph("split", &mut graph, &executor, &[random(&[2, 7, 5], 1)]);
+        assert_eq!(n_programs(&executor), 1);
+    }
+}
+
+/// Test softmax with masks that contain the values which models use to ignore positions.
+#[test]
+fn test_masked_softmax() {
+    let (x, mask) = (float_input("x", 4), float_input("mask", 4));
+    let op = ops::AddSoftmax {
+        flush_nans_to_zero: false,
+    };
+    let mut graph = Expr::make_graph([x.clone(), mask.clone()], [x.binary(op, mask)]);
+    let executor = executor_for_testing("masked softmax", &graph);
+
+    let seq = 8;
+    // The last two values are infinite in half precision.
+    for masked in [-1e4, -65504., f32::MIN, f32::NEG_INFINITY] {
+        let mask = |shape: &[usize], is_masked: &dyn Fn(usize, usize) -> bool| {
+            let data: Vec<f32> = (0..shape.iter().product())
+                .map(|i| {
+                    if is_masked(i / seq, i % seq) {
+                        masked
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            Tensor::from_data(shape, data)
+        };
+        let padding = mask(&[1, 1, 1, seq], &|_, col| col >= 5);
+        let causal = mask(&[1, 1, seq, seq], &|row, col| col > row);
+        for scale in [1., 30.] {
+            let mut x = random(&[2, 4, seq, seq], 1234);
+            x.apply(|x| x * scale);
+            for mask in [&padding, &causal] {
+                let name = format!("mask {masked}, scale {scale}");
+                check_graph(&name, &mut graph, &executor, &[x.clone(), mask.clone()]);
+            }
+        }
+
+        // If all positions are masked, the result is finite even if it is NaN on the CPU.
+        let all = mask(&[1, 1, 1, seq], &|_, _| true);
+        let output = run(&graph, &[random(&[1, 1, seq, seq], 1), all]).remove(0);
+        assert!(output.iter().all(|x| x.is_finite()));
+    }
+}
+
+/// Test a graph where the CPU runs an operator between those that run on the ANE.
+#[test]
+fn test_mixed_graph() {
+    let x = float_input("x", 2);
+    let weights = |seed| Expr::constant(random(&[256, 256], seed));
+    let a = x.binary(ops::MatMul {}, weights(1)).unary(ops::Relu {});
+    // This operator is not supported on the ANE.
+    let b = a.unary(ops::Identity {});
+    // `a` is used by two programs.
+    let c = b
+        .binary(ops::MatMul {}, weights(2))
+        .binary(ops::Add {}, a.clone());
+    let d = c.unary(ops::Relu {});
+    let mut graph = Expr::make_graph([x], [d, c, b]);
+
+    set_types(&mut graph);
+
+    let executor = Arc::new(new_executor(&graph));
+    check_graph("mixed", &mut graph, &executor, &[random(&[3, 256], 3)]);
+    assert_eq!(n_programs(&executor), 2);
+}
+
+/// Test that programs are only reused if the shapes and values used to compile them are the
+/// same.
+#[test]
+fn test_reuse_programs() {
+    let x = float_input("x", 2);
+    let shape = Expr::value_with_info(
+        "shape",
+        ValueType::Tensor(DataType::Int32),
+        &[Dimension::Fixed(2)],
+    );
+    let output = x.binary(ops::Reshape { allow_zero: false }, shape.clone());
+    let mut graph = Expr::make_graph([x, shape], [output]);
+    let executor = executor_for_testing("reshape", &graph);
+    graph.set_accelerator(Some(executor.clone()));
+
+    let check = |in_shape: [usize; 2], out_shape: [i32; 2], expected_programs| {
+        let x = random(&in_shape, 1234);
+        let inputs = vec![
+            (graph.input_ids()[0], x.view().into()),
+            (graph.input_ids()[1], Tensor::from(out_shape).into()),
+        ];
+        let mut outputs = graph.run(inputs, graph.output_ids(), None, None).unwrap();
+        let output: Tensor = outputs.remove(0).try_into().unwrap();
+        assert_eq!(output.shape(), out_shape.map(|size| size as usize));
+        for (actual, expected) in output.iter().zip(x.iter()) {
+            assert!((actual - expected).abs() < 1e-3);
+        }
+        assert_eq!(n_programs(&executor), expected_programs);
+    };
+
+    check([4, 6], [3, 8], 1);
+    check([4, 6], [3, 8], 1);
+    // Change a value which is used to compile the program.
+    check([4, 6], [2, 12], 2);
+    // Change the shape of the input.
+    check([6, 4], [2, 12], 3);
+    check([4, 6], [3, 8], 3);
+
+    // The least recently used programs are removed.
+    for i in 1..=MAX_PROGRAMS {
+        check([i, 10], [10, i as i32], (3 + i).min(MAX_PROGRAMS));
+    }
+}
+
+/// Test that a graph which is split into many programs doesn't compile them every time that
+/// it is run.
+#[test]
+fn test_many_programs() {
+    let x = float_input("x", 2);
+    let mut output = x.clone();
+    let n_layers = 20;
+    for seed in 0..n_layers {
+        let weights = Expr::constant(random(&[256, 256], seed));
+        // The second operator runs on the CPU.
+        output = output.binary(ops::MatMul {}, weights).unary(ops::Tanh {});
+    }
+    let mut graph = Expr::make_graph([x], [output]);
+    set_types(&mut graph);
+    let executor = Arc::new(new_executor(&graph));
+    graph.set_accelerator(Some(executor.clone()));
+
+    let input = random(&[1, 256], 1);
+    // Identify programs by the addresses of their inputs.
+    let program_ids = || -> Vec<*mut u16> {
+        let mut programs = executor.programs.lock().unwrap();
+        programs
+            .iter_mut()
+            .map(|p| p.program.input_mut(0).as_mut_ptr())
+            .collect()
+    };
+    run(&graph, std::slice::from_ref(&input));
+    let first_run = program_ids();
+    assert_eq!(first_run.len(), n_layers as usize);
+    run(&graph, &[input]);
+    assert_eq!(program_ids(), first_run);
+}
+
+#[test]
+fn test_concurrent_runs() {
+    let x = float_input("x", 2);
+    let output = x.binary(ops::MatMul {}, Expr::constant(random(&[256, 256], 1)));
+    let mut graph = Expr::make_graph([x], [output]);
+    let inputs: Vec<Tensor> = (0..4).map(|seed| random(&[8, 256], seed + 10)).collect();
+    let expected: Vec<Tensor> = inputs
+        .iter()
+        .map(|input| run(&graph, std::slice::from_ref(input)).remove(0))
+        .collect();
+    let executor = new_executor(&graph);
+    graph.set_accelerator(Some(Arc::new(executor)));
+
+    std::thread::scope(|scope| {
+        for (input, expected) in inputs.iter().zip(&expected) {
+            let graph = &graph;
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    let output = run(graph, std::slice::from_ref(input)).remove(0);
+                    expect_equal_with_tolerance(&output, expected, 0.02, 0.01).unwrap();
+                }
+            });
+        }
+    });
+}
+
+/// Test loading programs which were compiled by an earlier executor.
+#[test]
+fn test_cached_files() {
+    let x = float_input("x", 2);
+    let output = x.binary(ops::MatMul {}, Expr::constant(random(&[256, 256], 100)));
+    let mut graph = Expr::make_graph([x], [output]);
+    let input = random(&[8, 256], 1);
+
+    let mut check = || {
+        let executor = Arc::new(new_executor(&graph));
+        check_graph(
+            "cached files",
+            &mut graph,
+            &executor,
+            std::slice::from_ref(&input),
+        );
+        assert_eq!(n_programs(&executor), 1);
+        executor.dir.clone()
+    };
+    let dir = check();
+    let modified = || fs::metadata(dir.join(WEIGHTS_FILE)).unwrap().modified();
+    let created = modified().unwrap();
+    assert_eq!(check(), dir);
+    assert_eq!(modified().unwrap(), created);
+
+    // Replace the files in the cached bundle with ones that aren't valid.
+    fn corrupt_files(dir: &Path) -> usize {
+        let entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        entries
+            .map(|path| {
+                if path.is_dir() {
+                    corrupt_files(&path)
+                } else {
+                    fs::write(&path, "invalid").unwrap();
+                    1
+                }
+            })
+            .sum()
+    }
+    let program_dir = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    assert!(corrupt_files(&program_dir.join(BUNDLE_DIR)) > 0);
+    assert_eq!(check(), dir);
+}
+
+#[test]
+fn test_is_worthwhile() {
+    let weights = |shape: &[usize], value| Expr::constant(Tensor::full(shape, value));
+    let cases = [
+        (weights(&[256, 256], 1.), true),
+        (weights(&[256, 4], 1.), false),
+        // Too large for half precision
+        (weights(&[256, 256], 1e5), false),
+    ];
+    for (weights, expected) in cases {
+        let x = float_input("x", 2);
+        let output = x.binary(ops::MatMul {}, weights);
+        let graph = Expr::make_graph([x], [output]);
+        assert_eq!(is_worthwhile(&supported_ops(&graph)), expected);
+    }
+}

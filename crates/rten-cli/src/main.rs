@@ -60,15 +60,15 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the first that is available.
+    /// run supported parts of the model on an accelerator using "ane", "cuda", "metal" or "vulkan", or "auto" to use the first type of GPU that is available.
     ///
-    /// Each backend requires the crate feature with the same name.
+    /// Each backend requires the crate feature with the same name. "ane" is experimental.
     #[argh(option)]
-    gpu: Option<String>,
+    backend: Option<String>,
 
-    /// use the TF32 format for matrix multiplications and convolutions, if the GPU supports it. This is faster but less accurate.
+    /// use the TF32 format for matrix multiplications and convolutions, if the backend supports it. This is faster but less accurate.
     #[argh(switch)]
-    gpu_tf32: bool,
+    tf32: bool,
 
     /// number of times to evaluate model. If zero, the model will be loaded and optimized, but not run.
     #[argh(option, short = 'n', default = "1")]
@@ -471,41 +471,58 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
         .collect()
 }
 
-/// Run supported parts of the model on a GPU, using the backend with a given name.
+/// Run supported parts of the model on an accelerator, using the backend with a given name.
 #[cfg_attr(
-    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+    not(any(
+        feature = "ane",
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan"
+    )),
     allow(unused_variables)
 )]
-fn enable_gpu(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-    use rten::{GpuBackend, GpuOptions};
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-    let options = GpuOptions::new().tf32(tf32);
+fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
+    #[cfg(any(
+        feature = "ane",
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
+    use rten::{Backend, BackendOptions};
+    #[cfg(any(
+        feature = "ane",
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
+    let options = BackendOptions::new().tf32(tf32);
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
         #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-        "auto" => model_opts.gpu(options),
+        "auto" => model_opts.backend(options),
+        #[cfg(feature = "ane")]
+        "ane" => model_opts.backend(options.backend(Backend::Ane)),
         #[cfg(feature = "cuda")]
-        "cuda" => model_opts.gpu(options.backend(GpuBackend::Cuda)),
+        "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
         #[cfg(feature = "metal")]
-        "metal" => model_opts.gpu(options.backend(GpuBackend::Metal)),
+        "metal" => model_opts.backend(options.backend(Backend::Metal)),
         #[cfg(feature = "vulkan")]
-        "vulkan" => model_opts.gpu(options.backend(GpuBackend::Vulkan)),
+        "vulkan" => model_opts.backend(options.backend(Backend::Vulkan)),
         "auto" => {
             return Err(
-                "`--gpu auto` requires the \"cuda\", \"metal\" or \"vulkan\" crate feature"
+                "`--backend auto` requires the \"cuda\", \"metal\" or \"vulkan\" crate feature"
                     .to_string(),
             );
         }
-        "cuda" | "metal" | "vulkan" => {
+        "ane" | "cuda" | "metal" | "vulkan" => {
             return Err(format!(
-                "`--gpu {backend}` requires the \"{backend}\" crate feature"
+                "`--backend {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --gpu argument. Valid options are \"auto\", \"cuda\", \"metal\" or \"vulkan\""
+                "Invalid --backend argument. Valid options are \"auto\", \"ane\", \"cuda\", \"metal\" or \"vulkan\""
                     .to_string(),
             );
         }
@@ -584,8 +601,8 @@ fn main() {
     });
     model_opts.prepack_weights(args.prepack);
 
-    if let Some(backend) = &args.gpu
-        && let Err(err) = enable_gpu(&mut model_opts, backend, args.gpu_tf32)
+    if let Some(backend) = &args.backend
+        && let Err(err) = enable_backend(&mut model_opts, backend, args.tf32)
     {
         eprintln!("{err}");
         std::process::exit(1);

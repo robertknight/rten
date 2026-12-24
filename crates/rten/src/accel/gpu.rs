@@ -13,24 +13,13 @@ use crate::graph::Graph;
 mod executor;
 mod operators;
 
-/// Specifies how to access the GPU.
-///
-/// Each backend is enabled by the crate feature with the same name.
+/// API used to access the GPU.
 #[derive(Copy, Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum GpuBackend {
-    /// Use NVIDIA GPUs. The CUDA toolkit must be installed.
     #[cfg(feature = "cuda")]
     Cuda,
-
-    /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
-
-    /// Use any GPU which supports Vulkan 1.3 and the optional features that are
-    /// needed.
-    ///
-    /// This is usually slower than the backends for specific types of GPU.
     #[cfg(feature = "vulkan")]
     Vulkan,
 }
@@ -90,51 +79,20 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
     )))
 }
 
-/// Options for running models on a GPU.
-///
-/// See [`ModelOptions::gpu`](crate::ModelOptions::gpu).
-#[derive(Clone, Debug, Default)]
-pub struct GpuOptions {
-    backend: Option<GpuBackend>,
-    tf32: bool,
-}
-
-impl GpuOptions {
-    /// Create options which choose a backend automatically.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set which backend to use.
-    ///
-    /// By default, this is the first backend which is available on the current
-    /// system, out of those which are enabled by crate features. Backends for
-    /// specific types of GPU are preferred to Vulkan.
-    pub fn backend(mut self, backend: GpuBackend) -> Self {
-        self.backend = Some(backend);
-        self
-    }
-
-    /// Set whether matrix multiplications and convolutions can use the TF32 format.
-    ///
-    /// This is faster, but less accurate. It rounds inputs to about 3 significant
-    /// digits. The default is false.
-    ///
-    /// This only affects the CUDA backend, with GPUs based on the Ampere
-    /// architecture or later.
-    pub fn tf32(mut self, enable: bool) -> Self {
-        self.tf32 = enable;
-        self
-    }
-}
-
 /// Run operators in `graph` on a GPU where possible.
+///
+/// This uses the first backend that is available if `backend` is `None`. See
+/// [`BackendOptions::tf32`](super::BackendOptions::tf32) for the meaning of `tf32`.
 ///
 /// This has no effect if no GPU is available. It fails if there is a problem after
 /// connecting to the GPU, such as not having enough memory for the weights.
-pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) -> Result<(), AcceleratorError> {
+pub fn accelerate_graph(
+    graph: &mut Graph,
+    backend: Option<GpuBackend>,
+    tf32: bool,
+) -> Result<(), AcceleratorError> {
     let connect = || {
-        let device = match options.backend {
+        let device = match backend {
             Some(backend) => backend.shared_device(),
             None => automatic_device(),
         };
@@ -147,7 +105,7 @@ pub fn accelerate_graph(graph: &mut Graph, options: &GpuOptions) -> Result<(), A
             .ok()
     };
     if let Some(mut executor) = executor::GpuExecutor::new(connect, graph)? {
-        executor.set_tf32(options.tf32);
+        executor.set_tf32(tf32);
         graph.set_accelerator(Some(Arc::new(executor)));
     }
     Ok(())

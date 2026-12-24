@@ -92,7 +92,8 @@ pub struct TransformInputs {
 
 impl TransformInputs {
     /// Return the operator that is evaluated with the transformed inputs.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "ane", feature = "gpu"))]
+    #[allow(unused)] // Unused if the ANE is not supported by the target
     pub fn inner(&self) -> &dyn Operator {
         self.inner.as_ref()
     }
@@ -101,7 +102,8 @@ impl TransformInputs {
     /// order that the permutations are applied.
     ///
     /// The permutation is `None` if the order of dimensions is reversed.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "ane", feature = "gpu"))]
+    #[allow(unused)] // Unused if the ANE is not supported by the target
     pub fn permutations(&self) -> impl Iterator<Item = (usize, Option<&[usize]>)> {
         self.transforms.iter().map(|t| {
             let Transform::Permute(PermuteInput { perm }) = &t.transform;

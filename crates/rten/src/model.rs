@@ -9,8 +9,8 @@ use std::fs::File;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
-#[cfg(feature = "gpu")]
-use crate::accel::gpu::GpuOptions;
+#[cfg(any(feature = "ane", feature = "gpu"))]
+use crate::accel::BackendOptions;
 use crate::constant_storage::ConstantStorage;
 use crate::env::str_as_bool;
 use crate::graph::{Dimension, Graph, Node, NodeId, RunError, RunErrorImpl, RunOptions};
@@ -680,8 +680,8 @@ pub struct ModelOptions {
     prepack_weights: bool,
     external_data: HashMap<String, Arc<ConstantStorage>>,
     infer_shapes: ShapeInferenceMode,
-    #[cfg(feature = "gpu")]
-    gpu: Option<GpuOptions>,
+    #[cfg(any(feature = "ane", feature = "gpu"))]
+    backend: Option<BackendOptions>,
 }
 
 impl ModelOptions {
@@ -701,8 +701,8 @@ impl ModelOptions {
             prepack_weights: false,
             external_data: HashMap::new(),
             infer_shapes: ShapeInferenceMode::On,
-            #[cfg(feature = "gpu")]
-            gpu: None,
+            #[cfg(any(feature = "ane", feature = "gpu"))]
+            backend: None,
         }
     }
 
@@ -748,27 +748,27 @@ impl ModelOptions {
         self
     }
 
-    /// Run supported parts of the model on a GPU.
+    /// Run supported parts of the model on a GPU or other accelerator.
     ///
-    /// This requires the crate feature for at least one [backend](crate::GpuBackend):
-    /// `cuda`, `metal` or `vulkan`. Turning off
+    /// This requires the crate feature for at least one [backend](crate::Backend):
+    /// `ane`, `cuda`, `metal` or `vulkan`. Turning off
     /// [optimization](Self::enable_optimization) or [shape
-    /// inference](Self::shape_inference) can prevent the GPU from being used.
+    /// inference](Self::shape_inference) can prevent the accelerator from being used.
     ///
-    /// The rest of the model runs on the CPU, as does the whole model if no GPU is
-    /// available. Loading fails if there is not enough GPU memory for the weights.
-    #[cfg(feature = "gpu")]
-    pub fn gpu(&mut self, options: GpuOptions) -> &mut Self {
-        self.gpu = Some(options);
+    /// The rest of the model runs on the CPU, as does the whole model if the backend is
+    /// not available. Loading fails if there is not enough GPU memory for the weights.
+    #[cfg(any(feature = "ane", feature = "gpu"))]
+    pub fn backend(&mut self, options: BackendOptions) -> &mut Self {
+        self.backend = Some(options);
         self
     }
 
     /// Enable accelerators for an optimized graph.
-    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "ane", feature = "gpu")), allow(unused_mut))]
     fn accelerate_graph(&self, mut graph: Graph) -> Result<Graph, LoadError> {
-        #[cfg(feature = "gpu")]
-        if let Some(options) = &self.gpu {
-            crate::accel::gpu::accelerate_graph(&mut graph, options)
+        #[cfg(any(feature = "ane", feature = "gpu"))]
+        if let Some(options) = &self.backend {
+            crate::accel::accelerate_graph(&mut graph, options)
                 .map_err(LoadErrorImpl::AcceleratorError)?;
         }
         Ok(graph)

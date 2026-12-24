@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use crate::operator::OpError;
 
 mod attention;
-mod binary_elementwise;
+pub(crate) mod binary_elementwise;
 mod compute_shape;
 mod concat;
 mod control_flow;

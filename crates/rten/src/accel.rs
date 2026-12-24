@@ -1,4 +1,4 @@
-//! Support for running operators on accelerators such as GPUs.
+//! Support for running operators on accelerators such as GPUs and NPUs.
 //!
 //! An [`Accelerator`] has its own implementations of some of the operators in a
 //! graph. When a graph is run, each operator is run by the accelerator if
@@ -9,8 +9,8 @@
 //!
 //! The environment variable `RTEN_ACCEL_DEBUG` enables printing information
 //! about which operators are accelerated. Setting `RTEN_ACCEL_VERIFY` runs each
-//! accelerated operator on the CPU as well, and prints the largest difference
-//! between the results.
+//! operator that is accelerated by a GPU on the CPU as well, and prints the
+//! largest difference between the results.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -18,15 +18,22 @@ use std::time::Duration;
 
 use crate::buffer_pool::BufferPool;
 use crate::graph::{NodeId, OperatorNode};
+use crate::operator::OpError;
 use crate::value::{DataType, Value, ValueView};
 
+#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+mod ane;
+#[cfg(any(feature = "ane", feature = "gpu"))]
+mod backend;
+#[cfg(any(feature = "ane", feature = "gpu"))]
+pub use backend::{Backend, BackendOptions, accelerate_graph};
 #[cfg(feature = "gpu")]
 // This is unused if no backends are enabled.
 #[cfg_attr(
     not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
     allow(dead_code)
 )]
-pub mod gpu;
+mod gpu;
 #[cfg(all(test, feature = "gpu"))]
 mod test_ops;
 
@@ -82,6 +89,15 @@ impl std::error::Error for RunOpError {}
 impl From<AcceleratorError> for RunOpError {
     fn from(err: AcceleratorError) -> Self {
         Self::Failed(err)
+    }
+}
+
+/// Convert an error from checking an operator's inputs.
+///
+/// The CPU then runs the operator, and reports the error if the inputs are invalid.
+impl From<OpError> for RunOpError {
+    fn from(err: OpError) -> Self {
+        Self::Unsupported(err.to_string().into())
     }
 }
 
