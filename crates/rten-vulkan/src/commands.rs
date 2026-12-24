@@ -588,15 +588,12 @@ unsafe impl Commands for VulkanCommands<'_> {
         self.timer.take_timings()
     }
 
-    unsafe fn read(
-        &mut self,
-        src: BufferSlice,
-        dest: &mut [MaybeUninit<u8>],
-    ) -> Result<(), GpuError> {
+    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
         let buffer = src
             .downcast::<VulkanBuffer>()
             .check_context(self.device.context());
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
+        self.finish()?;
 
         let copy = |ptr: *mut u8, dest: &mut [MaybeUninit<u8>]| {
             // Safety: Both pointers are valid for this length, and commands which

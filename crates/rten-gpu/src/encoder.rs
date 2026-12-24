@@ -95,8 +95,7 @@ const NOT_COMPLETE: GpuError =
 /// Records operations to run on the GPU.
 ///
 /// The results of operations can be used by later operations in the same encoder.
-/// They can only be read, or used by other encoders, after calling
-/// [`finish`](Self::finish).
+/// They can only be used by other encoders after calling [`finish`](Self::finish).
 ///
 /// Operations run in the order they are recorded. The GPU can start running them
 /// before [`finish`](Self::finish) is called.
@@ -113,6 +112,9 @@ pub struct Encoder<'a> {
 
     /// Operations recorded since the last call to [`finish`](Self::finish).
     batch: Batch,
+
+    /// GPU time in seconds that has not been returned by [`finish`](Self::finish).
+    unreported_time: f64,
 }
 
 impl<'a> Encoder<'a> {
@@ -127,6 +129,7 @@ impl<'a> Encoder<'a> {
             pool,
             retained: Vec::new(),
             batch: Batch::default(),
+            unreported_time: 0.,
         })
     }
 
@@ -221,26 +224,37 @@ impl<'a> Encoder<'a> {
 
     /// Wait for the operations recorded so far to complete.
     ///
-    /// More operations can be recorded afterwards. Returns the time the GPU
-    /// spent running the operations, in seconds.
+    /// More operations can be recorded afterwards. Returns the time the GPU spent
+    /// running operations since the last call, in seconds.
     pub fn finish(&mut self) -> Result<f64, GpuError> {
-        let time = self.commands.finish()?;
+        self.wait()?;
+        Ok(std::mem::take(&mut self.unreported_time))
+    }
+
+    /// Wait for the operations recorded so far, and update `unreported_time`.
+    fn wait(&mut self) -> Result<(), GpuError> {
+        self.unreported_time += self.commands.finish()?;
         self.retained.clear();
         std::mem::take(&mut self.batch).set_complete();
-        Ok(time)
+        Ok(())
     }
 
     /// Append the elements of a tensor to `dest` in row-major order.
     ///
-    /// Call [`finish`](Self::finish) first to wait for operations which write to the
-    /// tensor. This fails if they have not completed.
+    /// This waits for the operations recorded so far. It fails if the tensor is the
+    /// result of an operation in another encoder which has not completed.
     ///
     /// Panics if the tensor is not contiguous.
     pub fn read<T: Element>(&mut self, tensor: &Tensor, dest: &mut Vec<T>) -> Result<(), GpuError> {
         assert!(tensor.is_contiguous());
-        if tensor.pending_batch().is_some() {
+        if tensor
+            .pending_batch()
+            .is_some_and(|batch| !batch.is_same(&self.batch))
+        {
             return Err(NOT_COMPLETE);
         }
+        // Wait here, because `Commands::read` discards the time spent on operations.
+        self.wait()?;
         let len = tensor.len();
         dest.reserve(len);
         let uninit = &mut dest.spare_capacity_mut()[..len];
@@ -252,9 +266,7 @@ impl<'a> Encoder<'a> {
             )
         };
         map_pages(bytes);
-        // Safety: Operations which write to the tensor have completed, and it is not
-        // modified afterwards.
-        unsafe { self.commands.read(tensor.data(), bytes) }?;
+        self.commands.read(tensor.data(), bytes)?;
         // Safety: `read` initialized the elements, and `Element` types can have
         // any bit pattern.
         unsafe { dest.set_len(dest.len() + len) };

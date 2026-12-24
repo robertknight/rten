@@ -441,13 +441,10 @@ unsafe impl Commands for CudaCommands<'_> {
         self.timer.take_timings()
     }
 
-    unsafe fn read(
-        &mut self,
-        src: BufferSlice,
-        dest: &mut [MaybeUninit<u8>],
-    ) -> Result<(), GpuError> {
+    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
         let buffer = src.downcast::<CudaBuffer>();
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
+        self.finish()?;
         // Safety: The source and destination are valid for this length, and
         // commands which write to the source have completed.
         check(unsafe {

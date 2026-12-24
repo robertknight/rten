@@ -160,7 +160,8 @@ pub unsafe trait Commands {
     ///
     /// # Safety
     ///
-    /// The new buffer must not be freed until the copy has completed.
+    /// Until the copy has completed, the new buffer must not be freed or used by other
+    /// [`Commands`], including to [`read`](Self::read) it.
     unsafe fn upload(
         &mut self,
         data: &[u8],
@@ -174,8 +175,10 @@ pub unsafe trait Commands {
     ///
     /// # Safety
     ///
-    /// - Buffers must not be freed until the command has completed. They must not be
-    ///   used at the same time by other [`Commands`], unless both only read them.
+    /// - Until the command has completed, buffers must not be freed. If it writes to a
+    ///   buffer, other [`Commands`] must not use that buffer, including to
+    ///   [`read`](Self::read) it. If it reads a buffer, other [`Commands`] must not
+    ///   write to that buffer.
     /// - The number and types of buffers, and the type of `params`, must match the
     ///   kernel.
     /// - Elements that the kernel accesses, given `params` and the grid, must be inside
@@ -238,20 +241,12 @@ pub unsafe trait Commands {
     /// completed since the last call.
     fn take_timings(&mut self) -> Vec<(u32, f64)>;
 
-    /// Copy data from the GPU.
+    /// Copy data from the GPU, after waiting for the commands recorded so far.
     ///
     /// This initializes all of `dest` if it succeeds, and does nothing if `dest` is
-    /// empty.
+    /// empty. The time that the GPU spent on the commands is not returned by later
+    /// calls to [`finish`](Self::finish), so call that first if it is needed.
     ///
     /// Panics if `dest` is larger than `src`.
-    ///
-    /// # Safety
-    ///
-    /// Commands which write to the buffer must have completed. See
-    /// [`finish`](Self::finish).
-    unsafe fn read(
-        &mut self,
-        src: BufferSlice,
-        dest: &mut [MaybeUninit<u8>],
-    ) -> Result<(), GpuError>;
+    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError>;
 }

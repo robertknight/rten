@@ -530,13 +530,10 @@ unsafe impl Commands for MetalCommands<'_> {
         std::mem::take(&mut self.timings)
     }
 
-    unsafe fn read(
-        &mut self,
-        src: BufferSlice,
-        dest: &mut [MaybeUninit<u8>],
-    ) -> Result<(), GpuError> {
+    fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError> {
         let buffer = src.downcast::<MetalBuffer>();
         assert!(src.byte_offset + dest.len() <= buffer.byte_len());
+        self.finish()?;
         // Safety: The buffer uses shared storage, so `contents` is valid for
         // `byte_len` bytes. Commands which modify it have completed.
         unsafe {

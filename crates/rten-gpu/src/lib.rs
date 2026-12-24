@@ -9,8 +9,8 @@
 //! 1. Connect to a [`Device`] and upload data using `device.tensor(...)`.
 //! 2. Create an [`Encoder`] and call its methods to record operations. Each
 //!    returns a [`Tensor`] for the result, whose content is not available yet.
-//! 3. Call [`Encoder::finish`] to wait for the operations to complete and
-//!    [`Encoder::read`] to get the results.
+//! 3. Call [`Encoder::read`] to wait for the operations to complete and get the
+//!    results.
 //!
 //! Tensors are strided views of buffers, so operations which only change the
 //! layout, such as [`Tensor::permute`], don't use the GPU.

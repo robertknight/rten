@@ -1,10 +1,12 @@
 //! Tests and benchmarks which are run by each backend.
 
+use std::mem::MaybeUninit;
+
 use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::{
-    BinaryOp, BufferPool, Conv, Device, Encoder, GpuError, Grid, MatMul, MatMulParams, PoolOp,
-    Tensor, UnaryOp, Window, WindowParams,
+    BinaryOp, BufferPool, BufferSlice, Conv, Device, Encoder, GpuError, Grid, MatMul, MatMulParams,
+    PoolOp, Tensor, UnaryOp, Window, WindowParams,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -30,6 +32,7 @@ macro_rules! device_tests {
             test_empty_inputs
             test_invalid_windows
             test_drop_inputs
+            test_read_waits
             test_incomplete_operations
             test_invalid_shapes
         );
@@ -745,8 +748,7 @@ pub fn test_empty_commands(device: &dyn Device) {
     // Safety: The buffer is kept alive by `pool`.
     unsafe { commands.upload(&[], &mut pool) }.unwrap();
     commands.finish().unwrap();
-    // Safety: Commands have completed.
-    unsafe { commands.read(out.data(), &mut []) }.unwrap();
+    commands.read(out.data(), &mut []).unwrap();
     drop(commands);
 
     assert_eq!(eval(device, |_| Ok(out.clone())).unwrap(), [5.; 4]);
@@ -902,6 +904,46 @@ pub fn test_drop_inputs(device: &dyn Device) {
     }
 }
 
+/// Test reading data without calling `finish` first.
+pub fn test_read_waits(device: &dyn Device) {
+    let n = 512;
+    let data = values(n * n, 1);
+    let x = device.tensor(&data, &[n, n]).unwrap();
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut result: Vec<f32> = Vec::new();
+
+    let mut y = x.clone();
+    for _ in 0..21 {
+        y = encoder.unary(UnaryOp::Neg, &y).unwrap();
+    }
+    encoder.read(&y, &mut result).unwrap();
+    assert!(result.iter().zip(&data).all(|(y, x)| *y == -x));
+
+    // The time spent on operations that `read` waited for is not lost.
+    assert!(encoder.finish().unwrap() > 0.);
+    assert_eq!(encoder.finish().unwrap(), 0.);
+
+    // This also applies if the operations don't write to the tensor.
+    encoder.unary(UnaryOp::Neg, &x).unwrap();
+    encoder.read(&x, &mut Vec::<f32>::new()).unwrap();
+    assert!(encoder.finish().unwrap() > 0.);
+
+    // Read the result of a command without using an encoder.
+    let mut pool = BufferPool::new();
+    let mut commands = device.commands().unwrap();
+    let bytes = [1u8, 2, 3, 4];
+    // Safety: The buffer is kept alive by `buffer`, and is only used by `commands`.
+    let buffer = unsafe { commands.upload(&bytes, &mut pool) }.unwrap();
+    let mut dest = [MaybeUninit::new(0u8); 4];
+    let src = BufferSlice {
+        buffer: buffer.as_ref(),
+        byte_offset: 0,
+    };
+    commands.read(src, &mut dest).unwrap();
+    // Safety: All of the elements are initialized.
+    assert_eq!(dest.map(|x| unsafe { x.assume_init() }), bytes);
+}
+
 /// Test that the results of operations can't be accessed before they are ready.
 pub fn test_incomplete_operations(device: &dyn Device) {
     let x = device.tensor(&[1f32, 2.], &[2]).unwrap();
@@ -911,7 +953,6 @@ pub fn test_incomplete_operations(device: &dyn Device) {
 
     let y = encoder.unary(UnaryOp::Neg, &x).unwrap();
     let is_invalid = |err| matches!(err, GpuError::InvalidArgument(_));
-    assert!(is_invalid(encoder.read(&y, &mut data).unwrap_err()));
     assert!(is_invalid(other.read(&y, &mut data).unwrap_err()));
     assert!(is_invalid(other.unary(UnaryOp::Neg, &y).unwrap_err()));
 
