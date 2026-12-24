@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use argh::FromArgs;
-use rten::{Dimension, FloatOperators, Model};
+#[cfg(any(feature = "ane", feature = "metal"))]
+use rten::{Backend, BackendOptions};
+use rten::{Dimension, FloatOperators, Model, ModelOptions};
 use rten_fft::{Direction, Fft};
 use rten_generate::filter::{LogitsFilter, token_id_filter};
 use rten_generate::{Generator, GeneratorConfig, GeneratorUtils, Logits};
@@ -327,12 +329,27 @@ fn format_timestamp(sec: f32) -> String {
 /// cargo run --release --bin whisper whisper-base/encoder_model.onnx whisper-base/decoder_model_merged.onnx whisper-base/tokenizer.json audio.wav
 /// ```
 ///
+/// On Apple Silicon Macs, add `--features ane` to run the encoder on the Apple Neural
+/// Engine. The first run takes longer because the encoder has to be compiled. Use
+/// `--features metal` instead to run the encoder on the GPU.
+///
 /// [^1]: https://arxiv.org/abs/2212.04356
 /// [^2]: https://github.com/openai/whisper
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
 
-    let encoder = unsafe { Model::load_mmap(args.encoder_model)? };
+    #[cfg_attr(not(any(feature = "ane", feature = "metal")), allow(unused_mut))]
+    let mut encoder_options = ModelOptions::with_all_ops();
+
+    // Only use an accelerator for the encoder, whose input always has the same shape. The
+    // Neural Engine would have to compile the decoder again for each token, because the size
+    // of its key-value cache changes.
+    #[cfg(feature = "ane")]
+    encoder_options.backend(BackendOptions::new().backend(Backend::Ane));
+    #[cfg(all(feature = "metal", not(feature = "ane")))]
+    encoder_options.backend(BackendOptions::new().backend(Backend::Metal));
+
+    let encoder = unsafe { encoder_options.load_mmap(args.encoder_model)? };
     let decoder = unsafe { Model::load_mmap(args.decoder_model)? };
     let tokenizer = Tokenizer::from_file(&args.tokenizer_config)?;
 

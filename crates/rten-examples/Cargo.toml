@@ -26,6 +26,13 @@ rten-tensor = { path = "../rten-tensor", features=["serde"] }
 rten-text = { path = "../rten-text" }
 smallvec = { workspace = true }
 
+[features]
+# Use the Apple Neural Engine in examples which support it.
+ane = ["rten/ane"]
+
+# Use Apple GPUs in examples which support it. `ane` takes priority if both are enabled.
+metal = ["rten/metal"]
+
 [lints.clippy]
 # Allows use of `..Default::default()` for future compatibility even when not
 # currently needed.
