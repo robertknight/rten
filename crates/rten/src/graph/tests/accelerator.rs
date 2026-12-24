@@ -9,9 +9,8 @@ use rustc_hash::FxHashMap;
 
 use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
 use crate::buffer_pool::BufferPool;
-use crate::graph::{
-    ACCELERATOR_OVERHEAD, Graph, NodeId, OperatorNode, RunError, RunErrorKind, RunOptions,
-};
+use crate::graph::accelerator_session::ACCELERATOR_OVERHEAD;
+use crate::graph::{Graph, NodeId, OperatorNode, RunError, RunErrorKind, RunOptions};
 use crate::operator::{InputList, OpRunContext};
 use crate::ops::{Add, If, Mul, Relu, Shape};
 use crate::timing::Profiler;

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use rten_base::num::AsUsize;
 use rten_parallel::iter::{ParallelIterator, ParallelSlice};
-use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 
 // The std HashMap/HashSet provide DOS resistance. In this module hash keys are
@@ -16,15 +15,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use smallvec::SmallVec;
 
-use crate::accel::{Accelerator, AcceleratorRun, RunOpError};
+use crate::accel::{Accelerator, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
 use crate::operator::{InPlaceInputs, InputList, OpRunContext, Operator, PrepackedInput};
 use crate::random_seed::RandomSeed;
 use crate::threading;
 use crate::timing::{Instant, ProfileFormat, Profiler, TimingFilter, TimingRecord, TimingSort};
-use crate::value::{DataType, Value, ValueMeta, ValueOrView, ValueType, ValueView};
+use crate::value::{Value, ValueMeta, ValueOrView, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
+
+mod accelerator_session;
+use accelerator_session::AcceleratorSession;
 
 #[cfg(test)]
 pub mod builder;
@@ -51,29 +53,6 @@ pub use node_id::NodeId;
 
 mod value_map;
 use value_map::ValueMap;
-
-/// Name used in profiles for time spent on accelerated operators, other than the
-/// time that the accelerator spent running them.
-///
-/// This includes submitting operators and copying values.
-const ACCELERATOR_OVERHEAD: &str = "AcceleratorOverhead";
-
-/// IDs, types and shapes of an operator's inputs.
-type InputMeta = Vec<(Option<NodeId>, Option<ValueMeta>)>;
-
-/// Profiling data for operators that are run by an accelerator.
-#[derive(Default)]
-struct AcceleratorProfile {
-    /// Inputs of each operator.
-    input_meta: FxHashMap<NodeId, InputMeta>,
-
-    /// Time that the accelerator spent running each operator.
-    op_times: Vec<(NodeId, Duration)>,
-
-    /// Time that the CPU spent submitting operators, waiting for them and
-    /// copying values.
-    host_time: Duration,
-}
 
 /// Error returned when adding a node to a [`Graph`] if another node in the
 /// graph has the same name.
@@ -1113,19 +1092,9 @@ impl Graph {
         // still come from the system allocator.
         let use_pool = env_flag("RTEN_USE_POOL", true);
 
-        let accelerator_error = |error| RunError::accelerator_error(None, error);
-        let mut accelerator = self
-            .accelerator
-            .as_ref()
-            .map(|accel| accel.start_run(profiler.is_some()))
-            .transpose()
-            .map_err(accelerator_error)?;
-        let mut accelerator_profile = AcceleratorProfile::default();
-        let placeholder = Tensor::from_scalar(0f32);
+        let mut accelerator = AcceleratorSession::start(self, opts, profiler.is_some())?;
 
         // Execute the plan
-        let mut op_start = Instant::now();
-
         for (step, &op_node_id) in plan.iter().enumerate() {
             let Some(Node::Operator(op_node)) = self.nodes.get(&op_node_id) else {
                 return Err(
@@ -1133,96 +1102,34 @@ impl Graph {
                 );
             };
 
-            let only_uses_shape = accelerator.is_some() && op_node.operator().uses_only_shape();
-            if let Some(accelerator) = accelerator.as_deref_mut() {
+            if let Some(accelerator) = &mut accelerator {
                 let host_value = |id: NodeId| {
                     get_value_from_constant_or_input(id)
                         .or_else(|| temp_values.get(id).map(|value| value.as_view()))
                         .or_else(|| get_value_from_capture(&self.nodes, captures.as_ref(), id))
                 };
-
-                // Collect input metadata if we'll need it for timing or logging.
-                let input_meta = if opts.timing_by_shape || opts.verbose {
-                    op_node
-                        .input_ids()
-                        .iter()
-                        .map(|&id| {
-                            let meta = id.and_then(|id| match accelerator.shape(id) {
-                                Some(shape) => Some(ValueMeta {
-                                    dtype: ValueType::Tensor(DataType::Float),
-                                    shape: shape.to_vec(),
-                                }),
-                                None => host_value(id).map(|value| value.to_meta()),
-                            });
-                            (id, meta)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-                let accelerated = match accelerator.run_op(op_node_id, op_node, &host_value, pool) {
-                    Ok(()) => true,
-                    Err(RunOpError::Unsupported(_) | RunOpError::NotWorthwhile) => false,
-                    Err(RunOpError::Failed(error)) => {
-                        return Err(RunError::accelerator_error(Some(op_node), error));
+                match accelerator.run_op(step, op_node_id, op_node, &host_value, pool) {
+                    Ok(()) => {
+                        self.release_inputs(
+                            op_node,
+                            &mut temp_value_refcount,
+                            &mut temp_values,
+                            Some(accelerator),
+                            use_pool.then_some(pool),
+                        );
+                        continue;
                     }
-                };
-                if accelerated {
-                    self.release_inputs(
-                        op_node,
-                        &mut temp_value_refcount,
-                        &mut temp_values,
-                        Some(accelerator),
-                        use_pool.then_some(pool),
-                    );
-
-                    if opts.verbose {
-                        let op_times = accelerator.take_timings().map_err(accelerator_error)?;
-                        let elapsed = op_times.iter().map(|(_, time)| *time).sum();
-                        accelerator_profile.op_times.extend(op_times);
-                        let output_shapes: Vec<Vec<usize>> = op_node
-                            .output_ids()
-                            .iter()
-                            .map(|id| {
-                                id.and_then(|id| accelerator.shape(id))
-                                    .unwrap_or_default()
-                                    .to_vec()
-                            })
-                            .collect();
-                        self.print_op_timing(step, op_node, &output_shapes, elapsed, &input_meta);
-                    }
-                    if profiler.is_some() {
-                        accelerator_profile
-                            .input_meta
-                            .insert(op_node_id, input_meta);
-                        let op_end = Instant::now();
-                        accelerator_profile.host_time += op_end - op_start;
-                        op_start = op_end;
-                    }
-                    continue;
-                }
-
-                // Copy inputs which are only available on the accelerator.
-                if !only_uses_shape {
-                    let mut ids: SmallVec<[NodeId; 4]> = SmallVec::new();
-                    for id in self.operator_dependencies(op_node) {
-                        if matches!(self.nodes.get(&id), Some(Node::Value(_)))
-                            && host_value(id).is_none()
-                            && !ids.contains(&id)
-                        {
-                            ids.push(id);
-                        }
-                    }
-                    let values = accelerator.read(&ids, pool).map_err(accelerator_error)?;
-                    if !values.is_empty() {
+                    Err(RunOpError::Unsupported(_) | RunOpError::NotWorthwhile) => {
+                        let values = accelerator.read_inputs(op_node, &host_value, pool)?;
                         temp_values.extend(values.into_iter());
-                        let read_end = Instant::now();
-                        accelerator_profile.host_time += read_end - op_start;
-                        op_start = read_end;
+                    }
+                    Err(RunOpError::Failed(err)) => {
+                        return Err(RunError::accelerator_error(Some(op_node), err));
                     }
                 }
             }
+
+            let op_start = Instant::now();
 
             // Choose the inputs that we'll try to modify in-place to avoid
             // allocating new buffers for the outputs.
@@ -1339,14 +1246,11 @@ impl Graph {
                 }
 
                 if let Some(node_id) = node_id {
-                    if only_uses_shape
-                        && let Some(accelerator) = &accelerator
-                        && let Some(shape) = accelerator.shape(*node_id)
+                    if let Some(accelerator) = &accelerator
+                        && let Some(value) = accelerator.shape_only_input(op_node, *node_id)
                     {
-                        op_inputs.push(Some(placeholder.broadcast(shape).into()));
-                        continue;
-                    }
-                    if let Some(value) = get_value_from_constant_or_input(*node_id) {
+                        op_inputs.push(Some(value));
+                    } else if let Some(value) = get_value_from_constant_or_input(*node_id) {
                         op_inputs.push(Some(value));
                     } else if let Some(value) = temp_values.get(*node_id) {
                         op_inputs.push(Some(value.as_view()));
@@ -1517,14 +1421,12 @@ impl Graph {
                 op_node,
                 &mut temp_value_refcount,
                 &mut temp_values,
-                accelerator.as_deref_mut(),
+                accelerator.as_mut(),
                 use_pool.then_some(pool),
             );
 
             if let Some(profiler) = &mut profiler {
-                let op_end = Instant::now();
-                let op_duration = op_end - op_start;
-                op_start = op_end;
+                let op_duration = Instant::now() - op_start;
 
                 // Skip control flow ops to avoid double-counting the time from
                 // ops inside the subgraph.
@@ -1539,7 +1441,7 @@ impl Graph {
             }
         }
 
-        if let Some(accelerator) = &mut accelerator {
+        if let Some(accelerator) = accelerator {
             let ids: Vec<NodeId> = outputs
                 .iter()
                 .copied()
@@ -1548,37 +1450,8 @@ impl Graph {
                         && get_value_from_constant_or_input(*id).is_none()
                 })
                 .collect();
-            let values = accelerator.read(&ids, pool).map_err(accelerator_error)?;
+            let values = accelerator.finish(&ids, pool, profiler.as_deref_mut())?;
             temp_values.extend(values.into_iter());
-            if let Some(profiler) = &mut profiler {
-                let AcceleratorProfile {
-                    mut input_meta,
-                    mut op_times,
-                    mut host_time,
-                } = accelerator_profile;
-                op_times.extend(accelerator.take_timings().map_err(accelerator_error)?);
-                host_time += Instant::now() - op_start;
-
-                let accelerator_time: Duration = op_times.iter().map(|(_, time)| *time).sum();
-                for (op_id, elapsed) in op_times {
-                    if let Some(Node::Operator(op_node)) = self.nodes.get(&op_id) {
-                        profiler.add_record(TimingRecord {
-                            name: op_node.operator().name(),
-                            input_meta: input_meta.remove(&op_id).unwrap_or_default(),
-                            elapsed,
-                            node_name: op_node.name().unwrap_or(""),
-                        });
-                    }
-                }
-                profiler.add_record(TimingRecord {
-                    name: ACCELERATOR_OVERHEAD,
-                    input_meta: Vec::new(),
-                    // The accelerator can run operators at the same time as the
-                    // CPU, in which case it may be busy for longer than this.
-                    elapsed: host_time.saturating_sub(accelerator_time),
-                    node_name: "",
-                });
-            }
         }
 
         // Record memory allocation metrics
@@ -1636,7 +1509,7 @@ impl Graph {
         op_node: &OperatorNode,
         refcounts: &mut NodeRefCount,
         temp_values: &mut ValueMap,
-        mut accelerator: Option<&mut (dyn AcceleratorRun + '_)>,
+        mut accelerator: Option<&mut AcceleratorSession>,
         pool: Option<&BufferPool>,
     ) {
         for node_id in self.operator_dependencies(op_node) {
