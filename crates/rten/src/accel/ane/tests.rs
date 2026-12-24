@@ -1,13 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rten_tensor::rng::XorShiftRng;
 use rten_tensor::test_util::expect_equal_with_tolerance;
 
-use super::{AneExecutor, BUNDLE_DIR, MAX_PROGRAMS, WEIGHTS_FILE, is_worthwhile, supported_ops};
+use super::{
+    AneExecutor, BUNDLE_DIR, MAX_PROGRAMS, WEIGHTS_FILE, Weights, is_worthwhile, supported_ops,
+    weights_key,
+};
 use crate::graph::builder::{Expr, OutputMeta};
 use crate::graph::{Dimension, Graph};
 use crate::infer_shapes::{InferShapeOptions, infer_shapes};
@@ -71,7 +75,7 @@ fn test_cache_dir() -> PathBuf {
 }
 
 fn new_executor(graph: &Graph) -> AneExecutor {
-    AneExecutor::new(graph, supported_ops(graph), &test_cache_dir()).unwrap()
+    AneExecutor::new(graph, supported_ops(graph), &[], &test_cache_dir()).unwrap()
 }
 
 /// Create an executor which runs all operators on the ANE.
@@ -546,6 +550,56 @@ fn test_cached_files() {
         .unwrap();
     assert!(corrupt_files(&program_dir.join(BUNDLE_DIR)) > 0);
     assert_eq!(check(), dir);
+}
+
+/// Test that the directory for a set of weights changes if the weights could be different.
+#[test]
+fn test_weights_key() {
+    let graph = |shape: &[usize], seed| {
+        let x = float_input("x", 2);
+        let output = x.binary(ops::MatMul {}, Expr::constant(random(shape, seed)));
+        Expr::make_graph([x], [output])
+    };
+    let key = |graph: &Graph, files: &[PathBuf]| {
+        let op_nodes = graph.iter().filter_map(|(_, node)| node.as_operator());
+        weights_key(&Weights::new(graph, op_nodes), files).unwrap()
+    };
+    let graph_a = graph(&[4, 6], 1);
+    let graph_b = graph(&[4, 6], 2);
+
+    // If there are no files, the key depends on the values.
+    assert_eq!(key(&graph_a, &[]), key(&graph_a, &[]));
+    assert_ne!(key(&graph_a, &[]), key(&graph_b, &[]));
+
+    let dir = test_cache_dir().join("model_files");
+    fs::create_dir_all(&dir).unwrap();
+    let files = ["model.onnx", "model.onnx.data"].map(|name| dir.join(name));
+    for path in &files {
+        fs::write(path, "abc").unwrap();
+    }
+    let original = key(&graph_a, &files);
+    assert_eq!(key(&graph_a, &files), original);
+    assert_ne!(key(&graph_a, &files[..1]), original);
+    // Use a different layout for the weights.
+    assert_ne!(key(&graph(&[6, 4], 1), &files), original);
+
+    // Change the modification time and size of the data file.
+    let data_file = fs::File::options().write(true).open(&files[1]).unwrap();
+    let modified = data_file.metadata().unwrap().modified().unwrap();
+    data_file
+        .set_modified(modified + Duration::from_secs(1))
+        .unwrap();
+    assert_ne!(key(&graph_a, &files), original);
+    data_file.set_len(2).unwrap();
+    data_file.set_modified(modified).unwrap();
+    assert_ne!(key(&graph_a, &files), original);
+    data_file.set_len(3).unwrap();
+    data_file.set_modified(modified).unwrap();
+    assert_eq!(key(&graph_a, &files), original);
+
+    // If a file is missing, use the values.
+    let missing = [dir.join("missing.onnx")];
+    assert_eq!(key(&graph_a, &missing), key(&graph_a, &[]));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Load a model from a .rten model file.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rten_base::byte_cast::{FromByteArray, cast_slice};
@@ -21,8 +22,14 @@ use crate::optimize::GraphOptimizer;
 use crate::value::ValueType;
 use crate::weight_cache::WeightCache;
 
-/// Load a model from a .rten model file.
-pub fn load(storage: Arc<ConstantStorage>, options: &ModelOptions) -> Result<Model, LoadError> {
+/// Load a model from the content of a .rten model file.
+///
+/// `path` is the location of the file, if it wasn't loaded from memory.
+pub fn load(
+    storage: Arc<ConstantStorage>,
+    path: Option<&Path>,
+    options: &ModelOptions,
+) -> Result<Model, LoadError> {
     let registry = &options.registry;
 
     let file_data = storage.data();
@@ -62,7 +69,7 @@ pub fn load(storage: Arc<ConstantStorage>, options: &ModelOptions) -> Result<Mod
         None, /* capture_env */
     )?;
 
-    let graph = options.accelerate_graph(graph)?;
+    let graph = options.accelerate_graph(graph, path.map(PathBuf::from).as_slice())?;
 
     let mut weight_cache = WeightCache::new();
     if options.prepack_weights {

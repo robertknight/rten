@@ -67,7 +67,8 @@ pub fn load(
         Graph::new()
     };
 
-    let graph = options.accelerate_graph(graph)?;
+    let model_files = loader.map(|loader| loader.files()).unwrap_or_default();
+    let graph = options.accelerate_graph(graph, &model_files)?;
 
     let mut weight_cache = WeightCache::new();
     if options.prepack_weights {

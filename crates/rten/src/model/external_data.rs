@@ -142,6 +142,12 @@ impl From<ExternalDataError> for LoadError {
 pub trait DataLoader {
     /// Load data from the file and offset specified by `location`.
     fn load(&self, location: &DataLocation) -> Result<DataSlice, ExternalDataError>;
+
+    /// Return the paths of the model and the data files which have been loaded so far, in
+    /// a consistent order.
+    ///
+    /// This is empty if the model is loaded from memory.
+    fn files(&self) -> Vec<PathBuf>;
 }
 
 /// Check if `path` is an allowed path for external data files for a given
@@ -181,6 +187,8 @@ fn is_allowed_external_data_path(path: &Path) -> bool {
 
 /// External data loader that uses standard file IO.
 pub struct FileLoader {
+    model_path: PathBuf,
+
     /// Path to directory containing external data.
     dir_path: PathBuf,
 
@@ -195,9 +203,10 @@ impl FileLoader {
     /// Data file paths will be resolved relative to the directory containing
     /// `model_path`.
     pub fn new(model_path: &Path) -> Result<Self, ExternalDataError> {
-        let dir_path = dir_path_from_model_path(model_path)?;
+        let (model_path, dir_path) = resolve_model_path(model_path)?;
 
         Ok(Self {
+            model_path,
             dir_path,
             files: HashMap::new().into(),
         })
@@ -284,6 +293,11 @@ impl DataLoader for FileLoader {
             storage: Arc::new(ConstantStorage::Buffer(bytes)),
         })
     }
+
+    fn files(&self) -> Vec<PathBuf> {
+        let files = self.files.borrow();
+        model_files(&self.model_path, files.values().map(|(path, _)| path))
+    }
 }
 
 fn get_or_open_file<'a>(
@@ -311,7 +325,19 @@ fn get_or_open_file<'a>(
     Ok(files.get_mut(data_path).unwrap())
 }
 
-fn dir_path_from_model_path(model_path: &Path) -> Result<PathBuf, ExternalDataError> {
+/// Return the paths of a model and its data files, with the data files sorted.
+fn model_files<'a>(
+    model_path: &Path,
+    data_files: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = data_files.cloned().collect();
+    files.sort();
+    files.insert(0, model_path.to_path_buf());
+    files
+}
+
+/// Return the absolute path of a model file, and the directory which contains it.
+fn resolve_model_path(model_path: &Path) -> Result<(PathBuf, PathBuf), ExternalDataError> {
     // Resolve the path now to avoid the possibility of loading data from
     // an unexpected location if `model_path` is relative and the current
     // working directory changes before a data file is loaded.
@@ -335,7 +361,7 @@ fn dir_path_from_model_path(model_path: &Path) -> Result<PathBuf, ExternalDataEr
         // Since `model_path` is a file path, it cannot be the root ("/").
         .expect("should have parent dir")
         .to_path_buf();
-    Ok(dir_path)
+    Ok((model_path, dir_path))
 }
 
 /// External data loader that uses memory mapping.
@@ -351,6 +377,8 @@ fn dir_path_from_model_path(model_path: &Path) -> Result<PathBuf, ExternalDataEr
 /// then share the memory mapping.
 #[cfg(feature = "mmap")]
 pub struct MmapLoader {
+    model_path: PathBuf,
+
     /// Path to directory containing external data.
     dir_path: PathBuf,
 
@@ -374,9 +402,10 @@ impl MmapLoader {
     /// must decide this is an acceptable risk for their use. See the notes for
     /// [`Model::load_mmap`](crate::model::Model::load_mmap).
     pub unsafe fn new(model_path: &Path) -> Result<Self, ExternalDataError> {
-        let dir_path = dir_path_from_model_path(model_path)?;
+        let (model_path, dir_path) = resolve_model_path(model_path)?;
 
         Ok(Self {
+            model_path,
             dir_path,
             mmaps: HashMap::new().into(),
         })
@@ -436,6 +465,11 @@ impl DataLoader for MmapLoader {
             storage: storage.clone(),
             bytes: location.offset as usize..location.offset as usize + location.length as usize,
         })
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        let mmaps = self.mmaps.borrow();
+        model_files(&self.model_path, mmaps.values().map(|(path, _)| path))
     }
 }
 
@@ -497,6 +531,10 @@ impl DataLoader for MemLoader {
             bytes,
         })
     }
+
+    fn files(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -544,9 +582,10 @@ mod tests {
     }
 
     // Run common tests for `DataLoader` impls. The `base_name` must be unique
-    // for each test.
+    // for each test. `uses_files` is true if the loader reads files.
     fn test_loader<L: DataLoader>(
         base_name: &str,
+        uses_files: bool,
         make_loader: impl Fn(&Path) -> Result<L, ExternalDataError> + RefUnwindSafe,
     ) {
         let bytes: Vec<u8> = (0..32).collect();
@@ -624,7 +663,7 @@ mod tests {
             // Range extends beyond end of file
             Case {
                 location: DataLocation {
-                    path: data_filename,
+                    path: data_filename.clone(),
                     offset: 0,
                     length: 36,
                 },
@@ -645,26 +684,36 @@ mod tests {
                 ),
                 (actual, expected) => assert_eq!(actual.is_ok(), expected.is_ok()),
             }
+
+            // Data files are included once they have been opened.
+            let mut expected_files = Vec::new();
+            if uses_files {
+                expected_files.push(model_file.path().canonicalize().unwrap());
+                if case.location.path == data_filename {
+                    expected_files.push(data_file.path().canonicalize().unwrap());
+                }
+            }
+            assert_eq!(loader.files(), expected_files);
         });
     }
 
     #[test]
     fn test_file_loader() {
-        test_loader("test_file_loader", FileLoader::new)
+        test_loader("test_file_loader", true, FileLoader::new)
     }
 
     #[cfg(feature = "mmap")]
     #[test]
     fn test_mmap_loader() {
         use super::MmapLoader;
-        test_loader("test_mmap_loader", |model_path| unsafe {
+        test_loader("test_mmap_loader", true, |model_path| unsafe {
             MmapLoader::new(model_path)
         })
     }
 
     #[test]
     fn test_mem_loader() {
-        test_loader("test_mem_loader", |_model_path| {
+        test_loader("test_mem_loader", false, |_model_path| {
             let mut map = HashMap::new();
             let buf = (0..32).collect();
             let storage = Arc::new(ConstantStorage::Buffer(buf));

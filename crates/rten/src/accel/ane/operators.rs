@@ -5,7 +5,8 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 
 use rten_ane::{
-    Builder, Var, WeightsWriter, bool_arg, f32_to_f16, float_arg, int_arg, ints_arg, string_arg,
+    Builder, Var, WeightsLayout, WeightsWriter, bool_arg, f32_to_f16, float_arg, int_arg, ints_arg,
+    string_arg,
 };
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, TensorView};
@@ -242,20 +243,36 @@ impl<'a> Weights<'a> {
         }
     }
 
-    /// Write the content of the weights file to `file`, and return the location of each
-    /// constant.
-    pub fn write(&self, file: impl Write) -> io::Result<WeightOffsets> {
-        let mut writer = WeightsWriter::new(BufWriter::new(file), self.values.len() as u32)?;
-        let mut offsets = FxHashMap::default();
-        for (id, transposed, value) in &self.values {
+    /// Return the location of each constant in the weights file.
+    pub fn offsets(&self) -> WeightOffsets {
+        let mut layout = WeightsLayout::new();
+        let offsets = self.values.iter().map(|(id, transposed, value)| {
             let weight = Weight {
-                offset: writer.add(value.to_contiguous().data())?,
+                offset: layout.add(value.len()),
                 shape: value.shape().to_vec(),
             };
-            offsets.insert((*id, *transposed), weight);
+            ((*id, *transposed), weight)
+        });
+        WeightOffsets(offsets.collect())
+    }
+
+    /// Write the content of the weights file to `file`.
+    pub fn write(&self, file: impl Write) -> io::Result<()> {
+        let mut writer = WeightsWriter::new(BufWriter::new(file), self.values.len() as u32)?;
+        for (_, _, value) in &self.values {
+            writer.add(value.to_contiguous().data())?;
         }
-        writer.finish()?;
-        Ok(WeightOffsets(offsets))
+        writer.finish()
+    }
+
+    /// Write a description of which constants are in the weights file to `dest`.
+    ///
+    /// This doesn't include their values.
+    pub fn write_description(&self, mut dest: impl Write) -> io::Result<()> {
+        for (id, transposed, value) in &self.values {
+            writeln!(dest, "{} {transposed} {:?}", id.as_u32(), value.shape())?;
+        }
+        Ok(())
     }
 }
 

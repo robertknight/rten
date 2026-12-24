@@ -15,6 +15,35 @@ const TENSOR_MAGIC: u32 = 0xdead_beef;
 /// Identifies the type of a tensor's elements.
 const DTYPE_FLOAT16: u32 = 1;
 
+/// Calculates the locations of tensors in a file created by [`WeightsWriter`].
+pub struct WeightsLayout {
+    /// Size of the file so far.
+    len: usize,
+}
+
+impl WeightsLayout {
+    /// Create the layout for a file which doesn't contain any tensors yet.
+    pub fn new() -> Self {
+        Self { len: HEADER_SIZE }
+    }
+
+    /// Add a tensor with `n_elements` elements, and return its offset.
+    ///
+    /// The offset can be passed to [`Builder::weight`](crate::Builder::weight).
+    pub fn add(&mut self, n_elements: usize) -> u64 {
+        let offset = self.len;
+        let size = n_elements * size_of::<u16>();
+        self.len += HEADER_SIZE + size.next_multiple_of(HEADER_SIZE);
+        offset as u64
+    }
+}
+
+impl Default for WeightsLayout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Writes the file that contains a program's weights.
 ///
 /// The file has a header which contains the number of tensors. This is followed by each
@@ -25,8 +54,7 @@ pub struct WeightsWriter<W: Write> {
     /// Number of tensors which haven't been added yet.
     remaining: u32,
 
-    /// Size of the file so far.
-    len: usize,
+    layout: WeightsLayout,
 }
 
 impl<W: Write> WeightsWriter<W> {
@@ -39,27 +67,26 @@ impl<W: Write> WeightsWriter<W> {
         Ok(Self {
             file,
             remaining: n_tensors,
-            len: HEADER_SIZE,
+            layout: WeightsLayout::new(),
         })
     }
 
-    /// Add a tensor, converting it to half precision, and return its offset.
+    /// Add a tensor, converting it to half precision.
     ///
-    /// The offset can be passed to [`Builder::weight`](crate::Builder::weight).
+    /// Use [`WeightsLayout`] to get its offset.
     ///
     /// Panics if this is called more times than the number of tensors passed to
     /// [`new`](Self::new).
-    pub fn add(&mut self, data: &[f32]) -> io::Result<u64> {
+    pub fn add(&mut self, data: &[f32]) -> io::Result<()> {
         assert!(self.remaining > 0, "too many tensors");
-        let offset = self.len;
-        let data_offset = offset + HEADER_SIZE;
+        let data_offset = self.layout.add(data.len()) + HEADER_SIZE as u64;
         let size = data.len() * size_of::<u16>();
 
         let mut header = [0; HEADER_SIZE];
         header[0..4].copy_from_slice(&TENSOR_MAGIC.to_le_bytes());
         header[4..8].copy_from_slice(&DTYPE_FLOAT16.to_le_bytes());
         header[8..16].copy_from_slice(&(size as u64).to_le_bytes());
-        header[16..24].copy_from_slice(&(data_offset as u64).to_le_bytes());
+        header[16..24].copy_from_slice(&data_offset.to_le_bytes());
         self.file.write_all(&header)?;
 
         const CHUNK_LEN: usize = 1024;
@@ -80,9 +107,8 @@ impl<W: Write> WeightsWriter<W> {
         let padded_size = size.next_multiple_of(HEADER_SIZE);
         self.file
             .write_all(&[0; HEADER_SIZE][..padded_size - size])?;
-        self.len = data_offset + padded_size;
         self.remaining -= 1;
-        Ok(offset as u64)
+        Ok(())
     }
 
     /// Finish writing the file.

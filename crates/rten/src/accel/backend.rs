@@ -1,5 +1,7 @@
 //! Options for choosing the accelerator that runs a model.
 
+use std::path::PathBuf;
+
 use super::AcceleratorError;
 #[cfg(feature = "gpu")]
 use super::gpu;
@@ -25,7 +27,8 @@ pub enum Backend {
     ///
     /// Files used to compile models are kept in `~/Library/Caches/rten/ane`, so that models
     /// don't have to be compiled again when they are next loaded. This includes a half
-    /// precision copy of each model's weights. These files are not deleted automatically.
+    /// precision copy of each model's weights. If a model file is moved or modified, new files
+    /// are created. The old ones are not deleted automatically.
     /// They can be deleted when no models are using the ANE. macOS stores the compiled code
     /// separately, and may delete it to save space.
     ///
@@ -91,12 +94,16 @@ impl BackendOptions {
 
 /// Run operators in `graph` on an accelerator where possible.
 ///
+/// `model_files` contains the files that the graph was loaded from, or is empty if it was
+/// loaded from memory.
+///
 /// This has no effect if the backend is not available. It fails if there is a problem
 /// after connecting to the accelerator, such as not having enough memory for the weights.
 #[allow(unused_variables)] // Unused if no backends are supported by the target
 pub fn accelerate_graph(
     graph: &mut Graph,
     options: &BackendOptions,
+    model_files: &[PathBuf],
 ) -> Result<(), AcceleratorError> {
     #[cfg(feature = "gpu")]
     let use_gpu = |graph, backend| gpu::accelerate_graph(graph, backend, options.tf32);
@@ -109,7 +116,7 @@ pub fn accelerate_graph(
     };
     match backend {
         #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-        Backend::Ane => super::ane::accelerate_graph(graph),
+        Backend::Ane => super::ane::accelerate_graph(graph, model_files),
         #[cfg(all(
             feature = "ane",
             not(all(target_os = "macos", target_arch = "aarch64"))

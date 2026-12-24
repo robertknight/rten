@@ -11,15 +11,15 @@
 //! model's inputs requires compiling new programs.
 //!
 //! macOS caches compiled programs, using the path and content of their files as the key.
-//! To make use of this, the files are kept in a directory whose path depends only on their
-//! content. See [`cache_dir`].
+//! To make use of this, the files are kept in a directory whose path is the same each time a
+//! model is loaded. See [`cache_dir`].
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rten_ane::{Program, Sha256, Var, f16_to_f32};
 use rten_tensor::Tensor;
@@ -69,11 +69,48 @@ fn debug_enabled() -> bool {
 /// Return the directory which contains the files that programs are compiled from.
 ///
 /// This contains a directory for each set of weights, which contains the weights file and
-/// a directory for each program. The names are hashes of the content.
+/// a directory for each program. See [`weights_key`] for the names of the former. The
+/// latter are named using a hash of the program's text.
 fn cache_dir() -> Result<PathBuf, AcceleratorError> {
     let home = std::env::home_dir()
         .ok_or_else(|| AcceleratorError("unable to find home directory".to_string()))?;
     Ok(home.join("Library/Caches/rten/ane"))
+}
+
+/// Return the name of the directory for a set of weights.
+///
+/// `model_files` contains the files that the model was loaded from. If the weights come from
+/// files, these are identified by their paths, sizes and modification times, as this is much
+/// faster than reading all of the weights. Otherwise the name is a hash of the weights.
+fn weights_key(weights: &Weights, model_files: &[PathBuf]) -> io::Result<String> {
+    if !model_files.is_empty()
+        && let Ok(key) = model_files_key(weights, model_files)
+    {
+        return Ok(key);
+    }
+    let mut hash = Sha256::new();
+    weights.write(&mut hash)?;
+    Ok(hash.finish())
+}
+
+fn model_files_key(weights: &Weights, model_files: &[PathBuf]) -> io::Result<String> {
+    let mut hash = Sha256::new();
+
+    // The weights also depend on how the model was optimized, which can vary between
+    // versions of this crate.
+    writeln!(hash, "{}", env!("CARGO_PKG_VERSION"))?;
+    weights.write_description(&mut hash)?;
+
+    for path in model_files {
+        let path = path.canonicalize()?;
+        let metadata = path.metadata()?;
+        let modified = metadata
+            .modified()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        writeln!(hash, "{path:?} {} {}", metadata.len(), modified.as_nanos())?;
+    }
+    Ok(hash.finish())
 }
 
 /// Create a file if it doesn't exist.
@@ -161,26 +198,26 @@ fn is_worthwhile(ops: &FxHashMap<NodeId, OpSupport>) -> bool {
 impl AneExecutor {
     /// Create an executor which runs `ops` from a graph.
     ///
-    /// The graph's nodes must not change afterwards. Files are stored in `cache_dir`, which
-    /// is created if necessary. Fails if the weights can't be written to a file.
+    /// The graph's nodes must not change afterwards. `model_files` contains the files that
+    /// the graph was loaded from, if any. Files are stored in `cache_dir`, which is created
+    /// if necessary. Fails if the weights can't be written to a file.
     fn new(
         graph: &Graph,
         ops: FxHashMap<NodeId, OpSupport>,
+        model_files: &[PathBuf],
         cache_dir: &Path,
     ) -> Result<AneExecutor, AcceleratorError> {
         let op_nodes = ops
             .keys()
             .filter_map(|id| graph.get_node(*id)?.as_operator());
         let weights = Weights::new(graph, op_nodes);
-        let mut hash = Sha256::new();
-        let offsets = weights.write(&mut hash).map_err(file_error)?;
-        let dir = cache_dir.join(hash.finish());
+        let dir = cache_dir.join(weights_key(&weights, model_files).map_err(file_error)?);
         fs::create_dir_all(&dir).map_err(file_error)?;
         create_file(&dir.join(WEIGHTS_FILE), |file| weights.write(file)).map_err(file_error)?;
 
         Ok(AneExecutor {
             ops,
-            weights: offsets,
+            weights: weights.offsets(),
             dir,
             programs: Mutex::new(Vec::new()),
             always_use_ane: false,
@@ -387,8 +424,12 @@ impl AcceleratorRun for AneRun<'_> {
 
 /// Run operators in `graph` on the ANE where possible.
 ///
-/// This has no effect if the ANE is not available.
-pub fn accelerate_graph(graph: &mut Graph) -> Result<(), AcceleratorError> {
+/// `model_files` contains the files that the graph was loaded from, if any. This has no
+/// effect if the ANE is not available.
+pub fn accelerate_graph(
+    graph: &mut Graph,
+    model_files: &[PathBuf],
+) -> Result<(), AcceleratorError> {
     if !rten_ane::is_available() {
         if debug_enabled() {
             eprintln!("ANE: not available");
@@ -397,7 +438,7 @@ pub fn accelerate_graph(graph: &mut Graph) -> Result<(), AcceleratorError> {
     }
     let ops = supported_ops(graph);
     if is_worthwhile(&ops) {
-        let executor = AneExecutor::new(graph, ops, &cache_dir()?)?;
+        let executor = AneExecutor::new(graph, ops, model_files, &cache_dir()?)?;
         graph.set_accelerator(Some(Arc::new(executor)));
     }
     Ok(())

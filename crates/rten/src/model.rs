@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(feature = "mmap")]
@@ -764,11 +764,21 @@ impl ModelOptions {
     }
 
     /// Enable accelerators for an optimized graph.
-    #[cfg_attr(not(any(feature = "ane", feature = "gpu")), allow(unused_mut))]
-    fn accelerate_graph(&self, mut graph: Graph) -> Result<Graph, LoadError> {
+    ///
+    /// `model_files` contains the files that the graph was loaded from, or is empty if it
+    /// was loaded from memory.
+    #[cfg_attr(
+        not(any(feature = "ane", feature = "gpu")),
+        allow(unused_mut, unused_variables)
+    )]
+    fn accelerate_graph(
+        &self,
+        mut graph: Graph,
+        model_files: &[PathBuf],
+    ) -> Result<Graph, LoadError> {
         #[cfg(any(feature = "ane", feature = "gpu"))]
         if let Some(options) = &self.backend {
-            crate::accel::accelerate_graph(&mut graph, options)
+            crate::accel::accelerate_graph(&mut graph, options, model_files)
                 .map_err(LoadErrorImpl::AcceleratorError)?;
         }
         Ok(graph)
@@ -810,7 +820,7 @@ impl ModelOptions {
 
                 let data = std::fs::read(&path).map_err(LoadErrorImpl::ReadFailed)?;
                 let storage = Arc::new(ConstantStorage::Buffer(data));
-                rten_loader::load(storage, self)
+                rten_loader::load(storage, Some(path.as_ref()), self)
             }
             #[cfg(not(feature = "rten_format"))]
             FileType::Rten => Err(LoadErrorImpl::FormatNotEnabled.into()),
@@ -843,7 +853,7 @@ impl ModelOptions {
             FileType::Rten => {
                 use crate::constant_storage::ConstantStorage;
                 let storage = Arc::new(ConstantStorage::Buffer(data));
-                rten_loader::load(storage, self)
+                rten_loader::load(storage, None, self)
             }
             #[cfg(not(feature = "rten_format"))]
             FileType::Rten => Err(LoadErrorImpl::FormatNotEnabled.into()),
@@ -864,7 +874,7 @@ impl ModelOptions {
             FileType::Rten => {
                 use crate::constant_storage::ConstantStorage;
                 let storage = Arc::new(ConstantStorage::StaticSlice(data));
-                rten_loader::load(storage, self)
+                rten_loader::load(storage, None, self)
             }
             #[cfg(not(feature = "rten_format"))]
             FileType::Rten => Err(LoadErrorImpl::FormatNotEnabled.into()),
@@ -908,7 +918,7 @@ impl ModelOptions {
             FileType::Rten => {
                 use crate::constant_storage::ConstantStorage;
                 let storage = Arc::new(ConstantStorage::Mmap(mmap));
-                rten_loader::load(storage, self)
+                rten_loader::load(storage, Some(path.as_ref()), self)
             }
             #[cfg(not(feature = "rten_format"))]
             FileType::Rten => Err(LoadErrorImpl::FormatNotEnabled.into()),

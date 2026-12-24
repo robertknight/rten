@@ -332,7 +332,7 @@ mod tests {
     use super::Program;
     use crate::f16::{f16_to_f32, f32_to_f16};
     use crate::mil::{Builder, bool_arg};
-    use crate::weights::WeightsWriter;
+    use crate::weights::{WeightsLayout, WeightsWriter};
 
     /// A directory which is deleted when dropped.
     struct TestDir(PathBuf);
@@ -358,8 +358,11 @@ mod tests {
         let mut weights =
             WeightsWriter::new(fs::File::create(dir.0.join("weights.bin")).unwrap(), 2).unwrap();
         weights.add(&[5.; 3]).unwrap();
-        let offset = weights.add(&[1., 0., 2., 0., -1., 0.]).unwrap();
+        weights.add(&[1., 0., 2., 0., -1., 0.]).unwrap();
         weights.finish().unwrap();
+        let mut layout = WeightsLayout::new();
+        layout.add(3);
+        let offset = layout.add(6);
 
         let mut builder = Builder::new();
         let x = builder.input(&[2, 3]);
