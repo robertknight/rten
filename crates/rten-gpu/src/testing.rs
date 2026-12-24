@@ -111,6 +111,10 @@ pub fn test_matmul(device: &dyn Device) {
         (2, 33, 17, 31),
         (3, 7, 100, 130),
         (2, 70, 40, 65),
+        (2, 12, 24, 20),
+        (1, 50, 200, 49),
+        (2, 9, 130, 100),
+        (1, 100, 128, 5),
     ] {
         for flags in 0..8 {
             cases.push(Case {
@@ -1162,6 +1166,55 @@ pub fn bench_matmul(device: &dyn Device) {
             .fold(f64::MAX, f64::min);
         println!(
             "matmul {a_shape:?} x {b_shape:?}: {:.3} ms, {:.2} TFLOPS",
+            time * 1000.,
+            flops as f64 / time / 1e12
+        );
+    }
+}
+
+/// Print the speed of convolutions from ResNet-50.
+pub fn bench_conv(device: &dyn Device) {
+    // Kernel size, stride, input channels, output channels, input size.
+    for [kernel, stride, in_c, out_c, in_size] in [
+        [7, 2, 3, 64, 224],
+        [1, 1, 64, 256, 56],
+        [3, 1, 64, 64, 56],
+        [3, 2, 128, 128, 56],
+        [3, 1, 128, 128, 28],
+        [1, 2, 512, 1024, 28],
+        [1, 1, 1024, 256, 14],
+        [3, 1, 256, 256, 14],
+        [3, 2, 512, 512, 14],
+        [1, 1, 2048, 512, 7],
+        [1, 1, 512, 2048, 7],
+        [3, 1, 512, 512, 7],
+    ] {
+        let tensor = |shape: &[usize], seed| {
+            let data = values(shape.iter().product(), seed);
+            device.tensor(&data, shape).unwrap()
+        };
+        let x = tensor(&[1, in_c, in_size, in_size], 1);
+        let weights = tensor(&[out_c, in_c, kernel, kernel], 2);
+        let out_size = in_size / stride;
+        let window = Window {
+            strides: [stride; 2],
+            dilations: [1; 2],
+            pad_start: [kernel / 2; 2],
+            out_size: [out_size; 2],
+        };
+        let flops = 2 * weights.len() * out_size * out_size;
+        let n_ops = (10_000_000_000 / flops).clamp(2, 60);
+        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+        let time = (0..5)
+            .map(|_| {
+                for _ in 0..n_ops {
+                    encoder.conv(&x, &weights, 1, &window).unwrap();
+                }
+                encoder.finish().unwrap() / n_ops as f64
+            })
+            .fold(f64::MAX, f64::min);
+        println!(
+            "conv {kernel}x{kernel} stride {stride}, {in_c} -> {out_c}, size {in_size}: {:.3} ms, {:.2} TFLOPS",
             time * 1000.,
             flops as f64 / time / 1e12
         );

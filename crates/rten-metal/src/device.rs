@@ -26,8 +26,21 @@ const SIMD_WIDTH: usize = 32;
 /// Maximum number of SIMD groups in each threadgroup in the `softmax` kernel.
 const MAX_SOFTMAX_SIMD_GROUPS: usize = 8;
 
-/// Size of the tiles computed by each threadgroup in the `matmul` kernel.
-const MATMUL_TILE: usize = 32;
+/// Rows and columns in the tiles computed by each threadgroup in the `matmul` kernel.
+const MATMUL_TILE: [usize; 2] = [16, 32];
+
+/// Size of the blocks in the `matmul` kernel.
+const MATMUL_BLOCK: usize = 8;
+
+/// Minimum size of the part of the depth dimension which is computed by each SIMD
+/// group in the `matmul` kernel, if there are several.
+const MIN_MATMUL_DEPTH: usize = 32;
+
+/// Total number of SIMD groups to use in the `matmul` kernel, if possible.
+///
+/// If the output has fewer tiles than this, the work for each is divided between
+/// several SIMD groups.
+const TARGET_MATMUL_SIMD_GROUPS: usize = 1024;
 
 /// Maximum number of output rows for which the `matmul_few_rows` kernel is used.
 ///
@@ -238,14 +251,41 @@ enum ThreadGrid {
     Groups([usize; 3], usize),
 }
 
-/// Return the grid for the `matmul` kernel, given the size of the output.
-fn matmul_grid(rows: u32, cols: u32, batch: usize) -> ThreadGrid {
-    let groups = [
-        (cols as usize).div_ceil(MATMUL_TILE),
-        (rows as usize).div_ceil(MATMUL_TILE),
-        batch,
-    ];
-    ThreadGrid::Groups(groups, 2 * SIMD_WIDTH)
+/// Return the version of the `matmul` kernel and the grid for matrices with a given
+/// size.
+///
+/// `flags` specifies the layout of the inputs.
+fn matmul_kernel(
+    flags: i32,
+    rows: u32,
+    cols: u32,
+    depth: u32,
+    batch: usize,
+) -> (Kernel, ThreadGrid) {
+    let [rows, cols, depth] = [rows, cols, depth].map(|size| size as usize);
+    let [tile_rows, tile_cols] = MATMUL_TILE;
+    let groups = [cols.div_ceil(tile_cols), rows.div_ceil(tile_rows), batch];
+
+    let n_groups = groups.iter().product::<usize>().max(1);
+    let max_simd_groups = TARGET_MATMUL_SIMD_GROUPS
+        .div_ceil(n_groups)
+        .min(depth / MIN_MATMUL_DEPTH);
+    let (name, n_simd_groups) = match max_simd_groups {
+        0..=1 => ("matmul_1", 1),
+        2..=3 => ("matmul_2", 2),
+        _ => ("matmul_4", 4),
+    };
+
+    let small_output = rows < tile_rows || cols < tile_cols;
+    let partial_depth = !depth.is_multiple_of(MATMUL_BLOCK);
+    let kernel = Kernel {
+        name,
+        variant: flags | (small_output as i32 * 8) | (partial_depth as i32 * 16),
+    };
+    (
+        kernel,
+        ThreadGrid::Groups(groups, n_simd_groups * SIMD_WIDTH),
+    )
 }
 
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -427,8 +467,8 @@ unsafe impl Commands for MetalCommands<'_> {
         self.dispatch_threads(kernel, buffers, params, grid)
     }
 
-    fn supports_matrix(&self, _rows: usize, _cols: usize, _strides: [usize; 2]) -> bool {
-        true
+    fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
+        rows.min(cols) < MATMUL_BLOCK || strides.contains(&1)
     }
 
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
@@ -439,6 +479,7 @@ unsafe impl Commands for MetalCommands<'_> {
         let MatMulParams {
             rows,
             cols,
+            depth,
             b_strides: [b_row_stride, b_col_stride],
             ..
         } = op.params;
@@ -462,11 +503,7 @@ unsafe impl Commands for MetalCommands<'_> {
             return self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid);
         }
 
-        let kernel = Kernel {
-            name: "matmul",
-            variant,
-        };
-        let grid = matmul_grid(rows, cols, batch);
+        let (kernel, grid) = matmul_kernel(variant, rows, cols, depth, batch);
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
@@ -496,11 +533,8 @@ unsafe impl Commands for MetalCommands<'_> {
             },
             window,
         };
-        let kernel = Kernel {
-            name: "matmul",
-            variant: 1 | 4,
-        };
-        let grid = matmul_grid(rows, cols, batch as usize * groups as usize);
+        let n_matrices = batch as usize * groups as usize;
+        let (kernel, grid) = matmul_kernel(1 | 4, rows, cols, depth, n_matrices);
         let buffers = [op.weights, op.input, op.out];
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
@@ -575,6 +609,12 @@ mod tests {
     #[ignore = "benchmark"]
     fn bench_matmul_few_rows() {
         testing::bench_matmul_few_rows(&device());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_conv() {
+        testing::bench_conv(&device());
     }
 
     #[test]

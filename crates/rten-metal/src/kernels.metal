@@ -26,53 +26,11 @@ constant bool B_ROWS_CONTIGUOUS = VARIANT & 2;
 // input elements for that position.
 constant bool IS_CONV = VARIANT & 4;
 
-// Read elements from four columns of the matrix described in `IS_CONV`.
-static float4 load_image4(
-    device const float* image,
-    uint row,
-    uint col,
-    uint n_cols,
-    constant WindowParams& window
-) {
-    uint kernel_size = window.kernel_h * window.kernel_w;
-    uint channel = row / kernel_size;
-    uint kernel_index = row % kernel_size;
-    uint ky = kernel_index / window.kernel_w;
-    uint kx = kernel_index % window.kernel_w;
-    image += channel * window.in_h * window.in_w;
+// True if the output is smaller than a tile in the `matmul` kernel.
+constant bool SMALL_OUTPUT = VARIANT & 8;
 
-    // If a position is negative, it wraps to a large value.
-    uint y_offset = ky * window.dilation_y - window.pad_top;
-    uint x_offset = kx * window.dilation_x - window.pad_left;
-    uint out_y = col / window.out_w;
-    uint out_x = col % window.out_w;
-
-    if (window.stride_x == 1 && out_x + 4 <= window.out_w) {
-        uint y = out_y * window.stride_y + y_offset;
-        uint x = out_x + x_offset;
-        if (y >= window.in_h) {
-            return 0.0f;
-        }
-        if (x < window.in_w && x + 4 <= window.in_w) {
-            return float4(*(device const packed_float4*)(image + y * window.in_w + x));
-        }
-    }
-
-    float4 value = 0.0f;
-    for (uint i = 0; i < 4 && col + i < n_cols; i++) {
-        uint y = out_y * window.stride_y + y_offset;
-        uint x = out_x * window.stride_x + x_offset;
-        if (y < window.in_h && x < window.in_w) {
-            value[i] = image[y * window.in_w + x];
-        }
-        out_x++;
-        if (out_x == window.out_w) {
-            out_x = 0;
-            out_y++;
-        }
-    }
-    return value;
-}
+// True if the depth is not a multiple of the block size in the `matmul` kernel.
+constant bool PARTIAL_DEPTH = VARIANT & 16;
 
 // Read 4 elements from a row of a matrix, replacing elements after the end of
 // the row with zeros.
@@ -93,33 +51,117 @@ static float4 load_row4(
     return value;
 }
 
+// Size of the blocks in the `matmul` kernel.
+constant constexpr uint BLOCK = 8;
+
+// The rows or columns of a matrix which are in a block.
+struct Range {
+    uint start;
+    uint size;
+    // First row or column which is not part of an earlier block.
+    uint first_new;
+};
+
+// Return the range for a block in a tile.
+//
+// The last tile is moved back so that it is full. If the whole dimension is smaller
+// than a tile, this is done for the last block instead.
+static Range block_range(uint tile, uint block, uint tile_blocks, uint dim_size) {
+    uint tile_size = tile_blocks * BLOCK;
+    uint start = block * BLOCK;
+    if (dim_size >= tile_size) {
+        uint tile_start = tile * tile_size;
+        return {min(tile_start, dim_size - tile_size) + start, BLOCK, tile_start};
+    }
+    if (dim_size >= BLOCK) {
+        return {min(start, dim_size - BLOCK), BLOCK, start};
+    }
+    return {start, start < dim_size ? dim_size - start : 0, start};
+}
+
+// Load a block of a matrix, where either the elements of each row (if
+// `contiguous_rows` is true) or each column are contiguous.
+static simdgroup_float8x8 load_block(
+    device const float* data,
+    constant uint* strides,
+    bool contiguous_rows
+) {
+    simdgroup_float8x8 result;
+    if (contiguous_rows) {
+        simdgroup_load(result, data, strides[0]);
+    } else {
+        simdgroup_load(result, data, strides[1], 0, true);
+    }
+    return result;
+}
+
+// Load a block of a matrix with fewer than 8 rows or columns, and fill the rest of
+// the block with zeros.
+static simdgroup_float8x8 load_partial_block(
+    device const float* data,
+    constant uint* strides,
+    uint rows,
+    uint cols,
+    threadgroup float* temp,
+    uint lane
+) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < BLOCK * BLOCK; i += 32) {
+        uint row = i / BLOCK;
+        uint col = i % BLOCK;
+        bool in_range = row < rows && col < cols;
+        temp[i] = in_range ? data[ulong(row) * strides[0] + ulong(col) * strides[1]] : 0.0f;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 result;
+    simdgroup_load(result, temp, BLOCK);
+    return result;
+}
+
+// Size of the output tiles in the `matmul` kernel, in blocks.
+constant constexpr uint MR = 2;
+constant constexpr uint NR = 4;
+
+// Add `a @ b` to a tile of the output.
+static void multiply_add(
+    thread simdgroup_float8x8 (&acc)[MR][NR],
+    thread const simdgroup_float8x8 (&a)[MR],
+    thread const simdgroup_float8x8 (&b)[NR]
+) {
+    for (uint r = 0; r < MR; r++) {
+        for (uint c = 0; c < NR; c++) {
+            simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);
+        }
+    }
+}
+
 // Compute `a @ b * alpha`.
 //
-// Each threadgroup computes a 32x32 tile of the output. Blocks of the inputs are
-// copied to threadgroup memory, which is faster than reading them from device
-// memory in each SIMD group. There are two SIMD groups, which each compute a
-// 16x32 tile using 8x8 matrices.
+// Each threadgroup computes a 16x32 tile of the output using 8x8 matrices. The
+// depth dimension is divided between the SIMD groups in the threadgroup. This
+// allows enough SIMD groups to run at once when the output is small.
+//
+// The inputs are loaded directly from device memory. On an M3 Pro this is faster
+// than sharing copies in threadgroup memory between SIMD groups, for matrices of
+// all sizes.
+template <uint N_SIMD_GROUPS>
 kernel void matmul(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
     device float* out [[buffer(2)]],
     constant MatMulKernelParams& kernel_params [[buffer(3)]],
     uint3 group [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
     constant MatMulParams& params = kernel_params.matmul;
-    constexpr uint TILE = 32;
-    constexpr uint DEPTH = 16;
-    constexpr uint N_THREADS = 64;
-    // Size of the tile computed by each SIMD group, in 8x8 matrices.
-    constexpr uint MR = 2;
-    constexpr uint NR = 4;
+    constant WindowParams& window = kernel_params.window;
 
-    // Blocks of the inputs. For partial tiles this is also used for the output.
-    threadgroup float block[TILE * TILE];
-    threadgroup float* a_block = block;
-    threadgroup float* b_block = block + TILE * DEPTH;
+    // Results from each SIMD group.
+    threadgroup float4 partial[N_SIMD_GROUPS][MR * NR * BLOCK * BLOCK / 4];
+    // Blocks of the inputs which can't be loaded directly.
+    threadgroup float4 temp[N_SIMD_GROUPS][NR * BLOCK * BLOCK / 4];
+    threadgroup float4* b_block = temp[simd_group];
 
     uint batch = group.z;
     out += ulong(batch) * params.rows * params.cols;
@@ -130,115 +172,191 @@ kernel void matmul(
         batch /= params.batch_shape[dim];
     }
 
-    uint first_row = group.y * TILE;
-    uint first_col = group.x * TILE;
-    uint n_rows = min(TILE, params.rows - first_row);
-    uint n_cols = min(TILE, params.cols - first_col);
-    a += first_row * params.a_strides[0];
-    if (!IS_CONV) {
-        b += first_col * params.b_strides[1];
-    }
-    out += ulong(first_row) * params.cols + first_col;
-
+    Range rows[MR];
+    Range cols[NR];
     simdgroup_float8x8 acc[MR][NR];
     for (uint r = 0; r < MR; r++) {
+        rows[r] = block_range(group.y, r, MR, params.rows);
         for (uint c = 0; c < NR; c++) {
             acc[r][c] = simdgroup_float8x8(0.0f);
         }
     }
-
-    for (uint k = 0; k < params.depth; k += DEPTH) {
-        uint n_depth = min(DEPTH, params.depth - k);
-
-        // Copy blocks of the inputs, using fast paths for blocks which are full
-        // and have contiguous rows.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool a_full = A_ROWS_CONTIGUOUS && n_rows == TILE && n_depth == DEPTH;
-        for (uint i = thread_index; i < TILE * DEPTH / 4; i += N_THREADS) {
-            uint row = i / (DEPTH / 4);
-            uint col = (i % (DEPTH / 4)) * 4;
-            if (a_full) {
-                device const float* src = a + row * params.a_strides[0] + k + col;
-                float4 value = float4(*(device const packed_float4*)src);
-                ((threadgroup float4*)a_block)[i] = value * params.alpha;
-                continue;
-            }
-            float4 value = 0.0f;
-            if (row < n_rows) {
-                device const float* a_row = a + row * params.a_strides[0] + k * params.a_strides[1];
-                value = load_row4(a_row, col, n_depth, params.a_strides[1], A_ROWS_CONTIGUOUS);
-            }
-            ((threadgroup float4*)a_block)[i] = value * params.alpha;
-        }
-        bool b_full = B_ROWS_CONTIGUOUS && n_cols == TILE && n_depth == DEPTH;
-        for (uint i = thread_index; i < DEPTH * TILE / 4; i += N_THREADS) {
-            uint row = i / (TILE / 4);
-            uint col = (i % (TILE / 4)) * 4;
-            if (IS_CONV) {
-                float4 value = 0.0f;
-                if (row < n_depth && col < n_cols) {
-                    value = load_image4(b, k + row, first_col + col, params.cols, kernel_params.window);
-                }
-                ((threadgroup float4*)b_block)[i] = value;
-                continue;
-            }
-            if (b_full) {
-                device const float* src = b + (k + row) * params.b_strides[0] + col;
-                ((threadgroup float4*)b_block)[i] = float4(*(device const packed_float4*)src);
-                continue;
-            }
-            float4 value = 0.0f;
-            if (row < n_depth) {
-                device const float* b_row = b + ulong(k + row) * params.b_strides[0];
-                value = load_row4(b_row, col, n_cols, params.b_strides[1], B_ROWS_CONTIGUOUS);
-            }
-            ((threadgroup float4*)b_block)[i] = value;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint d = 0; d < DEPTH; d += 8) {
-            simdgroup_float8x8 a_mat[MR];
-            simdgroup_float8x8 b_mat[NR];
-            for (uint r = 0; r < MR; r++) {
-                simdgroup_load(a_mat[r], a_block + (simd_group * MR + r) * 8 * DEPTH + d, DEPTH);
-            }
-            for (uint c = 0; c < NR; c++) {
-                simdgroup_load(b_mat[c], b_block + d * TILE + c * 8, TILE);
-            }
-            for (uint r = 0; r < MR; r++) {
-                for (uint c = 0; c < NR; c++) {
-                    simdgroup_multiply_accumulate(acc[r][c], a_mat[r], b_mat[c], acc[r][c]);
-                }
-            }
-        }
+    for (uint c = 0; c < NR; c++) {
+        cols[c] = block_range(group.x, c, NR, params.cols);
     }
 
-    if (n_rows == TILE && n_cols == TILE) {
+    uint n_blocks = (params.depth + BLOCK - 1) / BLOCK;
+    uint chunk = (n_blocks + N_SIMD_GROUPS - 1) / N_SIMD_GROUPS;
+    uint first_block = simd_group * chunk;
+    uint end_block = min(n_blocks, first_block + chunk);
+
+    // Get the position of each block, relative to the first row and column. This is
+    // faster if the offsets don't depend on `rows` and `cols`.
+    ulong first_depth = ulong(first_block) * BLOCK;
+    device const float* a_data =
+        a + ulong(rows[0].start) * params.a_strides[0] + first_depth * params.a_strides[1];
+    device const float* b_data =
+        b + first_depth * params.b_strides[0] + ulong(cols[0].start) * params.b_strides[1];
+    uint a_offsets[MR];
+    uint b_offsets[NR];
+    for (uint r = 0; r < MR; r++) {
+        a_offsets[r] = (SMALL_OUTPUT ? rows[r].start - rows[0].start : r * BLOCK) * params.a_strides[0];
+    }
+    for (uint c = 0; c < NR; c++) {
+        uint col = SMALL_OUTPUT ? cols[c].start - cols[0].start : c * BLOCK;
+        b_offsets[c] = B_ROWS_CONTIGUOUS ? col : col * params.b_strides[1];
+    }
+
+    // For convolutions, each thread loads 4 columns from the same row of two of
+    // the blocks of `b`. Get the positions in the image for these columns, and the
+    // position in the kernel for the row. If a position in the image is negative,
+    // it wraps to a large value.
+    uint b_row = lane % 16 / 2;
+    uint4 image_y[2];
+    uint4 image_x[2];
+    bool4 valid_cols[2];
+    uint channel = 0;
+    uint kernel_y = 0;
+    uint kernel_x = 0;
+    uint kernel_size = window.kernel_h * window.kernel_w;
+    if (IS_CONV) {
+        for (uint i = 0; i < 2; i++) {
+            Range range = cols[lane / 16 + i * 2];
+            uint4 offset = lane % 2 * 4 + uint4(0, 1, 2, 3);
+            uint4 col = range.start + offset;
+            valid_cols[i] = offset < range.size;
+            image_y[i] = col / window.out_w * window.stride_y - window.pad_top;
+            image_x[i] = col % window.out_w * window.stride_x - window.pad_left;
+        }
+        uint k = first_block * BLOCK + b_row;
+        channel = k / kernel_size;
+        kernel_y = k % kernel_size / window.kernel_w;
+        kernel_x = k % window.kernel_w;
+    }
+    // Change in the position in the kernel between blocks. Adding this avoids
+    // division, which is slow.
+    uint channel_step = IS_CONV ? BLOCK / kernel_size : 0;
+    uint kernel_y_step = IS_CONV ? BLOCK % kernel_size / window.kernel_w : 0;
+    uint kernel_x_step = IS_CONV ? BLOCK % window.kernel_w : 0;
+
+    for (uint block = first_block; block < end_block; block++) {
+        uint depth = PARTIAL_DEPTH ? min(BLOCK, params.depth - block * BLOCK) : BLOCK;
+        simdgroup_float8x8 a_mat[MR];
+        simdgroup_float8x8 b_mat[NR];
+        if (IS_CONV) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            device const float* image = b + channel * window.in_h * window.in_w;
+            for (uint i = 0; i < 2; i++) {
+                uint4 y = image_y[i] + kernel_y * window.dilation_y;
+                uint4 x = image_x[i] + kernel_x * window.dilation_x;
+                bool4 valid = valid_cols[i] && y < window.in_h && x < window.in_w && b_row < depth;
+                // Load from the start if a position is invalid. This is faster than
+                // branching.
+                uint4 index = select(uint4(0), y * window.in_w + x, valid);
+                device const float* src = b_row < depth ? image : b;
+                float4 value = float4(src[index[0]], src[index[1]], src[index[2]], src[index[3]]);
+                uint block_index = lane / 16 + i * 2;
+                b_block[block_index * 16 + lane % 16] = select(float4(0.0f), value, valid);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint c = 0; c < NR; c++) {
+                simdgroup_load(b_mat[c], (threadgroup float*)(b_block + c * 16), BLOCK);
+            }
+
+            channel += channel_step;
+            kernel_y += kernel_y_step;
+            kernel_x += kernel_x_step;
+            if (kernel_x >= window.kernel_w) {
+                kernel_x -= window.kernel_w;
+                kernel_y++;
+            }
+            if (kernel_y >= window.kernel_h) {
+                kernel_y -= window.kernel_h;
+                channel++;
+            }
+        }
+
+        bool full_blocks = !SMALL_OUTPUT || (params.rows >= BLOCK && (IS_CONV || params.cols >= BLOCK));
+        if (full_blocks && depth == BLOCK) {
+            for (uint r = 0; r < MR; r++) {
+                a_mat[r] = load_block(a_data + a_offsets[r], params.a_strides, A_ROWS_CONTIGUOUS);
+            }
+            for (uint c = 0; c < NR && !IS_CONV; c++) {
+                b_mat[c] = load_block(b_data + b_offsets[c], params.b_strides, B_ROWS_CONTIGUOUS);
+            }
+            multiply_add(acc, a_mat, b_mat);
+        } else {
+            threadgroup float* block_temp = (threadgroup float*)b_block;
+            for (uint r = 0; r < MR; r++) {
+                a_mat[r] = load_partial_block(
+                    a_data + a_offsets[r], params.a_strides, rows[r].size, depth, block_temp, lane
+                );
+            }
+            for (uint c = 0; c < NR && !IS_CONV; c++) {
+                b_mat[c] = load_partial_block(
+                    b_data + b_offsets[c], params.b_strides, depth, cols[c].size, block_temp, lane
+                );
+            }
+            multiply_add(acc, a_mat, b_mat);
+        }
+        a_data += ulong(BLOCK) * params.a_strides[1];
+        b_data += ulong(BLOCK) * params.b_strides[0];
+    }
+
+    bool full_tile = (group.y + 1) * MR * BLOCK <= params.rows && (group.x + 1) * NR * BLOCK <= params.cols;
+    if (N_SIMD_GROUPS == 1 && full_tile && params.alpha == 1.0f) {
         for (uint r = 0; r < MR; r++) {
             for (uint c = 0; c < NR; c++) {
-                ulong row = (simd_group * MR + r) * 8;
-                simdgroup_store(acc[r][c], out + row * params.cols + c * 8, params.cols);
+                device float* dest = out + ulong(rows[r].start) * params.cols + cols[c].start;
+                simdgroup_store(acc[r][c], dest, params.cols);
             }
         }
         return;
     }
 
-    // Copy the part of the tile that is inside the output.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Add the results from each SIMD group.
     for (uint r = 0; r < MR; r++) {
         for (uint c = 0; c < NR; c++) {
-            simdgroup_store(acc[r][c], block + (simd_group * MR + r) * 8 * TILE + c * 8, TILE);
+            threadgroup float* dest = (threadgroup float*)(partial[simd_group] + (r * NR + c) * 16);
+            simdgroup_store(acc[r][c], dest, BLOCK);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = thread_index; i < TILE * TILE; i += N_THREADS) {
-        uint row = i / TILE;
-        uint col = i % TILE;
-        if (row < n_rows && col < n_cols) {
-            out[ulong(row) * params.cols + col] = block[i];
+    for (uint i = simd_group * 32 + lane; i < MR * NR * 16; i += N_SIMD_GROUPS * 32) {
+        float4 sum = 0.0f;
+        for (uint j = 0; j < N_SIMD_GROUPS; j++) {
+            sum += partial[j][i];
+        }
+        sum *= params.alpha;
+
+        // Store elements that are inside the output and are not also part of the
+        // previous block.
+        uint r = i / 16 / NR;
+        uint c = i / 16 % NR;
+        uint row = rows[r].start + i % 16 / 2;
+        uint col = cols[c].start + i % 2 * 4;
+        if (row < rows[r].first_new || row >= params.rows) {
+            continue;
+        }
+        device float* dest = out + ulong(row) * params.cols + col;
+        if (col >= cols[c].first_new && col + 4 <= params.cols) {
+            *(device packed_float4*)dest = sum;
+            continue;
+        }
+        for (uint j = 0; j < 4; j++) {
+            if (col + j >= cols[c].first_new && col + j < params.cols) {
+                dest[j] = sum[j];
+            }
         }
     }
 }
+
+// The number of SIMD groups is a template parameter so that no more threadgroup
+// memory is allocated than needed. Using more than needed reduces the number of
+// threadgroups which run at once.
+template [[host_name("matmul_1")]] kernel decltype(matmul<1>) matmul<1>;
+template [[host_name("matmul_2")]] kernel decltype(matmul<2>) matmul<2>;
+template [[host_name("matmul_4")]] kernel decltype(matmul<4>) matmul<4>;
 
 // Number of SIMD groups in each threadgroup in `matmul_few_rows`.
 constant constexpr uint FEW_ROWS_SIMD_GROUPS = 16;
