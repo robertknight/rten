@@ -87,8 +87,10 @@ const FEW_ROWS_SIMD_GROUPS: usize = 16;
 
 /// Number of operations to record before starting to run them.
 ///
-/// Smaller values allow the GPU to start sooner, but add overhead.
-const OPS_PER_COMMAND_BUFFER: usize = 64;
+/// Smaller values allow the GPU to start sooner, but add overhead. The first command buffer
+/// has the minimum number, so that the GPU is not idle for long, and later ones have more.
+const MIN_OPS_PER_COMMAND_BUFFER: usize = 8;
+const MAX_OPS_PER_COMMAND_BUFFER: usize = 64;
 
 /// Return the maximum number of SIMD groups that work together on a row.
 ///
@@ -515,7 +517,9 @@ impl MetalCommands<'_> {
         }
 
         current.n_ops += 1;
-        if current.n_ops >= OPS_PER_COMMAND_BUFFER {
+        let max_ops = (MIN_OPS_PER_COMMAND_BUFFER * (self.command_buffers.len() + 1))
+            .min(MAX_OPS_PER_COMMAND_BUFFER);
+        if current.n_ops >= max_ops {
             self.submit();
         }
         Ok(())
