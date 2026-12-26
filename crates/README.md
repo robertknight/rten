@@ -13,6 +13,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | [rten-gpu](rten-gpu/) | Parts of GPU support which are the same for all types of GPU |
 | [rten-metal](rten-metal/) | Kernels for Apple GPUs using Metal |
 | [rten-cuda](rten-cuda/) | Kernels for NVIDIA GPUs using CUDA |
+| [rten-cutile](rten-cutile/) | Kernels for NVIDIA GPUs using cuTile Rust |
 | [rten-vulkan](rten-vulkan/) | Kernels for GPUs using Vulkan |
 | [rten-fft](rten-fft/) | SIMD-vectorized Fast Fourier Transform |
 | [rten-gemm](rten-gemm/) | Matrix multiplication kernels optimized for machine learning workloads |

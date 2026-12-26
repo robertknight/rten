@@ -36,6 +36,9 @@ members = [
   "crates/rten-testing",
   "crates/rten-wgsl",
 ]
+# This is excluded because it can't be built without headers from the CUDA toolkit. It can
+# still be used by enabling the "cutile" feature of the rten crate.
+exclude = ["crates/rten-cutile"]
 default-members = [
   "crates/rten",
   "crates/rten-imageproc",

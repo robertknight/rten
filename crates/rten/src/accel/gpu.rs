@@ -18,6 +18,8 @@ mod operators;
 pub enum GpuBackend {
     #[cfg(feature = "cuda")]
     Cuda,
+    #[cfg(feature = "cutile")]
+    Cutile,
     #[cfg(feature = "metal")]
     Metal,
     #[cfg(feature = "vulkan")]
@@ -27,7 +29,8 @@ pub enum GpuBackend {
 impl GpuBackend {
     /// Backends to try if one is not specified, in order of preference.
     ///
-    /// Vulkan is last because it is usually slower than the others.
+    /// Vulkan is last because it is usually slower than the others. cuTile is not included
+    /// because it is experimental.
     const AUTOMATIC: &[GpuBackend] = &[
         #[cfg(feature = "metal")]
         Self::Metal,
@@ -54,6 +57,8 @@ impl GpuBackend {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda => Ok(Arc::new(rten_cuda::CudaDevice::new()?)),
+            #[cfg(feature = "cutile")]
+            Self::Cutile => Ok(Arc::new(rten_cutile::CutileDevice::new()?)),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
             #[cfg(all(feature = "metal", not(target_os = "macos")))]

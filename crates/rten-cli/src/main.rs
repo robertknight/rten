@@ -60,7 +60,7 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on an accelerator using "ane", "cuda", "metal", "mpsgraph" or "vulkan", or "auto" to use the first type of GPU that is available.
+    /// run supported parts of the model on an accelerator using "ane", "cuda", "cutile", "metal", "mpsgraph" or "vulkan", or "auto" to use the first type of GPU that is available.
     ///
     /// Each backend requires the crate feature with the same name. "ane" and "mpsgraph" are experimental.
     #[argh(option)]
@@ -476,6 +476,7 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
     not(any(
         feature = "ane",
         feature = "cuda",
+        feature = "cutile",
         feature = "metal",
         feature = "mpsgraph",
         feature = "vulkan"
@@ -486,6 +487,7 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
     #[cfg(any(
         feature = "ane",
         feature = "cuda",
+        feature = "cutile",
         feature = "metal",
         feature = "mpsgraph",
         feature = "vulkan"
@@ -494,6 +496,7 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
     #[cfg(any(
         feature = "ane",
         feature = "cuda",
+        feature = "cutile",
         feature = "metal",
         feature = "mpsgraph",
         feature = "vulkan"
@@ -508,6 +511,8 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
         "ane" => model_opts.backend(options.backend(Backend::Ane)),
         #[cfg(feature = "cuda")]
         "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
+        #[cfg(feature = "cutile")]
+        "cutile" => model_opts.backend(options.backend(Backend::Cutile)),
         #[cfg(feature = "metal")]
         "metal" => model_opts.backend(options.backend(Backend::Metal)),
         #[cfg(feature = "mpsgraph")]
@@ -520,14 +525,14 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
                     .to_string(),
             );
         }
-        "ane" | "cuda" | "metal" | "mpsgraph" | "vulkan" => {
+        "ane" | "cuda" | "cutile" | "metal" | "mpsgraph" | "vulkan" => {
             return Err(format!(
                 "`--backend {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --backend argument. Valid options are \"auto\", \"ane\", \"cuda\", \"metal\", \"mpsgraph\" or \"vulkan\""
+                "Invalid --backend argument. Valid options are \"auto\", \"ane\", \"cuda\", \"cutile\", \"metal\", \"mpsgraph\" or \"vulkan\""
                     .to_string(),
             );
         }

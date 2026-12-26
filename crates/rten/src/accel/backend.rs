@@ -41,6 +41,14 @@ pub enum Backend {
     #[cfg(feature = "cuda")]
     Cuda,
 
+    /// Use NVIDIA GPUs, with kernels written using NVIDIA's cuTile library.
+    ///
+    /// **This is experimental**. Version 13.2 or later of the CUDA toolkit must be installed.
+    /// The first time that a model is run is slow, because kernels are compiled when they
+    /// are first used. Compiled kernels are stored in `~/.cache/cutile`.
+    #[cfg(feature = "cutile")]
+    Cutile,
+
     /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
@@ -98,7 +106,7 @@ impl BackendOptions {
     /// This is faster, but less accurate. It rounds inputs to about 3 significant
     /// digits. The default is false.
     ///
-    /// This only affects the CUDA backend, with GPUs based on the Ampere
+    /// This only affects the CUDA and cuTile backends, with GPUs based on the Ampere
     /// architecture or later.
     pub fn tf32(mut self, enable: bool) -> Self {
         self.tf32 = enable;
@@ -138,6 +146,8 @@ pub fn accelerate_graph(
         Backend::Ane => Ok(()),
         #[cfg(feature = "cuda")]
         Backend::Cuda => use_gpu(graph, Some(gpu::GpuBackend::Cuda)),
+        #[cfg(feature = "cutile")]
+        Backend::Cutile => use_gpu(graph, Some(gpu::GpuBackend::Cutile)),
         #[cfg(feature = "metal")]
         Backend::Metal => use_gpu(graph, Some(gpu::GpuBackend::Metal)),
         #[cfg(all(feature = "mpsgraph", target_os = "macos", target_arch = "aarch64"))]

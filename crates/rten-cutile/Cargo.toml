@@ -1,0 +1,23 @@
+[package]
+name = "rten-cutile"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Kernels for NVIDIA GPUs using cuTile Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[dependencies]
+rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
+
+# Building `cuda-bindings`, which these use, requires headers from the CUDA toolkit.
+cuda-async = "0.5.1"
+cuda-core = "0.5.1"
+cutile = "0.5.1"
+
+[dev-dependencies]
+rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+
+[lints.clippy]
+uninlined_format_args = "allow"
