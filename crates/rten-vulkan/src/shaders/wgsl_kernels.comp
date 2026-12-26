@@ -374,57 +374,6 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_conv_transpose
-BUFFER(0, Floats, a);
-BUFFER(1, Floats, weights);
-BUFFER(2, OutFloats, result);
-layout(push_constant, scalar) uniform Push {
-    uint START_a;
-    uint START_weights;
-    uint START_result;
-    WindowParams params;
-    uvec3 grid;
-};
-
-void main() {
-    uvec3 pos;
-    if (!grid_position(grid, pos)) {
-        return;
-    }
-    float sum = 0.0f;
-    uint c = 0u;
-    uint ky = 0u;
-    uint kx = 0u;
-    uint batch = pos.z / params.out_channels;
-    uint channel = pos.z % params.out_channels;
-    uint image_len = params.in_h * params.in_w;
-    uint kernel_len = params.kernel_h * params.kernel_w;
-    uint y = pos.y + params.pad_top;
-    uint x = pos.x + params.pad_left;
-    uint ky_end = min(params.kernel_h, y + 1u);
-    uint kx_end = min(params.kernel_w, x + 1u);
-    for (; c < params.in_channels; c = c + 1u) {
-        uint image = (batch * params.in_channels + c) * image_len;
-        uint kernel_ = (c * params.out_channels + channel) * kernel_len;
-        ky = y % params.stride_y;
-        for (; ky < ky_end; ky = ky + params.stride_y) {
-            uint in_y = (y - ky) / params.stride_y;
-            if (in_y >= params.in_h) {
-                continue;
-            }
-            kx = x % params.stride_x;
-            for (; kx < kx_end; kx = kx + params.stride_x) {
-                uint in_x = (x - kx) / params.stride_x;
-                if (in_x < params.in_w) {
-                    sum = sum + load(a, image + in_y * params.in_w + in_x) * load(weights, kernel_ + ky * params.kernel_w + kx);
-                }
-            }
-        }
-    }
-    store(result, (pos.z * params.out_h + pos.y) * params.out_w + pos.x, sum);
-}
-#endif
-
 #ifdef KERNEL_pool
 BUFFER(0, Floats, a);
 BUFFER(1, OutFloats, result);
@@ -538,6 +487,49 @@ void main() {
     uint kernel_len = params.kernel_h * params.kernel_w;
     uint n_cols = params.out_h * params.out_w;
     store(result, (pos.z * kernel_len + pos.y) * n_cols + pos.x, value);
+}
+#endif
+
+#ifdef KERNEL_col2im
+BUFFER(0, Floats, a);
+BUFFER(1, OutFloats, result);
+layout(push_constant, scalar) uniform Push {
+    uint START_a;
+    uint START_result;
+    WindowParams params;
+    uvec3 grid;
+};
+
+void main() {
+    uvec3 pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    float sum = 0.0f;
+    uint ky = 0u;
+    uint kx = 0u;
+    uint n_cols = params.in_h * params.in_w;
+    uint matrix = pos.z * params.kernel_h * params.kernel_w;
+    uint y = pos.y + params.pad_top;
+    uint x = pos.x + params.pad_left;
+    uint ky_end = min(params.kernel_h, y + 1u);
+    uint kx_end = min(params.kernel_w, x + 1u);
+    ky = y % params.stride_y;
+    for (; ky < ky_end; ky = ky + params.stride_y) {
+        uint in_y = (y - ky) / params.stride_y;
+        if (in_y >= params.in_h) {
+            continue;
+        }
+        kx = x % params.stride_x;
+        for (; kx < kx_end; kx = kx + params.stride_x) {
+            uint in_x = (x - kx) / params.stride_x;
+            if (in_x < params.in_w) {
+                uint row = matrix + ky * params.kernel_w + kx;
+                sum = sum + load(a, row * n_cols + in_y * params.in_w + in_x);
+            }
+        }
+    }
+    store(result, (pos.z * params.out_h + pos.y) * params.out_w + pos.x, sum);
 }
 #endif
 

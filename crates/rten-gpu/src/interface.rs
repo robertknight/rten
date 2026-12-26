@@ -353,14 +353,14 @@ pub(crate) const GATHER: KernelDef<GatherParams, 3> =
     KernelDef::new("gather", Elements, [Floats, Ints, OutFloats]);
 pub(crate) const CONV_DEPTHWISE: KernelDef<WindowParams, 3> =
     KernelDef::new("conv_depthwise", Elements, [Floats, Floats, OutFloats]);
-pub(crate) const CONV_TRANSPOSE: KernelDef<WindowParams, 3> =
-    KernelDef::new("conv_transpose", Elements, [Floats, Floats, OutFloats]);
 pub(crate) const POOL: KernelDef<WindowParams, 2> =
     KernelDef::new("pool", Elements, [Floats, OutFloats]);
 pub(crate) const RESIZE_LINEAR: KernelDef<ResizeParams, 2> =
     KernelDef::new("resize_linear", Elements, [Floats, OutFloats]);
 pub(crate) const IM2COL: KernelDef<WindowParams, 2> =
     KernelDef::new("im2col", Elements, [Floats, OutFloats]);
+pub(crate) const COL2IM: KernelDef<WindowParams, 2> =
+    KernelDef::new("col2im", Elements, [Floats, OutFloats]);
 pub(crate) const REDUCE: KernelDef<ReduceParams, 2> =
     KernelDef::new("reduce", Rows, [Floats, OutFloats]);
 pub(crate) const SOFTMAX: KernelDef<SoftmaxParams, 3> =
@@ -386,10 +386,10 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
         FILL.signature(),
         GATHER.signature(),
         CONV_DEPTHWISE.signature(),
-        CONV_TRANSPOSE.signature(),
         POOL.signature(),
         RESIZE_LINEAR.signature(),
         IM2COL.signature(),
+        COL2IM.signature(),
         REDUCE.signature(),
         SOFTMAX.signature(),
         LAYER_NORM.signature(),
@@ -419,10 +419,10 @@ pub fn wgsl_sources() -> [String; 13] {
         include_str!("wgsl/fill.wgsl"),
         include_str!("wgsl/gather.wgsl"),
         include_str!("wgsl/conv_depthwise.wgsl"),
-        include_str!("wgsl/conv_transpose.wgsl"),
         include_str!("wgsl/pool.wgsl"),
         include_str!("wgsl/resize_linear.wgsl"),
         include_str!("wgsl/im2col.wgsl"),
+        include_str!("wgsl/col2im.wgsl"),
         concat!(
             include_str!("wgsl/rows.wgsl"),
             include_str!("wgsl/reduce.wgsl")

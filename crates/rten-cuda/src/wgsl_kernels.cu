@@ -337,51 +337,6 @@ extern "C" __global__ void conv_depthwise(
     result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
 }
 
-extern "C" __global__ void conv_transpose(
-    Floats a,
-    Floats weights,
-    OutFloats result,
-    const WindowParams params,
-    int variant,
-    Grid grid
-) {
-    Grid pos;
-    if (!grid_position(grid, pos)) {
-        return;
-    }
-    float sum = 0.0f;
-    uint c = 0u;
-    uint ky = 0u;
-    uint kx = 0u;
-    uint batch = pos.z / params.out_channels;
-    uint channel = pos.z % params.out_channels;
-    uint image_len = params.in_h * params.in_w;
-    uint kernel_len = params.kernel_h * params.kernel_w;
-    uint y = pos.y + params.pad_top;
-    uint x = pos.x + params.pad_left;
-    uint ky_end = min(params.kernel_h, y + 1u);
-    uint kx_end = min(params.kernel_w, x + 1u);
-    for (; c < params.in_channels; c = c + 1u) {
-        uint image = (batch * params.in_channels + c) * image_len;
-        uint kernel_ = (c * params.out_channels + channel) * kernel_len;
-        ky = y % params.stride_y;
-        for (; ky < ky_end; ky = ky + params.stride_y) {
-            uint in_y = (y - ky) / params.stride_y;
-            if (in_y >= params.in_h) {
-                continue;
-            }
-            kx = x % params.stride_x;
-            for (; kx < kx_end; kx = kx + params.stride_x) {
-                uint in_x = (x - kx) / params.stride_x;
-                if (in_x < params.in_w) {
-                    sum = sum + a[image + in_y * params.in_w + in_x] * weights[kernel_ + ky * params.kernel_w + kx];
-                }
-            }
-        }
-    }
-    result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
-}
-
 extern "C" __global__ void pool(
     Floats a,
     OutFloats result,
@@ -481,6 +436,44 @@ extern "C" __global__ void im2col(
     uint kernel_len = params.kernel_h * params.kernel_w;
     uint n_cols = params.out_h * params.out_w;
     result[(pos.z * kernel_len + pos.y) * n_cols + pos.x] = value;
+}
+
+extern "C" __global__ void col2im(
+    Floats a,
+    OutFloats result,
+    const WindowParams params,
+    int variant,
+    Grid grid
+) {
+    Grid pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    float sum = 0.0f;
+    uint ky = 0u;
+    uint kx = 0u;
+    uint n_cols = params.in_h * params.in_w;
+    uint matrix = pos.z * params.kernel_h * params.kernel_w;
+    uint y = pos.y + params.pad_top;
+    uint x = pos.x + params.pad_left;
+    uint ky_end = min(params.kernel_h, y + 1u);
+    uint kx_end = min(params.kernel_w, x + 1u);
+    ky = y % params.stride_y;
+    for (; ky < ky_end; ky = ky + params.stride_y) {
+        uint in_y = (y - ky) / params.stride_y;
+        if (in_y >= params.in_h) {
+            continue;
+        }
+        kx = x % params.stride_x;
+        for (; kx < kx_end; kx = kx + params.stride_x) {
+            uint in_x = (x - kx) / params.stride_x;
+            if (in_x < params.in_w) {
+                uint row = matrix + ky * params.kernel_w + kx;
+                sum = sum + a[row * n_cols + in_y * params.in_w + in_x];
+            }
+        }
+    }
+    result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
 }
 
 static __shared__ float reduce_partial[256];

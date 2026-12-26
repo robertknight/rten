@@ -5,7 +5,7 @@ use crate::device::{Conv, Grid, MatMul};
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
-    BINARY, CONV_DEPTHWISE, CONV_TRANSPOSE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
+    BINARY, COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
     GatherParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE, RESIZE_LINEAR,
     ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY, WindowParams,
 };
@@ -685,20 +685,27 @@ impl Encoder<'_> {
         if window.dilations != [1, 1] {
             return Err(GpuError::Unsupported("dilated transposed conv"));
         }
-        let a = self.contiguous(a)?;
-        let weights = self.contiguous(weights)?;
         let [out_h, out_w] = window.out_size;
-        let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
         let params = WindowParams::new(
             [in_channels, in_h, in_w],
             out_channels,
             [kernel_h, kernel_w],
             window,
         )?;
+
+        // Multiply each input position by the kernels, then add the products which
+        // contribute to each output position.
+        let kernel_len = kernel_h * kernel_w;
+        let a = self.reshape(a, &[batch, in_channels, in_h * in_w])?;
+        let weights = self
+            .reshape(weights, &[in_channels, out_channels * kernel_len])?
+            .permute(&[1, 0])?;
+        let columns = self.matmul(&weights, &a, 1.)?;
+        let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
         self.dispatch(
-            &CONV_TRANSPOSE,
+            &COL2IM,
             0,
-            [&a, &weights, &out],
+            [&columns, &out],
             &params,
             Grid::Elements([out_w, out_h, batch * out_channels]),
         )?;
