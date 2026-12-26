@@ -430,26 +430,36 @@ kernel void matmul_few_rows(
     a += group.y * params.a_strides[0];
 
     if (B_ROWS_CONTIGUOUS) {
-        // Each thread computes part of the sum for 4 columns.
+        // Each thread computes part of the sum for 4 columns. If there are few columns then
+        // several threads in each SIMD group compute parts of the same sum.
         threadgroup float4 partial[FEW_ROWS_SIMD_GROUPS][32];
 
-        uint col = (group.x * width + lane) * 4;
+        uint col_blocks = (params.cols + 3) / 4;
+        uint n_parts = max(width / col_blocks, 1u);
+        uint lane_cols = n_parts > 1 ? col_blocks : width;
+        uint part = lane / lane_cols;
+        uint col = part < n_parts ? (group.x * width + lane % lane_cols) * 4 : params.cols;
         uint n_cols = col < params.cols ? min(4u, params.cols - col) : 0;
         b += col;
         float4 acc = 0.0f;
         if (n_cols > 0) {
-            uint chunk = (params.depth + FEW_ROWS_SIMD_GROUPS - 1) / FEW_ROWS_SIMD_GROUPS;
-            uint end = min(params.depth, (simd_group + 1) * chunk);
-            for (uint k = simd_group * chunk; k < end; k++) {
+            uint n_chunks = FEW_ROWS_SIMD_GROUPS * n_parts;
+            uint chunk = (params.depth + n_chunks - 1) / n_chunks;
+            uint start = (simd_group * n_parts + part) * chunk;
+            uint end = min(params.depth, start + chunk);
+            for (uint k = start; k < end; k++) {
                 device const float* b_row = b + ulong(k) * params.b_strides[0];
                 acc += a[k * params.a_strides[1]] * load_row4(b_row, 0, n_cols, 1, true);
             }
         }
         partial[simd_group][lane] = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_group == 0) {
-            for (uint i = 1; i < FEW_ROWS_SIMD_GROUPS; i++) {
-                acc += partial[i][lane];
+        if (simd_group == 0 && part == 0) {
+            acc = 0.0f;
+            for (uint i = 0; i < FEW_ROWS_SIMD_GROUPS; i++) {
+                for (uint j = 0; j < n_parts; j++) {
+                    acc += partial[i][lane + j * lane_cols];
+                }
             }
             acc *= params.alpha;
             if (HAS_ROW_BIAS) {

@@ -254,6 +254,33 @@ impl Tensor {
         })
     }
 
+    /// Change the shape by adding and removing dimensions of size one.
+    pub(crate) fn replace_unit_dims(&self, shape: &[usize]) -> Result<Tensor, GpuError> {
+        let mut dims = self
+            .shape
+            .iter()
+            .zip(&self.strides)
+            .filter(|(size, _)| **size != 1);
+        let mut strides = Vec::with_capacity(shape.len());
+        for &size in shape {
+            strides.push(match size {
+                1 => 0,
+                _ => match dims.next() {
+                    Some((&dim_size, &stride)) if dim_size == size => stride,
+                    _ => return Err(GpuError::InvalidArgument("shapes don't match")),
+                },
+            });
+        }
+        if dims.next().is_some() {
+            return Err(GpuError::InvalidArgument("shapes don't match"));
+        }
+        Ok(Tensor {
+            shape: shape.to_vec(),
+            strides,
+            ..self.clone()
+        })
+    }
+
     /// Remove a dimension of size one.
     ///
     /// Fails if the dimension has a different size.

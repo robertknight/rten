@@ -8,7 +8,7 @@ use crate::interface::{
     AttentionParams, BINARY, CONV_DEPTHWISE, ElementwiseParams, MatMulParams, SOFTMAX,
     SoftmaxParams, WindowParams,
 };
-use crate::kernels::DEPTHWISE_HAS_BIAS;
+use crate::kernels::{DEPTHWISE_HAS_BIAS, binary_params};
 use crate::rows::SoftmaxOp;
 use crate::tensor::Tensor;
 
@@ -87,6 +87,9 @@ pub(crate) enum Computation {
         a: Tensor,
         b: Tensor,
         bias: Option<Bias>,
+
+        /// This has the same shape as the output. If it is not contiguous, it is added by a
+        /// separate command.
         addend: Option<Tensor>,
         params: MatMulParams,
     },
@@ -213,7 +216,55 @@ impl PendingOp {
             Computation::Conv { addend, .. } | Computation::MatMul { addend, .. }
                 if addend.is_none() =>
             {
-                *addend = Some(other.clone());
+                *addend = Some(other.with_shape(self.out.shape()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Add `mask` to the scores in attention, if this operation computes the scores.
+    ///
+    /// `mask` is broadcast to the shape of `scores`, which must have the same elements as the
+    /// output. `use_attention` returns true if the backend can combine a matrix
+    /// multiplication and mask with later operations.
+    ///
+    /// Returns true if successful. In that case this operation must run after the one that
+    /// computes `mask`.
+    pub fn set_mask(
+        &mut self,
+        mask: &Tensor,
+        scores: &Tensor,
+        use_attention: impl Fn(&ScoreInputs, &Tensor) -> bool,
+    ) -> bool {
+        if self.activation != UnaryOp::Identity
+            || !scores.has_same_data(&self.out)
+            || mask.shares_buffer(&self.out)
+        {
+            return false;
+        }
+        let Computation::MatMul {
+            a,
+            b,
+            bias: None,
+            addend: addend @ None,
+            params,
+        } = &mut self.computation
+        else {
+            return false;
+        };
+        let inputs = ScoreInputs {
+            q: a.clone(),
+            k: b.clone(),
+            params: *params,
+        };
+        // The scores can have been reshaped to add or remove a batch dimension.
+        let mask = mask
+            .broadcast(scores.shape())
+            .and_then(|mask| mask.replace_unit_dims(self.out.shape()));
+        match mask {
+            Ok(mask) if use_attention(&inputs, &mask) => {
+                *addend = Some(mask);
                 true
             }
             _ => false,
@@ -342,6 +393,11 @@ impl PendingOp {
                     addend,
                     params,
                 } => {
+                    // A mask which was not combined with a softmax must be added separately.
+                    let (contiguous_addend, mask) = match addend {
+                        Some(addend) if !addend.is_contiguous() => (None, Some(addend)),
+                        addend => (addend.as_ref(), None),
+                    };
                     let op = MatMul {
                         a: a.data(),
                         b: b.data(),
@@ -350,11 +406,26 @@ impl PendingOp {
                             Bias::Rows(bias) => MatMulBias::Rows(bias.data()),
                             Bias::Columns(bias) => MatMulBias::Columns(bias.data()),
                         }),
-                        addend: addend.as_ref().map(|addend| addend.data()),
-                        activation,
+                        addend: contiguous_addend.map(|addend| addend.data()),
+                        activation: if mask.is_some() {
+                            UnaryOp::Identity
+                        } else {
+                            activation
+                        },
                         params: *params,
                     };
-                    commands.matmul(&op, pool)
+                    commands.matmul(&op, pool)?;
+                    let Some(mask) = mask else {
+                        return Ok(());
+                    };
+                    let (params, grid) = binary_params(&self.out, &self.out, mask)?;
+                    let params = ElementwiseParams {
+                        args: activation.args(),
+                        ..params
+                    };
+                    let variant = BinaryOp::Add.code() | (activation.code() << 8);
+                    // Each thread reads and then writes one element of the output.
+                    BINARY.dispatch(commands, variant, [out, mask.data(), out], &params, grid)
                 }
             }
         }

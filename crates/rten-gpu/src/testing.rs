@@ -35,6 +35,7 @@ macro_rules! device_tests {
             test_select
             test_softmax
             test_attention
+            test_attention_mask
             test_addend
             test_gru
             test_timings
@@ -761,6 +762,65 @@ pub fn test_softmax(device: &dyn Device) {
     assert!(max_diff(&result, &expected) < 1e-6);
 }
 
+/// Test attention where a mask is added to the scores by a separate operation.
+pub fn test_attention_mask(device: &dyn Device) {
+    let (heads, rows, keys, depth) = (3, 40, 70, 64);
+    let tensor = |shape: &[usize], seed| {
+        device
+            .tensor(&values(shape.iter().product(), seed), shape)
+            .unwrap()
+    };
+    let q = tensor(&[heads, rows, depth], 1);
+    let k = tensor(&[heads, depth, keys], 2);
+    let v = tensor(&[heads, keys, depth], 3);
+
+    // The mask has a batch dimension that the scores don't.
+    for mask_shape in [
+        [1, 1, rows, keys],
+        [1, 1, 1, keys],
+        [1, heads, 1, keys],
+        [1, heads, rows, keys],
+    ] {
+        let mut mask_data = values(mask_shape.iter().product(), 4);
+        for x in mask_data.iter_mut().step_by(7) {
+            *x = f32::NEG_INFINITY;
+        }
+        let mask = device.tensor(&mask_data, &mask_shape).unwrap();
+
+        // Compute the output, or the masked scores after an activation.
+        let run = |combine: bool, with_softmax: bool| {
+            let result = eval(device, |enc| {
+                let scores = enc.matmul(&q, &k, 0.5)?;
+                let batch_scores = scores.unsqueeze(0)?;
+                if !combine {
+                    let scores = enc.binary(BinaryOp::Add, &batch_scores, &mask)?;
+                    if !with_softmax {
+                        return enc.unary(UnaryOp::Sigmoid, &scores);
+                    }
+                    let weights = enc.softmax(&scores.squeeze(0)?, None, false)?;
+                    return enc.matmul(&weights, &v, 1.);
+                }
+
+                let masked =
+                    enc.binary_overwrite(BinaryOp::Add, &batch_scores, &mask, [true, false])?;
+                let is_combined = enc.supports_combined_ops();
+                assert_eq!(masked.has_same_data(&scores), is_combined);
+                if !with_softmax {
+                    return enc.unary_overwrite(UnaryOp::Sigmoid, &masked);
+                }
+                let weights = enc.softmax_overwrite(&masked.squeeze(0)?, None, false)?;
+                assert_eq!(weights.has_same_data(&scores), is_combined);
+                enc.matmul_overwrite(&weights, &v, 1.)
+            });
+            result.unwrap()
+        };
+        for with_softmax in [false, true] {
+            let diff = max_diff(&run(true, with_softmax), &run(false, with_softmax));
+            assert!(diff < 1e-4, "{mask_shape:?} softmax {with_softmax}: {diff}");
+        }
+    }
+}
+
 /// Test adding a tensor to the output of an operation, which can be combined with it.
 pub fn test_addend(device: &dyn Device) {
     const RELU: UnaryOp = UnaryOp::LeakyRelu { alpha: 0.1 };
@@ -797,7 +857,14 @@ pub fn test_addend(device: &dyn Device) {
 
     // Matrix multiplications. These include outputs that are not a multiple of the size of
     // tiles, that have few rows, and that are smaller than a tile.
-    for [rows, cols, depth] in [[40, 70, 33], [64, 64, 300], [3, 90, 40], [20, 5, 9]] {
+    for [rows, cols, depth] in [
+        [40, 70, 33],
+        [64, 64, 300],
+        [3, 90, 40],
+        [20, 5, 9],
+        [3, 10, 200],
+        [2, 3, 70],
+    ] {
         let (a, b) = (tensor(&[2, rows, depth], 1), tensor(&[depth, cols], 2));
         let b_transposed = tensor(&[cols, depth], 2).permute(&[1, 0]).unwrap();
         let (bias, other) = (tensor(&[cols], 3), tensor(&[2, rows, cols], 4));
@@ -2109,7 +2176,13 @@ pub fn test_invalid_shapes(device: &dyn Device) {
 
 /// Print the speed of matmuls with few output rows.
 pub fn bench_matmul_few_rows(device: &dyn Device) {
-    for (depth, cols) in [(576, 576), (576, 1536), (1536, 576), (576, 49152)] {
+    for (depth, cols) in [
+        (576, 576),
+        (576, 1536),
+        (1536, 576),
+        (576, 49152),
+        (4096, 16),
+    ] {
         for transpose in [false, true] {
             // Use different matrices, so they are not in the GPU's cache.
             let n = (100_000_000 / (depth * cols * 4)).max(1);
@@ -2128,7 +2201,7 @@ pub fn bench_matmul_few_rows(device: &dyn Device) {
                     }
                 })
                 .collect();
-            for rows in [1, 4, 16] {
+            for rows in [1, 4, 7, 12, 16] {
                 let a = device
                     .tensor(&vec![1f32; rows * depth], &[rows, depth])
                     .unwrap();

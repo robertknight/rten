@@ -57,10 +57,29 @@ const MIN_MATMUL_DEPTH: usize = 32;
 /// several SIMD groups.
 const TARGET_MATMUL_SIMD_GROUPS: usize = 1024;
 
-/// Maximum number of output rows for which the `matmul_few_rows` kernel is used.
-///
-/// With more rows, the `matmul` kernel is faster for some shapes.
-const MAX_FEW_ROWS: u32 = 4;
+/// Return true if the `matmul_few_rows` kernel supports a matrix multiplication and is
+/// expected to be faster than the `matmul` kernel.
+fn use_few_rows_kernel(params: &MatMulParams) -> bool {
+    let &MatMulParams {
+        rows,
+        cols,
+        depth,
+        b_strides: [b_row_stride, b_col_stride],
+        ..
+    } = params;
+    if rows as usize >= MATMUL_BLOCK || (b_row_stride != 1 && b_col_stride != 1) {
+        return false;
+    }
+
+    // The `matmul` kernel is limited by how fast `b` can be read, as long as the output is
+    // large enough. `matmul_few_rows` can read it faster, but its speed is limited by
+    // computation if the depth is small. These limits were measured on an M3 Pro.
+    let [rows, cols, depth] = [rows, cols, depth].map(u64::from);
+    let min_depth_per_row = if b_col_stride == 1 { 16 } else { 128 };
+    let is_read_limited = rows == 1 || rows * min_depth_per_row <= depth;
+    let has_small_output = rows * cols <= depth * 32;
+    is_read_limited || has_small_output
+}
 
 /// Number of SIMD groups in each threadgroup in the `matmul_few_rows` kernel.
 const FEW_ROWS_SIMD_GROUPS: usize = 16;
@@ -516,7 +535,7 @@ unsafe impl Commands for MetalCommands<'_> {
             rows,
             cols,
             depth,
-            b_strides: [b_row_stride, b_col_stride],
+            b_strides: [_, b_col_stride],
             ..
         } = op.params;
         // Pass any buffer in place of the bias and addend if they are not used.
@@ -529,7 +548,7 @@ unsafe impl Commands for MetalCommands<'_> {
             op.params.contiguous_rows() | combined_op_flags(op.bias, op.addend, op.activation);
         let batch = op.params.batch_size();
 
-        if rows <= MAX_FEW_ROWS && (b_row_stride == 1 || b_col_stride == 1) {
+        if use_few_rows_kernel(&op.params) {
             // Number of columns computed by each threadgroup.
             let group_cols = if b_col_stride == 1 {
                 4 * SIMD_WIDTH

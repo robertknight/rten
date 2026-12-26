@@ -178,6 +178,31 @@ fn elementwise_grid(shape: &[u32; MAX_DIMS]) -> Grid {
     Grid::Elements([x, y, rest.iter().product()])
 }
 
+/// Return the parameters and grid for an operation on pairs of elements from `a` and `b`,
+/// which are broadcast to the shape of `out`.
+pub(crate) fn binary_params(
+    out: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+) -> Result<(ElementwiseParams, Grid), GpuError> {
+    let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
+        out.shape(),
+        [
+            out.strides(),
+            &a.broadcast_strides(out.shape())?,
+            &b.broadcast_strides(out.shape())?,
+        ],
+    )?;
+    let params = ElementwiseParams {
+        shape: shape.into(),
+        out_strides: out_strides.into(),
+        a_strides: a_strides.into(),
+        b_strides: b_strides.into(),
+        args: [0.; N_ARGS],
+    };
+    Ok((params, elementwise_grid(&shape)))
+}
+
 /// Return the parameters and grid for computing `softmax(a + bias)`.
 fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, Grid), GpuError> {
     let (row_len, outer_shape) = a
@@ -312,6 +337,12 @@ impl Encoder<'_> {
         can_overwrite: [bool; 2],
     ) -> Result<Tensor, GpuError> {
         if op == BinaryOp::Add {
+            let commands = self.commands.as_ref();
+            let use_attention = |scores: &ScoreInputs, mask: &Tensor| {
+                let ScoreInputs { q, k, params } = scores;
+                attention_params(q, k, params, mask.shape(), Some(mask), None)
+                    .is_ok_and(|params| commands.use_attention(&params))
+            };
             // If both inputs have been deferred, combine this with the later one.
             let combined = self
                 .pending
@@ -319,13 +350,15 @@ impl Encoder<'_> {
                 .enumerate()
                 .rev()
                 .find_map(|(index, op)| {
-                    if can_overwrite[0] && op.set_addend(b, a) {
-                        Some((index, a))
-                    } else if can_overwrite[1] && op.set_addend(a, b) {
-                        Some((index, b))
-                    } else {
-                        None
-                    }
+                    [(a, b), (b, a)]
+                        .into_iter()
+                        .zip(can_overwrite)
+                        .find(|((out, other), can_overwrite)| {
+                            *can_overwrite
+                                && (op.set_addend(other, out)
+                                    || op.set_mask(other, out, use_attention))
+                        })
+                        .map(|((out, _), _)| (index, out))
                 });
             if let Some((index, out)) = combined {
                 // The other input can be computed by an operation which was deferred after
@@ -343,27 +376,13 @@ impl Encoder<'_> {
     pub fn binary(&mut self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(a.shape(), b.shape())?;
         let out = self.alloc(&out_shape)?;
-        let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
-            &out_shape,
-            [
-                out.strides(),
-                &a.broadcast_strides(&out_shape)?,
-                &b.broadcast_strides(&out_shape)?,
-            ],
-        )?;
-        let params = ElementwiseParams {
-            shape: shape.into(),
-            out_strides: out_strides.into(),
-            a_strides: a_strides.into(),
-            b_strides: b_strides.into(),
-            args: [0.; N_ARGS],
-        };
+        let (params, grid) = binary_params(&out, a, b)?;
         let computation = Computation::Binary {
             op,
             a: a.clone(),
             b: b.clone(),
             params,
-            grid: elementwise_grid(&shape),
+            grid,
         };
         self.defer(computation, &out)?;
         Ok(out)
@@ -553,21 +572,15 @@ impl Encoder<'_> {
                 a: q,
                 b: k,
                 bias: None,
-                addend: None,
+                addend,
                 params,
-            } if op.activation == UnaryOp::Identity => {
+            } if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none()) => {
                 // Assume that `v` has the usual layout.
-                attention_params(q, k, params, a.shape(), bias, None)
+                attention_params(q, k, params, a.shape(), bias.or(addend.as_ref()), None)
                     .is_ok_and(|params| commands.use_attention(&params))
             }
             _ => false,
         };
-        let op = SoftmaxOp {
-            has_bias: bias.is_some(),
-            flush_nans: flush_nans_to_zero,
-            log: false,
-        };
-        let (params, grid) = softmax_params(a, bias)?;
         let pending = self
             .pending
             .iter()
@@ -578,6 +591,7 @@ impl Encoder<'_> {
                 Computation::MatMul {
                     a: q,
                     b: k,
+                    addend,
                     params: matmul_params,
                     ..
                 },
@@ -586,7 +600,19 @@ impl Encoder<'_> {
             ..
         }) = pending
         else {
+            let op = SoftmaxOp {
+                has_bias: bias.is_some(),
+                flush_nans: flush_nans_to_zero,
+                log: false,
+            };
             return self.softmax_op(op, a, bias);
+        };
+        let bias = bias.cloned().or(addend);
+        let (params, grid) = softmax_params(a, bias.as_ref())?;
+        let op = SoftmaxOp {
+            has_bias: bias.is_some(),
+            flush_nans: flush_nans_to_zero,
+            log: false,
         };
         let computation = Computation::AttentionWeights {
             scores: ScoreInputs {
@@ -594,7 +620,7 @@ impl Encoder<'_> {
                 k,
                 params: matmul_params,
             },
-            bias: bias.cloned(),
+            bias,
             op,
             params,
             grid,
