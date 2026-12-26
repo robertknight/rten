@@ -15,6 +15,7 @@ use objc2_metal::{
     MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
+use rten_gpu::winograd::{conv_winograd, use_winograd};
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError, Grid, Kernel, MatMul,
     MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params, params_source,
@@ -530,7 +531,12 @@ unsafe impl Commands for MetalCommands<'_> {
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
-    unsafe fn conv(&mut self, op: &Conv, _pool: &mut BufferPool) -> Result<(), GpuError> {
+    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
+        if use_winograd(op) {
+            let device = self.device;
+            // Safety: This has the same requirements.
+            return unsafe { conv_winograd(self, device, op, pool) };
+        }
         let &Conv {
             batch,
             groups,

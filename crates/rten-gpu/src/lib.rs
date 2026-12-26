@@ -28,6 +28,7 @@ mod tensor;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod util;
+pub mod winograd;
 
 pub use device::{Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul, MatMulBias};
 pub use elementwise::{BinaryOp, N_ARGS, UnaryOp};

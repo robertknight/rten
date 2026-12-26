@@ -324,6 +324,32 @@ FUNCTION precise float test_apply(float x) {
     }
 
     #[test]
+    fn test_local_array() {
+        let source = "
+            @compute @workgroup_size(WORKGROUP_SIZE)
+            fn test(@builtin(global_invocation_id) pos: vec3<u32>) {
+                var values: array<f32, 2>;
+                values[pos.x % 2] = a[params.len];
+                let first = values[0];
+                values[0] = values[1];
+                result[0] = first;
+            }
+        ";
+        for (language, declaration) in [
+            (Language::Metal, "float values[2] = {};"),
+            (Language::Cuda, "float values[2] = {};"),
+            (Language::Glsl, "float values[2] = float[2](0.0f, 0.0f);"),
+        ] {
+            let translated = translate(source, language).unwrap();
+            assert!(translated.contains(declaration), "{translated}");
+            // The value is loaded before it is replaced.
+            let load = translated.find("first = values[0];");
+            let store = translated.find("values[0] = values[1];");
+            assert!(load.is_some() && load < store, "{translated}");
+        }
+    }
+
+    #[test]
     fn test_errors() {
         struct Case {
             body: &'static str,

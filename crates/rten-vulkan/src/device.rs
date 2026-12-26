@@ -15,7 +15,7 @@ macro_rules! shaders {
 }
 
 /// Names and SPIR-V code of kernels, in alphabetical order.
-const SHADERS: [(&str, &[u8]); 15] = shaders![
+const SHADERS: [(&str, &[u8]); 18] = shaders![
     "binary",
     "col2im",
     "conv_depthwise",
@@ -31,6 +31,9 @@ const SHADERS: [(&str, &[u8]); 15] = shaders![
     "select",
     "softmax",
     "unary",
+    "winograd_input",
+    "winograd_output",
+    "winograd_weights",
 ];
 
 /// A kernel and the number of invocations in each workgroup.

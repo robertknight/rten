@@ -227,6 +227,31 @@ params! {
         pub epsilon: f32,
     }
 
+    /// Parameters for the steps of a Winograd convolution.
+    ///
+    /// The output is divided into tiles, which are ordered by batch, row and column.
+    pub(crate) struct WinogradParams {
+        pub in_channels: u32,
+        pub out_channels: u32,
+        pub in_h: u32,
+        pub in_w: u32,
+        pub out_h: u32,
+        pub out_w: u32,
+        pub pad_top: u32,
+        pub pad_left: u32,
+
+        /// Number of tiles in each dimension of an image.
+        pub tiles_h: u32,
+        pub tiles_w: u32,
+
+        /// Range of tiles to process.
+        pub first_tile: u32,
+        pub n_tiles: u32,
+
+        /// Additional parameters used by some activations. See [`UnaryOp::args`].
+        pub args: [f32; N_ARGS],
+    }
+
     /// Parameters for one time step of a GRU.
     pub(crate) struct GruParams {
         pub seq_len: u32,
@@ -384,6 +409,12 @@ pub(crate) const SOFTMAX: KernelDef<SoftmaxParams, 3> =
     KernelDef::new("softmax", Rows, [Floats, Floats, OutFloats]);
 pub(crate) const LAYER_NORM: KernelDef<LayerNormParams, 4> =
     KernelDef::new("layer_norm", Rows, [Floats, Floats, Floats, OutFloats]);
+pub(crate) const WINOGRAD_WEIGHTS: KernelDef<WinogradParams, 2> =
+    KernelDef::new("winograd_weights", Elements, [Floats, OutFloats]);
+pub(crate) const WINOGRAD_INPUT: KernelDef<WinogradParams, 2> =
+    KernelDef::new("winograd_input", Elements, [Floats, OutFloats]);
+pub(crate) const WINOGRAD_OUTPUT: KernelDef<WinogradParams, 3> =
+    KernelDef::new("winograd_output", Elements, [Floats, Floats, OutFloats]);
 
 /// Describes a kernel that is shared by all backends.
 pub struct KernelSignature {
@@ -411,6 +442,9 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
         REDUCE.signature(),
         SOFTMAX.signature(),
         LAYER_NORM.signature(),
+        WINOGRAD_WEIGHTS.signature(),
+        WINOGRAD_INPUT.signature(),
+        WINOGRAD_OUTPUT.signature(),
     ]
 }
 
@@ -419,7 +453,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
 /// The rten-wgsl crate translates these to the languages used by each backend. Run its
 /// tests with the environment variable `RTEN_UPDATE_KERNELS=1` after changing them.
 #[cfg(feature = "testing")]
-pub fn wgsl_sources() -> [String; 14] {
+pub fn wgsl_sources() -> [String; 17] {
     let header = wgsl_header();
     [
         concat!(
@@ -456,6 +490,19 @@ pub fn wgsl_sources() -> [String; 14] {
             include_str!("wgsl/rows.wgsl"),
             include_str!("wgsl/layer_norm.wgsl")
         ),
+        concat!(
+            include_str!("wgsl/winograd.wgsl"),
+            include_str!("wgsl/winograd_weights.wgsl")
+        ),
+        concat!(
+            include_str!("wgsl/winograd.wgsl"),
+            include_str!("wgsl/winograd_input.wgsl")
+        ),
+        concat!(
+            include_str!("wgsl/winograd.wgsl"),
+            include_str!("wgsl/unary_ops.wgsl"),
+            include_str!("wgsl/winograd_output.wgsl")
+        ),
     ]
     .map(|source| format!("{header}{source}"))
 }
@@ -466,6 +513,7 @@ fn wgsl_header() -> String {
     use crate::elementwise::{BinaryOp, UnaryOp};
     use crate::kernels::{GRU_HAS_BIAS, PoolOp};
     use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+    use crate::winograd::WINOGRAD_HAS_BIAS;
 
     // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
     let constant_name = |debug: String| {
@@ -528,6 +576,7 @@ fn wgsl_header() -> String {
         ("SOFTMAX_FLUSH_NANS", softmax(false, true, false)),
         ("SOFTMAX_LOG", softmax(false, false, true)),
         ("GRU_HAS_BIAS", GRU_HAS_BIAS),
+        ("WINOGRAD_HAS_BIAS", WINOGRAD_HAS_BIAS),
     ];
     variants.extend(flags.map(|(name, value)| (name.to_string(), value)));
 
@@ -552,7 +601,7 @@ const MAX_SUBGROUPS: u32 = 256;
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 12] {
+fn param_sources() -> [(String, String); 13] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -571,6 +620,7 @@ fn param_sources() -> [(String, String); 12] {
         SoftmaxParams,
         LayerNormParams,
         GruParams,
+        WinogradParams,
     ]
 }
 

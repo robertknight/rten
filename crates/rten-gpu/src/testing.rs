@@ -19,6 +19,7 @@ macro_rules! device_tests {
         $crate::device_tests!(
             $run:
             test_conv
+            test_conv_3x3
             test_layout
             test_matmul
             test_matmul_bias
@@ -1218,6 +1219,88 @@ pub fn test_conv(device: &dyn Device) {
     assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
 }
 
+/// Test convolutions with 3x3 kernels, which can use a different algorithm to other sizes.
+pub fn test_conv_3x3(device: &dyn Device) {
+    struct Case {
+        in_shape: [usize; 4],
+        out_channels: usize,
+        pad: [usize; 2],
+        out_size: [usize; 2],
+    }
+
+    let cases = [
+        // This is large enough that tiles are processed in several chunks.
+        Case {
+            in_shape: [2, 32, 53, 50],
+            out_channels: 48,
+            pad: [1, 1],
+            out_size: [53, 50],
+        },
+        Case {
+            in_shape: [1, 64, 60, 61],
+            out_channels: 40,
+            pad: [0, 0],
+            out_size: [58, 59],
+        },
+        // The padding is larger than the kernel, and different at the end.
+        Case {
+            in_shape: [3, 40, 30, 31],
+            out_channels: 64,
+            pad: [5, 0],
+            out_size: [34, 32],
+        },
+    ];
+    for Case {
+        in_shape,
+        out_channels,
+        pad,
+        out_size,
+    } in cases
+    {
+        let in_channels = in_shape[1];
+        let x = device
+            .tensor(&values(in_shape.iter().product(), 1), &in_shape)
+            .unwrap();
+        let weights_data = values(out_channels * in_channels * 9, 2);
+        let weights = device
+            .tensor(&weights_data, &[out_channels, in_channels, 3, 3])
+            .unwrap();
+        let bias = device
+            .tensor(&values(out_channels, 3), &[out_channels])
+            .unwrap();
+        // Add a column of zeros to the kernels, so that they have a different size but
+        // produce the same result.
+        let wide_data: Vec<f32> = weights_data
+            .chunks(3)
+            .flat_map(|row| [row[0], row[1], row[2], 0.])
+            .collect();
+        let wide_weights = device
+            .tensor(&wide_data, &[out_channels, in_channels, 3, 4])
+            .unwrap();
+        let window = Window {
+            strides: [1, 1],
+            dilations: [1, 1],
+            pad_start: pad,
+            out_size,
+        };
+        for (bias, activation) in [
+            (None, UnaryOp::Identity),
+            (Some(&bias), UnaryOp::Identity),
+            (Some(&bias), UnaryOp::LeakyRelu { alpha: 0.1 }),
+        ] {
+            let conv = |weights: &Tensor| {
+                let result = eval(device, |enc| {
+                    let y = enc.conv(&x, weights, bias, 1, &window)?;
+                    enc.unary_overwrite(activation, &y)
+                });
+                result.unwrap()
+            };
+            let diff = max_diff(&conv(&weights), &conv(&wide_weights));
+            assert!(diff < 1e-3, "{in_shape:?} {activation:?}: {diff}");
+        }
+    }
+}
+
 /// Test operations whose inputs are empty.
 pub fn test_empty_inputs(device: &dyn Device) {
     // Fill the buffer that will be used for the output, to check that it is
@@ -1636,6 +1719,14 @@ pub fn bench_conv(device: &dyn Device) {
         [1, 1, 2048, 512, 7],
         [1, 1, 512, 2048, 7],
         [3, 1, 512, 512, 7],
+        [3, 1, 512, 512, 16],
+        [3, 1, 32, 32, 128],
+        [3, 1, 512, 512, 32],
+        [3, 1, 256, 256, 50],
+        [3, 1, 64, 64, 200],
+        [3, 1, 1024, 256, 64],
+        [3, 1, 64, 64, 512],
+        [3, 1, 128, 64, 512],
     ] {
         let tensor = |shape: &[usize], seed| {
             let data = values(shape.iter().product(), seed);

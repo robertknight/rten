@@ -1029,3 +1029,348 @@ void main() {
     }
 }
 #endif
+
+#ifdef KERNEL_winograd_weights
+BUFFER(0, Floats, weights);
+BUFFER(1, OutFloats, result);
+layout(push_constant, scalar) uniform Push {
+    uint START_weights;
+    uint START_result;
+    WinogradParams params;
+    uvec3 grid;
+};
+
+void main() {
+    uvec3 pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    float temp[18] = float[18](0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    uint x = 0u;
+    uint y = 0u;
+    uint index = pos.y * params.in_channels + pos.x;
+    uint start = index * 9u;
+    for (; x < 3u; x = x + 1u) {
+        float a = load(weights, start + x);
+        float b = load(weights, start + 3u + x);
+        float c = load(weights, start + 6u + x);
+        float even = a / 24.0f + c / 6.0f;
+        temp[x] = a / 4.0f;
+        temp[3u + x] = -(a + b + c) / 6.0f;
+        temp[6u + x] = -(a - b + c) / 6.0f;
+        temp[9u + x] = even + b / 12.0f;
+        temp[12u + x] = even - b / 12.0f;
+        temp[15u + x] = c;
+    }
+    uint stride = params.out_channels * params.in_channels;
+    for (; y < 6u; y = y + 1u) {
+        float a_ = temp[y * 3u];
+        float b_ = temp[y * 3u + 1u];
+        float c_ = temp[y * 3u + 2u];
+        float even_ = a_ / 24.0f + c_ / 6.0f;
+        uint out_start = index + y * 6u * stride;
+        store(result, out_start, a_ / 4.0f);
+        store(result, out_start + stride, -(a_ + b_ + c_) / 6.0f);
+        store(result, out_start + stride * 2u, -(a_ - b_ + c_) / 6.0f);
+        store(result, out_start + stride * 3u, even_ + b_ / 12.0f);
+        store(result, out_start + stride * 4u, even_ - b_ / 12.0f);
+        store(result, out_start + stride * 5u, c_);
+    }
+}
+#endif
+
+#ifdef KERNEL_winograd_input
+BUFFER(0, Floats, image);
+BUFFER(1, OutFloats, result);
+layout(push_constant, scalar) uniform Push {
+    uint START_image;
+    uint START_result;
+    WinogradParams params;
+    uvec3 grid;
+};
+
+void main() {
+    uvec3 pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    float temp[36] = float[36](0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    uint i = 0u;
+    uint x = 0u;
+    uint y = 0u;
+    uint tile = params.first_tile + pos.x;
+    uint tile_x = tile % params.tiles_w;
+    uint tile_y = tile / params.tiles_w % params.tiles_h;
+    uint batch = tile / (params.tiles_w * params.tiles_h);
+    uint image_start = (batch * params.in_channels + pos.y) * params.in_h * params.in_w;
+    uint start_y = tile_y * 4u - params.pad_top;
+    uint start_x = tile_x * 4u - params.pad_left;
+    for (; i < 36u; i = i + 1u) {
+        uint y_ = start_y + i / 6u;
+        uint x_ = start_x + i % 6u;
+        if (y_ < params.in_h && x_ < params.in_w) {
+            temp[i] = load(image, image_start + y_ * params.in_w + x_);
+        } else {
+            temp[i] = 0.0f;
+        }
+    }
+    for (; x < 6u; x = x + 1u) {
+        float d0 = temp[x];
+        float d1 = temp[6u + x];
+        float d2 = temp[12u + x];
+        float d3 = temp[18u + x];
+        float d4 = temp[24u + x];
+        float d5 = temp[30u + x];
+        float a = d4 - 4.0f * d2;
+        float b = d3 - 4.0f * d1;
+        float c = d4 - d2;
+        float d = 2.0f * (d3 - d1);
+        temp[x] = 4.0f * d0 - 5.0f * d2 + d4;
+        temp[6u + x] = a + b;
+        temp[12u + x] = a - b;
+        temp[18u + x] = c + d;
+        temp[24u + x] = c - d;
+        temp[30u + x] = 4.0f * d1 - 5.0f * d3 + d5;
+    }
+    uint start = pos.y * params.n_tiles + pos.x;
+    uint stride = params.in_channels * params.n_tiles;
+    for (; y < 6u; y = y + 1u) {
+        float d0_ = temp[y * 6u];
+        float d1_ = temp[y * 6u + 1u];
+        float d2_ = temp[y * 6u + 2u];
+        float d3_ = temp[y * 6u + 3u];
+        float d4_ = temp[y * 6u + 4u];
+        float d5_ = temp[y * 6u + 5u];
+        float a_ = d4_ - 4.0f * d2_;
+        float b_ = d3_ - 4.0f * d1_;
+        float c_ = d4_ - d2_;
+        float d_ = 2.0f * (d3_ - d1_);
+        uint out_start = start + y * 6u * stride;
+        store(result, out_start, 4.0f * d0_ - 5.0f * d2_ + d4_);
+        store(result, out_start + stride, a_ + b_);
+        store(result, out_start + stride * 2u, a_ - b_);
+        store(result, out_start + stride * 3u, c_ + d_);
+        store(result, out_start + stride * 4u, c_ - d_);
+        store(result, out_start + stride * 5u, 4.0f * d1_ - 5.0f * d3_ + d5_);
+    }
+}
+#endif
+
+#ifdef KERNEL_winograd_output
+BUFFER(0, Floats, products);
+BUFFER(1, Floats, bias);
+BUFFER(2, OutFloats, result);
+layout(push_constant, scalar) uniform Push {
+    uint START_products;
+    uint START_bias;
+    uint START_result;
+    WinogradParams params;
+    uvec3 grid;
+};
+
+FUNCTION precise float winograd_output_erf(float x) {
+    precise float y = 0.0f;
+    precise float y_ = 0.0f;
+    precise float x_abs = abs(x);
+    precise float square = x * x;
+    if (x_abs > 0.9277344f) {
+        precise float high = fma(x_abs, -1.7285347e-5f, 0.00038319713f);
+        precise float low = fma(x_abs, -0.0038839644f, 0.024254622f);
+        y = fma(high, square, low);
+        y = fma(y, x_abs, -0.10677788f);
+        y = fma(y, x_abs, -0.6348467f);
+        y = fma(y, x_abs, -0.12871751f);
+        y = 1.0f - exp(fma(y, x_abs, -x_abs));
+        return x < 0.0f ? -y : y;
+    }
+    y_ = fma(square, -0.0005967617f, 0.0049911942f);
+    y_ = fma(y_, square, -0.026768135f);
+    y_ = fma(y_, square, 0.112819925f);
+    y_ = fma(y_, square, -0.37612534f);
+    y_ = fma(y_, square, 0.12837917f);
+    return fma(y_, x, x);
+}
+
+FUNCTION precise float winograd_output_sin_cos(float x, float quadrant) {
+    precise float r = 0.0f;
+    precise float s = 0.0f;
+    precise float c = 0.0f;
+    precise float n = roundEven(x * 0.63661975f);
+    r = fma(n, -1.5703125f, x);
+    r = fma(n, -0.0004837513f, r);
+    r = fma(n, -7.54979e-8f, r);
+    precise float square = r * r;
+    s = fma(square, 2.8656796e-6f, -0.00019855992f);
+    s = fma(s, square, 0.008333386f);
+    s = fma(s, square, -0.16666667f);
+    s = fma(s, square * r, r);
+    c = fma(square, 2.4467707e-5f, -0.001388773f);
+    c = fma(c, square, 0.041666657f);
+    c = fma(c, square, -0.5f);
+    c = fma(c, square, 1.0f);
+    precise float sum = n + quadrant;
+    precise float q = sum - 4.0f * floor(sum * 0.25f);
+    bool is_even = floor(q * 0.5f) == q * 0.5f;
+    precise float value = is_even ? s : c;
+    return q < 2.0f ? value : -value;
+}
+
+FUNCTION float winograd_output_safe_tanh(float x) {
+    return tanh(min(max(x, -20.0f), 20.0f));
+}
+
+FUNCTION float winograd_output_apply_unary(int op, float x, float arg0, float arg1) {
+    switch (op) {
+        case 1: {
+            float v0 = winograd_output_erf(x);
+            return v0;
+        }
+        case 2: {
+            return exp(x);
+        }
+        case 3: {
+            float v1 = winograd_output_erf(x * 0.70710677f);
+            return x * 0.5f * (1.0f + v1);
+        }
+        case 4: {
+            float y = 0.7978846f * (x + 0.044715f * x * x * x);
+            float v2 = winograd_output_safe_tanh(y);
+            return 0.5f * x * (1.0f + v2);
+        }
+        case 5: {
+            return -x;
+        }
+        case 6: {
+            return max(x, 0.0f);
+        }
+        case 7: {
+            return 1.0f / (1.0f + exp(-x));
+        }
+        case 8: {
+            return x / (1.0f + exp(-x));
+        }
+        case 9: {
+            return sqrt(x);
+        }
+        case 10: {
+            float v3 = winograd_output_safe_tanh(x);
+            return v3;
+        }
+        case 11: {
+            return abs(x);
+        }
+        case 12: {
+            float v4 = winograd_output_sin_cos(x, 1.0f);
+            return v4;
+        }
+        case 13: {
+            float v5 = winograd_output_sin_cos(x, 0.0f);
+            return v5;
+        }
+        case 14: {
+            return log(x);
+        }
+        case 15: {
+            return 1.0f / x;
+        }
+        case 16: {
+            return ceil(x);
+        }
+        case 17: {
+            return floor(x);
+        }
+        case 18: {
+            return max(x, 0.0f) + log(1.0f + exp(-abs(x)));
+        }
+        case 19: {
+            return x * min(max(x / 6.0f + 0.5f, 0.0f), 1.0f);
+        }
+        case 20: {
+            return x < 0.0f ? x * arg0 : x;
+        }
+        case 21: {
+            return min(max(x, arg0), arg1);
+        }
+        case 22: {
+            return min(max(x * arg0 + arg1, 0.0f), 1.0f);
+        }
+        case 23: {
+            return x < 0.0f ? arg0 * (exp(x) - 1.0f) : x;
+        }
+        case 24: {
+            return x / (1.0f + exp(-arg0 * x));
+        }
+        default: {
+            return x;
+        }
+    }
+}
+
+void main() {
+    uvec3 pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    float temp[24] = float[24](0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    uint x = 0u;
+    float offset = 0.0f;
+    float row[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+    uint y = 0u;
+    uint x_ = 0u;
+    uint start = pos.y * params.n_tiles + pos.x;
+    uint stride = params.out_channels * params.n_tiles;
+    for (; x < 6u; x = x + 1u) {
+        uint column = start + x * stride;
+        float m0 = load(products, column);
+        float m1 = load(products, column + stride * 6u);
+        float m2 = load(products, column + stride * 6u * 2u);
+        float m3 = load(products, column + stride * 6u * 3u);
+        float m4 = load(products, column + stride * 6u * 4u);
+        float m5 = load(products, column + stride * 6u * 5u);
+        float a = m1 + m2;
+        float b = m1 - m2;
+        float c = m3 + m4;
+        float d = m3 - m4;
+        temp[x] = m0 + a + c;
+        temp[6u + x] = b + 2.0f * d;
+        temp[12u + x] = a + 4.0f * c;
+        temp[18u + x] = b + 8.0f * d + m5;
+    }
+    uint tile = params.first_tile + pos.x;
+    uint out_x = tile % params.tiles_w * 4u;
+    uint out_y = tile / params.tiles_w % params.tiles_h * 4u;
+    uint batch = tile / (params.tiles_w * params.tiles_h);
+    uint image_start = (batch * params.out_channels + pos.y) * params.out_h * params.out_w;
+    if ((VARIANT & 1) != 0) {
+        offset = load(bias, pos.y);
+    }
+    for (; y < 4u; y = y + 1u) {
+        if (out_y + y >= params.out_h) {
+            break;
+        }
+        float m0_ = temp[y * 6u];
+        float m1_ = temp[y * 6u + 1u];
+        float m2_ = temp[y * 6u + 2u];
+        float m3_ = temp[y * 6u + 3u];
+        float m4_ = temp[y * 6u + 4u];
+        float m5_ = temp[y * 6u + 5u];
+        float a_ = m1_ + m2_;
+        float b_ = m1_ - m2_;
+        float c_ = m3_ + m4_;
+        float d_ = m3_ - m4_;
+        row[0] = m0_ + a_ + c_;
+        row[1] = b_ + 2.0f * d_;
+        row[2] = a_ + 4.0f * c_;
+        row[3] = b_ + 8.0f * d_ + m5_;
+        uint out_start = image_start + (out_y + y) * params.out_w + out_x;
+        x_ = 0u;
+        for (; x_ < 4u; x_ = x_ + 1u) {
+            if (out_x + x_ < params.out_w) {
+                uint v0 = out_start + x_;
+                float v1 = winograd_output_apply_unary(VARIANT >> 8u, row[x_] + offset, params.args[0], params.args[1]);
+                store(result, v0, v1);
+            }
+        }
+    }
+}
+#endif

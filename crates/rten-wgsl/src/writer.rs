@@ -125,16 +125,21 @@ fn global_name(kernel: &Kernel, name: &Option<String>) -> String {
 /// Return the declaration of an array in workgroup memory.
 fn declare_array(kernel: &Kernel, var: Handle<GlobalVariable>) -> Result<String> {
     let var = &kernel.module.global_variables[var];
-    let types = &kernel.module.types;
-    match types[var.ty].inner {
+    match float_array_len(&kernel.module, var.ty) {
+        Some(len) => Ok(format!("float {}[{len}]", global_name(kernel, &var.name))),
+        None => Err(format!("unsupported type for variable {:?}", var.name)),
+    }
+}
+
+/// Return the length of a type if it is an array of floats with a constant length.
+fn float_array_len(module: &Module, ty: Handle<Type>) -> Option<u32> {
+    match module.types[ty].inner {
         TypeInner::Array {
             base,
             size: naga::ArraySize::Constant(size),
             ..
-        } if types[base].inner == TypeInner::Scalar(Scalar::F32) => {
-            Ok(format!("float {}[{size}]", global_name(kernel, &var.name)))
-        }
-        _ => Err(format!("unsupported type for variable {:?}", var.name)),
+        } if module.types[base].inner == TypeInner::Scalar(Scalar::F32) => Some(size.get()),
+        _ => None,
     }
 }
 
@@ -678,6 +683,22 @@ impl<'a> FunctionWriter<'a> {
 
     fn write_body(&mut self) -> Result<()> {
         for (handle, var) in self.function.local_variables.iter() {
+            if let Some(len) = float_array_len(&self.kernel.module, var.ty) {
+                if var.init.is_some() {
+                    return Err("unsupported array initializer".to_string());
+                }
+                // Variables which don't have an initial value are zero.
+                let value = match self.language {
+                    Language::Metal | Language::Cuda => "{}".to_string(),
+                    Language::Glsl => {
+                        format!("float[{len}]({})", vec!["0.0f"; len as usize].join(", "))
+                    }
+                };
+                let ty = self.declared_type("float");
+                let name = &self.locals[&handle];
+                self.line(format!("{ty} {name}[{len}] = {value};"));
+                continue;
+            }
             let ty = self.declared_type(self.handle_type_name(var.ty)?);
             let value = match var.init {
                 Some(init) => self.expr(init)?.code,

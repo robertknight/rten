@@ -80,3 +80,18 @@ struct GruParams {
     uint step;
     uint reverse_dirs;
 };
+struct WinogradParams {
+    uint in_channels;
+    uint out_channels;
+    uint in_h;
+    uint in_w;
+    uint out_h;
+    uint out_w;
+    uint pad_top;
+    uint pad_left;
+    uint tiles_h;
+    uint tiles_w;
+    uint first_tile;
+    uint n_tiles;
+    float args[2];
+};
