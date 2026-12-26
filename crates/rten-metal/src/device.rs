@@ -9,10 +9,10 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLGPUFamily,
-    MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLDispatchType,
+    MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
 use rten_gpu::winograd::{conv_winograd, use_winograd};
@@ -340,10 +340,38 @@ fn combined_op_flags(
 
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
+/// Identifies a buffer that is kept alive by a command buffer.
+type BufferId = *const ProtocolObject<dyn MTLBuffer>;
+
 struct CurrentCommandBuffer {
     commands: CommandBuffer,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     n_ops: usize,
+
+    /// Buffers which are read and written by commands since the last barrier.
+    reads: Vec<BufferId>,
+    writes: Vec<BufferId>,
+}
+
+impl CurrentCommandBuffer {
+    /// Wait for earlier commands to complete if a command depends on them.
+    ///
+    /// Commands can run at the same time otherwise.
+    fn add_barrier(&mut self, buffers: &[BufferSlice], out_index: usize) {
+        let ids = buffers
+            .iter()
+            .map(|slice| Retained::as_ptr(&slice.downcast::<MetalBuffer>().0));
+        let out = ids.clone().nth(out_index).expect("should have an output");
+        let has_conflict = ids.clone().any(|id| self.writes.contains(&id));
+        if has_conflict || self.reads.contains(&out) {
+            self.encoder
+                .memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.reads.clear();
+            self.writes.clear();
+        }
+        self.reads.extend(ids);
+        self.writes.push(out);
+    }
 }
 
 struct MetalCommands<'a> {
@@ -378,6 +406,7 @@ impl MetalCommands<'_> {
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
+        out_index: usize,
         params: &[u8],
         grid: ThreadGrid,
     ) -> Result<(), GpuError> {
@@ -395,17 +424,22 @@ impl MetalCommands<'_> {
                 let error = || GpuError::Framework("failed to create commands".to_string());
                 let (commands, encoder) = autoreleasepool(|_| {
                     let commands = self.device.queue.commandBuffer().ok_or_else(error)?;
-                    let encoder = commands.computeCommandEncoder().ok_or_else(error)?;
+                    let encoder = commands
+                        .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                        .ok_or_else(error)?;
                     Ok::<_, GpuError>((commands, encoder))
                 })?;
                 self.current.insert(CurrentCommandBuffer {
                     commands,
                     encoder,
                     n_ops: 0,
+                    reads: Vec::new(),
+                    writes: Vec::new(),
                 })
             }
         };
 
+        current.add_barrier(buffers, out_index);
         let encoder = &current.encoder;
         encoder.setComputePipelineState(&pipeline);
         for (i, slice) in buffers.iter().enumerate() {
@@ -514,7 +548,7 @@ unsafe impl Commands for MetalCommands<'_> {
                 ThreadGrid::Groups([count, 1, 1], n_simd_groups * SIMD_WIDTH)
             }
         };
-        self.dispatch_threads(kernel, buffers, params, grid)
+        self.dispatch_threads(kernel, buffers, buffers.len() - 1, params, grid)
     }
 
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
@@ -561,11 +595,11 @@ unsafe impl Commands for MetalCommands<'_> {
                 name: "matmul_few_rows",
                 variant,
             };
-            return self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid);
+            return self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid);
         }
 
         let (kernel, grid) = matmul_kernel(variant, rows, cols, depth, batch);
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid)
     }
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
@@ -612,7 +646,7 @@ unsafe impl Commands for MetalCommands<'_> {
             op.bias.unwrap_or(op.weights),
             op.addend.unwrap_or(op.weights),
         ];
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid)
     }
 
     fn use_attention(&self, params: &AttentionParams) -> bool {
@@ -646,7 +680,7 @@ unsafe impl Commands for MetalCommands<'_> {
         // Pass any buffer in place of the bias if there isn't one.
         let buffers = [op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out];
         let grid = ThreadGrid::Groups(groups, SIMD_WIDTH);
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, 4, params.as_bytes(), grid)
     }
 
     fn set_label(&mut self, label: Option<u32>) {
