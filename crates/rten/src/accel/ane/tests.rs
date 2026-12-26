@@ -170,6 +170,9 @@ fn test_ops() {
         };
         unary_case!(name, op, [2, 5, 7]);
     }
+    for (name, axis) in [("log softmax", 1), ("log softmax, last axis", -1)] {
+        unary_case!(name, ops::LogSoftmax { axis }, [2, 5, 7]);
+    }
     unary_case!("transpose", ops::Transpose { perm: None }, [2, 3, 5]);
     let perm = Some(vec![1, 0, 2]);
     unary_case!("transpose with perm", ops::Transpose { perm }, [2, 3, 5]);
@@ -654,6 +657,17 @@ fn test_split() {
         check_graph("split", &mut graph, &executor, &[random(&[2, 7, 5], 1)]);
         assert_eq!(n_programs(&executor), 1);
     }
+}
+
+/// Test that `LogSoftmax` is accurate for elements where the softmax is too small for half
+/// precision.
+#[test]
+fn test_log_softmax_small_values() {
+    let x = float_input("x", 2);
+    let mut graph = Expr::make_graph([x.clone()], [x.unary(ops::LogSoftmax { axis: -1 })]);
+    let executor = executor_for_testing("log softmax", &graph);
+    let input = Tensor::from([[0.5, -40., 1.5, 30.], [200., 0.1, 100., 199.]]);
+    check_graph("log softmax", &mut graph, &executor, &[input]);
 }
 
 /// Test softmax with masks that contain the values which models use to ignore positions.

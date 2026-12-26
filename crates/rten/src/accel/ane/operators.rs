@@ -216,6 +216,7 @@ pub fn check_op(graph: &Graph, op_node: &OperatorNode) -> Result<OpSupport> {
         || op.downcast_ref::<ops::Gelu>().is_some()
         || op.downcast_ref::<ops::GlobalAveragePool>().is_some()
         || op.downcast_ref::<ops::HardSwish>().is_some()
+        || op.downcast_ref::<ops::LogSoftmax>().is_some()
         || op.downcast_ref::<ops::MaxPool>().is_some()
         || op.downcast_ref::<ops::Neg>().is_some()
         || op.downcast_ref::<ops::Pad>().is_some()
@@ -238,6 +239,13 @@ pub fn check_op(graph: &Graph, op_node: &OperatorNode) -> Result<OpSupport> {
         is(op_node.input_ids().len() == 2)?;
         (2, 2)
     } else {
+        // `GRU` is not supported because the compiler rejects MIL's `gru` operation. It can be
+        // implemented with separate operations for every step, but the text recognition model
+        // from ocrs, which has two bidirectional layers, then took 38s to compile for
+        // sequences with 200 steps, instead of 0.1s. Running it was 1.8x faster than using the
+        // CPU for these layers with a batch size of 20, but no faster with 8 and 2x slower with
+        // 1 (M3 Pro, macOS 27.3). The compiler also rejects the `reverse` operation, and
+        // slices with a step of -1.
         return unsupported("operator not supported");
     };
 
@@ -771,6 +779,8 @@ impl OpRecorder<'_, '_> {
         } else if let Some(op) = op.downcast_ref::<ops::Softmax>() {
             let x = self.float(0)?;
             self.softmax(&x, op.axis)
+        } else if let Some(op) = op.downcast_ref::<ops::LogSoftmax>() {
+            self.log_softmax(op.axis)
         } else if op.downcast_ref::<ops::AddSoftmax>().is_some() {
             let (x, mask) = (self.float(0)?, self.float(1)?);
             let sum = self.binary("add", &x, &mask)?;
@@ -896,6 +906,20 @@ impl OpRecorder<'_, '_> {
         let axis = ops::resolve_axis(x.shape().len(), axis)?;
         let axis = int_arg(axis);
         Ok(self.op("softmax", x.shape(), &[("axis", &axis), ("x", x.name())]))
+    }
+
+    fn log_softmax(&mut self, axis: isize) -> Result<Var> {
+        let x = self.float(0)?;
+        let axis = ops::resolve_axis(x.shape().len(), axis)?;
+
+        // Don't use the logarithm of the softmax, because small probabilities are rounded to
+        // zero in half precision. Subtract the maximum so that `exp` doesn't overflow.
+        let max = self.reduce_axes("reduce_max", &x, &[axis], true)?;
+        let x = self.binary("sub", &x, &max)?;
+        let exp = self.unary("exp", &x, &[])?;
+        let sum = self.reduce_axes("reduce_sum", &exp, &[axis], true)?;
+        let log_sum = self.unary("log", &sum, &[("epsilon", 0.)])?;
+        self.binary("sub", &x, &log_sum)
     }
 
     fn matmul(&mut self, alpha: f32) -> Result<Var> {
