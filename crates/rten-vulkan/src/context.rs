@@ -11,8 +11,8 @@ use rten_gpu::{Buffer, GpuError};
 /// All devices support this.
 pub const MAX_PUSH_CONSTANTS: usize = 128;
 
-/// Maximum number of buffers used by a kernel. All devices support this.
-pub const MAX_BUFFERS: usize = 4;
+/// Maximum number of buffers used by a kernel.
+pub const MAX_BUFFERS: usize = 5;
 
 pub fn vk_error(result: vk::Result) -> GpuError {
     GpuError::Framework(result.to_string())
@@ -68,6 +68,7 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
         if properties.api_version < vk::API_VERSION_1_3
             || properties.limits.max_compute_work_group_invocations < 256
             || properties.limits.max_compute_work_group_size[0] < 256
+            || properties.limits.max_per_stage_descriptor_storage_buffers < MAX_BUFFERS as u32
         {
             return None;
         }

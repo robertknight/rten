@@ -15,7 +15,8 @@ macro_rules! shaders {
 }
 
 /// Names and SPIR-V code of kernels, in alphabetical order.
-const SHADERS: [(&str, &[u8]); 20] = shaders![
+const SHADERS: [(&str, &[u8]); 21] = shaders![
+    "attention",
     "binary",
     "col2im",
     "conv_depthwise",
@@ -280,7 +281,7 @@ mod tests {
     #[test]
     fn test_all_kernels_have_shaders() {
         let shared = kernel_signatures().into_iter().map(|kernel| kernel.name);
-        let mut names: Vec<_> = shared.chain(["matmul"]).collect();
+        let mut names: Vec<_> = shared.chain(["attention", "matmul"]).collect();
         names.sort();
         assert_eq!(SHADERS.map(|(name, _)| name).as_slice(), names);
     }
@@ -298,6 +299,12 @@ mod tests {
     #[ignore = "benchmark"]
     fn bench_matmul_few_rows() {
         testing::bench_matmul_few_rows(&devices()[0]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_attention() {
+        testing::bench_attention(&devices()[0]);
     }
 
     #[test]

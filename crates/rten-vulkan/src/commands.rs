@@ -2,10 +2,11 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use ash::vk;
-use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col, finish_matmul};
+use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col};
 use rten_gpu::winograd::{conv_winograd, use_winograd};
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul, Params,
+    Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid,
+    Kernel, MatMul, MatMulBias, Params,
 };
 
 use crate::context::{Context, HostBuffer, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error};
@@ -27,6 +28,26 @@ const MAX_ROW_WORKGROUP_SIZE: usize = 256;
 /// Size of the tiles computed by each workgroup in the `matmul` kernel.
 const MATMUL_TILE: usize = 64;
 const MATMUL_WORKGROUP_SIZE: u32 = 128;
+
+/// Number of output rows computed by each workgroup in the `attention` kernel.
+const ATTENTION_TILE: usize = 64;
+
+/// Number of invocations in each workgroup in the `attention` kernel.
+const ATTENTION_WORKGROUP_SIZE: u32 = 128;
+
+/// Shared memory used by the `attention` kernel.
+const ATTENTION_SHARED_BYTES: usize = 32 * 1024;
+
+/// Maximum number of columns in the inputs for the `attention` kernel.
+const ATTENTION_MAX_DEPTH: u32 = 64;
+
+/// Flags for the `matmul` kernel, indicating which optional inputs are used.
+///
+/// The flags in [`MatMulParams::contiguous_rows`](rten_gpu::MatMulParams::contiguous_rows)
+/// use the first two bits.
+const MATMUL_HAS_ROW_BIAS: i32 = 4;
+const MATMUL_HAS_COLUMN_BIAS: i32 = 8;
+const MATMUL_HAS_ADDEND: i32 = 16;
 
 /// Size of the elements in all buffers used by kernels.
 const ELEMENT_SIZE: usize = 4;
@@ -543,20 +564,31 @@ unsafe impl Commands for VulkanCommands<'_> {
             (params.rows as usize).div_ceil(MATMUL_TILE),
             params.batch_size(),
         ];
+        // Pass any buffer in place of the bias and addend if they are not used.
+        let (bias_flag, bias) = match op.bias {
+            Some(MatMulBias::Rows(bias)) => (MATMUL_HAS_ROW_BIAS, bias),
+            Some(MatMulBias::Columns(bias)) => (MATMUL_HAS_COLUMN_BIAS, bias),
+            None => (0, op.a),
+        };
         let kernel = Kernel {
             name: "matmul",
-            variant: params.contiguous_rows(),
+            variant: params.contiguous_rows()
+                | bias_flag
+                | (op.addend.is_some() as i32 * MATMUL_HAS_ADDEND)
+                | (op.activation.code() << 8),
         };
+        let mut push_constants = params.as_bytes().to_vec();
+        for arg in op.activation.args() {
+            push_constants.extend(arg.to_ne_bytes());
+        }
         self.launch(
             kernel,
-            &[op.a, op.b, op.out],
-            params.as_bytes(),
+            &[op.a, op.b, op.out, bias, op.addend.unwrap_or(op.a)],
+            &push_constants,
             grid.map(|size| size as u32),
             grid.iter().product(),
             MATMUL_WORKGROUP_SIZE,
-        )?;
-        // Safety: The caller ensures that this is safe.
-        unsafe { finish_matmul(self, op) }
+        )
     }
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
@@ -567,6 +599,69 @@ unsafe impl Commands for VulkanCommands<'_> {
         }
         // Safety: The caller ensures that this is safe.
         unsafe { conv_with_im2col(self, device, op, pool) }
+    }
+
+    fn use_attention(&self, params: &AttentionParams) -> bool {
+        let limits = &self.device.context().limits;
+        limits.max_compute_shared_memory_size as usize >= ATTENTION_SHARED_BYTES
+            && params.depth.is_multiple_of(4)
+            && (4..=ATTENTION_MAX_DEPTH).contains(&params.depth)
+            && [params.q_strides, params.k_strides, params.v_strides]
+                .iter()
+                .all(|strides| strides.contains(&1))
+    }
+
+    unsafe fn attention(&mut self, op: &Attention) -> Result<(), GpuError> {
+        let params = &op.params;
+        if !self.use_attention(params) {
+            return Err(GpuError::Unsupported("attention with these shapes"));
+        }
+        let mut variant = ((op.bias.is_some() as i32) << 3)
+            | ((op.flush_nans as i32) << 4)
+            | ((params.depth as i32) << 8);
+
+        // To fit in the push constants, only pass the strides which are not one.
+        let mut push_constants = Vec::new();
+        push_constants.extend(params.scale.to_ne_bytes());
+        push_constants.extend(params.out_scale.to_ne_bytes());
+        let mut push = |values: &[u32]| {
+            push_constants.extend(values.iter().flat_map(|value| value.to_ne_bytes()));
+        };
+        push(&[params.rows, params.keys]);
+        let strides = [params.q_strides, params.k_strides, params.v_strides];
+        for (i, [row_stride, col_stride]) in strides.into_iter().enumerate() {
+            if col_stride == 1 {
+                variant |= 1 << i;
+                push(&[row_stride]);
+            } else {
+                push(&[col_stride]);
+            }
+        }
+        push(&params.bias_strides);
+        push(&params.batch_shape);
+        push(&params.q_batch_strides);
+        push(&params.k_batch_strides);
+        push(&params.v_batch_strides);
+        push(&params.bias_batch_strides);
+
+        let batch = params.batch_shape.iter().map(|size| *size as usize);
+        let grid = [
+            (params.rows as usize).div_ceil(ATTENTION_TILE),
+            batch.product(),
+            1,
+        ];
+        // Pass any buffer in place of the bias if there isn't one.
+        self.launch(
+            Kernel {
+                name: "attention",
+                variant,
+            },
+            &[op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out],
+            &push_constants,
+            grid.map(|size| size as u32),
+            grid.iter().product(),
+            ATTENTION_WORKGROUP_SIZE,
+        )
     }
 
     fn set_label(&mut self, label: Option<u32>) {

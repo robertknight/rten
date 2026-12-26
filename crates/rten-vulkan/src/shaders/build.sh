@@ -13,6 +13,7 @@ compile() {
     "${GLSLANG:-glslang}" --quiet --target-env vulkan1.3 "$@"
 }
 
+compile -o spv/attention.spv attention.comp
 compile -o spv/matmul.spv matmul.comp
 for kernel in $(sed -n 's/^#ifdef KERNEL_//p' wgsl_kernels.comp); do
     compile "-DKERNEL_$kernel" -o "spv/$kernel.spv" wgsl_kernels.comp

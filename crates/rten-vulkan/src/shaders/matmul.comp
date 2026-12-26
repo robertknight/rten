@@ -1,8 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "unary_ops.glsl"
 
-// Compute `a @ b * alpha`.
+// Compute `activation(a @ b * alpha + bias + addend)`.
+//
+// `VARIANT` contains flags in the low 8 bits, and a `UnaryOp` in the others. `bias` and
+// `addend` are only used if the flags are set. `addend` has the same shape as the output.
 //
 // Each workgroup computes a 64x64 tile of the output. Blocks of the inputs are
 // copied to shared memory, then each invocation computes an 8x4 tile.
@@ -15,16 +19,25 @@
 BUFFER(0, Floats, a);
 BUFFER(1, Floats, b);
 BUFFER(2, OutFloats, result);
+BUFFER(3, Floats, bias);
+BUFFER(4, Floats, addend);
 layout(push_constant, scalar) uniform Push {
     uint START_a;
     uint START_b;
     uint START_result;
+    uint START_bias;
+    uint START_addend;
     MatMulParams params;
+    float args[2];
     uvec3 grid;
 };
 
 const bool A_ROWS_CONTIGUOUS = (VARIANT & 1) != 0;
 const bool B_ROWS_CONTIGUOUS = (VARIANT & 2) != 0;
+const bool HAS_ROW_BIAS = (VARIANT & 4) != 0;
+const bool HAS_COLUMN_BIAS = (VARIANT & 8) != 0;
+const bool HAS_ADDEND = (VARIANT & 16) != 0;
+const int ACTIVATION = VARIANT >> 8;
 
 const uint TILE = 64;
 const uint DEPTH = 32;
@@ -153,7 +166,18 @@ void main() {
         [[unroll]] for (uint c = 0; c < COLS; c++) {
             uint col = col_block * COLS + c;
             if (row < n_rows && col < n_cols) {
-                store(result, out_offset + row * params.cols + col, acc[r][c]);
+                uint index = out_offset + row * params.cols + col;
+                float value = acc[r][c];
+                if (HAS_ROW_BIAS) {
+                    value += load(bias, first_row + row);
+                }
+                if (HAS_COLUMN_BIAS) {
+                    value += load(bias, first_col + col);
+                }
+                if (HAS_ADDEND) {
+                    value += load(addend, index);
+                }
+                store(result, index, apply_unary(ACTIVATION, value, args[0], args[1]));
             }
         }
     }

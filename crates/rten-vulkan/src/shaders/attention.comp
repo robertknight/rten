@@ -1,0 +1,266 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Compute `softmax(q @ k * scale + bias) @ v * out_scale`.
+//
+// The result for each row is a sum over keys, `sum(exp(score) * v) / sum(exp(score))`.
+// Both sums are updated for a few keys at a time. This avoids writing the scores to
+// device memory, which is slow for long sequences.
+//
+// Each workgroup computes 64 rows of the output, using 128 invocations and 32 KB of
+// shared memory. The grid is the number of workgroups for each matrix, and the batch size.
+
+BUFFER(0, Floats, q);
+BUFFER(1, Floats, k);
+BUFFER(2, Floats, v);
+BUFFER(3, Floats, bias);
+BUFFER(4, OutFloats, result);
+layout(push_constant, scalar) uniform Push {
+    uint START_q;
+    uint START_k;
+    uint START_v;
+    uint START_bias;
+    uint START_result;
+
+    float scale;
+    float out_scale;
+    uint rows;
+    uint keys;
+
+    // Offset between rows or columns, whichever are not contiguous.
+    uint q_stride;
+    uint k_stride;
+    uint v_stride;
+
+    uint bias_strides[2];
+    uint batch_shape[MAX_DIMS - 2];
+    uint q_batch_strides[MAX_DIMS - 2];
+    uint k_batch_strides[MAX_DIMS - 2];
+    uint v_batch_strides[MAX_DIMS - 2];
+    uint bias_batch_strides[MAX_DIMS - 2];
+
+    uvec3 grid;
+};
+
+const bool Q_ROWS_CONTIGUOUS = (VARIANT & 1) != 0;
+const bool K_ROWS_CONTIGUOUS = (VARIANT & 2) != 0;
+const bool V_ROWS_CONTIGUOUS = (VARIANT & 4) != 0;
+const bool HAS_BIAS = (VARIANT & 8) != 0;
+const bool FLUSH_NANS = (VARIANT & 16) != 0;
+
+// Number of columns in `q` and `v`. This is a multiple of 4.
+const uint DEPTH = VARIANT >> 8;
+
+const uint MAX_DEPTH = 64;
+const uint TILE_ROWS = 64;
+const uint TILE_KEYS = 32;
+const uint N_INVOCATIONS = 128;
+
+// Each invocation computes scores for 4 rows and 4 keys, and 8 rows and 4 columns of the
+// output. The rows for the scores are part of the rows for the output.
+const uint KEY_BLOCKS = TILE_KEYS / 4;
+const uint COL_BLOCKS = MAX_DEPTH / 4;
+
+// This has a vector for each group of 4 rows and each column.
+shared vec4 q_block[TILE_ROWS / 4 * MAX_DEPTH];
+
+// Part of `k` or `v`. This has a vector for each row and each group of 4 columns.
+shared vec4 kv_block[TILE_KEYS * MAX_DEPTH / 4];
+
+// Exponentials of scores, with a vector for each group of 4 rows and each key. This is also
+// used to share a vector from each invocation.
+shared vec4 score_block[TILE_ROWS / 4 * TILE_KEYS];
+
+const float INFINITY = uintBitsToFloat(0x7f800000);
+
+// Return the offset of an element in a matrix with contiguous rows or columns.
+uint matrix_offset(uint row, uint col, uint stride, bool rows_contiguous) {
+    return rows_contiguous ? row * stride + col : col * stride + row;
+}
+
+void main() {
+    uint index = workgroup_index();
+    uint first_row = index % grid.x * TILE_ROWS;
+    uint batch_pos = index / grid.x;
+    if (batch_pos >= grid.y) {
+        return;
+    }
+
+    uint q_offset = 0;
+    uint k_offset = 0;
+    uint v_offset = 0;
+    uint bias_offset = first_row * bias_strides[0];
+    uint batch = batch_pos;
+    for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
+        uint batch_index = batch % batch_shape[dim];
+        q_offset += batch_index * q_batch_strides[dim];
+        k_offset += batch_index * k_batch_strides[dim];
+        v_offset += batch_index * v_batch_strides[dim];
+        bias_offset += batch_index * bias_batch_strides[dim];
+        batch /= batch_shape[dim];
+    }
+
+    uint invocation = gl_LocalInvocationIndex;
+    uint score_row_block = invocation / KEY_BLOCKS;
+    uint first_block_key = invocation % KEY_BLOCKS * 4;
+    uint out_row_block = invocation / COL_BLOCKS;
+    uint col_block = invocation % COL_BLOCKS;
+
+    for (uint i = invocation; i < TILE_ROWS / 4 * DEPTH; i += N_INVOCATIONS) {
+        uint row = first_row + i / DEPTH * 4;
+        uint col = i % DEPTH;
+        vec4 value = vec4(0.0);
+        for (uint j = 0; j < 4; j++) {
+            if (row + j < rows) {
+                value[j] = load(q,
+                    q_offset + matrix_offset(row + j, col, q_stride, Q_ROWS_CONTIGUOUS));
+            }
+        }
+        q_block[i] = value;
+    }
+
+    // Rows of this invocation's part of the output, before they are divided by the sum of
+    // exponentials.
+    vec4 totals[8];
+    [[unroll]] for (uint r = 0; r < 8; r++) {
+        totals[r] = vec4(0.0);
+    }
+
+    // Sums of exponentials for the scores computed by this invocation.
+    vec4 sums = vec4(0.0);
+
+    // Offsets which are subtracted from scores in each output row, so that the exponentials
+    // don't overflow. These are negative infinity until there is a finite score.
+    vec4 offsets[2] = vec4[2](vec4(-INFINITY), vec4(-INFINITY));
+
+    for (uint first_key = 0; first_key < keys; first_key += TILE_KEYS) {
+        barrier();
+        for (uint i = invocation; i < DEPTH * KEY_BLOCKS; i += N_INVOCATIONS) {
+            uint row = i / KEY_BLOCKS;
+            uint key = first_key + i % KEY_BLOCKS * 4;
+            vec4 value = vec4(0.0);
+            for (uint j = 0; j < 4; j++) {
+                if (key + j < keys) {
+                    value[j] = load(k,
+                        k_offset + matrix_offset(row, key + j, k_stride, K_ROWS_CONTIGUOUS));
+                }
+            }
+            kv_block[i] = value;
+        }
+        barrier();
+
+        // Each vector contains scores for 4 rows and one key.
+        vec4 scores[4];
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            scores[c] = vec4(0.0);
+        }
+        [[unroll]] for (uint d = 0; d < DEPTH; d++) {
+            vec4 q_col = q_block[score_row_block * DEPTH + d];
+            vec4 k_row = kv_block[d * KEY_BLOCKS + first_block_key / 4];
+            scores[0] = fma(q_col, vec4(k_row.x), scores[0]);
+            scores[1] = fma(q_col, vec4(k_row.y), scores[1]);
+            scores[2] = fma(q_col, vec4(k_row.z), scores[2]);
+            scores[3] = fma(q_col, vec4(k_row.w), scores[3]);
+        }
+        vec4 highest = vec4(-INFINITY);
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            uint key = first_key + first_block_key + c;
+            scores[c] *= scale;
+            if (key >= keys) {
+                scores[c] = vec4(-INFINITY);
+            } else if (HAS_BIAS) {
+                [[unroll]] for (uint r = 0; r < 4; r++) {
+                    uint row = score_row_block * 4 + r;
+                    if (first_row + row < rows) {
+                        scores[c][r] += load(bias,
+                            bias_offset + row * bias_strides[0] + key * bias_strides[1]);
+                    }
+                }
+            }
+            highest = max(highest, scores[c]);
+        }
+
+        // Change the offsets if exponentials could become too large. The limit is less than
+        // the logarithm of the largest float, as there can be many keys and `v` can be large.
+        score_block[invocation] = highest;
+        barrier();
+        [[unroll]] for (uint b = 0; b < 2; b++) {
+            uint row_block = out_row_block * 2 + b;
+            vec4 block_highest = vec4(-INFINITY);
+            [[unroll]] for (uint i = 0; i < KEY_BLOCKS; i++) {
+                block_highest = max(block_highest, score_block[row_block * KEY_BLOCKS + i]);
+            }
+            bvec4 change = greaterThan(block_highest, offsets[b] + 40.0);
+            vec4 factor = mix(vec4(1.0), exp(offsets[b] - block_highest), change);
+            offsets[b] = mix(offsets[b], block_highest, change);
+            [[unroll]] for (uint r = 0; r < 4; r++) {
+                totals[b * 4 + r] *= factor[r];
+            }
+            if (row_block == score_row_block) {
+                sums *= factor;
+            }
+        }
+        barrier();
+
+        // If an offset is not finite then all scores so far are negative infinity.
+        vec4 score_offsets = offsets[score_row_block % 2];
+        score_offsets = mix(score_offsets, vec4(0.0), equal(score_offsets, vec4(-INFINITY)));
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            vec4 value = exp(scores[c] - score_offsets);
+            sums += value;
+            score_block[score_row_block * TILE_KEYS + first_block_key + c] = value;
+        }
+        for (uint i = invocation; i < TILE_KEYS * DEPTH / 4; i += N_INVOCATIONS) {
+            uint key = first_key + i / (DEPTH / 4);
+            uint col = i % (DEPTH / 4) * 4;
+            vec4 value = vec4(0.0);
+            if (key < keys) {
+                [[unroll]] for (uint j = 0; j < 4; j++) {
+                    value[j] = load(v,
+                        v_offset + matrix_offset(key, col + j, v_stride, V_ROWS_CONTIGUOUS));
+                }
+            }
+            kv_block[i] = value;
+        }
+        barrier();
+
+        if (col_block < DEPTH / 4) {
+            [[unroll]] for (uint key = 0; key < TILE_KEYS; key++) {
+                vec4 v_row = kv_block[key * (DEPTH / 4) + col_block];
+                [[unroll]] for (uint b = 0; b < 2; b++) {
+                    vec4 weights = score_block[(out_row_block * 2 + b) * TILE_KEYS + key];
+                    totals[b * 4] = fma(vec4(weights.x), v_row, totals[b * 4]);
+                    totals[b * 4 + 1] = fma(vec4(weights.y), v_row, totals[b * 4 + 1]);
+                    totals[b * 4 + 2] = fma(vec4(weights.z), v_row, totals[b * 4 + 2]);
+                    totals[b * 4 + 3] = fma(vec4(weights.w), v_row, totals[b * 4 + 3]);
+                }
+            }
+        }
+    }
+
+    barrier();
+    score_block[invocation] = sums;
+    barrier();
+    if (col_block >= DEPTH / 4) {
+        return;
+    }
+    [[unroll]] for (uint b = 0; b < 2; b++) {
+        vec4 sum = vec4(0.0);
+        [[unroll]] for (uint i = 0; i < KEY_BLOCKS; i++) {
+            sum += score_block[(out_row_block * 2 + b) * KEY_BLOCKS + i];
+        }
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            uint row = first_row + out_row_block * 8 + b * 4 + r;
+            if (row >= rows) {
+                continue;
+            }
+            float row_scale = FLUSH_NANS && sum[r] == 0.0 ? 0.0 : out_scale / sum[r];
+            vec4 value = totals[b * 4 + r] * row_scale;
+            uint start = (batch_pos * rows + row) * DEPTH + col_block * 4;
+            [[unroll]] for (uint c = 0; c < 4; c++) {
+                store(result, start + c, value[c]);
+            }
+        }
+    }
+}
