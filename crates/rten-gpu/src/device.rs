@@ -119,7 +119,7 @@ pub enum MatMulBias<'a> {
 }
 
 /// A batch of matrix multiplications which compute
-/// `out = activation(a @ b * alpha + bias)`.
+/// `out = activation(a @ b * alpha + bias + addend)`.
 ///
 /// The output is written contiguously. If the depth is zero, `a @ b` is filled with
 /// zeros.
@@ -224,7 +224,7 @@ pub unsafe trait Commands {
     /// Run a kernel. This does nothing if the grid is empty.
     ///
     /// The buffers are the kernel's first arguments, followed by `params`, which
-    /// contains the kernel's parameter struct.
+    /// contains the kernel's parameter struct. The kernel only writes to the last buffer.
     ///
     /// # Safety
     ///
@@ -247,12 +247,6 @@ pub unsafe trait Commands {
     /// Return true if [`matmul`](Self::matmul) supports matrices with a given
     /// size and `[row, column]` strides.
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
-
-    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a bias,
-    /// addend and activation. If not, callers must apply these separately.
-    fn supports_combined_ops(&self) -> bool {
-        false
-    }
 
     /// Multiply matrices. This does nothing if the output is empty.
     ///

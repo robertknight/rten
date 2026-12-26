@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use smallvec::SmallVec;
+
 use crate::GpuError;
 use crate::device::{Buffer, BufferSlice};
 
@@ -79,9 +81,12 @@ pub struct Tensor {
 
     /// Offset of the first element.
     offset: usize,
-    shape: Vec<usize>,
-    strides: Vec<usize>,
+    shape: DimVec,
+    strides: DimVec,
 }
+
+/// Sizes or strides of dimensions. These are stored inline for most tensors.
+pub(crate) type DimVec = SmallVec<[usize; 5]>;
 
 /// Return the number of elements in a tensor, or `None` if its size in bytes could
 /// exceed `isize::MAX`.
@@ -96,7 +101,7 @@ pub(crate) fn checked_len(shape: &[usize]) -> Option<usize> {
 }
 
 /// Return the strides of a tensor whose elements are contiguous.
-fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+fn contiguous_strides(shape: &[usize]) -> DimVec {
     (0..shape.len())
         .map(|dim| shape[dim + 1..].iter().product())
         .collect()
@@ -121,7 +126,7 @@ impl Tensor {
             batch,
             dtype,
             offset: 0,
-            shape: shape.to_vec(),
+            shape: shape.into(),
             strides: contiguous_strides(shape),
         }
     }
@@ -239,8 +244,10 @@ impl Tensor {
             .into_iter()
             .map(|stride| stride * self.strides[dim]);
         let mut result = self.clone();
-        result.shape.splice(dim..=dim, sizes.iter().copied());
-        result.strides.splice(dim..=dim, strides);
+        result.shape.remove(dim);
+        result.shape.insert_many(dim, sizes.iter().copied());
+        result.strides.remove(dim);
+        result.strides.insert_many(dim, strides);
         Ok(result)
     }
 
@@ -248,7 +255,7 @@ impl Tensor {
     /// `shape`.
     pub fn broadcast(&self, shape: &[usize]) -> Result<Tensor, GpuError> {
         Ok(Tensor {
-            shape: shape.to_vec(),
+            shape: shape.into(),
             strides: self.broadcast_strides(shape)?,
             ..self.clone()
         })
@@ -261,7 +268,7 @@ impl Tensor {
             .iter()
             .zip(&self.strides)
             .filter(|(size, _)| **size != 1);
-        let mut strides = Vec::with_capacity(shape.len());
+        let mut strides = DimVec::with_capacity(shape.len());
         for &size in shape {
             strides.push(match size {
                 1 => 0,
@@ -275,7 +282,7 @@ impl Tensor {
             return Err(GpuError::InvalidArgument("shapes don't match"));
         }
         Ok(Tensor {
-            shape: shape.to_vec(),
+            shape: shape.into(),
             strides,
             ..self.clone()
         })
@@ -314,20 +321,20 @@ impl Tensor {
     pub(crate) fn with_shape(&self, shape: &[usize]) -> Tensor {
         assert!(self.is_contiguous() && Some(self.len()) == checked_len(shape));
         Tensor {
-            shape: shape.to_vec(),
+            shape: shape.into(),
             strides: contiguous_strides(shape),
             ..self.clone()
         }
     }
 
     /// Return the strides to use when broadcasting this tensor to `shape`.
-    pub(crate) fn broadcast_strides(&self, shape: &[usize]) -> Result<Vec<usize>, GpuError> {
+    pub(crate) fn broadcast_strides(&self, shape: &[usize]) -> Result<DimVec, GpuError> {
         const ERROR: GpuError = GpuError::InvalidArgument("shapes can't be broadcast");
         if checked_len(shape).is_none() {
             return Err(GpuError::Unsupported("tensor is too large"));
         }
         let n_pad = shape.len().checked_sub(self.ndim()).ok_or(ERROR)?;
-        let mut strides = vec![0; n_pad];
+        let mut strides = DimVec::from_elem(0, n_pad);
         for (dim, &size) in self.shape.iter().enumerate() {
             strides.push(if size == shape[n_pad + dim] {
                 self.strides[dim]

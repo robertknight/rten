@@ -5,6 +5,7 @@ use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBia
 use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
 use crate::interface::{IM2COL, MATMUL_OUTPUT, MatMulOutputParams, MatMulParams};
+use crate::kernels::to_u32;
 
 /// Flag for the `matmul_output` kernel, indicating that there is a bias for each row.
 pub(crate) const MATMUL_HAS_ROW_BIAS: i32 = 1;
@@ -231,13 +232,12 @@ pub unsafe fn finish_matmul(commands: &mut dyn Commands, op: &MatMul) -> Result<
 /// # Safety
 ///
 /// See [`Commands::conv`].
-pub unsafe fn conv_with_im2col(
+pub(crate) unsafe fn conv_with_im2col(
     commands: &mut dyn Commands,
     device: &dyn Device,
     op: &Conv,
     pool: &mut BufferPool,
 ) -> Result<(), GpuError> {
-    const ERROR: GpuError = GpuError::Unsupported("tensor is too large");
     let &Conv {
         batch,
         groups,
@@ -256,7 +256,6 @@ pub unsafe fn conv_with_im2col(
     let image_len = matrix_len * groups as usize;
 
     // The kernel uses 32-bit integers for the indices of elements.
-    let to_u32 = |value: usize| u32::try_from(value).map_err(|_| ERROR);
     to_u32(image_len * batch as usize)?;
     let input_shape = [batch, window.in_channels, window.in_h, window.in_w];
     to_u32(input_shape.map(|size| size as usize).iter().product())?;

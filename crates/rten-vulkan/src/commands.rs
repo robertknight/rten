@@ -2,8 +2,8 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use ash::vk;
-use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col};
-use rten_gpu::winograd::{conv_winograd, use_winograd};
+use rten_gpu::util::{HostMemory, Staging, Timer};
+use rten_gpu::winograd::conv_with_matmul;
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid,
     Kernel, MatMul, MatMulBias, Params,
@@ -553,10 +553,6 @@ unsafe impl Commands for VulkanCommands<'_> {
         true
     }
 
-    fn supports_combined_ops(&self) -> bool {
-        true
-    }
-
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let params = &op.params;
         let grid = [
@@ -593,12 +589,8 @@ unsafe impl Commands for VulkanCommands<'_> {
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
-        if use_winograd(op) {
-            // Safety: The caller ensures that this is safe.
-            return unsafe { conv_winograd(self, device, op, pool) };
-        }
         // Safety: The caller ensures that this is safe.
-        unsafe { conv_with_im2col(self, device, op, pool) }
+        unsafe { conv_with_matmul(self, device, op, pool) }
     }
 
     fn use_attention(&self, params: &AttentionParams) -> bool {
@@ -606,9 +598,7 @@ unsafe impl Commands for VulkanCommands<'_> {
         limits.max_compute_shared_memory_size as usize >= ATTENTION_SHARED_BYTES
             && params.depth.is_multiple_of(4)
             && (4..=ATTENTION_MAX_DEPTH).contains(&params.depth)
-            && [params.q_strides, params.k_strides, params.v_strides]
-                .iter()
-                .all(|strides| strides.contains(&1))
+            && params.has_contiguous_inputs()
     }
 
     unsafe fn attention(&mut self, op: &Attention) -> Result<(), GpuError> {
@@ -644,10 +634,9 @@ unsafe impl Commands for VulkanCommands<'_> {
         push(&params.v_batch_strides);
         push(&params.bias_batch_strides);
 
-        let batch = params.batch_shape.iter().map(|size| *size as usize);
         let grid = [
             (params.rows as usize).div_ceil(ATTENTION_TILE),
-            batch.product(),
+            params.batch_size(),
             1,
         ];
         // Pass any buffer in place of the bias if there isn't one.

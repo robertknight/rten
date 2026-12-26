@@ -15,8 +15,7 @@ use objc2_metal::{
     MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
-use rten_gpu::util::conv_with_im2col;
-use rten_gpu::winograd::{conv_winograd, use_winograd};
+use rten_gpu::winograd::{conv_with_matmul, use_winograd};
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
     Grid, Kernel, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params,
@@ -326,7 +325,7 @@ fn use_im2col(op: &Conv) -> bool {
 /// Return the version of the `matmul` kernel and the grid for matrices with a given
 /// size.
 ///
-/// `flags` specifies the layout of the inputs.
+/// `flags` specifies the layout of the inputs and the operations to combine with the matmul.
 fn matmul_kernel(
     flags: i32,
     rows: u32,
@@ -360,7 +359,7 @@ fn matmul_kernel(
     )
 }
 
-/// Return the flags for the bias and activation in matmul kernels.
+/// Return the flags for the bias, addend and activation in matmul kernels.
 fn combined_op_flags(
     bias: Option<MatMulBias>,
     addend: Option<BufferSlice>,
@@ -392,12 +391,13 @@ struct CurrentCommandBuffer {
 impl CurrentCommandBuffer {
     /// Wait for earlier commands to complete if a command depends on them.
     ///
-    /// Commands can run at the same time otherwise.
-    fn add_barrier(&mut self, buffers: &[BufferSlice], out_index: usize) {
+    /// Commands can run at the same time otherwise. The command only writes to the last
+    /// buffer.
+    fn add_barrier(&mut self, buffers: &[BufferSlice]) {
         let ids = buffers
             .iter()
             .map(|slice| Retained::as_ptr(&slice.downcast::<MetalBuffer>().0));
-        let out = ids.clone().nth(out_index).expect("should have an output");
+        let out = ids.clone().next_back().expect("should have an output");
         let has_conflict = ids.clone().any(|id| self.writes.contains(&id));
         if has_conflict || self.reads.contains(&out) {
             self.encoder
@@ -437,12 +437,12 @@ fn mtl_size([width, height, depth]: [usize; 3]) -> MTLSize {
 }
 
 impl MetalCommands<'_> {
-    /// Run a kernel. This does nothing if the grid is empty.
+    /// Run a kernel, which only writes to the last buffer. This does nothing if the grid is
+    /// empty.
     fn dispatch_threads(
         &mut self,
         kernel: Kernel,
         buffers: &[BufferSlice],
-        out_index: usize,
         params: &[u8],
         grid: ThreadGrid,
     ) -> Result<(), GpuError> {
@@ -475,7 +475,7 @@ impl MetalCommands<'_> {
             }
         };
 
-        current.add_barrier(buffers, out_index);
+        current.add_barrier(buffers);
         let encoder = &current.encoder;
         encoder.setComputePipelineState(&pipeline);
         for (i, slice) in buffers.iter().enumerate() {
@@ -586,15 +586,11 @@ unsafe impl Commands for MetalCommands<'_> {
                 ThreadGrid::Groups([count, 1, 1], n_simd_groups * SIMD_WIDTH)
             }
         };
-        self.dispatch_threads(kernel, buffers, buffers.len() - 1, params, grid)
+        self.dispatch_threads(kernel, buffers, params, grid)
     }
 
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
         rows.min(cols) < MATMUL_BLOCK || strides.contains(&1)
-    }
-
-    fn supports_combined_ops(&self) -> bool {
-        true
     }
 
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
@@ -615,7 +611,7 @@ unsafe impl Commands for MetalCommands<'_> {
             Some(MatMulBias::Rows(bias) | MatMulBias::Columns(bias)) => bias,
             None => op.a,
         };
-        let buffers = [op.a, op.b, op.out, bias, op.addend.unwrap_or(op.a)];
+        let buffers = [op.a, op.b, bias, op.addend.unwrap_or(op.a), op.out];
         let variant =
             op.params.contiguous_rows() | combined_op_flags(op.bias, op.addend, op.activation);
         let batch = op.params.batch_size();
@@ -633,23 +629,18 @@ unsafe impl Commands for MetalCommands<'_> {
                 name: "matmul_few_rows",
                 variant,
             };
-            return self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid);
+            return self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid);
         }
 
         let (kernel, grid) = matmul_kernel(variant, rows, cols, depth, batch);
-        self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
-        if use_winograd(op) {
+        if use_winograd(op) || use_im2col(op) {
             let device = self.device;
             // Safety: This has the same requirements.
-            return unsafe { conv_winograd(self, device, op, pool) };
-        }
-        if use_im2col(op) {
-            let device = self.device;
-            // Safety: This has the same requirements.
-            return unsafe { conv_with_im2col(self, device, op, pool) };
+            return unsafe { conv_with_matmul(self, device, op, pool) };
         }
         let &Conv {
             batch,
@@ -685,20 +676,18 @@ unsafe impl Commands for MetalCommands<'_> {
         let buffers = [
             op.weights,
             op.input,
-            op.out,
             op.bias.unwrap_or(op.weights),
             op.addend.unwrap_or(op.weights),
+            op.out,
         ];
-        self.dispatch_threads(kernel, &buffers, 2, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
     fn use_attention(&self, params: &AttentionParams) -> bool {
         attention_kernel(params.depth).is_some()
             && params.rows as usize >= ATTENTION_TILE[0]
             && params.keys as usize >= ATTENTION_TILE[1]
-            && [params.q_strides, params.k_strides, params.v_strides]
-                .iter()
-                .all(|strides| strides.contains(&1))
+            && params.has_contiguous_inputs()
     }
 
     unsafe fn attention(&mut self, op: &Attention) -> Result<(), GpuError> {
@@ -714,16 +703,15 @@ unsafe impl Commands for MetalCommands<'_> {
                 | (op.bias.is_some() as i32) << 3
                 | (op.flush_nans as i32) << 4,
         };
-        let batch = params.batch_shape.iter().map(|size| *size as usize);
         let groups = [
             (params.rows as usize).div_ceil(ATTENTION_TILE[0]),
-            batch.product(),
+            params.batch_size(),
             1,
         ];
         // Pass any buffer in place of the bias if there isn't one.
         let buffers = [op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out];
         let grid = ThreadGrid::Groups(groups, SIMD_WIDTH);
-        self.dispatch_threads(kernel, &buffers, 4, params.as_bytes(), grid)
+        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
     fn set_label(&mut self, label: Option<u32>) {

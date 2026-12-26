@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col, finish_matmul};
-use rten_gpu::winograd::{conv_winograd, use_winograd};
+use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul};
+use rten_gpu::winograd::conv_with_matmul;
 use rten_gpu::{Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul};
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
@@ -325,10 +325,6 @@ unsafe impl Commands for CudaCommands<'_> {
         matrix_layout(rows, cols, strides).is_some()
     }
 
-    fn supports_combined_ops(&self) -> bool {
-        true
-    }
-
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         const ERROR: GpuError = GpuError::Unsupported("matrix strides");
         let params = &op.params;
@@ -416,12 +412,8 @@ unsafe impl Commands for CudaCommands<'_> {
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
-        if use_winograd(op) {
-            // Safety: The caller ensures that this is safe.
-            return unsafe { conv_winograd(self, device, op, pool) };
-        }
         // Safety: The caller ensures that this is safe.
-        unsafe { conv_with_im2col(self, device, op, pool) }
+        unsafe { conv_with_matmul(self, device, op, pool) }
     }
 
     fn set_tf32(&mut self, enabled: bool) {

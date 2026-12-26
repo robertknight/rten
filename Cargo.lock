@@ -999,6 +999,7 @@ name = "rten-gpu"
 version = "0.28.0"
 dependencies = [
  "libc",
+ "smallvec",
 ]
 
 [[package]]

@@ -346,6 +346,20 @@ impl MatMulParams {
     }
 }
 
+impl AttentionParams {
+    /// Return the total number of matrices in the batch.
+    pub fn batch_size(&self) -> usize {
+        self.batch_shape.iter().map(|size| *size as usize).product()
+    }
+
+    /// Return true if the rows or the columns of each of `q`, `k` and `v` are contiguous.
+    pub fn has_contiguous_inputs(&self) -> bool {
+        [self.q_strides, self.k_strides, self.v_strides]
+            .iter()
+            .all(|strides| strides.contains(&1))
+    }
+}
+
 /// Types of buffers which are passed to kernels.
 ///
 /// Backends define types with the same names.

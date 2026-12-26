@@ -13,6 +13,8 @@ use crate::encoder::BufferPool;
 use crate::interface::{
     MatMulParams, WINOGRAD_INPUT, WINOGRAD_OUTPUT, WINOGRAD_WEIGHTS, WinogradParams,
 };
+use crate::kernels::to_u32;
+use crate::util::conv_with_im2col;
 
 /// Flag for the kernel which transforms the output, indicating that there is a bias.
 pub(crate) const WINOGRAD_HAS_BIAS: i32 = 1;
@@ -71,6 +73,28 @@ pub fn use_winograd(op: &Conv) -> bool {
         > WEIGHTS_COST * n_weights + TILES_COST * n_tiles * (in_channels + out_channels)
 }
 
+/// Compute a convolution using Winograd's algorithm if this is expected to be faster, or a
+/// matrix multiplication otherwise.
+///
+/// # Safety
+///
+/// See [`Commands::conv`].
+pub unsafe fn conv_with_matmul(
+    commands: &mut dyn Commands,
+    device: &dyn Device,
+    op: &Conv,
+    pool: &mut BufferPool,
+) -> Result<(), GpuError> {
+    // Safety: These have the same requirements.
+    unsafe {
+        if use_winograd(op) {
+            conv_winograd(commands, device, op, pool)
+        } else {
+            conv_with_im2col(commands, device, op, pool)
+        }
+    }
+}
+
 /// Compute a convolution for which [`use_winograd`] returns true.
 ///
 /// The transformed weights are not stored for later use, as they are four times larger than
@@ -79,21 +103,18 @@ pub fn use_winograd(op: &Conv) -> bool {
 /// # Safety
 ///
 /// See [`Commands::conv`].
-pub unsafe fn conv_winograd(
+unsafe fn conv_winograd(
     commands: &mut dyn Commands,
     device: &dyn Device,
     op: &Conv,
     pool: &mut BufferPool,
 ) -> Result<(), GpuError> {
-    // Kernels use 32-bit integers for the indices of elements.
-    let to_u32 =
-        |len: usize| u32::try_from(len).map_err(|_| GpuError::Unsupported("tensor is too large"));
-
     let window = &op.params;
     let [in_channels, out_channels] =
         [window.in_channels, window.out_channels].map(|size| size as usize);
     let [tiles_h, tiles_w] = tile_counts(op);
     let total_tiles = op.batch as usize * tiles_h as usize * tiles_w as usize;
+    // Kernels use 32-bit integers for the indices of elements.
     to_u32(total_tiles)?;
 
     let tile_bytes = in_channels.max(out_channels) * TRANSFORMED_LEN * size_of::<f32>();

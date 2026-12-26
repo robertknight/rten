@@ -171,9 +171,9 @@ template <uint N_SIMD_GROUPS>
 kernel void matmul(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* addend [[buffer(4)]],
+    device const float* bias [[buffer(2)]],
+    device const float* addend [[buffer(3)]],
+    device float* out [[buffer(4)]],
     constant MatMulKernelParams& kernel_params [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
@@ -407,9 +407,9 @@ constant constexpr uint FEW_ROWS_SIMD_GROUPS = 16;
 kernel void matmul_few_rows(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* addend [[buffer(4)]],
+    device const float* bias [[buffer(2)]],
+    device const float* addend [[buffer(3)]],
+    device float* out [[buffer(4)]],
     constant MatMulKernelParams& kernel_params [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
@@ -519,7 +519,7 @@ constant constexpr uint ATTENTION_ROWS = 2;
 // Number of keys which are processed at once in the `attention` kernel, in blocks.
 constant constexpr uint ATTENTION_KEYS = 4;
 
-// Compute `softmax(q @ k * scale + bias) @ v`.
+// Compute `softmax(q @ k * scale + bias) @ v * out_scale`.
 //
 // `DEPTH` is the number of columns in `q` and `v`, in blocks.
 //

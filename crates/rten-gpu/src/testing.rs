@@ -68,6 +68,32 @@ fn values(len: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
+fn test_tensor(device: &dyn Device, shape: &[usize], seed: usize) -> Tensor {
+    device
+        .tensor(&values(shape.iter().product(), seed), shape)
+        .unwrap()
+}
+
+/// Return the shortest time in milliseconds to run an operation, from several runs which each
+/// repeat it `n_ops` times.
+fn best_time(
+    device: &dyn Device,
+    n_runs: usize,
+    n_ops: usize,
+    mut op: impl FnMut(&mut Encoder) -> Result<Tensor, GpuError>,
+) -> f64 {
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let time = (0..n_runs)
+        .map(|_| {
+            for _ in 0..n_ops {
+                op(&mut encoder).unwrap();
+            }
+            encoder.finish().unwrap() / n_ops as f64
+        })
+        .fold(f64::MAX, f64::min);
+    time * 1000.
+}
+
 /// Check that results are close to the expected values.
 fn check_values(name: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
@@ -109,6 +135,41 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
         .zip(b)
         .map(|(a, b)| (a - b).abs())
         .fold(0., f32::max)
+}
+
+/// Compute a convolution. The number of groups is determined by the shapes.
+fn conv_reference(
+    x: &[f32],
+    [batch, channels, in_h, in_w]: [usize; 4],
+    weights: &[f32],
+    [out_channels, group_in, kernel_h, kernel_w]: [usize; 4],
+    bias: Option<&[f32]>,
+    window: &Window,
+) -> Vec<f32> {
+    let group_out = out_channels / (channels / group_in);
+    let kernel_len = group_in * kernel_h * kernel_w;
+    let [out_h, out_w] = window.out_size;
+    let mut out = Vec::new();
+    for i in 0..batch * out_channels * out_h * out_w {
+        let (out_x, out_y) = (i % out_w, i / out_w % out_h);
+        let image = i / (out_h * out_w);
+        let (out_c, n) = (image % out_channels, image / out_channels);
+        let mut sum = bias.map_or(0., |bias| bias[out_c]);
+        for k in 0..kernel_len {
+            let in_c = out_c / group_out * group_in + k / (kernel_h * kernel_w);
+            let (kernel_x, kernel_y) = (k % kernel_w, k / kernel_w % kernel_h);
+            let y = out_y * window.strides[0] + kernel_y * window.dilations[0];
+            let x_pos = out_x * window.strides[1] + kernel_x * window.dilations[1];
+            let y = y.wrapping_sub(window.pad_start[0]);
+            let x_pos = x_pos.wrapping_sub(window.pad_start[1]);
+            if y < in_h && x_pos < in_w {
+                let index = ((n * channels + in_c) * in_h + y) * in_w + x_pos;
+                sum += weights[out_c * kernel_len + k] * x[index];
+            }
+        }
+        out.push(sum);
+    }
+    out
 }
 
 /// Test matmuls with various sizes, strides and batches.
@@ -799,11 +860,7 @@ pub fn test_instance_norm(device: &dyn Device) {
 /// Test attention where a mask is added to the scores by a separate operation.
 pub fn test_attention_mask(device: &dyn Device) {
     let (heads, rows, keys, depth) = (3, 40, 70, 64);
-    let tensor = |shape: &[usize], seed| {
-        device
-            .tensor(&values(shape.iter().product(), seed), shape)
-            .unwrap()
-    };
+    let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
     let q = tensor(&[heads, rows, depth], 1);
     let k = tensor(&[heads, depth, keys], 2);
     let v = tensor(&[heads, keys, depth], 3);
@@ -848,7 +905,7 @@ pub fn test_attention_mask(device: &dyn Device) {
                 let masked =
                     enc.binary_overwrite(BinaryOp::Add, &batch_scores, &mask, [true, false])?;
                 // A mask with the same shape as the scores can be added by any combined operation.
-                let is_addend = mask_shape == [1, heads, rows, keys] && enc.supports_combined_ops();
+                let is_addend = mask_shape == [1, heads, rows, keys];
                 assert_eq!(masked.has_same_data(&scores), has_attention || is_addend);
                 if !with_softmax {
                     return enc.unary_overwrite(UnaryOp::Sigmoid, &masked);
@@ -869,11 +926,7 @@ pub fn test_attention_mask(device: &dyn Device) {
 /// Test adding a tensor to the output of an operation, which can be combined with it.
 pub fn test_addend(device: &dyn Device) {
     const RELU: UnaryOp = UnaryOp::LeakyRelu { alpha: 0.1 };
-    let tensor = |shape: &[usize], seed| {
-        device
-            .tensor(&values(shape.iter().product(), seed), shape)
-            .unwrap()
-    };
+    let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
 
     // Compare the result with separate operations. `compute` returns the inputs of the
     // addition.
@@ -886,7 +939,7 @@ pub fn test_addend(device: &dyn Device) {
             let sum = enc.binary_overwrite(BinaryOp::Add, &x, &y, can_overwrite)?;
             assert_eq!(
                 sum.has_same_data(&x) || sum.has_same_data(&y),
-                is_combined && enc.supports_combined_ops(),
+                is_combined,
                 "{name}"
             );
             enc.unary_overwrite(RELU, &sum)
@@ -1529,7 +1582,6 @@ pub fn test_conv(device: &dyn Device) {
         let [kernel_h, kernel_w] = case.kernel;
         let out_channels = case.out_channels;
         let group_in = channels / case.groups;
-        let group_out = out_channels / case.groups;
         let out_size = |in_size: usize, dim: usize| {
             let extent = case.dilations[dim] * (case.kernel[dim] - 1) + 1;
             (in_size + 2 * case.pad[dim] - extent) / case.strides[dim] + 1
@@ -1550,32 +1602,15 @@ pub fn test_conv(device: &dyn Device) {
         let bias = device.tensor(&bias_data, &[out_channels]).unwrap();
 
         for use_bias in [false, true] {
-            let mut expected = Vec::new();
-            for n in 0..batch {
-                for (out_c, bias) in bias_data.iter().enumerate() {
-                    let first_in = out_c / group_out * group_in;
-                    for out_y in 0..window.out_size[0] {
-                        for out_x in 0..window.out_size[1] {
-                            let mut sum = if use_bias { *bias } else { 0. };
-                            for k in 0..group_in * kernel_h * kernel_w {
-                                let in_c = first_in + k / (kernel_h * kernel_w);
-                                let ky = k / kernel_w % kernel_h;
-                                let kx = k % kernel_w;
-                                let y = out_y * case.strides[0] + ky * case.dilations[0];
-                                let x = out_x * case.strides[1] + kx * case.dilations[1];
-                                let y = y.wrapping_sub(case.pad[0]);
-                                let x = x.wrapping_sub(case.pad[1]);
-                                if y < in_h && x < in_w {
-                                    let index = ((n * channels + in_c) * in_h + y) * in_w + x;
-                                    let weight = out_c * group_in * kernel_h * kernel_w + k;
-                                    sum += weights_data[weight] * x_data[index];
-                                }
-                            }
-                            expected.push(sum);
-                        }
-                    }
-                }
-            }
+            let bias_data = use_bias.then_some(bias_data.as_slice());
+            let expected = conv_reference(
+                &x_data,
+                case.in_shape,
+                &weights_data,
+                weights_shape,
+                bias_data,
+                &window,
+            );
             let result = eval(device, |enc| {
                 let bias = use_bias.then_some(&bias);
                 enc.conv(&x, &weights, bias, case.groups, &window)
@@ -1633,20 +1668,16 @@ pub fn test_conv_depthwise(device: &dyn Device) {
             out_size,
         };
 
-        let mut expected = Vec::new();
-        for image in 0..batch * channels {
-            for i in 0..out_size[0] * out_size[1] {
-                let mut sum = bias_data[image % channels];
-                for k in 0..kernel * kernel {
-                    let y = (i / out_size[1] * stride + k / kernel).wrapping_sub(pad);
-                    let x = (i % out_size[1] * stride + k % kernel).wrapping_sub(pad);
-                    if y < in_h && x < in_w {
-                        let weight = weights_data[image % channels * kernel * kernel + k];
-                        sum += x_data[(image * in_h + y) * in_w + x] * weight;
-                    }
-                }
-                expected.push(if sum < 0. { sum * 0.1 } else { sum });
-            }
+        let mut expected = conv_reference(
+            &x_data,
+            [batch, channels, in_h, in_w],
+            &weights_data,
+            [channels, 1, kernel, kernel],
+            Some(&bias_data),
+            &window,
+        );
+        for x in expected.iter_mut().filter(|x| **x < 0.) {
+            *x *= 0.1;
         }
         let result = eval(device, |enc| {
             let y = enc.conv(&x, &weights, Some(&bias), channels, &window)?;
@@ -2302,27 +2333,16 @@ pub fn bench_matmul(device: &dyn Device) {
             b_shape: vec![12, 64, 512],
         },
     ] {
-        let tensor = |shape: &[usize], seed| {
-            let data = values(shape.iter().product(), seed);
-            device.tensor(&data, shape).unwrap()
-        };
+        let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
         let a = tensor(&a_shape, 1);
         let b = tensor(&b_shape, 2);
         let flops = 2 * a.len() * b_shape[b_shape.len() - 1];
         let n_ops = (20_000_000_000 / flops).clamp(2, 60);
-        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-        let time = (0..5)
-            .map(|_| {
-                for _ in 0..n_ops {
-                    encoder.matmul(&a, &b, 1.).unwrap();
-                }
-                encoder.finish().unwrap() / n_ops as f64
-            })
-            .fold(f64::MAX, f64::min);
+        let time = best_time(device, 5, n_ops, |enc| enc.matmul(&a, &b, 1.));
         println!(
             "matmul {a_shape:?} x {b_shape:?}: {:.3} ms, {:.2} TFLOPS",
-            time * 1000.,
-            flops as f64 / time / 1e12
+            time,
+            flops as f64 / time / 1e9
         );
     }
 }
@@ -2352,10 +2372,7 @@ pub fn bench_conv(device: &dyn Device) {
         [3, 1, 64, 64, 512],
         [3, 1, 128, 64, 512],
     ] {
-        let tensor = |shape: &[usize], seed| {
-            let data = values(shape.iter().product(), seed);
-            device.tensor(&data, shape).unwrap()
-        };
+        let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
         let x = tensor(&[1, in_c, in_size, in_size], 1);
         let weights = tensor(&[out_c, in_c, kernel, kernel], 2);
         let out_size = in_size / stride;
@@ -2367,19 +2384,13 @@ pub fn bench_conv(device: &dyn Device) {
         };
         let flops = 2 * weights.len() * out_size * out_size;
         let n_ops = (10_000_000_000 / flops).clamp(2, 60);
-        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-        let time = (0..5)
-            .map(|_| {
-                for _ in 0..n_ops {
-                    encoder.conv(&x, &weights, None, 1, &window).unwrap();
-                }
-                encoder.finish().unwrap() / n_ops as f64
-            })
-            .fold(f64::MAX, f64::min);
+        let time = best_time(device, 5, n_ops, |enc| {
+            enc.conv(&x, &weights, None, 1, &window)
+        });
         println!(
             "conv {kernel}x{kernel} stride {stride}, {in_c} -> {out_c}, size {in_size}: {:.3} ms, {:.2} TFLOPS",
-            time * 1000.,
-            flops as f64 / time / 1e12
+            time,
+            flops as f64 / time / 1e9
         );
     }
 }
@@ -2519,10 +2530,7 @@ pub fn bench_attention(device: &dyn Device) {
         [1, 8, 1500, 64],
         [1, 12, 4096, 64],
     ] {
-        let tensor = |shape: &[usize], seed| {
-            let data = values(shape.iter().product(), seed);
-            device.tensor(&data, shape).unwrap()
-        };
+        let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
         let shape = [batch, heads, seq, depth];
         let (q, v) = (tensor(&shape, 1), tensor(&shape, 2));
         let k = tensor(&shape, 3).permute(&[0, 1, 3, 2]).unwrap();
@@ -2530,23 +2538,16 @@ pub fn bench_attention(device: &dyn Device) {
         let n_ops = (20_000_000_000 / (4 * q.len() * seq)).clamp(2, 60);
 
         let measure = |bias: Option<&Tensor>, combine: bool| {
-            let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-            let time = (0..5)
-                .map(|_| {
-                    for _ in 0..n_ops {
-                        let scores = encoder.matmul(&q, &k, 0.125).unwrap();
-                        if combine {
-                            let weights = encoder.softmax_overwrite(&scores, bias, false).unwrap();
-                            encoder.matmul_overwrite(&weights, &v, 1.).unwrap();
-                        } else {
-                            let weights = encoder.softmax(&scores, bias, false).unwrap();
-                            encoder.matmul(&weights, &v, 1.).unwrap();
-                        }
-                    }
-                    encoder.finish().unwrap() / n_ops as f64
-                })
-                .fold(f64::MAX, f64::min);
-            time * 1000.
+            best_time(device, 5, n_ops, |enc| {
+                let scores = enc.matmul(&q, &k, 0.125)?;
+                if combine {
+                    let weights = enc.softmax_overwrite(&scores, bias, false)?;
+                    enc.matmul_overwrite(&weights, &v, 1.)
+                } else {
+                    let weights = enc.softmax(&scores, bias, false)?;
+                    enc.matmul(&weights, &v, 1.)
+                }
+            })
         };
         println!(
             "attention {shape:?}: {:.3} ms, separate {:.3} ms. With bias {:.3} ms, separate {:.3} ms",
@@ -2573,10 +2574,7 @@ pub fn bench_conv_depthwise(device: &dyn Device) {
         [7, 1, 96, 56],
         [9, 1, 96, 56],
     ] {
-        let tensor = |shape: &[usize], seed| {
-            let data = values(shape.iter().product(), seed);
-            device.tensor(&data, shape).unwrap()
-        };
+        let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
         let x = tensor(&[1, channels, in_size, in_size], 1);
         let weights = tensor(&[channels, 1, kernel, kernel], 2);
         let bias = tensor(&[channels], 3);
@@ -2587,19 +2585,12 @@ pub fn bench_conv_depthwise(device: &dyn Device) {
             out_size: [in_size.div_ceil(stride); 2],
         };
         let measure = |bias: Option<&Tensor>, activation| {
-            let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
             // Avoid using a lot of memory, as outputs are not reused.
             let n_ops = (30_000_000 / x.len()).clamp(4, 60);
-            let time = (0..12)
-                .map(|_| {
-                    for _ in 0..n_ops {
-                        let y = encoder.conv(&x, &weights, bias, channels, &window).unwrap();
-                        encoder.unary_overwrite(activation, &y).unwrap();
-                    }
-                    encoder.finish().unwrap() / n_ops as f64
-                })
-                .fold(f64::MAX, f64::min);
-            time * 1000.
+            best_time(device, 12, n_ops, |enc| {
+                let y = enc.conv(&x, &weights, bias, channels, &window)?;
+                enc.unary_overwrite(activation, &y)
+            })
         };
         println!(
             "depthwise {kernel}x{kernel} stride {stride}, {channels} channels, size {in_size}: {:.3} ms, with bias and Relu {:.3} ms",
@@ -2621,10 +2612,7 @@ pub fn bench_conv_transpose(device: &dyn Device) {
         [2, 64, 32, 128],
         [4, 256, 256, 32],
     ] {
-        let tensor = |shape: &[usize], seed| {
-            let data = values(shape.iter().product(), seed);
-            device.tensor(&data, shape).unwrap()
-        };
+        let tensor = |shape: &[usize], seed| test_tensor(device, shape, seed);
         let x = tensor(&[1, in_c, in_size, in_size], 1);
         let weights = tensor(&[in_c, out_c, kernel, kernel], 2);
         let bias = tensor(&[out_c], 3);
@@ -2634,21 +2622,12 @@ pub fn bench_conv_transpose(device: &dyn Device) {
             pad_start: [(kernel - 1) / 2; 2],
             out_size: [in_size * 2; 2],
         };
-        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-        let n_ops = 10;
-        let time = (0..12)
-            .map(|_| {
-                for _ in 0..n_ops {
-                    encoder
-                        .conv_transpose(&x, &weights, Some(&bias), &window)
-                        .unwrap();
-                }
-                encoder.finish().unwrap() / n_ops as f64
-            })
-            .fold(f64::MAX, f64::min);
+        let time = best_time(device, 12, 10, |enc| {
+            enc.conv_transpose(&x, &weights, Some(&bias), &window)
+        });
         println!(
             "conv_transpose {kernel}x{kernel} stride 2, {in_c} -> {out_c}, size {in_size}: {:.3} ms",
-            time * 1000.
+            time
         );
     }
 }

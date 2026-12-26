@@ -12,7 +12,7 @@ use crate::interface::{
 };
 use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
-use crate::tensor::{Tensor, broadcast_shapes, checked_len};
+use crate::tensor::{DimVec, Tensor, broadcast_shapes, checked_len};
 
 /// Maximum number of dimensions in elementwise operations.
 pub const MAX_DIMS: usize = 5;
@@ -116,7 +116,8 @@ impl WindowParams {
     }
 }
 
-fn to_u32(value: usize) -> Result<u32, GpuError> {
+/// Convert a size or offset for use by kernels, which use 32-bit integers.
+pub(crate) fn to_u32(value: usize) -> Result<u32, GpuError> {
     u32::try_from(value).map_err(|_| GpuError::Unsupported("tensor is too large"))
 }
 
@@ -211,7 +212,7 @@ fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, G
         .ok_or(GpuError::InvalidArgument("softmax input is a scalar"))?;
     let bias_strides = match bias {
         Some(bias) => bias.broadcast_strides(a.shape())?,
-        None => vec![0; a.ndim()],
+        None => DimVec::from_elem(0, a.ndim()),
     };
     let (bias_stride, bias_outer_strides) = bias_strides.split_last().unwrap();
     let (merged_shape, [bias_outer_strides]) = merge_dims(outer_shape, [bias_outer_strides])?;
@@ -230,14 +231,12 @@ fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, G
 
 /// Return the strides of the last two dimensions of a tensor and the ones before them, after
 /// broadcasting it to have the given batch dimensions.
-fn matrix_strides(x: &Tensor, batch_shape: &[usize]) -> Result<([u32; 2], Vec<usize>), GpuError> {
+fn matrix_strides(x: &Tensor, batch_shape: &[usize]) -> Result<([u32; 2], DimVec), GpuError> {
     let (_, matrix_shape) = split_last_dims(x.shape(), 2)?;
     let mut strides = x.broadcast_strides(&[batch_shape, matrix_shape].concat())?;
-    let matrix_strides = strides.split_off(batch_shape.len());
-    Ok((
-        [to_u32(matrix_strides[0])?, to_u32(matrix_strides[1])?],
-        strides,
-    ))
+    let [row_stride, col_stride] = [0, 1].map(|dim| strides[batch_shape.len() + dim]);
+    strides.truncate(batch_shape.len());
+    Ok(([to_u32(row_stride)?, to_u32(col_stride)?], strides))
 }
 
 /// Return parameters for computing `softmax(q @ k * alpha + bias) @ v`.
@@ -257,11 +256,11 @@ fn attention_params(
     let (k_strides, k_batch_strides) = matrix_strides(k, batch_shape)?;
     let (v_strides, v_batch_strides) = match v {
         Some(v) => matrix_strides(v, batch_shape)?,
-        None => ([matmul.depth, 1], vec![0; batch_shape.len()]),
+        None => ([matmul.depth, 1], DimVec::from_elem(0, batch_shape.len())),
     };
     let (bias_strides, bias_batch_strides) = match bias {
         Some(bias) => matrix_strides(&bias.broadcast(scores_shape)?, batch_shape)?,
-        None => ([0, 0], vec![0; batch_shape.len()]),
+        None => ([0, 0], DimVec::from_elem(0, batch_shape.len())),
     };
     let (batch_shape, batch_strides) = merge_dims(
         batch_shape,
@@ -600,12 +599,7 @@ impl Encoder<'_> {
             ..
         }) = pending
         else {
-            let op = SoftmaxOp {
-                has_bias: bias.is_some(),
-                flush_nans: flush_nans_to_zero,
-                log: false,
-            };
-            return self.softmax_op(op, a, bias);
+            return self.softmax(a, bias, flush_nans_to_zero);
         };
         let bias = bias.cloned().or(addend);
         let (params, grid) = softmax_params(a, bias.as_ref())?;
@@ -800,13 +794,8 @@ impl Encoder<'_> {
         if bias.is_some_and(|bias| bias.shape() != [*cols]) {
             return Err(GpuError::InvalidArgument("matmul bias has wrong shape"));
         }
-        // Add the bias separately if the backend can't do this.
-        let (bias, separate_bias) = if self.commands.supports_combined_ops() {
-            let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
-            (bias.map(Bias::Columns), None)
-        } else {
-            (None, bias)
-        };
+        let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
+        let bias = bias.map(Bias::Columns);
         let batch_shape = broadcast_shapes(a_batch, b_batch)?;
         let out = self.alloc(&[&batch_shape, &[*rows, *cols][..]].concat())?;
 
@@ -824,10 +813,7 @@ impl Encoder<'_> {
         } else {
             self.matmul_into(a, b, &out, alpha, bias)?;
         }
-        match separate_bias {
-            Some(bias) => self.binary(BinaryOp::Add, &out, bias),
-            None => Ok(out),
-        }
+        Ok(out)
     }
 
     /// Compute [`matmul`](Self::matmul) for an input `a` whose content is not needed
@@ -887,8 +873,7 @@ impl Encoder<'_> {
 
     /// Set `out` to `a @ b * alpha + bias`.
     ///
-    /// `out` and `bias` must be contiguous. `bias` must have the expected length, and must
-    /// be `None` if the backend doesn't support it.
+    /// `out` and `bias` must be contiguous. `bias` must have the expected length.
     fn matmul_into(
         &mut self,
         a: &Tensor,
@@ -903,17 +888,10 @@ impl Encoder<'_> {
         let ([.., depth], [batch_shape @ .., rows, cols]) = (a.shape(), out.shape()) else {
             unreachable!("inputs have at least two dims");
         };
-        let a_strides = a.broadcast_strides(&[batch_shape, &[*rows, *depth][..]].concat())?;
-        let b_strides = b.broadcast_strides(&[batch_shape, &[*depth, *cols][..]].concat())?;
-        let (
-            [a_batch_strides @ .., a_row_stride, a_col_stride],
-            [b_batch_strides @ .., b_row_stride, b_col_stride],
-        ) = (a_strides.as_slice(), b_strides.as_slice())
-        else {
-            unreachable!("inputs have at least two dims");
-        };
+        let (a_strides, a_batch_strides) = matrix_strides(&a, batch_shape)?;
+        let (b_strides, b_batch_strides) = matrix_strides(&b, batch_shape)?;
         let (merged_batch, [a_batch_strides, b_batch_strides]) =
-            merge_dims(batch_shape, [a_batch_strides, b_batch_strides])?;
+            merge_dims(batch_shape, [&a_batch_strides, &b_batch_strides])?;
 
         let computation = Computation::MatMul {
             a: a.clone(),
@@ -925,8 +903,8 @@ impl Encoder<'_> {
                 rows: to_u32(*rows)?,
                 cols: to_u32(*cols)?,
                 depth: to_u32(*depth)?,
-                a_strides: [to_u32(*a_row_stride)?, to_u32(*a_col_stride)?],
-                b_strides: [to_u32(*b_row_stride)?, to_u32(*b_col_stride)?],
+                a_strides,
+                b_strides,
                 batch_shape: merged_batch,
                 a_batch_strides,
                 b_batch_strides,
@@ -967,12 +945,10 @@ impl Encoder<'_> {
             if bias.shape() != &weights.shape()[..1] {
                 return Err(GpuError::InvalidArgument("conv bias has wrong shape"));
             }
-            // Add the bias separately if the backend can't do this. Depthwise convolutions
-            // use a shared kernel which can.
-            let is_depthwise = groups > 1 && weights.shape().get(1) == Some(&1);
-            let is_supported =
-                is_depthwise || (groups == 1 && self.commands.supports_combined_ops());
-            if !is_supported {
+            // Backends don't support a bias if there are several groups, so add it separately.
+            // Depthwise convolutions use a shared kernel which supports it.
+            let is_depthwise = weights.shape().get(1) == Some(&1);
+            if groups > 1 && !is_depthwise {
                 let result = self.conv(a, weights, None, groups, window)?;
                 let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
                 return self.binary(BinaryOp::Add, &result, &bias);

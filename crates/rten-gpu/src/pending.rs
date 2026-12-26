@@ -168,16 +168,8 @@ impl PendingOp {
     }
 
     /// Return true if it may be possible to combine this operation with a later one.
-    pub fn can_combine(&self, commands: &dyn Commands) -> bool {
-        match self.computation {
-            Computation::Binary { .. } | Computation::ConvDepthwise { .. } => true,
-            // This can be combined with a matmul. It is only used if this is supported.
-            Computation::AttentionWeights { .. } => true,
-            Computation::Attention { .. } => false,
-            Computation::Conv { .. } | Computation::MatMul { .. } => {
-                commands.supports_combined_ops()
-            }
-        }
+    pub fn can_combine(&self) -> bool {
+        !matches!(self.computation, Computation::Attention { .. })
     }
 
     /// Apply an activation to the output, if `tensor` has the same elements as the output

@@ -244,12 +244,6 @@ impl<'a> Encoder<'a> {
         unsafe { kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid) }
     }
 
-    /// Return true if the backend can combine operations with the ones that follow them.
-    #[cfg(feature = "testing")]
-    pub(crate) fn supports_combined_ops(&self) -> bool {
-        self.commands.supports_combined_ops()
-    }
-
     /// Record an operation, but wait before passing it to the backend if it could be
     /// combined with a later one.
     ///
@@ -265,7 +259,7 @@ impl<'a> Encoder<'a> {
         for tensor in inputs.into_iter().chain([&op.out]) {
             self.use_tensors([tensor], [DataType::Float32])?;
         }
-        if !op.can_combine(self.commands.as_ref()) {
+        if !op.can_combine() {
             // Safety: `use_tensors` keeps the buffers alive.
             return unsafe { op.record(self.commands.as_mut(), &mut self.pool) };
         }
