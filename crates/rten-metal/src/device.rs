@@ -692,6 +692,18 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark"]
+    fn bench_conv_depthwise() {
+        testing::bench_conv_depthwise(&device());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_conv_transpose() {
+        testing::bench_conv_transpose(&device());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
     fn bench_attention() {
         testing::bench_attention(&device());
     }

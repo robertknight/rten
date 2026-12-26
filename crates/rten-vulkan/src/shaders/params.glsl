@@ -38,6 +38,7 @@ struct WindowParams {
     uint dilation_x;
     uint pad_top;
     uint pad_left;
+    float args[2];
 };
 struct ResizeParams {
     uint in_h;

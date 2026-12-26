@@ -174,6 +174,9 @@ params! {
         pub dilation_x: u32,
         pub pad_top: u32,
         pub pad_left: u32,
+
+        /// Arguments of the activation, for shared kernels that support one.
+        pub args: [f32; N_ARGS],
     }
 
     /// The input coordinate for output coordinate `i` is `i * scale + offset`.
@@ -424,16 +427,19 @@ pub(crate) const SELECT: KernelDef<SelectParams, 4> =
 pub(crate) const FILL: KernelDef<FillParams, 1> = KernelDef::new("fill", Elements, [OutFloats]);
 pub(crate) const GATHER: KernelDef<GatherParams, 3> =
     KernelDef::new("gather", Elements, [Floats, Ints, OutFloats]);
-pub(crate) const CONV_DEPTHWISE: KernelDef<WindowParams, 3> =
-    KernelDef::new("conv_depthwise", Elements, [Floats, Floats, OutFloats]);
+pub(crate) const CONV_DEPTHWISE: KernelDef<WindowParams, 4> = KernelDef::new(
+    "conv_depthwise",
+    Elements,
+    [Floats, Floats, Floats, OutFloats],
+);
 pub(crate) const POOL: KernelDef<WindowParams, 2> =
     KernelDef::new("pool", Elements, [Floats, OutFloats]);
 pub(crate) const RESIZE_LINEAR: KernelDef<ResizeParams, 2> =
     KernelDef::new("resize_linear", Elements, [Floats, OutFloats]);
 pub(crate) const IM2COL: KernelDef<WindowParams, 2> =
     KernelDef::new("im2col", Elements, [Floats, OutFloats]);
-pub(crate) const COL2IM: KernelDef<WindowParams, 2> =
-    KernelDef::new("col2im", Elements, [Floats, OutFloats]);
+pub(crate) const COL2IM: KernelDef<WindowParams, 3> =
+    KernelDef::new("col2im", Elements, [Floats, Floats, OutFloats]);
 pub(crate) const GRU_STEP: KernelDef<GruParams, 4> =
     KernelDef::new("gru_step", Elements, [Floats, Floats, Floats, OutFloats]);
 pub(crate) const REDUCE: KernelDef<ReduceParams, 2> =
@@ -505,7 +511,10 @@ pub fn wgsl_sources() -> [String; 17] {
         ),
         include_str!("wgsl/fill.wgsl"),
         include_str!("wgsl/gather.wgsl"),
-        include_str!("wgsl/conv_depthwise.wgsl"),
+        concat!(
+            include_str!("wgsl/unary_ops.wgsl"),
+            include_str!("wgsl/conv_depthwise.wgsl")
+        ),
         include_str!("wgsl/pool.wgsl"),
         include_str!("wgsl/resize_linear.wgsl"),
         include_str!("wgsl/im2col.wgsl"),
@@ -544,7 +553,10 @@ pub fn wgsl_sources() -> [String; 17] {
 #[cfg(feature = "testing")]
 fn wgsl_header() -> String {
     use crate::elementwise::{BinaryOp, UnaryOp};
-    use crate::kernels::{GRU_HAS_BIAS, PoolOp};
+    use crate::kernels::{
+        COL2IM_HAS_BIAS, DEPTHWISE_HAS_BIAS, DEPTHWISE_MAX_TILED_KERNEL, DEPTHWISE_TILE,
+        GRU_HAS_BIAS, PoolOp,
+    };
     use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
     use crate::winograd::WINOGRAD_HAS_BIAS;
 
@@ -608,6 +620,8 @@ fn wgsl_header() -> String {
         ("SOFTMAX_HAS_BIAS", softmax(true, false, false)),
         ("SOFTMAX_FLUSH_NANS", softmax(false, true, false)),
         ("SOFTMAX_LOG", softmax(false, false, true)),
+        ("COL2IM_HAS_BIAS", COL2IM_HAS_BIAS),
+        ("DEPTHWISE_HAS_BIAS", DEPTHWISE_HAS_BIAS),
         ("GRU_HAS_BIAS", GRU_HAS_BIAS),
         ("WINOGRAD_HAS_BIAS", WINOGRAD_HAS_BIAS),
     ];
@@ -620,8 +634,15 @@ const LOWEST: f32 = {:?};
 const MAX_DIMS: u32 = {MAX_DIMS};
 // Vulkan devices can have one thread in each subgroup.
 const MAX_SUBGROUPS: u32 = 256;
+const DEPTHWISE_TILE_H: u32 = {};
+const DEPTHWISE_TILE_W: u32 = {};
+const DEPTHWISE_TILE_LEN: u32 = {};
+const DEPTHWISE_MAX_TILED_KERNEL: u32 = {DEPTHWISE_MAX_TILED_KERNEL};
 ",
-        f32::MIN
+        f32::MIN,
+        DEPTHWISE_TILE[0],
+        DEPTHWISE_TILE[1],
+        DEPTHWISE_TILE[0] * DEPTHWISE_TILE[1],
     );
     for (name, value) in variants {
         header += &format!("const {name}: i32 = {value};\n");

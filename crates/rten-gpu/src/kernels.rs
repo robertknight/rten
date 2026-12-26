@@ -5,8 +5,8 @@ use crate::device::Grid;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
-    AttentionParams, COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
-    GRU_STEP, GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
+    AttentionParams, COL2IM, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRU_STEP,
+    GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
     RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY,
     WindowParams,
 };
@@ -56,6 +56,18 @@ pub enum Direction {
     Bidirectional,
 }
 
+/// Flag for the `col2im` kernel, indicating that there is a bias.
+pub(crate) const COL2IM_HAS_BIAS: i32 = 1;
+
+/// Flag for the depthwise convolution kernel, indicating that there is a bias.
+pub(crate) const DEPTHWISE_HAS_BIAS: i32 = 1 << 4;
+
+/// Height and width of the tiles that each thread computes in depthwise convolutions.
+pub(crate) const DEPTHWISE_TILE: [usize; 2] = [2, 4];
+
+/// Size of the largest kernel for which depthwise convolutions use tiles.
+pub(crate) const DEPTHWISE_MAX_TILED_KERNEL: usize = 7;
+
 /// Flag for the kernel which computes one step of a GRU, indicating that there is a bias.
 pub(crate) const GRU_HAS_BIAS: i32 = 1;
 
@@ -99,6 +111,7 @@ impl WindowParams {
             dilation_x: to_u32(window.dilations[1])?,
             pad_top: to_u32(window.pad_start[0])?,
             pad_left: to_u32(window.pad_start[1])?,
+            args: [0.; N_ARGS],
         })
     }
 }
@@ -841,9 +854,12 @@ impl Encoder<'_> {
             if bias.shape() != &weights.shape()[..1] {
                 return Err(GpuError::InvalidArgument("conv bias has wrong shape"));
             }
-            // Add the bias separately if the backend can't do this. `groups` is more than
-            // one for depthwise convolutions, which are done by a different kernel.
-            if groups != 1 || !self.commands.supports_bias_and_activation() {
+            // Add the bias separately if the backend can't do this. Depthwise convolutions
+            // use a shared kernel which can.
+            let is_depthwise = groups > 1 && weights.shape().get(1) == Some(&1);
+            let is_supported =
+                is_depthwise || (groups == 1 && self.commands.supports_bias_and_activation());
+            if !is_supported {
                 let result = self.conv(a, weights, None, groups, window)?;
                 let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
                 return self.binary(BinaryOp::Add, &result, &bias);
@@ -876,13 +892,26 @@ impl Encoder<'_> {
         )?;
 
         if group_in_channels == 1 && groups > 1 {
-            self.dispatch(
-                &CONV_DEPTHWISE,
-                0,
-                [&a, &weights, &out],
-                &params,
-                Grid::Elements([out_w, out_h, batch * out_channels]),
-            )?;
+            // Use tiles if this allows input elements to be used for several outputs.
+            let is_tiled = kernel_h == kernel_w
+                && kernel_w <= DEPTHWISE_MAX_TILED_KERNEL
+                && window.strides == [1, 1]
+                && window.dilations == [1, 1];
+            let [tile_h, tile_w] = if is_tiled { DEPTHWISE_TILE } else { [1, 1] };
+            let grid = [
+                out_w.div_ceil(tile_w),
+                out_h.div_ceil(tile_h),
+                batch * out_channels,
+            ];
+            let computation = Computation::ConvDepthwise {
+                input: a,
+                weights,
+                bias,
+                tiled_kernel: is_tiled.then_some(kernel_w as i32),
+                params,
+                grid: Grid::Elements(grid),
+            };
+            self.defer(computation, &out)?;
             return Ok(out);
         }
 
@@ -923,6 +952,7 @@ impl Encoder<'_> {
         &mut self,
         a: &Tensor,
         weights: &Tensor,
+        bias: Option<&Tensor>,
         window: &Window,
     ) -> Result<Tensor, GpuError> {
         let (
@@ -935,6 +965,9 @@ impl Encoder<'_> {
         if kernel_channels != in_channels {
             return Err(GpuError::InvalidArgument("conv channels don't match"));
         }
+        if bias.is_some_and(|bias| bias.shape() != [out_channels]) {
+            return Err(GpuError::InvalidArgument("conv bias has wrong shape"));
+        }
         if window.dilations != [1, 1] {
             return Err(GpuError::Unsupported("dilated transposed conv"));
         }
@@ -946,19 +979,21 @@ impl Encoder<'_> {
             window,
         )?;
 
-        // Multiply each input position by the kernels, then add the products which
-        // contribute to each output position.
+        // Multiply each input position by the kernels, then add the products which contribute
+        // to each output position.
         let kernel_len = kernel_h * kernel_w;
         let a = self.reshape(a, &[batch, in_channels, in_h * in_w])?;
         let weights = self
             .reshape(weights, &[in_channels, out_channels * kernel_len])?
             .permute(&[1, 0])?;
         let columns = self.matmul(&weights, &a, 1.)?;
+        let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
         let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
         self.dispatch(
             &COL2IM,
-            0,
-            [&columns, &out],
+            if bias.is_some() { COL2IM_HAS_BIAS } else { 0 },
+            // Pass any tensor in place of the bias if there isn't one.
+            [&columns, bias.as_ref().unwrap_or(&columns), &out],
             &params,
             Grid::Elements([out_w, out_h, batch * out_channels]),
         )?;

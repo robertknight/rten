@@ -438,9 +438,153 @@ extern "C" __global__ void gather(
     result[pos.y * params.row_len + pos.x] = a[row * params.row_len + pos.x];
 }
 
+FUNCTION float conv_depthwise_erf(float x) {
+    float y = 0.0f;
+    float y_ = 0.0f;
+    float x_abs = fabsf(x);
+    float square = x * x;
+    if (x_abs > 0.9277344f) {
+        float high = fmaf(x_abs, -1.7285347e-5f, 0.00038319713f);
+        float low = fmaf(x_abs, -0.0038839644f, 0.024254622f);
+        y = fmaf(high, square, low);
+        y = fmaf(y, x_abs, -0.10677788f);
+        y = fmaf(y, x_abs, -0.6348467f);
+        y = fmaf(y, x_abs, -0.12871751f);
+        y = 1.0f - expf(fmaf(y, x_abs, -x_abs));
+        return x < 0.0f ? -y : y;
+    }
+    y_ = fmaf(square, -0.0005967617f, 0.0049911942f);
+    y_ = fmaf(y_, square, -0.026768135f);
+    y_ = fmaf(y_, square, 0.112819925f);
+    y_ = fmaf(y_, square, -0.37612534f);
+    y_ = fmaf(y_, square, 0.12837917f);
+    return fmaf(y_, x, x);
+}
+
+FUNCTION float conv_depthwise_sin_cos(float x, float quadrant) {
+    float r = 0.0f;
+    float s = 0.0f;
+    float c = 0.0f;
+    float n = rintf(x * 0.63661975f);
+    r = fmaf(n, -1.5703125f, x);
+    r = fmaf(n, -0.0004837513f, r);
+    r = fmaf(n, -7.54979e-8f, r);
+    float square = r * r;
+    s = fmaf(square, 2.8656796e-6f, -0.00019855992f);
+    s = fmaf(s, square, 0.008333386f);
+    s = fmaf(s, square, -0.16666667f);
+    s = fmaf(s, square * r, r);
+    c = fmaf(square, 2.4467707e-5f, -0.001388773f);
+    c = fmaf(c, square, 0.041666657f);
+    c = fmaf(c, square, -0.5f);
+    c = fmaf(c, square, 1.0f);
+    float sum = n + quadrant;
+    float q = sum - 4.0f * floorf(sum * 0.25f);
+    bool is_even = floorf(q * 0.5f) == q * 0.5f;
+    float value = is_even ? s : c;
+    return q < 2.0f ? value : -value;
+}
+
+FUNCTION float conv_depthwise_safe_tanh(float x) {
+    return tanhf(fminf(fmaxf(x, -20.0f), 20.0f));
+}
+
+FUNCTION float conv_depthwise_apply_unary(int op, float x, float arg0, float arg1) {
+    switch (op) {
+        case 1: {
+            float v0 = conv_depthwise_erf(x);
+            return v0;
+        }
+        case 2: {
+            return expf(x);
+        }
+        case 3: {
+            float v1 = conv_depthwise_erf(x * 0.70710677f);
+            return x * 0.5f * (1.0f + v1);
+        }
+        case 4: {
+            float y = 0.7978846f * (x + 0.044715f * x * x * x);
+            float v2 = conv_depthwise_safe_tanh(y);
+            return 0.5f * x * (1.0f + v2);
+        }
+        case 5: {
+            return -x;
+        }
+        case 6: {
+            return fmaxf(x, 0.0f);
+        }
+        case 7: {
+            return 1.0f / (1.0f + expf(-x));
+        }
+        case 8: {
+            return x / (1.0f + expf(-x));
+        }
+        case 9: {
+            return sqrtf(x);
+        }
+        case 10: {
+            float v3 = conv_depthwise_safe_tanh(x);
+            return v3;
+        }
+        case 11: {
+            return fabsf(x);
+        }
+        case 12: {
+            float v4 = conv_depthwise_sin_cos(x, 1.0f);
+            return v4;
+        }
+        case 13: {
+            float v5 = conv_depthwise_sin_cos(x, 0.0f);
+            return v5;
+        }
+        case 14: {
+            return logf(x);
+        }
+        case 15: {
+            return 1.0f / x;
+        }
+        case 16: {
+            return ceilf(x);
+        }
+        case 17: {
+            return floorf(x);
+        }
+        case 18: {
+            return fmaxf(x, 0.0f) + logf(1.0f + expf(-fabsf(x)));
+        }
+        case 19: {
+            return x * fminf(fmaxf(x / 6.0f + 0.5f, 0.0f), 1.0f);
+        }
+        case 20: {
+            return x < 0.0f ? x * arg0 : x;
+        }
+        case 21: {
+            return fminf(fmaxf(x, arg0), arg1);
+        }
+        case 22: {
+            return fminf(fmaxf(x * arg0 + arg1, 0.0f), 1.0f);
+        }
+        case 23: {
+            return x < 0.0f ? arg0 * (expf(x) - 1.0f) : x;
+        }
+        case 24: {
+            return x / (1.0f + expf(-arg0 * x));
+        }
+        default: {
+            return x;
+        }
+    }
+}
+
+FUNCTION float conv_depthwise_finish(float sum, const WindowParams& params, int variant) {
+    float v0 = conv_depthwise_apply_unary(variant >> 8u, sum, params.args[0], params.args[1]);
+    return v0;
+}
+
 extern "C" __global__ void conv_depthwise(
     Floats a,
     Floats weights,
+    Floats bias,
     OutFloats result,
     const WindowParams params,
     int variant,
@@ -450,28 +594,105 @@ extern "C" __global__ void conv_depthwise(
     if (!grid_position(grid, pos)) {
         return;
     }
+    float offset = 0.0f;
     float sum = 0.0f;
     uint ky = 0u;
     uint kx = 0u;
+    float sums[8] = {};
+    uint i = 0u;
+    float row[10] = {};
+    uint in_y = 0u;
+    uint i_ = 0u;
+    uint ty = 0u;
+    uint kx_ = 0u;
+    uint tx = 0u;
+    uint ty_ = 0u;
+    uint tx_ = 0u;
     uint batch = pos.z / params.out_channels;
     uint channel = pos.z % params.out_channels;
     uint in_channel = channel / (params.out_channels / params.in_channels);
     uint image = (batch * params.in_channels + in_channel) * params.in_h * params.in_w;
     uint kernel_ = channel * params.kernel_h * params.kernel_w;
-    for (; ky < params.kernel_h; ky = ky + 1u) {
-        uint y = pos.y * params.stride_y + ky * params.dilation_y - params.pad_top;
-        if (y >= params.in_h) {
+    uint out_image = pos.z * params.out_h * params.out_w;
+    if ((variant & 16) != 0) {
+        offset = bias[channel];
+    }
+    if ((variant & 15) == 0) {
+        sum = offset;
+        for (; ky < params.kernel_h; ky = ky + 1u) {
+            uint y = pos.y * params.stride_y + ky * params.dilation_y - params.pad_top;
+            if (y >= params.in_h) {
+                continue;
+            }
+            kx = 0u;
+            for (; kx < params.kernel_w; kx = kx + 1u) {
+                uint x = pos.x * params.stride_x + kx * params.dilation_x - params.pad_left;
+                if (x < params.in_w) {
+                    float weight = weights[kernel_ + ky * params.kernel_w + kx];
+                    sum = sum + a[image + y * params.in_w + x] * weight;
+                }
+            }
+        }
+        float v0 = conv_depthwise_finish(sum, params, variant);
+        result[out_image + pos.y * params.out_w + pos.x] = v0;
+        return;
+    }
+    uint size = uint(variant & 15);
+    uint out_y = pos.y * 2u;
+    uint out_x = pos.x * 4u;
+    uint first_y = out_y - params.pad_top;
+    uint first_x = out_x - params.pad_left;
+    bool is_inside = first_x < params.in_w && first_x + 4u + size - 1u <= params.in_w;
+    for (; i < 8u; i = i + 1u) {
+        sums[i] = offset;
+    }
+    for (; in_y < 2u + size - 1u; in_y = in_y + 1u) {
+        uint y_ = first_y + in_y;
+        if (y_ >= params.in_h) {
             continue;
         }
-        kx = 0u;
-        for (; kx < params.kernel_w; kx = kx + 1u) {
-            uint x = pos.x * params.stride_x + kx * params.dilation_x - params.pad_left;
-            if (x < params.in_w) {
-                sum = sum + a[image + y * params.in_w + x] * weights[kernel_ + ky * params.kernel_w + kx];
+        uint row_start = image + y_ * params.in_w;
+        i_ = 0u;
+        for (; i_ < 4u + size - 1u; i_ = i_ + 1u) {
+            uint x_ = first_x + i_;
+            if (is_inside) {
+                row[i_] = a[row_start + x_];
+            } else {
+                if (x_ < params.in_w) {
+                    row[i_] = a[row_start + x_];
+                } else {
+                    row[i_] = 0.0f;
+                }
+            }
+        }
+        ty = 0u;
+        for (; ty < 2u; ty = ty + 1u) {
+            uint ky_ = in_y - ty;
+            if (ky_ < size) {
+                kx_ = 0u;
+                for (; kx_ < size; kx_ = kx_ + 1u) {
+                    float weight_ = weights[kernel_ + ky_ * size + kx_];
+                    tx = 0u;
+                    for (; tx < 4u; tx = tx + 1u) {
+                        sums[ty * 4u + tx] = sums[ty * 4u + tx] + row[tx + kx_] * weight_;
+                    }
+                }
             }
         }
     }
-    result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
+    for (; ty_ < 2u; ty_ = ty_ + 1u) {
+        if (out_y + ty_ >= params.out_h) {
+            break;
+        }
+        tx_ = 0u;
+        for (; tx_ < 4u; tx_ = tx_ + 1u) {
+            if (out_x + tx_ < params.out_w) {
+                uint v1 = out_image + (out_y + ty_) * params.out_w + out_x + tx_;
+                float v2 = conv_depthwise_finish(sums[ty_ * 4u + tx_], params, variant);
+                result[v1] = v2;
+            }
+        }
+    }
 }
 
 extern "C" __global__ void pool(
@@ -577,6 +798,7 @@ extern "C" __global__ void im2col(
 
 extern "C" __global__ void col2im(
     Floats a,
+    Floats bias,
     OutFloats result,
     const WindowParams params,
     int variant,
@@ -587,28 +809,36 @@ extern "C" __global__ void col2im(
         return;
     }
     float sum = 0.0f;
+    uint in_y = 0u;
     uint ky = 0u;
+    uint in_x = 0u;
     uint kx = 0u;
     uint n_cols = params.in_h * params.in_w;
     uint matrix = pos.z * params.kernel_h * params.kernel_w;
     uint y = pos.y + params.pad_top;
     uint x = pos.x + params.pad_left;
-    uint ky_end = min(params.kernel_h, y + 1u);
-    uint kx_end = min(params.kernel_w, x + 1u);
-    ky = y % params.stride_y;
-    for (; ky < ky_end; ky = ky + params.stride_y) {
-        uint in_y = (y - ky) / params.stride_y;
-        if (in_y >= params.in_h) {
-            continue;
-        }
-        kx = x % params.stride_x;
-        for (; kx < kx_end; kx = kx + params.stride_x) {
-            uint in_x = (x - kx) / params.stride_x;
-            if (in_x < params.in_w) {
-                uint row = matrix + ky * params.kernel_w + kx;
-                sum = sum + a[row * n_cols + in_y * params.in_w + in_x];
+    uint last_y = y / params.stride_y;
+    uint last_x = x / params.stride_x;
+    uint first_ky = y - last_y * params.stride_y;
+    uint first_kx = x - last_x * params.stride_x;
+    if ((variant & 1) != 0) {
+        sum = bias[pos.z % params.out_channels];
+    }
+    in_y = last_y;
+    ky = first_ky;
+    for (; ky < params.kernel_h; ky = ky + params.stride_y) {
+        if (in_y < params.in_h) {
+            in_x = last_x;
+            kx = first_kx;
+            for (; kx < params.kernel_w; kx = kx + params.stride_x) {
+                if (in_x < params.in_w) {
+                    uint row = matrix + ky * params.kernel_w + kx;
+                    sum = sum + a[row * n_cols + in_y * params.in_w + in_x];
+                }
+                in_x = in_x - 1u;
             }
         }
+        in_y = in_y - 1u;
     }
     result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
 }

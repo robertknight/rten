@@ -20,6 +20,8 @@ macro_rules! device_tests {
             $run:
             test_conv
             test_conv_3x3
+            test_conv_depthwise
+            test_conv_transpose
             test_layout
             test_matmul
             test_matmul_bias
@@ -1184,6 +1186,7 @@ pub fn test_empty_commands(device: &dyn Device) {
                 dilation_x: 1,
                 pad_top: 0,
                 pad_left: 0,
+                args: [0.; 2],
             },
         };
         // Safety: The output is empty.
@@ -1366,6 +1369,170 @@ pub fn test_conv(device: &dyn Device) {
         enc.conv(&x, &weights, Some(&bias), 1, &window)
     });
     assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+}
+
+/// Test depthwise convolutions with a bias and activation.
+pub fn test_conv_depthwise(device: &dyn Device) {
+    let (batch, channels) = (2, 5);
+    // Kernel size, stride, padding and input size.
+    for [kernel, stride, pad, in_h, in_w] in [
+        [1, 1, 0, 4, 8],
+        [3, 1, 1, 9, 14],
+        [3, 1, 0, 3, 3],
+        [3, 1, 4, 2, 5],
+        [5, 1, 2, 11, 10],
+        [7, 1, 3, 8, 9],
+        [9, 1, 4, 10, 10],
+        [3, 2, 1, 9, 10],
+    ] {
+        let x_data = values(batch * channels * in_h * in_w, 1);
+        let weights_data = values(channels * kernel * kernel, 2);
+        let bias_data = values(channels, 3);
+        let x = device
+            .tensor(&x_data, &[batch, channels, in_h, in_w])
+            .unwrap();
+        let weights = device
+            .tensor(&weights_data, &[channels, 1, kernel, kernel])
+            .unwrap();
+        let bias = device.tensor(&bias_data, &[channels]).unwrap();
+        let out_size = [in_h, in_w].map(|size| (size + 2 * pad - kernel) / stride + 1);
+        let window = Window {
+            strides: [stride; 2],
+            dilations: [1, 1],
+            pad_start: [pad; 2],
+            out_size,
+        };
+
+        let mut expected = Vec::new();
+        for image in 0..batch * channels {
+            for i in 0..out_size[0] * out_size[1] {
+                let mut sum = bias_data[image % channels];
+                for k in 0..kernel * kernel {
+                    let y = (i / out_size[1] * stride + k / kernel).wrapping_sub(pad);
+                    let x = (i % out_size[1] * stride + k % kernel).wrapping_sub(pad);
+                    if y < in_h && x < in_w {
+                        let weight = weights_data[image % channels * kernel * kernel + k];
+                        sum += x_data[(image * in_h + y) * in_w + x] * weight;
+                    }
+                }
+                expected.push(if sum < 0. { sum * 0.1 } else { sum });
+            }
+        }
+        let result = eval(device, |enc| {
+            let y = enc.conv(&x, &weights, Some(&bias), channels, &window)?;
+            enc.unary_overwrite(UnaryOp::LeakyRelu { alpha: 0.1 }, &y)
+        });
+        check_values(
+            &format!("depthwise {kernel} stride {stride}"),
+            &result.unwrap(),
+            &expected,
+        );
+    }
+}
+
+/// Test transposed convolutions.
+pub fn test_conv_transpose(device: &dyn Device) {
+    struct Case {
+        in_shape: [usize; 4],
+        out_channels: usize,
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        pad: [usize; 2],
+        /// Number of rows and columns to add to the end of the output.
+        extra: [usize; 2],
+    }
+    let cases = [
+        Case {
+            in_shape: [2, 3, 5, 4],
+            out_channels: 4,
+            kernel: [3, 2],
+            strides: [2, 1],
+            pad: [1, 0],
+            extra: [0, 0],
+        },
+        // The stride is larger than the kernel, and rows at the end have no inputs.
+        Case {
+            in_shape: [1, 2, 3, 3],
+            out_channels: 3,
+            kernel: [2, 1],
+            strides: [3, 2],
+            pad: [0, 0],
+            extra: [5, 1],
+        },
+        Case {
+            in_shape: [2, 4, 90, 50],
+            out_channels: 16,
+            kernel: [3, 3],
+            strides: [2, 2],
+            pad: [1, 1],
+            extra: [1, 1],
+        },
+        Case {
+            in_shape: [1, 3, 80, 40],
+            out_channels: 12,
+            kernel: [7, 4],
+            strides: [1, 4],
+            pad: [2, 0],
+            extra: [0, 0],
+        },
+    ];
+    for Case {
+        in_shape,
+        out_channels,
+        kernel,
+        strides,
+        pad,
+        extra,
+    } in cases
+    {
+        let [batch, in_channels, in_h, in_w] = in_shape;
+        let out_size = [0, 1].map(|dim| {
+            (in_shape[dim + 2] - 1) * strides[dim] + kernel[dim] - 2 * pad[dim] + extra[dim]
+        });
+        let window = Window {
+            strides,
+            dilations: [1, 1],
+            pad_start: pad,
+            out_size,
+        };
+        let weights_shape = [in_channels, out_channels, kernel[0], kernel[1]];
+        let x_data = values(in_shape.iter().product(), 1);
+        let weights_data = values(weights_shape.iter().product(), 2);
+        let bias_data = values(out_channels, 3);
+        let x = device.tensor(&x_data, &in_shape).unwrap();
+        let weights = device.tensor(&weights_data, &weights_shape).unwrap();
+        let bias = device.tensor(&bias_data, &[out_channels]).unwrap();
+
+        for use_bias in [false, true] {
+            let out_len = out_size[0] * out_size[1];
+            let mut expected = vec![0.; batch * out_channels * out_len];
+            if use_bias {
+                for (i, x) in expected.iter_mut().enumerate() {
+                    *x = bias_data[i / out_len % out_channels];
+                }
+            }
+            for (i, value) in x_data.iter().enumerate() {
+                let (in_x, in_y) = (i % in_w, i / in_w % in_h);
+                let (in_c, n) = (i / (in_h * in_w) % in_channels, i / (x_data.len() / batch));
+                for k in 0..out_channels * kernel[0] * kernel[1] {
+                    let (kx, ky) = (k % kernel[1], k / kernel[1] % kernel[0]);
+                    let out_c = k / (kernel[0] * kernel[1]);
+                    let out_y = (in_y * strides[0] + ky).wrapping_sub(pad[0]);
+                    let out_x = (in_x * strides[1] + kx).wrapping_sub(pad[1]);
+                    if out_y < out_size[0] && out_x < out_size[1] {
+                        let weight = weights_data[in_c * weights_data.len() / in_channels + k];
+                        let image = n * out_channels + out_c;
+                        expected[image * out_len + out_y * out_size[1] + out_x] += value * weight;
+                    }
+                }
+            }
+            let result = eval(device, |enc| {
+                enc.conv_transpose(&x, &weights, use_bias.then_some(&bias), &window)
+            });
+            let name = format!("conv_transpose {in_shape:?} bias {use_bias}");
+            check_values(&name, &result.unwrap(), &expected);
+        }
+    }
 }
 
 /// Test convolutions with 3x3 kernels, which can use a different algorithm to other sizes.
@@ -1614,7 +1781,9 @@ pub fn test_invalid_windows(device: &dyn Device) {
     for strides in [[0, 1], [1, 0]] {
         let window = window(strides);
         check(eval(device, |enc| enc.conv(&x, &x, None, 1, &window)));
-        check(eval(device, |enc| enc.conv_transpose(&x, &x, &window)));
+        check(eval(device, |enc| {
+            enc.conv_transpose(&x, &x, None, &window)
+        }));
         check(eval(device, |enc| {
             enc.pool(PoolOp::Max, &x, [2, 2], &window)
         }));
@@ -2079,6 +2248,101 @@ pub fn bench_attention(device: &dyn Device) {
             measure(None, false),
             measure(Some(&bias), true),
             measure(Some(&bias), false),
+        );
+    }
+}
+
+/// Print the speed of depthwise convolutions.
+pub fn bench_conv_depthwise(device: &dyn Device) {
+    // Kernel size, stride, number of channels, input size.
+    for [kernel, stride, channels, in_size] in [
+        [3, 1, 16, 700],
+        [3, 1, 32, 350],
+        [3, 1, 64, 175],
+        [3, 1, 256, 25],
+        [3, 2, 64, 160],
+        [5, 1, 64, 40],
+        [5, 1, 672, 14],
+        [5, 2, 144, 59],
+        [7, 1, 96, 56],
+        [9, 1, 96, 56],
+    ] {
+        let tensor = |shape: &[usize], seed| {
+            let data = values(shape.iter().product(), seed);
+            device.tensor(&data, shape).unwrap()
+        };
+        let x = tensor(&[1, channels, in_size, in_size], 1);
+        let weights = tensor(&[channels, 1, kernel, kernel], 2);
+        let bias = tensor(&[channels], 3);
+        let window = Window {
+            strides: [stride; 2],
+            dilations: [1; 2],
+            pad_start: [kernel / 2; 2],
+            out_size: [in_size.div_ceil(stride); 2],
+        };
+        let measure = |bias: Option<&Tensor>, activation| {
+            let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+            // Avoid using a lot of memory, as outputs are not reused.
+            let n_ops = (30_000_000 / x.len()).clamp(4, 60);
+            let time = (0..12)
+                .map(|_| {
+                    for _ in 0..n_ops {
+                        let y = encoder.conv(&x, &weights, bias, channels, &window).unwrap();
+                        encoder.unary_overwrite(activation, &y).unwrap();
+                    }
+                    encoder.finish().unwrap() / n_ops as f64
+                })
+                .fold(f64::MAX, f64::min);
+            time * 1000.
+        };
+        println!(
+            "depthwise {kernel}x{kernel} stride {stride}, {channels} channels, size {in_size}: {:.3} ms, with bias and Relu {:.3} ms",
+            measure(None, UnaryOp::Identity),
+            measure(Some(&bias), UnaryOp::Relu),
+        );
+    }
+}
+
+/// Print the speed of transposed convolutions.
+pub fn bench_conv_transpose(device: &dyn Device) {
+    // Kernel size, input channels, output channels, input size.
+    for [kernel, in_c, out_c, in_size] in [
+        [3, 16, 8, 350],
+        [3, 32, 16, 175],
+        [3, 32, 32, 88],
+        [3, 128, 64, 24],
+        [2, 256, 64, 64],
+        [2, 64, 32, 128],
+        [4, 256, 256, 32],
+    ] {
+        let tensor = |shape: &[usize], seed| {
+            let data = values(shape.iter().product(), seed);
+            device.tensor(&data, shape).unwrap()
+        };
+        let x = tensor(&[1, in_c, in_size, in_size], 1);
+        let weights = tensor(&[in_c, out_c, kernel, kernel], 2);
+        let bias = tensor(&[out_c], 3);
+        let window = Window {
+            strides: [2; 2],
+            dilations: [1; 2],
+            pad_start: [(kernel - 1) / 2; 2],
+            out_size: [in_size * 2; 2],
+        };
+        let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+        let n_ops = 10;
+        let time = (0..12)
+            .map(|_| {
+                for _ in 0..n_ops {
+                    encoder
+                        .conv_transpose(&x, &weights, Some(&bias), &window)
+                        .unwrap();
+                }
+                encoder.finish().unwrap() / n_ops as f64
+            })
+            .fold(f64::MAX, f64::min);
+        println!(
+            "conv_transpose {kernel}x{kernel} stride 2, {in_c} -> {out_c}, size {in_size}: {:.3} ms",
+            time * 1000.
         );
     }
 }

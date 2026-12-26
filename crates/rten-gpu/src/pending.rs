@@ -5,8 +5,10 @@ use crate::device::{Attention, Commands, Conv, Grid, MatMul, MatMulBias};
 use crate::elementwise::{BinaryOp, UnaryOp};
 use crate::encoder::BufferPool;
 use crate::interface::{
-    AttentionParams, BINARY, ElementwiseParams, MatMulParams, SOFTMAX, SoftmaxParams, WindowParams,
+    AttentionParams, BINARY, CONV_DEPTHWISE, ElementwiseParams, MatMulParams, SOFTMAX,
+    SoftmaxParams, WindowParams,
 };
+use crate::kernels::DEPTHWISE_HAS_BIAS;
 use crate::rows::SoftmaxOp;
 use crate::tensor::Tensor;
 
@@ -70,6 +72,16 @@ pub(crate) enum Computation {
         groups: u32,
         params: WindowParams,
     },
+    ConvDepthwise {
+        input: Tensor,
+        weights: Tensor,
+        bias: Option<Tensor>,
+
+        /// Size of the kernel, if threads compute tiles of the output.
+        tiled_kernel: Option<i32>,
+        params: WindowParams,
+        grid: Grid,
+    },
     MatMul {
         a: Tensor,
         b: Tensor,
@@ -124,6 +136,12 @@ impl PendingOp {
                 weights,
                 bias,
                 ..
+            }
+            | Computation::ConvDepthwise {
+                input,
+                weights,
+                bias,
+                ..
             } => [Some(input), Some(weights), bias.as_ref(), None],
             Computation::MatMul { a, b, bias, .. } => {
                 let bias = bias.as_ref().map(|bias| bias.tensor());
@@ -144,7 +162,7 @@ impl PendingOp {
     /// Return true if it may be possible to combine this operation with a later one.
     pub fn can_combine(&self, commands: &dyn Commands) -> bool {
         match self.computation {
-            Computation::Binary { .. } => true,
+            Computation::Binary { .. } | Computation::ConvDepthwise { .. } => true,
             // This can be combined with a matmul. It is only used if this is supported.
             Computation::AttentionWeights { .. } => true,
             Computation::Attention { .. } => false,
@@ -159,11 +177,11 @@ impl PendingOp {
     ///
     /// Returns true if successful.
     pub fn set_activation(&mut self, activation: UnaryOp, tensor: &Tensor) -> bool {
-        let is_supported = matches!(
+        let is_attention = matches!(
             self.computation,
-            Computation::Binary { .. } | Computation::Conv { .. } | Computation::MatMul { .. }
+            Computation::Attention { .. } | Computation::AttentionWeights { .. }
         );
-        if !is_supported || self.activation != UnaryOp::Identity || !tensor.has_same_data(&self.out)
+        if is_attention || self.activation != UnaryOp::Identity || !tensor.has_same_data(&self.out)
         {
             return false;
         }
@@ -261,6 +279,27 @@ impl PendingOp {
                         params: *params,
                     };
                     commands.conv(&op, pool)
+                }
+                Computation::ConvDepthwise {
+                    input,
+                    weights,
+                    bias,
+                    tiled_kernel,
+                    params,
+                    grid,
+                } => {
+                    let mut variant = tiled_kernel.unwrap_or(0) | (activation.code() << 8);
+                    if bias.is_some() {
+                        variant |= DEPTHWISE_HAS_BIAS;
+                    }
+                    let params = WindowParams {
+                        args: activation.args(),
+                        ..*params
+                    };
+                    // Pass any buffer in place of the bias if there isn't one.
+                    let bias = bias.as_ref().unwrap_or(input);
+                    let buffers = [input.data(), weights.data(), bias.data(), out];
+                    CONV_DEPTHWISE.dispatch(commands, variant, buffers, &params, *grid)
                 }
                 Computation::MatMul { a, b, bias, params } => {
                     let op = MatMul {
