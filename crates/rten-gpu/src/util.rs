@@ -261,20 +261,32 @@ pub unsafe fn conv_with_im2col(
     let input_shape = [batch, window.in_channels, window.in_h, window.in_w];
     to_u32(input_shape.map(|size| size as usize).iter().product())?;
 
-    let byte_len = image_len * batch as usize * size_of::<f32>();
-    let columns = pool.alloc(device, byte_len)?;
-    let columns = BufferSlice {
-        buffer: columns.as_ref(),
-        byte_offset: 0,
+    // If each output element depends on one position in the input, and these are in the same
+    // order, then the input already has the right layout.
+    let is_pointwise = kernel_len == 1
+        && [window.stride_y, window.stride_x] == [1, 1]
+        && [window.pad_top, window.pad_left] == [0, 0]
+        && [window.out_h, window.out_w] == [window.in_h, window.in_w];
+    let columns_buffer;
+    let columns = if is_pointwise {
+        op.input
+    } else {
+        let byte_len = image_len * batch as usize * size_of::<f32>();
+        columns_buffer = pool.alloc(device, byte_len)?;
+        let columns = BufferSlice {
+            buffer: columns_buffer.as_ref(),
+            byte_offset: 0,
+        };
+        let grid = Grid::Elements([
+            cols as usize,
+            kernel_len as usize,
+            batch as usize * window.in_channels as usize,
+        ]);
+        // Safety: The grid covers the elements of `columns`, which is kept alive by `pool`.
+        // The caller ensures that the input is valid.
+        unsafe { IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid) }?;
+        columns
     };
-    let grid = Grid::Elements([
-        cols as usize,
-        kernel_len as usize,
-        batch as usize * window.in_channels as usize,
-    ]);
-    // Safety: The grid covers the elements of `columns`, which is kept alive by `pool`.
-    // The caller ensures that the input is valid.
-    unsafe { IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid) }?;
 
     let matmul = MatMul {
         a: op.weights,
@@ -295,7 +307,7 @@ pub unsafe fn conv_with_im2col(
             b_batch_strides: [to_u32(matrix_len)?, to_u32(image_len)?, 0],
         },
     };
-    // Safety: The parameters match the size of `columns`. The caller ensures that the
+    // Safety: The parameters match the size of `columns`, or the input. The caller ensures that the
     // other buffers are valid.
     unsafe { commands.matmul(&matmul, pool) }
 }
