@@ -296,7 +296,7 @@ params! {
         pub tiles_h: u32,
         pub tiles_w: u32,
 
-        /// Range of tiles to process.
+        /// Range of tiles to process. This consists of whole rows of tiles.
         pub first_tile: u32,
         pub n_tiles: u32,
 

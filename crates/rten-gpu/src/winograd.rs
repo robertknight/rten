@@ -30,7 +30,7 @@ const TILE_SIZE: u32 = 4;
 const TRANSFORMED_LEN: usize = 36;
 
 /// Size in bytes of the transformed tiles that are processed at once, unless there are fewer
-/// than [`MIN_CHUNK_TILES`].
+/// than [`MIN_CHUNK_TILES`]. This is rounded up to include whole rows of tiles.
 ///
 /// The transformed tiles are larger than the input and output. If they fit in the GPU's
 /// cache, this avoids being limited by the memory's bandwidth. On an M3 Pro, a convolution
@@ -120,6 +120,7 @@ unsafe fn conv_winograd(
     let tile_bytes = in_channels.max(out_channels) * TRANSFORMED_LEN * size_of::<f32>();
     let chunk_tiles = (CHUNK_BYTES / tile_bytes)
         .max(MIN_CHUNK_TILES)
+        .next_multiple_of(tiles_w as usize)
         .min(total_tiles);
 
     let weights_len = in_channels * out_channels;
