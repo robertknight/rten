@@ -98,6 +98,8 @@ pub fn op_cases() -> Vec<Case> {
         axis: -1,
         flush_nans_to_zero: false
     });
+    unary_case!(ops::LogSoftmax { axis: -1 });
+    unary_case!(ops::LogSoftmax { axis: 0 });
     unary_case!(ops::ReduceMean {
         axes: Some(vec![-1]),
         keep_dims: true,
@@ -469,6 +471,30 @@ pub fn op_cases() -> Vec<Case> {
         &[&a],
         &[conv_transpose(&sequence, &[N_COLS, 5, 8], &[4], &[2, 2])],
     );
+
+    // Treat `y` as a sequence with a batch size of 2.
+    for (direction, has_bias) in [
+        (ops::Direction::Forward, false),
+        (ops::Direction::Reverse, true),
+        (ops::Direction::Bidirectional, true),
+    ] {
+        let hidden_size = 7;
+        let n_dirs = direction.num_directions();
+        let mut params = vec![
+            floats(&[n_dirs, hidden_size * 3, N_COLS / 2]),
+            floats(&[n_dirs, hidden_size * 3, hidden_size]),
+        ];
+        if has_bias {
+            params.push(floats(&[n_dirs, hidden_size * 6]));
+        }
+        let op = ops::GRU {
+            direction,
+            hidden_size,
+            linear_before_reset: true,
+        };
+        let output = b.apply(op, &params, &[OutputMeta::NoMeta, OutputMeta::NoMeta]);
+        add_case("GRU", &[&b], &[output.output(0), output.output(1)]);
+    }
 
     for ceil_mode in [false, true] {
         let op = ops::MaxPool {

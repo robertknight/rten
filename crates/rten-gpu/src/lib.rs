@@ -37,7 +37,7 @@ pub use interface::{
     BufferType, KernelSignature, MatMulParams, Params, WindowParams, kernel_signatures,
     params_source,
 };
-pub use kernels::{MAX_DIMS, PoolOp, ResizeAxis, Window};
+pub use kernels::{Direction, MAX_DIMS, PoolOp, ResizeAxis, Window};
 pub use rows::ReduceOp;
 pub use tensor::{DataType, Element, Tensor};
 

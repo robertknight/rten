@@ -73,3 +73,10 @@ struct LayerNormParams {
     uint row_len;
     float epsilon;
 };
+struct GruParams {
+    uint seq_len;
+    uint batch;
+    uint hidden_size;
+    uint step;
+    uint reverse_dirs;
+};

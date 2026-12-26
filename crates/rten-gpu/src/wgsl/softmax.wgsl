@@ -1,4 +1,4 @@
-// Compute `softmax(a + bias)` over each row. Each workgroup processes one row.
+// Compute `softmax(a + bias)`, or its logarithm, over each row. Each workgroup processes one row.
 //
 // `VARIANT` is a combination of `SOFTMAX_*` flags.
 //
@@ -49,6 +49,14 @@ fn softmax(
         sum += exp(load_input(i, row_start, bias_start) - highest);
     }
     sum = group_sum(sum, subgroup, lane, n_subgroups);
+
+    if (VARIANT & SOFTMAX_LOG) != 0 {
+        let log_sum = log(sum);
+        for (var i = thread; i < params.row_len; i += WORKGROUP_SIZE) {
+            result[row_start + i] = load_input(i, row_start, bias_start) - highest - log_sum;
+        }
+        return;
+    }
 
     // The sum is zero if all elements are negative infinity.
     var scale = 0.0;

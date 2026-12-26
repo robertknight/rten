@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 
 use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{BinaryOp, Encoder, GpuError, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
+use rten_gpu::{
+    BinaryOp, Direction, Encoder, GpuError, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window,
+};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
@@ -398,10 +400,14 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
             pool(PoolOp::Max, &op.kernel_size, &op.padding, &op.strides, op.ceil_mode, node)
         },
 
+        // Recurrent operators
+        GRU(op) => gru(op, node),
+
         // Normalization
         AddSoftmax(op) => softmax(-1, op.flush_nans_to_zero, true, node),
         InstanceNormalization(op) => instance_norm(op, node),
         LayerNormalization(op) => layer_norm(op.axis, op.epsilon, false, node),
+        LogSoftmax(op) => log_softmax(op.axis, node),
         RMSNormalization(op) => layer_norm(op.axis, op.epsilon, true, node),
         Softmax(op) => softmax(op.axis, op.flush_nans_to_zero, false, node),
 
@@ -790,6 +796,57 @@ fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
     }))
 }
 
+fn gru(op: &ops::GRU, node: &mut OpBuilder) -> Result<EncodeFn> {
+    if !op.linear_before_reset {
+        return unsupported("`linear_before_reset=0` is not supported");
+    }
+    if node.has_input(4) {
+        return unsupported("sequence lengths are not supported");
+    }
+    let (x, weights, recurrent_weights) = (node.float(0)?, node.float(1)?, node.float(2)?);
+    let (bias, initial_hidden) = (node.optional_float(3)?, node.optional_float(5)?);
+    let direction = match op.direction {
+        ops::Direction::Forward => Direction::Forward,
+        ops::Direction::Reverse => Direction::Reverse,
+        ops::Direction::Bidirectional => Direction::Bidirectional,
+    };
+    Ok(Box::new(move |inputs, encoder| {
+        let outputs = encoder.gru(
+            direction,
+            inputs.float(x),
+            inputs.float(weights),
+            inputs.float(recurrent_weights),
+            bias.map(|bias| inputs.float(bias)),
+            initial_hidden.map(|hidden| inputs.float(hidden)),
+        )?;
+        Ok(outputs.into())
+    }))
+}
+
+/// Move an axis to the end of a tensor by swapping it with the last one, apply `encode`,
+/// then move it back.
+fn encode_with_last_axis(
+    x: &GpuTensor,
+    axis: isize,
+    encode: impl FnOnce(&GpuTensor) -> std::result::Result<GpuTensor, GpuError>,
+) -> Result<GpuTensor> {
+    let axis = ops::resolve_axis(x.ndim(), axis)?;
+    let last = x.ndim() - 1;
+    if axis == last {
+        return Ok(encode(x)?);
+    }
+    let mut perm: Vec<usize> = (0..x.ndim()).collect();
+    perm.swap(axis, last);
+    Ok(encode(&x.permute(&perm)?)?.permute(&perm)?)
+}
+
+fn log_softmax(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    Ok(one_output(move |inputs, encoder| {
+        encode_with_last_axis(inputs.float(x), axis, |x| encoder.log_softmax(x))
+    }))
+}
+
 /// Compute softmax over an axis.
 ///
 /// If `add_bias` is true, the axis must be the last one and the second input is
@@ -803,18 +860,10 @@ fn softmax(
     let x = node.float(0)?;
     let bias = if add_bias { Some(node.float(1)?) } else { None };
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
-        let axis = ops::resolve_axis(x.ndim(), axis)?;
-        let last = x.ndim() - 1;
-        if axis != last {
-            let mut perm: Vec<usize> = (0..x.ndim()).collect();
-            perm.swap(axis, last);
-            let result = encoder.softmax(&x.permute(&perm)?, None, flush_nans_to_zero)?;
-            Ok(result.permute(&perm)?)
-        } else {
-            let bias = bias.map(|bias| inputs.float(bias));
-            Ok(encoder.softmax(x, bias, flush_nans_to_zero)?)
-        }
+        let bias = bias.map(|bias| inputs.float(bias));
+        encode_with_last_axis(inputs.float(x), axis, |x| {
+            encoder.softmax(x, bias, flush_nans_to_zero)
+        })
     }))
 }
 

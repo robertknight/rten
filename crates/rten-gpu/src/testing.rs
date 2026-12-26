@@ -5,8 +5,8 @@ use std::mem::MaybeUninit;
 use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::{
-    BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Encoder, GpuError, Grid, MatMul,
-    MatMulParams, PoolOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
+    BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Direction, Encoder, GpuError, Grid,
+    MatMul, MatMulParams, PoolOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -28,6 +28,7 @@ macro_rules! device_tests {
             test_resize_linear
             test_select
             test_softmax
+            test_gru
             test_timings
             test_gather_and_concat
             test_empty_commands
@@ -618,6 +619,110 @@ fn check_softmax(device: &dyn Device, len: usize) {
 
     let result = eval(device, |enc| enc.softmax(&a, None, false)).unwrap();
     assert!(result[len..].iter().all(|x| x.is_nan()));
+
+    // This is accurate for elements where the softmax rounds to zero.
+    let mut data = values(len, 1);
+    if len > 1 {
+        data[len / 2] = -200.;
+    }
+    let a = device.tensor(&data, &[1, len]).unwrap();
+    let result = eval(device, |enc| enc.log_softmax(&a)).unwrap();
+    let log_sum = data.iter().map(|x| x.exp()).sum::<f32>().ln();
+    let expected: Vec<f32> = data.iter().map(|x| x - log_sum).collect();
+    assert!(max_diff(&result, &expected) < 1e-4);
+}
+
+/// Test recurrent operations.
+pub fn test_gru(device: &dyn Device) {
+    let (seq_len, batch, input_size, hidden_size) = (6, 3, 5, 70);
+    let input = values(seq_len * batch * input_size, 1);
+    let x = device
+        .tensor(&input, &[seq_len, batch, input_size])
+        .unwrap();
+
+    for (direction, reverse, use_bias, use_initial) in [
+        (Direction::Forward, &[false][..], false, false),
+        (Direction::Forward, &[false], true, true),
+        (Direction::Reverse, &[true], true, false),
+        (Direction::Bidirectional, &[false, true], true, true),
+    ] {
+        let n_dirs = reverse.len();
+        // Weights are scaled so that gates aren't saturated.
+        let param = |shape: &[usize], seed| {
+            let mut data = values(shape.iter().product(), seed);
+            data.iter_mut().for_each(|x| *x *= 0.1);
+            let tensor = device.tensor(&data, shape).unwrap();
+            (data, tensor)
+        };
+        let (w_data, w) = param(&[n_dirs, 3 * hidden_size, input_size], 2);
+        let (r_data, r) = param(&[n_dirs, 3 * hidden_size, hidden_size], 3);
+        let (b_data, b) = param(&[n_dirs, 6 * hidden_size], 4);
+        let (h_data, h) = param(&[n_dirs, batch, hidden_size], 5);
+        let result = eval(device, |enc| {
+            let bias = use_bias.then_some(&b);
+            let [hidden_seq, last_hidden] =
+                enc.gru(direction, &x, &w, &r, bias, use_initial.then_some(&h))?;
+            // Check that the last state matches the sequence.
+            let last: Vec<Tensor> = reverse
+                .iter()
+                .enumerate()
+                .map(|(dir, reverse)| {
+                    let step = if *reverse { 0 } else { seq_len - 1 };
+                    let state = hidden_seq.slice(0, step, step + 1)?.squeeze(0)?;
+                    state.slice(0, dir, dir + 1)
+                })
+                .collect::<Result<_, _>>()?;
+            let last = enc.concat(&last, 0)?;
+            let diff = enc.binary(BinaryOp::Sub, &last, &last_hidden)?;
+            let mut diffs: Vec<f32> = Vec::new();
+            enc.read(&diff, &mut diffs)?;
+            assert_eq!(diffs, vec![0.; last_hidden.len()]);
+            Ok(hidden_seq)
+        })
+        .unwrap();
+
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+        let mut expected = vec![0.; seq_len * n_dirs * batch * hidden_size];
+        for (dir, reverse) in reverse.iter().enumerate() {
+            for item in 0..batch {
+                let mut state = vec![0.; hidden_size];
+                if use_initial {
+                    let start = (dir * batch + item) * hidden_size;
+                    state.copy_from_slice(&h_data[start..][..hidden_size]);
+                }
+                for step in 0..seq_len {
+                    let time = if *reverse { seq_len - 1 - step } else { step };
+                    let x = &input[(time * batch + item) * input_size..][..input_size];
+                    let next = (0..hidden_size).map(|i| {
+                        // Compute the terms from the input and previous state.
+                        let gate = |gate: usize| {
+                            let row = (dir * 3 + gate) * hidden_size + i;
+                            let mut from_x = dot(x, &w_data[row * input_size..]);
+                            let mut from_state = dot(&state, &r_data[row * hidden_size..]);
+                            if use_bias {
+                                let row = (dir * 6 + gate) * hidden_size + i;
+                                from_x += b_data[row];
+                                from_state += b_data[row + 3 * hidden_size];
+                            }
+                            (from_x, from_state)
+                        };
+                        let update = gate(0);
+                        let update = sigmoid(update.0 + update.1);
+                        let reset = gate(1);
+                        let reset = sigmoid(reset.0 + reset.1);
+                        let candidate = gate(2);
+                        let candidate = (candidate.0 + reset * candidate.1).tanh();
+                        (1. - update) * candidate + update * state[i]
+                    });
+                    state = next.collect();
+                    let start = ((time * n_dirs + dir) * batch + item) * hidden_size;
+                    expected[start..][..hidden_size].copy_from_slice(&state);
+                }
+            }
+        }
+        assert!(max_diff(&result, &expected) < 1e-5);
+    }
 }
 
 /// Test that matrix multiplication is only less accurate when TF32 is enabled.

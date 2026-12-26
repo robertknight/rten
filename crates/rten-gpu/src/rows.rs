@@ -55,19 +55,23 @@ pub(crate) struct SoftmaxOp {
 
     /// Return zeros for rows where all inputs are negative infinity, instead of NaNs.
     pub flush_nans: bool,
+
+    /// Return the logarithm of the result.
+    pub log: bool,
 }
 
 impl SoftmaxOp {
     #[cfg(feature = "testing")]
-    pub fn all() -> [SoftmaxOp; 4] {
+    pub fn all() -> [SoftmaxOp; 8] {
         std::array::from_fn(|code| SoftmaxOp {
             has_bias: code & 1 != 0,
             flush_nans: code & 2 != 0,
+            log: code & 4 != 0,
         })
     }
 
     /// Return the value that identifies this variant in kernels.
     pub fn code(self) -> i32 {
-        self.has_bias as i32 | (self.flush_nans as i32) << 1
+        self.has_bias as i32 | (self.flush_nans as i32) << 1 | (self.log as i32) << 2
     }
 }

@@ -224,6 +224,19 @@ params! {
         pub row_len: u32,
         pub epsilon: f32,
     }
+
+    /// Parameters for one time step of a GRU.
+    pub(crate) struct GruParams {
+        pub seq_len: u32,
+        pub batch: u32,
+        pub hidden_size: u32,
+
+        /// Number of steps before this one.
+        pub step: u32,
+
+        /// Bit `i` is set if direction `i` processes the sequence in reverse.
+        pub reverse_dirs: u32,
+    }
 }
 
 impl From<[u32; MAX_DIMS]> for Dims {
@@ -361,6 +374,8 @@ pub(crate) const IM2COL: KernelDef<WindowParams, 2> =
     KernelDef::new("im2col", Elements, [Floats, OutFloats]);
 pub(crate) const COL2IM: KernelDef<WindowParams, 2> =
     KernelDef::new("col2im", Elements, [Floats, OutFloats]);
+pub(crate) const GRU_STEP: KernelDef<GruParams, 4> =
+    KernelDef::new("gru_step", Elements, [Floats, Floats, Floats, OutFloats]);
 pub(crate) const REDUCE: KernelDef<ReduceParams, 2> =
     KernelDef::new("reduce", Rows, [Floats, OutFloats]);
 pub(crate) const SOFTMAX: KernelDef<SoftmaxParams, 3> =
@@ -390,6 +405,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
         RESIZE_LINEAR.signature(),
         IM2COL.signature(),
         COL2IM.signature(),
+        GRU_STEP.signature(),
         REDUCE.signature(),
         SOFTMAX.signature(),
         LAYER_NORM.signature(),
@@ -401,7 +417,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
 /// The rten-wgsl crate translates these to the languages used by each backend. Run its
 /// tests with the environment variable `RTEN_UPDATE_KERNELS=1` after changing them.
 #[cfg(feature = "testing")]
-pub fn wgsl_sources() -> [String; 13] {
+pub fn wgsl_sources() -> [String; 14] {
     let header = wgsl_header();
     [
         concat!(
@@ -423,6 +439,7 @@ pub fn wgsl_sources() -> [String; 13] {
         include_str!("wgsl/resize_linear.wgsl"),
         include_str!("wgsl/im2col.wgsl"),
         include_str!("wgsl/col2im.wgsl"),
+        include_str!("wgsl/gru_step.wgsl"),
         concat!(
             include_str!("wgsl/rows.wgsl"),
             include_str!("wgsl/reduce.wgsl")
@@ -443,7 +460,7 @@ pub fn wgsl_sources() -> [String; 13] {
 #[cfg(feature = "testing")]
 fn wgsl_header() -> String {
     use crate::elementwise::{BinaryOp, UnaryOp};
-    use crate::kernels::PoolOp;
+    use crate::kernels::{GRU_HAS_BIAS, PoolOp};
     use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 
     // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
@@ -491,10 +508,11 @@ fn wgsl_header() -> String {
         }
         .code()
     };
-    let softmax = |has_bias, flush_nans| {
+    let softmax = |has_bias, flush_nans, log| {
         SoftmaxOp {
             has_bias,
             flush_nans,
+            log,
         }
         .code()
     };
@@ -502,8 +520,10 @@ fn wgsl_header() -> String {
         ("LAYER_NORM_HAS_SCALE", layer_norm(true, false, false)),
         ("LAYER_NORM_HAS_BIAS", layer_norm(false, true, false)),
         ("LAYER_NORM_RMS", layer_norm(false, false, true)),
-        ("SOFTMAX_HAS_BIAS", softmax(true, false)),
-        ("SOFTMAX_FLUSH_NANS", softmax(false, true)),
+        ("SOFTMAX_HAS_BIAS", softmax(true, false, false)),
+        ("SOFTMAX_FLUSH_NANS", softmax(false, true, false)),
+        ("SOFTMAX_LOG", softmax(false, false, true)),
+        ("GRU_HAS_BIAS", GRU_HAS_BIAS),
     ];
     variants.extend(flags.map(|(name, value)| (name.to_string(), value)));
 
@@ -528,7 +548,7 @@ const MAX_SUBGROUPS: u32 = 256;
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 11] {
+fn param_sources() -> [(String, String); 12] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -546,6 +566,7 @@ fn param_sources() -> [(String, String); 11] {
         ReduceParams,
         SoftmaxParams,
         LayerNormParams,
+        GruParams,
     ]
 }
 

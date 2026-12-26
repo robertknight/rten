@@ -476,6 +476,57 @@ extern "C" __global__ void col2im(
     result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = sum;
 }
 
+extern "C" __global__ void gru_step(
+    Floats from_input,
+    Floats from_state,
+    Floats state,
+    OutFloats result,
+    const GruParams params,
+    int variant,
+    Grid grid
+) {
+    Grid pos;
+    if (!grid_position(grid, pos)) {
+        return;
+    }
+    uint time = 0u;
+    uint n_rows = 0u;
+    float update = 0.0f;
+    float reset = 0.0f;
+    float hidden_input = 0.0f;
+    float hidden_state = 0.0f;
+    uint size = params.hidden_size;
+    time = params.step;
+    if ((params.reverse_dirs >> pos.z & 1u) != 0u) {
+        time = params.seq_len - 1u - time;
+    }
+    uint n_inputs = params.seq_len * params.batch;
+    n_rows = n_inputs;
+    if ((variant & 1) != 0) {
+        n_rows = n_rows + 2u;
+    }
+    uint first_row = pos.z * n_rows;
+    uint x = (first_row + time * params.batch + pos.y) * 3u * size + pos.x;
+    uint row = pos.z * params.batch + pos.y;
+    uint s = row * 3u * size + pos.x;
+    update = from_input[x] + from_state[s];
+    reset = from_input[x + size] + from_state[s + size];
+    hidden_input = from_input[x + 2u * size];
+    hidden_state = from_state[s + 2u * size];
+    if ((variant & 1) != 0) {
+        uint b = (first_row + n_inputs) * 3u * size + pos.x;
+        update = update + (from_input[b] + from_input[b + 3u * size]);
+        reset = reset + (from_input[b + size] + from_input[b + 4u * size]);
+        hidden_input = hidden_input + from_input[b + 2u * size];
+        hidden_state = hidden_state + from_input[b + 5u * size];
+    }
+    update = 1.0f / (1.0f + expf(-update));
+    reset = 1.0f / (1.0f + expf(-reset));
+    float hidden = tanhf(fminf(fmaxf(hidden_input + reset * hidden_state, -20.0f), 20.0f));
+    uint index = row * size + pos.x;
+    result[index] = (1.0f - update) * hidden + update * state[index];
+}
+
 static __shared__ float reduce_partial[256];
 
 FUNCTION float reduce_group_sum(float value, uint subgroup, uint lane, uint n_subgroups) {
@@ -633,8 +684,9 @@ extern "C" __global__ void softmax(
     uint i = 0u;
     float sum = 0.0f;
     uint i_ = 0u;
-    float scale = 0.0f;
     uint i__ = 0u;
+    float scale = 0.0f;
+    uint i___ = 0u;
     uint row_start = workgroup.x * params.row_len;
     index = workgroup.x;
     for (; dim < 4u; dim = dim + 1u) {
@@ -657,14 +709,24 @@ extern "C" __global__ void softmax(
     }
     float v5 = softmax_group_sum(sum, subgroup, lane, n_subgroups);
     sum = v5;
+    if ((variant & 4) != 0) {
+        float log_sum = logf(sum);
+        i__ = thread_;
+        for (; i__ < params.row_len; i__ = i__ + blockDim.x) {
+            uint v6 = row_start + i__;
+            float v7 = softmax_load_input(i__, row_start, bias_start, a, bias, params, variant);
+            result[v6] = v7 - highest - log_sum;
+        }
+        return;
+    }
     if (sum > 0.0f || (variant & 2) == 0) {
         scale = 1.0f / sum;
     }
-    i__ = thread_;
-    for (; i__ < params.row_len; i__ = i__ + blockDim.x) {
-        uint v6 = row_start + i__;
-        float v7 = softmax_load_input(i__, row_start, bias_start, a, bias, params, variant);
-        result[v6] = expf(v7 - highest) * scale;
+    i___ = thread_;
+    for (; i___ < params.row_len; i___ = i___ + blockDim.x) {
+        uint v8 = row_start + i___;
+        float v9 = softmax_load_input(i___, row_start, bias_start, a, bias, params, variant);
+        result[v8] = expf(v9 - highest) * scale;
     }
 }
 
