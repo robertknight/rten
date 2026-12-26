@@ -36,6 +36,7 @@ macro_rules! device_tests {
             test_softmax
             test_attention
             test_attention_mask
+            test_instance_norm
             test_addend
             test_gru
             test_timings
@@ -760,6 +761,39 @@ pub fn test_softmax(device: &dyn Device) {
         expected.extend(exp.iter().map(|x| x / sum));
     }
     assert!(max_diff(&result, &expected) < 1e-6);
+}
+
+/// Test normalizing channels.
+pub fn test_instance_norm(device: &dyn Device) {
+    // The long rows are divided between several SIMD groups by some backends.
+    for shape in [&[2, 3, 5][..], &[1, 4, 7, 9], &[2, 3, 5000]] {
+        let channels = shape[1];
+        let data = values(shape.iter().product(), 1);
+        let x = device.tensor(&data, shape).unwrap();
+        let scale = values(channels, 2);
+        let bias = values(channels, 3);
+        let scale_tensor = device.tensor(&scale, &[channels]).unwrap();
+        let bias_tensor = device.tensor(&bias, &[channels]).unwrap();
+
+        let result = eval(device, |enc| {
+            enc.instance_norm(&x, &scale_tensor, &bias_tensor, 1e-5)
+        })
+        .unwrap();
+
+        let row_len = data.len() / (shape[0] * channels);
+        let mut expected = Vec::new();
+        for (i, row) in data.chunks(row_len).enumerate() {
+            let mean = row.iter().sum::<f32>() / row_len as f32;
+            let variance = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / row_len as f32;
+            let multiplier = scale[i % channels] / (variance + 1e-5).sqrt();
+            expected.extend(
+                row.iter()
+                    .map(|x| (x - mean) * multiplier + bias[i % channels]),
+            );
+        }
+        let diff = max_diff(&result, &expected);
+        assert!(diff < 1e-3, "{shape:?}: {diff}");
+    }
 }
 
 /// Test attention where a mask is added to the scores by a separate operation.

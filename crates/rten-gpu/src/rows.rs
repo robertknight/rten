@@ -29,6 +29,9 @@ pub(crate) struct LayerNormOp {
     /// Divide by the root mean square instead of subtracting the mean and dividing
     /// by the standard deviation.
     pub rms: bool,
+
+    /// The scale and bias have an element for each channel instead of each element in a row.
+    pub is_instance_norm: bool,
 }
 
 impl LayerNormOp {
@@ -38,12 +41,16 @@ impl LayerNormOp {
             has_bias: code & 1 != 0,
             has_scale: code & 2 != 0,
             rms: code & 4 != 0,
+            is_instance_norm: false,
         })
     }
 
     /// Return the value that identifies this variant in kernels.
     pub fn code(self) -> i32 {
-        self.has_bias as i32 | (self.has_scale as i32) << 1 | (self.rms as i32) << 2
+        self.has_bias as i32
+            | (self.has_scale as i32) << 1
+            | (self.rms as i32) << 2
+            | (self.is_instance_norm as i32) << 3
     }
 }
 

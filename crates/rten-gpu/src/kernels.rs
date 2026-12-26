@@ -674,23 +674,68 @@ impl Encoder<'_> {
         epsilon: f32,
         rms: bool,
     ) -> Result<Tensor, GpuError> {
-        let (outer_shape, row_shape) = split_last_dims(a.shape(), n_dims)?;
+        let (_, row_shape) = split_last_dims(a.shape(), n_dims)?;
         let is_param = |param: &Tensor| param.is_contiguous() && param.shape() == row_shape;
         if !scale.is_none_or(is_param) || !bias.is_none_or(is_param) {
             return Err(GpuError::Unsupported("layer norm scale or bias shape"));
         }
+        let op = LayerNormOp {
+            has_scale: scale.is_some(),
+            has_bias: bias.is_some(),
+            rms,
+            is_instance_norm: false,
+        };
+        self.normalize(op, a, n_dims, 0, [scale, bias], epsilon)
+    }
+
+    /// Normalize each channel of a tensor with shape `[N, C, ...]`, then multiply by `scale`
+    /// and add `bias`, which have an element for each channel.
+    pub fn instance_norm(
+        &mut self,
+        a: &Tensor,
+        scale: &Tensor,
+        bias: &Tensor,
+        epsilon: f32,
+    ) -> Result<Tensor, GpuError> {
+        let &[_, channels, ..] = a.shape() else {
+            return Err(GpuError::InvalidArgument("input has too few dimensions"));
+        };
+        if scale.shape() != [channels] || bias.shape() != [channels] {
+            return Err(GpuError::InvalidArgument("scale or bias has wrong shape"));
+        }
+        let (scale, bias) = (self.contiguous(scale)?, self.contiguous(bias)?);
+        let op = LayerNormOp {
+            has_scale: true,
+            has_bias: true,
+            rms: false,
+            is_instance_norm: true,
+        };
+        let params = [Some(&scale), Some(&bias)];
+        self.normalize(op, a, a.ndim() - 2, channels, params, epsilon)
+    }
+
+    /// Normalize the last `n_dims` dimensions.
+    ///
+    /// The scale and bias must be contiguous and have the size that `op` requires. `channels`
+    /// is only used for instance normalization.
+    fn normalize(
+        &mut self,
+        op: LayerNormOp,
+        a: &Tensor,
+        n_dims: usize,
+        channels: usize,
+        [scale, bias]: [Option<&Tensor>; 2],
+        epsilon: f32,
+    ) -> Result<Tensor, GpuError> {
+        let (outer_shape, row_shape) = split_last_dims(a.shape(), n_dims)?;
         let n_rows: usize = outer_shape.iter().product();
         let row_len: usize = row_shape.iter().product();
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
         let params = LayerNormParams {
             row_len: to_u32(row_len)?,
+            channels: to_u32(channels)?,
             epsilon,
-        };
-        let op = LayerNormOp {
-            has_scale: scale.is_some(),
-            has_bias: bias.is_some(),
-            rms,
         };
         self.dispatch(
             &LAYER_NORM,

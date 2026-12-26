@@ -88,17 +88,6 @@ fn permute_dims<T: Clone>(dims: &[T], perm: &[usize]) -> Option<Vec<T>> {
     perm.iter().map(|&dim| dims.get(dim).cloned()).collect()
 }
 
-/// Check that a parameter, such as a bias, is a vector with the expected length.
-///
-/// This doesn't allow vectors with one element to be broadcast.
-fn check_vector(param: &GpuTensor, len: usize) -> Result<()> {
-    if param.shape() == [len] {
-        Ok(())
-    } else {
-        unsupported("scale or bias has wrong shape")
-    }
-}
-
 type EncodeFn = Box<dyn Fn(&InputValues, &mut Encoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
 
 /// Create an [`EncodeFn`] for an operator with one output.
@@ -909,19 +898,8 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
     let (x, scale, bias) = (node.float(0)?, node.float(1)?, node.float(2)?);
     let epsilon = op.epsilon.unwrap_or(1e-5);
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
-        let n_dims = x
-            .ndim()
-            .checked_sub(2)
-            .ok_or_else(|| RunOpError::unsupported("input has too few dimensions"))?;
-        let channels = x.shape()[1];
-        let expand = |param: &GpuTensor| -> Result<GpuTensor> {
-            check_vector(param, channels)?;
-            Ok((0..n_dims).try_fold(param.clone(), |param, _| param.unsqueeze(1))?)
-        };
-        let result = encoder.layer_norm(x, n_dims, None, None, epsilon, false)?;
-        let result = encoder.binary(BinaryOp::Mul, &result, &expand(inputs.float(scale))?)?;
-        Ok(encoder.binary(BinaryOp::Add, &result, &expand(inputs.float(bias))?)?)
+        let (x, scale, bias) = (inputs.float(x), inputs.float(scale), inputs.float(bias));
+        Ok(encoder.instance_norm(x, scale, bias, epsilon)?)
     }))
 }
 

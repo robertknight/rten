@@ -273,6 +273,9 @@ params! {
 
     pub(crate) struct LayerNormParams {
         pub row_len: u32,
+
+        /// Number of channels for instance normalization. Each row is one channel.
+        pub channels: u32,
         pub epsilon: f32,
     }
 
@@ -637,11 +640,12 @@ fn wgsl_header() -> String {
             op.code(),
         ));
     }
-    let layer_norm = |has_scale, has_bias, rms| {
+    let layer_norm = |has_scale, has_bias, rms, is_instance_norm| {
         LayerNormOp {
             has_scale,
             has_bias,
             rms,
+            is_instance_norm,
         }
         .code()
     };
@@ -657,9 +661,16 @@ fn wgsl_header() -> String {
         ("MATMUL_HAS_ROW_BIAS", MATMUL_HAS_ROW_BIAS),
         ("MATMUL_HAS_COLUMN_BIAS", MATMUL_HAS_COLUMN_BIAS),
         ("MATMUL_HAS_ADDEND", MATMUL_HAS_ADDEND),
-        ("LAYER_NORM_HAS_SCALE", layer_norm(true, false, false)),
-        ("LAYER_NORM_HAS_BIAS", layer_norm(false, true, false)),
-        ("LAYER_NORM_RMS", layer_norm(false, false, true)),
+        (
+            "LAYER_NORM_HAS_SCALE",
+            layer_norm(true, false, false, false),
+        ),
+        ("LAYER_NORM_HAS_BIAS", layer_norm(false, true, false, false)),
+        ("LAYER_NORM_RMS", layer_norm(false, false, true, false)),
+        (
+            "LAYER_NORM_IS_INSTANCE_NORM",
+            layer_norm(false, false, false, true),
+        ),
         ("SOFTMAX_HAS_BIAS", softmax(true, false, false)),
         ("SOFTMAX_FLUSH_NANS", softmax(false, true, false)),
         ("SOFTMAX_LOG", softmax(false, false, true)),

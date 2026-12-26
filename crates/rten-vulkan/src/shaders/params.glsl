@@ -98,6 +98,7 @@ struct SoftmaxParams {
 };
 struct LayerNormParams {
     uint row_len;
+    uint channels;
     float epsilon;
 };
 struct GruParams {

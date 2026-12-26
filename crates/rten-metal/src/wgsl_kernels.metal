@@ -1109,8 +1109,10 @@ kernel void layer_norm(
     uint i = 0u;
     float variance = 0.0f;
     uint i_ = 0u;
+    uint channel = 0u;
     uint i__ = 0u;
     float x = 0.0f;
+    uint index = 0u;
     uint row_start = workgroup.x * params.row_len;
     float row_len = float(params.row_len);
     if ((VARIANT & 4) == 0) {
@@ -1128,15 +1130,22 @@ kernel void layer_norm(
     }
     float v1 = layer_norm_group_sum(variance, subgroup, lane, n_subgroups, layer_norm_partial);
     variance = v1 / row_len;
+    if ((VARIANT & 8) != 0) {
+        channel = workgroup.x % params.channels;
+    }
     float multiplier = 1.0f / sqrt(variance + params.epsilon);
     i__ = thread_;
     for (; i__ < params.row_len; i__ = i__ + WORKGROUP_SIZE) {
         x = (a[row_start + i__] - mean) * multiplier;
+        index = i__;
+        if ((VARIANT & 8) != 0) {
+            index = channel;
+        }
         if ((VARIANT & 2) != 0) {
-            x = x * scale[i__];
+            x = x * scale[index];
         }
         if ((VARIANT & 1) != 0) {
-            x = x + bias[i__];
+            x = x + bias[index];
         }
         result[row_start + i__] = x;
     }

@@ -1,4 +1,5 @@
-// Normalize each row. Each workgroup processes one row.
+// Normalize each row. Each workgroup processes one row, which is a channel for instance
+// normalization.
 //
 // `VARIANT` is a combination of `LAYER_NORM_*` flags.
 
@@ -34,14 +35,22 @@ fn layer_norm(
     }
     variance = group_sum(variance, subgroup, lane, n_subgroups) / row_len;
 
+    var channel = 0u;
+    if (VARIANT & LAYER_NORM_IS_INSTANCE_NORM) != 0 {
+        channel = workgroup.x % params.channels;
+    }
     let multiplier = 1.0 / sqrt(variance + params.epsilon);
     for (var i = thread; i < params.row_len; i += WORKGROUP_SIZE) {
         var x = (a[row_start + i] - mean) * multiplier;
+        var index = i;
+        if (VARIANT & LAYER_NORM_IS_INSTANCE_NORM) != 0 {
+            index = channel;
+        }
         if (VARIANT & LAYER_NORM_HAS_SCALE) != 0 {
-            x *= scale[i];
+            x *= scale[index];
         }
         if (VARIANT & LAYER_NORM_HAS_BIAS) != 0 {
-            x += bias[i];
+            x += bias[index];
         }
         result[row_start + i] = x;
     }
