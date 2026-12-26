@@ -87,7 +87,7 @@ impl<'g> AcceleratorSession<'g> {
         is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError> {
-        let start = Instant::now();
+        let start = self.profile.is_some().then(Instant::now);
         let input_meta = if self.collect_input_meta {
             self.input_meta(op_node, host_values)
         } else {
@@ -115,7 +115,7 @@ impl<'g> AcceleratorSession<'g> {
                 profile.op_times.extend(op_times);
             }
         }
-        if let Some(profile) = &mut self.profile {
+        if let (Some(profile), Some(start)) = (&mut self.profile, start) {
             profile.input_meta.insert(op_id, input_meta);
             profile.host_time += Instant::now() - start;
         }

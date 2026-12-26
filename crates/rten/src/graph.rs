@@ -1131,7 +1131,8 @@ impl Graph {
                 }
             }
 
-            let op_start = Instant::now();
+            // Reading the time is relatively expensive for small operators.
+            let op_start = (profiler.is_some() || opts.verbose).then(Instant::now);
 
             // Choose the inputs that we'll try to modify in-place to avoid
             // allocating new buffers for the outputs.
@@ -1370,7 +1371,9 @@ impl Graph {
             // Print verbose logs if enabled. This is done before checking the
             // op's result, so logs will contain details of the failed operation
             // in the event of an error.
-            if opts.verbose {
+            if opts.verbose
+                && let Some(op_start) = op_start
+            {
                 let op_duration = Instant::now() - op_start;
                 let output_shapes: Vec<Vec<usize>> = op_result
                     .iter()
@@ -1427,7 +1430,7 @@ impl Graph {
                 use_pool.then_some(pool),
             );
 
-            if let Some(profiler) = &mut profiler {
+            if let (Some(profiler), Some(op_start)) = (&mut profiler, op_start) {
                 let op_duration = Instant::now() - op_start;
 
                 // Skip control flow ops to avoid double-counting the time from
