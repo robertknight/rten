@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::GpuError;
 use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
-use crate::interface::{MatMulParams, WindowParams};
+use crate::interface::{AttentionParams, MatMulParams, WindowParams};
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
 
 /// Memory that the GPU can access.
@@ -160,6 +160,26 @@ pub struct Conv<'a> {
     pub params: WindowParams,
 }
 
+/// A batch of attention operations, which compute
+/// `out = softmax(q @ k * scale + bias) @ v * out_scale`.
+///
+/// The output is written contiguously. No dimensions are empty.
+#[derive(Copy, Clone)]
+pub struct Attention<'a> {
+    pub q: BufferSlice<'a>,
+    pub k: BufferSlice<'a>,
+    pub v: BufferSlice<'a>,
+    pub out: BufferSlice<'a>,
+
+    /// Values to add to the scores, which can be negative infinity.
+    pub bias: Option<BufferSlice<'a>>,
+
+    /// If true, the output is zero for rows where all scores are negative infinity.
+    /// Otherwise it is NaN.
+    pub flush_nans: bool,
+    pub params: AttentionParams,
+}
+
 /// Records commands and submits them to the GPU.
 ///
 /// Commands behave as if they run one at a time, in the order that they are
@@ -248,6 +268,24 @@ pub unsafe trait Commands {
     /// The input, weights, output and bias must be inside the buffers. `pool` must not
     /// be dropped until the command has completed.
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
+
+    /// Return true if [`attention`](Self::attention) is supported for inputs with the given
+    /// layout, and is expected to be faster than separate operations.
+    fn use_attention(&self, _params: &AttentionParams) -> bool {
+        false
+    }
+
+    /// Compute attention.
+    ///
+    /// Fails if [`use_attention`](Self::use_attention) returns false.
+    ///
+    /// # Safety
+    ///
+    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
+    /// The inputs, output and bias must be inside the buffers.
+    unsafe fn attention(&mut self, _op: &Attention) -> Result<(), GpuError> {
+        Err(GpuError::Unsupported("attention"))
+    }
 
     /// Set whether [`matmul`](Self::matmul) can round its inputs to the TF32 format,
     /// if this is faster.

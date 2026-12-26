@@ -17,8 +17,9 @@ use objc2_metal::{
 
 use rten_gpu::winograd::{conv_winograd, use_winograd};
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError, Grid, Kernel, MatMul,
-    MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params, params_source,
+    Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
+    Grid, Kernel, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params,
+    params_source,
 };
 
 /// Number of threads in a SIMD group.
@@ -29,6 +30,19 @@ const MAX_SOFTMAX_SIMD_GROUPS: usize = 8;
 
 /// Rows and columns in the tiles computed by each threadgroup in the `matmul` kernel.
 const MATMUL_TILE: [usize; 2] = [16, 32];
+
+/// Number of rows and keys that are processed together in the `attention` kernel.
+const ATTENTION_TILE: [usize; 2] = [16, 32];
+
+/// Return the name of the kernel for attention where each head has a given size.
+fn attention_kernel(depth: u32) -> Option<&'static str> {
+    match depth {
+        16 => Some("attention_16"),
+        32 => Some("attention_32"),
+        64 => Some("attention_64"),
+        _ => None,
+    }
+}
 
 /// Size of the blocks in the `matmul` kernel.
 const MATMUL_BLOCK: usize = 8;
@@ -570,6 +584,40 @@ unsafe impl Commands for MetalCommands<'_> {
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 
+    fn use_attention(&self, params: &AttentionParams) -> bool {
+        attention_kernel(params.depth).is_some()
+            && params.rows as usize >= ATTENTION_TILE[0]
+            && params.keys as usize >= ATTENTION_TILE[1]
+            && [params.q_strides, params.k_strides, params.v_strides]
+                .iter()
+                .all(|strides| strides.contains(&1))
+    }
+
+    unsafe fn attention(&mut self, op: &Attention) -> Result<(), GpuError> {
+        let params = &op.params;
+        let name = attention_kernel(params.depth)
+            .filter(|_| self.use_attention(params))
+            .ok_or(GpuError::Unsupported("attention with these shapes"))?;
+        let kernel = Kernel {
+            name,
+            variant: (params.q_strides[1] == 1) as i32
+                | ((params.k_strides[1] == 1) as i32) << 1
+                | ((params.v_strides[1] == 1) as i32) << 2
+                | (op.bias.is_some() as i32) << 3
+                | (op.flush_nans as i32) << 4,
+        };
+        let batch = params.batch_shape.iter().map(|size| *size as usize);
+        let groups = [
+            (params.rows as usize).div_ceil(ATTENTION_TILE[0]),
+            batch.product(),
+            1,
+        ];
+        // Pass any buffer in place of the bias if there isn't one.
+        let buffers = [op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out];
+        let grid = ThreadGrid::Groups(groups, SIMD_WIDTH);
+        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+    }
+
     fn set_label(&mut self, label: Option<u32>) {
         if label != self.label {
             self.submit();
@@ -640,6 +688,12 @@ mod tests {
     #[ignore = "benchmark"]
     fn bench_matmul_few_rows() {
         testing::bench_matmul_few_rows(&device());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_attention() {
+        testing::bench_attention(&device());
     }
 
     #[test]

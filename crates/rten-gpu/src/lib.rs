@@ -30,14 +30,16 @@ pub mod testing;
 pub mod util;
 pub mod winograd;
 
-pub use device::{Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul, MatMulBias};
+pub use device::{
+    Attention, Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul, MatMulBias,
+};
 pub use elementwise::{BinaryOp, N_ARGS, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
 #[cfg(feature = "testing")]
 pub use interface::wgsl_sources;
 pub use interface::{
-    BufferType, KernelSignature, MatMulParams, Params, WindowParams, kernel_signatures,
-    params_source,
+    AttentionParams, BufferType, KernelSignature, MatMulParams, Params, WindowParams,
+    kernel_signatures, params_source,
 };
 pub use kernels::{Direction, MAX_DIMS, PoolOp, ResizeAxis, Window};
 pub use rows::ReduceOp;

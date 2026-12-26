@@ -476,3 +476,207 @@ kernel void matmul_few_rows(
         out[col] = apply_activation(acc, kernel_params);
     }
 }
+
+// Flags for the `attention` kernel. The first three are true if rows of each input are
+// contiguous, or false if columns are.
+constant bool Q_ROWS_CONTIGUOUS = VARIANT & 1;
+constant bool K_ROWS_CONTIGUOUS = VARIANT & 2;
+constant bool V_ROWS_CONTIGUOUS = VARIANT & 4;
+constant bool ATTENTION_HAS_BIAS = VARIANT & 8;
+constant bool ATTENTION_FLUSH_NANS = VARIANT & 16;
+
+// Number of output rows computed by each threadgroup in the `attention` kernel, in blocks.
+constant constexpr uint ATTENTION_ROWS = 2;
+
+// Number of keys which are processed at once in the `attention` kernel, in blocks.
+constant constexpr uint ATTENTION_KEYS = 4;
+
+// Compute `softmax(q @ k * scale + bias) @ v`.
+//
+// `DEPTH` is the number of columns in `q` and `v`, in blocks.
+//
+// The result for each row is a sum over keys, `sum(exp(score) * v) / sum(exp(score))`. Both
+// sums are updated for a few keys at a time. This avoids writing the scores to device
+// memory, which is slow for long sequences.
+template <uint DEPTH>
+kernel void attention(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant AttentionParams& params [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint ROWS = ATTENTION_ROWS * BLOCK;
+    constexpr uint KEYS = ATTENTION_KEYS * BLOCK;
+    constexpr uint COLS = DEPTH * BLOCK;
+
+    // Scores for some of the keys.
+    threadgroup float4 temp[ROWS * KEYS / 4];
+    threadgroup float* temp_floats = (threadgroup float*)temp;
+
+    uint batch = group.y;
+    out += ulong(batch) * params.rows * COLS;
+    for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
+        uint index = batch % params.batch_shape[dim];
+        q += index * params.q_batch_strides[dim];
+        k += index * params.k_batch_strides[dim];
+        v += index * params.v_batch_strides[dim];
+        bias += index * params.bias_batch_strides[dim];
+        batch /= params.batch_shape[dim];
+    }
+
+    // The last tile is moved back so that it is full.
+    uint first_row = min(group.x * ROWS, params.rows - ROWS);
+    q += ulong(first_row) * params.q_strides[0];
+
+    // Sums which are divided by `sum` to get the output. Keeping these in threadgroup memory is
+    // faster than in registers, as there are too many of them.
+    threadgroup float4 totals[ROWS * COLS / 4];
+    threadgroup float* total_floats = (threadgroup float*)totals;
+    for (uint i = lane; i < ROWS * COLS / 4; i += 32) {
+        totals[i] = 0.0f;
+    }
+
+    // Each thread processes half of a row of scores.
+    uint row = lane / 2;
+    uint half_row = lane % 2;
+
+    // Offset which is subtracted from scores in this row, so that the exponentials don't
+    // overflow. This is negative infinity until there is a finite score.
+    float offset = -INFINITY;
+    float sum = 0.0f;
+
+    for (uint next_key = 0; next_key < params.keys; next_key += KEYS) {
+        // The last chunk is moved back so that it is full.
+        uint first_key = min(next_key, params.keys - KEYS);
+
+        simdgroup_float8x8 products[ATTENTION_ROWS][ATTENTION_KEYS];
+        for (uint r = 0; r < ATTENTION_ROWS; r++) {
+            for (uint c = 0; c < ATTENTION_KEYS; c++) {
+                products[r][c] = simdgroup_float8x8(0.0f);
+            }
+        }
+        device const float* k_data = k + ulong(first_key) * params.k_strides[1];
+        for (uint d = 0; d < DEPTH; d++) {
+            simdgroup_float8x8 q_mat[ATTENTION_ROWS];
+            for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                device const float* data =
+                    q + ulong(r * BLOCK) * params.q_strides[0] + d * BLOCK * params.q_strides[1];
+                q_mat[r] = load_block(data, params.q_strides, Q_ROWS_CONTIGUOUS);
+            }
+            for (uint c = 0; c < ATTENTION_KEYS; c++) {
+                device const float* data = k_data + ulong(d * BLOCK) * params.k_strides[0]
+                    + ulong(c * BLOCK) * params.k_strides[1];
+                simdgroup_float8x8 k_mat = load_block(data, params.k_strides, K_ROWS_CONTIGUOUS);
+                for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                    simdgroup_multiply_accumulate(products[r][c], q_mat[r], k_mat, products[r][c]);
+                }
+            }
+        }
+        for (uint r = 0; r < ATTENTION_ROWS; r++) {
+            for (uint c = 0; c < ATTENTION_KEYS; c++) {
+                simdgroup_store(products[r][c], temp_floats + r * BLOCK * KEYS + c * BLOCK, KEYS);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float4 scores[KEYS / 8];
+        float highest = -INFINITY;
+        for (uint i = 0; i < KEYS / 8; i++) {
+            uint col = half_row * KEYS / 2 + i * 4;
+            float4 x = temp[(row * KEYS + col) / 4] * params.scale;
+            uint4 key = first_key + col + uint4(0, 1, 2, 3);
+            if (ATTENTION_HAS_BIAS) {
+                device const float* row_bias =
+                    bias + ulong(first_row + row) * params.bias_strides[0];
+                for (uint j = 0; j < 4; j++) {
+                    x[j] += row_bias[key[j] * params.bias_strides[1]];
+                }
+            }
+            // Skip keys that were part of the previous chunk.
+            x = select(x, -INFINITY, key < next_key);
+            scores[i] = x;
+            highest = max(highest, max(max(x[0], x[1]), max(x[2], x[3])));
+        }
+        highest = max(highest, simd_shuffle_xor(highest, 1));
+
+        // Change the offset if exponentials could become too large. The limit is less than the
+        // logarithm of the largest float, as there can be many keys and `v` can be large.
+        bool change_offset = highest > offset + 40.0f;
+        if (simd_any(change_offset)) {
+            float new_offset = change_offset ? highest : offset;
+            float factor = change_offset ? exp(offset - new_offset) : 1.0f;
+            offset = new_offset;
+            sum *= factor;
+            // Multiply rows of the output so far by `factor`.
+            for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = 0; i < 2; i++) {
+                    uint index = lane * 2 + i;
+                    float row_factor = simd_shuffle(factor, (r * BLOCK + index / BLOCK) * 2);
+                    temp_floats[index] = index / BLOCK == index % BLOCK ? row_factor : 0.0f;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_float8x8 factors;
+                simdgroup_load(factors, temp_floats, BLOCK);
+                for (uint d = 0; d < DEPTH; d++) {
+                    simdgroup_float8x8 x;
+                    simdgroup_load(x, total_floats + r * BLOCK * COLS + d * BLOCK, COLS);
+                    simdgroup_store(factors * x, total_floats + r * BLOCK * COLS + d * BLOCK, COLS);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint i = 0; i < KEYS / 8; i++) {
+            // If `offset` is not finite then all scores are negative infinity.
+            float4 x = exp(scores[i] - (offset == -INFINITY ? 0.0f : offset));
+            sum += x[0] + x[1] + x[2] + x[3];
+            temp[(row * KEYS + half_row * KEYS / 2) / 4 + i] = x;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0; r < ATTENTION_ROWS; r++) {
+            for (uint c = 0; c < ATTENTION_KEYS; c++) {
+                simdgroup_load(products[r][c], temp_floats + r * BLOCK * KEYS + c * BLOCK, KEYS);
+            }
+        }
+        device const float* v_data = v + ulong(first_key) * params.v_strides[0];
+        for (uint d = 0; d < DEPTH; d++) {
+            simdgroup_float8x8 acc[ATTENTION_ROWS];
+            for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                simdgroup_load(acc[r], total_floats + r * BLOCK * COLS + d * BLOCK, COLS);
+            }
+            for (uint c = 0; c < ATTENTION_KEYS; c++) {
+                device const float* data = v_data + ulong(c * BLOCK) * params.v_strides[0]
+                    + ulong(d * BLOCK) * params.v_strides[1];
+                simdgroup_float8x8 v_mat = load_block(data, params.v_strides, V_ROWS_CONTIGUOUS);
+                for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                    simdgroup_multiply_accumulate(acc[r], products[r][c], v_mat, acc[r]);
+                }
+            }
+            for (uint r = 0; r < ATTENTION_ROWS; r++) {
+                simdgroup_store(acc[r], total_floats + r * BLOCK * COLS + d * BLOCK, COLS);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    sum += simd_shuffle_xor(sum, 1);
+    float scale = ATTENTION_FLUSH_NANS && sum == 0.0f ? 0.0f : params.out_scale / sum;
+    if (first_row + row < group.x * ROWS) {
+        return;
+    }
+    for (uint i = 0; i < COLS / 8; i++) {
+        uint col = half_row * COLS / 2 + i * 4;
+        float4 value = totals[(row * COLS + col) / 4] * scale;
+        *(device packed_float4*)(out + ulong(first_row + row) * COLS + col) = value;
+    }
+}
+
+template [[host_name("attention_16")]] kernel decltype(attention<2>) attention<2>;
+template [[host_name("attention_32")]] kernel decltype(attention<4>) attention<4>;
+template [[host_name("attention_64")]] kernel decltype(attention<8>) attention<8>;

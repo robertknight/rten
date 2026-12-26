@@ -209,6 +209,39 @@ params! {
         pub b_batch_strides: [u32; MAX_DIMS - 2],
     }
 
+    /// Parameters for attention.
+    ///
+    /// Strides are in units of elements.
+    pub struct AttentionParams {
+        /// Multiplier for `q @ k`.
+        pub scale: f32,
+
+        /// Multiplier for the output.
+        pub out_scale: f32,
+
+        /// Number of rows in `q` and the output.
+        pub rows: u32,
+
+        /// Number of columns in `k` and rows in `v`.
+        pub keys: u32,
+
+        /// Number of columns in `q` and `v`, and rows in `k`.
+        pub depth: u32,
+
+        /// Offset between rows and columns.
+        pub q_strides: [u32; 2],
+        pub k_strides: [u32; 2],
+        pub v_strides: [u32; 2],
+        pub bias_strides: [u32; 2],
+
+        /// Shape and strides of batch dimensions, innermost first.
+        pub batch_shape: [u32; MAX_DIMS - 2],
+        pub q_batch_strides: [u32; MAX_DIMS - 2],
+        pub k_batch_strides: [u32; MAX_DIMS - 2],
+        pub v_batch_strides: [u32; MAX_DIMS - 2],
+        pub bias_batch_strides: [u32; MAX_DIMS - 2],
+    }
+
     pub(crate) struct ReduceParams {
         pub row_len: u32,
     }
@@ -601,7 +634,7 @@ const MAX_SUBGROUPS: u32 = 256;
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 13] {
+fn param_sources() -> [(String, String); 14] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -616,6 +649,7 @@ fn param_sources() -> [(String, String); 13] {
         WindowParams,
         ResizeParams,
         MatMulParams,
+        AttentionParams,
         ReduceParams,
         SoftmaxParams,
         LayerNormParams,

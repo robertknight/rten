@@ -122,7 +122,7 @@ pub struct Encoder<'a> {
     ///
     /// These don't depend on each other. They are passed to `commands` before recording an
     /// operation that depends on them.
-    pending: Vec<PendingOp>,
+    pub(crate) pending: Vec<PendingOp>,
 
     /// Label for operations which are recorded next.
     label: Option<u32>,
@@ -249,13 +249,17 @@ impl<'a> Encoder<'a> {
     ///
     /// Fails if [`use_tensors`](Self::use_tensors) does.
     pub(crate) fn defer(&mut self, computation: Computation, out: &Tensor) -> Result<(), GpuError> {
-        let op = PendingOp::new(computation, out.clone(), self.label);
+        self.defer_op(PendingOp::new(computation, out.clone(), self.label))
+    }
+
+    /// Record an operation. See [`defer`](Self::defer).
+    pub(crate) fn defer_op(&mut self, op: PendingOp) -> Result<(), GpuError> {
         let inputs: Vec<&Tensor> = op.inputs().collect();
-        self.record_dependencies(&inputs, out)?;
-        for tensor in inputs.into_iter().chain([out]) {
+        self.record_dependencies(&inputs, &op.out)?;
+        for tensor in inputs.into_iter().chain([&op.out]) {
             self.use_tensors([tensor], [DataType::Float32])?;
         }
-        if !op.supports_activation(self.commands.as_ref()) {
+        if !op.can_combine(self.commands.as_ref()) {
             // Safety: `use_tensors` keeps the buffers alive.
             return unsafe { op.record(self.commands.as_mut(), &mut self.pool) };
         }

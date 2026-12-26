@@ -60,6 +60,22 @@ struct MatMulParams {
     uint a_batch_strides[3];
     uint b_batch_strides[3];
 };
+struct AttentionParams {
+    float scale;
+    float out_scale;
+    uint rows;
+    uint keys;
+    uint depth;
+    uint q_strides[2];
+    uint k_strides[2];
+    uint v_strides[2];
+    uint bias_strides[2];
+    uint batch_shape[3];
+    uint q_batch_strides[3];
+    uint k_batch_strides[3];
+    uint v_batch_strides[3];
+    uint bias_batch_strides[3];
+};
 struct ReduceParams {
     uint row_len;
 };

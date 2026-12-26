@@ -480,7 +480,12 @@ fn matmul(alpha: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
 
     Ok(one_output(move |inputs, encoder| {
         let bias = bias.map(|bias| inputs.float(bias));
-        Ok(encoder.matmul_add(inputs.float(x), inputs.float(y), alpha, bias)?)
+        let result = if inputs.can_overwrite[x.0] && bias.is_none() {
+            encoder.matmul_overwrite(inputs.float(x), inputs.float(y), alpha)
+        } else {
+            encoder.matmul_add(inputs.float(x), inputs.float(y), alpha, bias)
+        };
+        Ok(result?)
     }))
 }
 
@@ -862,8 +867,13 @@ fn softmax(
     let bias = if add_bias { Some(node.float(1)?) } else { None };
     Ok(one_output(move |inputs, encoder| {
         let bias = bias.map(|bias| inputs.float(bias));
+        let can_overwrite = inputs.can_overwrite[x.0];
         encode_with_last_axis(inputs.float(x), axis, |x| {
-            encoder.softmax(x, bias, flush_nans_to_zero)
+            if can_overwrite {
+                encoder.softmax_overwrite(x, bias, flush_nans_to_zero)
+            } else {
+                encoder.softmax(x, bias, flush_nans_to_zero)
+            }
         })
     }))
 }

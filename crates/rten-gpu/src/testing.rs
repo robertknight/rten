@@ -31,6 +31,7 @@ macro_rules! device_tests {
             test_resize_linear
             test_select
             test_softmax
+            test_attention
             test_gru
             test_timings
             test_gather_and_concat
@@ -754,6 +755,154 @@ pub fn test_softmax(device: &dyn Device) {
         expected.extend(exp.iter().map(|x| x / sum));
     }
     assert!(max_diff(&result, &expected) < 1e-6);
+}
+
+/// Test a matmul, softmax and matmul which can be combined.
+pub fn test_attention(device: &dyn Device) {
+    #[derive(Clone, Debug)]
+    struct Case {
+        rows: usize,
+        keys: usize,
+        depth: usize,
+        /// Multiplier for the scores.
+        scale: f32,
+        /// Shape of a bias to add to the scores.
+        bias_shape: Option<[usize; 4]>,
+        /// Mask all scores for one of the rows.
+        mask_row: bool,
+        flush_nans: bool,
+        /// Use inputs with the heads dimension after the sequence.
+        transposed: bool,
+    }
+
+    let default = Case {
+        rows: 40,
+        keys: 70,
+        depth: 64,
+        scale: 0.125,
+        bias_shape: None,
+        mask_row: false,
+        flush_nans: false,
+        transposed: false,
+    };
+    let cases = [
+        default.clone(),
+        Case {
+            depth: 32,
+            transposed: true,
+            ..default
+        },
+        Case {
+            depth: 16,
+            ..default
+        },
+        Case {
+            rows: 16,
+            keys: 32,
+            ..default
+        },
+        // Sizes which are too small, or not supported.
+        Case { rows: 7, ..default },
+        Case { keys: 9, ..default },
+        Case {
+            depth: 40,
+            ..default
+        },
+        // The largest score in each row differs a lot between blocks.
+        Case {
+            keys: 300,
+            scale: 30.,
+            ..default
+        },
+        Case {
+            bias_shape: Some([2, 3, 40, 70]),
+            ..default
+        },
+        Case {
+            bias_shape: Some([2, 1, 1, 70]),
+            transposed: true,
+            ..default
+        },
+        Case {
+            bias_shape: Some([2, 1, 40, 70]),
+            mask_row: true,
+            flush_nans: true,
+            ..default
+        },
+        Case {
+            bias_shape: Some([1, 1, 40, 70]),
+            mask_row: true,
+            ..default
+        },
+    ];
+
+    let (batch, heads) = (2, 3);
+    for case in cases {
+        let Case {
+            rows,
+            keys,
+            depth,
+            scale,
+            bias_shape,
+            mask_row,
+            flush_nans,
+            transposed,
+        } = case;
+        let make_input = |len, seed| {
+            let data = values(batch * heads * len * depth, seed);
+            if transposed {
+                let x = device.tensor(&data, &[batch, len, heads, depth]).unwrap();
+                x.permute(&[0, 2, 1, 3]).unwrap()
+            } else {
+                device.tensor(&data, &[batch, heads, len, depth]).unwrap()
+            }
+        };
+        let q = make_input(rows, 1);
+        let k = make_input(keys, 2).permute(&[0, 1, 3, 2]).unwrap();
+        let v = make_input(keys, 3);
+        let bias = bias_shape.map(|shape| {
+            let mut data = values(shape.iter().product(), 4);
+            for (i, x) in data.iter_mut().enumerate() {
+                if i % 7 == 0 || (mask_row && i / keys == 5) {
+                    *x = f32::NEG_INFINITY;
+                }
+            }
+            device.tensor(&data, &shape).unwrap()
+        });
+
+        let result = eval(device, |enc| {
+            let scores = enc.matmul(&q, &k, scale)?;
+            let weights = enc.softmax_overwrite(&scores, bias.as_ref(), flush_nans)?;
+            enc.matmul_overwrite(&weights, &v, 0.5)
+        });
+        let expected = eval(device, |enc| {
+            let scores = enc.matmul(&q, &k, scale)?;
+            let weights = enc.softmax(&scores, bias.as_ref(), flush_nans)?;
+            enc.matmul(&weights, &v, 0.5)
+        });
+        let (result, expected) = (result.unwrap(), expected.unwrap());
+        assert_eq!(expected.iter().any(|x| x.is_nan()), mask_row && !flush_nans);
+        assert_eq!(result.len(), expected.len());
+        for (i, (x, y)) in result.iter().zip(&expected).enumerate() {
+            assert!(
+                (x - y).abs() < 1e-4 || (x.is_nan() && y.is_nan()),
+                "{case:?} index {i}: {x} vs {y}"
+            );
+        }
+
+        // Use the weights for something else after combining the first two operations.
+        let weights = eval(device, |enc| {
+            let scores = enc.matmul(&q, &k, scale)?;
+            let weights = enc.softmax_overwrite(&scores, bias.as_ref(), true)?;
+            enc.unary(UnaryOp::Neg, &weights)
+        });
+        let expected = eval(device, |enc| {
+            let scores = enc.matmul(&q, &k, scale)?;
+            let weights = enc.softmax(&scores, bias.as_ref(), true)?;
+            enc.unary(UnaryOp::Neg, &weights)
+        });
+        assert!(max_diff(&weights.unwrap(), &expected.unwrap()) < 1e-5);
+    }
 }
 
 fn check_softmax(device: &dyn Device, len: usize) {
@@ -1878,4 +2027,58 @@ pub fn test_concurrent_encoders(device: &dyn Device) {
             });
         }
     });
+}
+
+/// Print the speed of attention, with and without combining its operations.
+pub fn bench_attention(device: &dyn Device) {
+    // Batch size, number of heads, sequence length and size of each head.
+    for [batch, heads, seq, depth] in [
+        [1, 6, 32, 64],
+        [1, 12, 64, 32],
+        [1, 12, 64, 64],
+        [1, 12, 128, 32],
+        [1, 12, 128, 64],
+        [1, 12, 256, 64],
+        [1, 12, 512, 64],
+        [25, 12, 196, 64],
+        [1, 8, 1500, 64],
+        [1, 12, 4096, 64],
+    ] {
+        let tensor = |shape: &[usize], seed| {
+            let data = values(shape.iter().product(), seed);
+            device.tensor(&data, shape).unwrap()
+        };
+        let shape = [batch, heads, seq, depth];
+        let (q, v) = (tensor(&shape, 1), tensor(&shape, 2));
+        let k = tensor(&shape, 3).permute(&[0, 1, 3, 2]).unwrap();
+        let bias = tensor(&[batch, 1, seq, seq], 4);
+        let n_ops = (20_000_000_000 / (4 * q.len() * seq)).clamp(2, 60);
+
+        let measure = |bias: Option<&Tensor>, combine: bool| {
+            let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+            let time = (0..5)
+                .map(|_| {
+                    for _ in 0..n_ops {
+                        let scores = encoder.matmul(&q, &k, 0.125).unwrap();
+                        if combine {
+                            let weights = encoder.softmax_overwrite(&scores, bias, false).unwrap();
+                            encoder.matmul_overwrite(&weights, &v, 1.).unwrap();
+                        } else {
+                            let weights = encoder.softmax(&scores, bias, false).unwrap();
+                            encoder.matmul(&weights, &v, 1.).unwrap();
+                        }
+                    }
+                    encoder.finish().unwrap() / n_ops as f64
+                })
+                .fold(f64::MAX, f64::min);
+            time * 1000.
+        };
+        println!(
+            "attention {shape:?}: {:.3} ms, separate {:.3} ms. With bias {:.3} ms, separate {:.3} ms",
+            measure(None, true),
+            measure(None, false),
+            measure(Some(&bias), true),
+            measure(Some(&bias), false),
+        );
+    }
 }

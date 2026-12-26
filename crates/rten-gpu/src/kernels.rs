@@ -5,12 +5,12 @@ use crate::device::Grid;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
-    COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRU_STEP,
-    GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
+    AttentionParams, COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER,
+    GRU_STEP, GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
     RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY,
     WindowParams,
 };
-use crate::pending::{Bias, Computation};
+use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::tensor::{Tensor, broadcast_shapes, checked_len};
 
@@ -163,6 +163,99 @@ fn merge_dims<const N: usize, const T: usize>(
 fn elementwise_grid(shape: &[u32; MAX_DIMS]) -> Grid {
     let [x, y, rest @ ..] = shape.map(|size| size as usize);
     Grid::Elements([x, y, rest.iter().product()])
+}
+
+/// Return the parameters and grid for computing `softmax(a + bias)`.
+fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, Grid), GpuError> {
+    let (row_len, outer_shape) = a
+        .shape()
+        .split_last()
+        .ok_or(GpuError::InvalidArgument("softmax input is a scalar"))?;
+    let bias_strides = match bias {
+        Some(bias) => bias.broadcast_strides(a.shape())?,
+        None => vec![0; a.ndim()],
+    };
+    let (bias_stride, bias_outer_strides) = bias_strides.split_last().unwrap();
+    let (merged_shape, [bias_outer_strides]) = merge_dims(outer_shape, [bias_outer_strides])?;
+    let params = SoftmaxParams {
+        row_len: to_u32(*row_len)?,
+        bias_stride: to_u32(*bias_stride)?,
+        outer_shape: merged_shape,
+        bias_outer_strides,
+    };
+    let grid = Grid::Rows {
+        count: outer_shape.iter().product(),
+        row_len: *row_len,
+    };
+    Ok((params, grid))
+}
+
+/// Return the strides of the last two dimensions of a tensor and the ones before them, after
+/// broadcasting it to have the given batch dimensions.
+fn matrix_strides(x: &Tensor, batch_shape: &[usize]) -> Result<([u32; 2], Vec<usize>), GpuError> {
+    let (_, matrix_shape) = split_last_dims(x.shape(), 2)?;
+    let mut strides = x.broadcast_strides(&[batch_shape, matrix_shape].concat())?;
+    let matrix_strides = strides.split_off(batch_shape.len());
+    Ok((
+        [to_u32(matrix_strides[0])?, to_u32(matrix_strides[1])?],
+        strides,
+    ))
+}
+
+/// Return parameters for computing `softmax(q @ k * alpha + bias) @ v`.
+///
+/// `matmul` contains the parameters for computing the scores, and `scores_shape` is their
+/// shape. If `v` is `None`, it is assumed to be contiguous.
+fn attention_params(
+    q: &Tensor,
+    k: &Tensor,
+    matmul: &MatMulParams,
+    scores_shape: &[usize],
+    bias: Option<&Tensor>,
+    v: Option<&Tensor>,
+) -> Result<AttentionParams, GpuError> {
+    let (batch_shape, _) = split_last_dims(scores_shape, 2)?;
+    let (q_strides, q_batch_strides) = matrix_strides(q, batch_shape)?;
+    let (k_strides, k_batch_strides) = matrix_strides(k, batch_shape)?;
+    let (v_strides, v_batch_strides) = match v {
+        Some(v) => matrix_strides(v, batch_shape)?,
+        None => ([matmul.depth, 1], vec![0; batch_shape.len()]),
+    };
+    let (bias_strides, bias_batch_strides) = match bias {
+        Some(bias) => matrix_strides(&bias.broadcast(scores_shape)?, batch_shape)?,
+        None => ([0, 0], vec![0; batch_shape.len()]),
+    };
+    let (batch_shape, batch_strides) = merge_dims(
+        batch_shape,
+        [
+            &q_batch_strides,
+            &k_batch_strides,
+            &v_batch_strides,
+            &bias_batch_strides,
+        ],
+    )?;
+    let [
+        q_batch_strides,
+        k_batch_strides,
+        v_batch_strides,
+        bias_batch_strides,
+    ] = batch_strides;
+    Ok(AttentionParams {
+        scale: matmul.alpha,
+        out_scale: 1.,
+        rows: matmul.rows,
+        keys: matmul.cols,
+        depth: matmul.depth,
+        q_strides,
+        k_strides,
+        v_strides,
+        bias_strides,
+        batch_shape,
+        q_batch_strides,
+        k_batch_strides,
+        v_batch_strides,
+        bias_batch_strides,
+    })
 }
 
 impl Encoder<'_> {
@@ -389,6 +482,73 @@ impl Encoder<'_> {
         self.softmax_op(op, a, bias)
     }
 
+    /// Compute [`softmax`](Self::softmax) for an input whose content is not needed
+    /// afterwards.
+    ///
+    /// This can overwrite `a` and any tensors which share its buffer. If `a` is the result
+    /// of a matmul, passing the output of this to [`matmul_overwrite`](Self::matmul_overwrite)
+    /// allows the three operations to be combined.
+    pub fn softmax_overwrite(
+        &mut self,
+        a: &Tensor,
+        bias: Option<&Tensor>,
+        flush_nans_to_zero: bool,
+    ) -> Result<Tensor, GpuError> {
+        let commands = self.commands.as_ref();
+        let can_combine = |op: &PendingOp| match &op.computation {
+            Computation::MatMul {
+                a: q,
+                b: k,
+                bias: None,
+                params,
+            } if op.activation == UnaryOp::Identity => {
+                // Assume that `v` has the usual layout.
+                attention_params(q, k, params, a.shape(), bias, None)
+                    .is_ok_and(|params| commands.use_attention(&params))
+            }
+            _ => false,
+        };
+        let op = SoftmaxOp {
+            has_bias: bias.is_some(),
+            flush_nans: flush_nans_to_zero,
+            log: false,
+        };
+        let (params, grid) = softmax_params(a, bias)?;
+        let pending = self
+            .pending
+            .iter()
+            .position(|op| op.computes(a) && can_combine(op))
+            .map(|index| self.pending.remove(index));
+        let Some(PendingOp {
+            computation:
+                Computation::MatMul {
+                    a: q,
+                    b: k,
+                    params: matmul_params,
+                    ..
+                },
+            out,
+            label,
+            ..
+        }) = pending
+        else {
+            return self.softmax_op(op, a, bias);
+        };
+        let computation = Computation::AttentionWeights {
+            scores: ScoreInputs {
+                q,
+                k,
+                params: matmul_params,
+            },
+            bias: bias.cloned(),
+            op,
+            params,
+            grid,
+        };
+        self.defer_op(PendingOp::new(computation, out.clone(), label))?;
+        Ok(out)
+    }
+
     /// Compute the logarithm of `softmax(a)` over the last dimension.
     pub fn log_softmax(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
         let op = SoftmaxOp {
@@ -405,23 +565,7 @@ impl Encoder<'_> {
         a: &Tensor,
         bias: Option<&Tensor>,
     ) -> Result<Tensor, GpuError> {
-        let (row_len, outer_shape) = a
-            .shape()
-            .split_last()
-            .ok_or(GpuError::InvalidArgument("softmax input is a scalar"))?;
-        let bias_strides = match bias {
-            Some(bias) => bias.broadcast_strides(a.shape())?,
-            None => vec![0; a.ndim()],
-        };
-        let (bias_stride, bias_outer_strides) = bias_strides.split_last().unwrap();
-        let (merged_shape, [bias_outer_strides]) = merge_dims(outer_shape, [bias_outer_strides])?;
-        let params = SoftmaxParams {
-            row_len: to_u32(*row_len)?,
-            bias_stride: to_u32(*bias_stride)?,
-            outer_shape: merged_shape,
-            bias_outer_strides,
-        };
-
+        let (params, grid) = softmax_params(a, bias)?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
         self.dispatch(
@@ -429,10 +573,7 @@ impl Encoder<'_> {
             op.code(),
             [&a, bias.unwrap_or(&a), &out],
             &params,
-            Grid::Rows {
-                count: outer_shape.iter().product(),
-                row_len: *row_len,
-            },
+            grid,
         )?;
         Ok(out)
     }
@@ -562,6 +703,61 @@ impl Encoder<'_> {
             Some(bias) => self.binary(BinaryOp::Add, &out, bias),
             None => Ok(out),
         }
+    }
+
+    /// Compute [`matmul`](Self::matmul) for an input `a` whose content is not needed
+    /// afterwards.
+    ///
+    /// This can overwrite `a` and any tensors which share its buffer. It can be combined with
+    /// the operations which compute `a`. See [`softmax_overwrite`](Self::softmax_overwrite).
+    pub fn matmul_overwrite(
+        &mut self,
+        a: &Tensor,
+        b: &Tensor,
+        alpha: f32,
+    ) -> Result<Tensor, GpuError> {
+        let attention = self.pending.iter().enumerate().find_map(|(index, op)| {
+            let Computation::AttentionWeights {
+                scores: ScoreInputs { q, k, params },
+                bias,
+                op: softmax,
+                ..
+            } = &op.computation
+            else {
+                return None;
+            };
+            let (_, v_shape) = split_last_dims(b.shape(), 2).ok()?;
+            if !op.computes(a) || v_shape != [params.cols as usize, params.depth as usize] {
+                return None;
+            }
+            // This fails if `v` has batch dimensions that the scores don't.
+            let params = attention_params(q, k, params, a.shape(), bias.as_ref(), Some(b)).ok()?;
+            let params = AttentionParams {
+                out_scale: alpha,
+                ..params
+            };
+            if !self.commands.use_attention(&params) {
+                return None;
+            }
+            let computation = Computation::Attention {
+                q: q.clone(),
+                k: k.clone(),
+                v: b.clone(),
+                bias: bias.clone(),
+                flush_nans: softmax.flush_nans,
+                params,
+            };
+            Some((index, computation, op.label))
+        });
+        let Some((index, computation, label)) = attention else {
+            return self.matmul(a, b, alpha);
+        };
+        let (batch_shape, _) = split_last_dims(a.shape(), 1)?;
+        let depth = b.shape()[b.ndim() - 1];
+        let out = self.alloc(&[batch_shape, &[depth]].concat())?;
+        self.pending.remove(index);
+        self.defer_op(PendingOp::new(computation, out.clone(), label))?;
+        Ok(out)
     }
 
     /// Set `out` to `a @ b * alpha + bias`.

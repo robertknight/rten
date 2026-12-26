@@ -1,10 +1,13 @@
 //! Operations which can be combined with the one that follows them.
 
 use crate::GpuError;
-use crate::device::{Commands, Conv, Grid, MatMul, MatMulBias};
+use crate::device::{Attention, Commands, Conv, Grid, MatMul, MatMulBias};
 use crate::elementwise::{BinaryOp, UnaryOp};
 use crate::encoder::BufferPool;
-use crate::interface::{BINARY, ElementwiseParams, MatMulParams, WindowParams};
+use crate::interface::{
+    AttentionParams, BINARY, ElementwiseParams, MatMulParams, SOFTMAX, SoftmaxParams, WindowParams,
+};
+use crate::rows::SoftmaxOp;
 use crate::tensor::Tensor;
 
 /// The bias of a matrix multiplication.
@@ -25,8 +28,33 @@ impl Bias {
     }
 }
 
+/// Matrices which are multiplied to compute scores in attention.
+#[derive(Clone)]
+pub(crate) struct ScoreInputs {
+    pub q: Tensor,
+    pub k: Tensor,
+    pub params: MatMulParams,
+}
+
 /// Computes the output of a [`PendingOp`].
 pub(crate) enum Computation {
+    /// Computes `softmax(q @ k * scale + bias)`.
+    AttentionWeights {
+        scores: ScoreInputs,
+        bias: Option<Tensor>,
+        op: SoftmaxOp,
+        params: SoftmaxParams,
+        grid: Grid,
+    },
+    /// Multiplies the result of `AttentionWeights` by `v`.
+    Attention {
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        bias: Option<Tensor>,
+        flush_nans: bool,
+        params: AttentionParams,
+    },
     Binary {
         op: BinaryOp,
         a: Tensor,
@@ -76,21 +104,33 @@ impl PendingOp {
         }
     }
 
+    /// Return true if `tensor` is the output of this operation and has the same shape.
+    pub fn computes(&self, tensor: &Tensor) -> bool {
+        self.out.has_same_data(tensor) && self.out.shape() == tensor.shape()
+    }
+
     /// Return the tensors that this operation reads.
     pub fn inputs(&self) -> impl Iterator<Item = &Tensor> {
-        let (a, b, bias) = match &self.computation {
-            Computation::Binary { a, b, .. } => (a, b, None),
+        let inputs = match &self.computation {
+            Computation::AttentionWeights { scores, bias, .. } => {
+                [Some(&scores.q), Some(&scores.k), bias.as_ref(), None]
+            }
+            Computation::Attention { q, k, v, bias, .. } => {
+                [Some(q), Some(k), Some(v), bias.as_ref()]
+            }
+            Computation::Binary { a, b, .. } => [Some(a), Some(b), None, None],
             Computation::Conv {
                 input,
                 weights,
                 bias,
                 ..
-            } => (input, weights, bias.as_ref()),
+            } => [Some(input), Some(weights), bias.as_ref(), None],
             Computation::MatMul { a, b, bias, .. } => {
-                (a, b, bias.as_ref().map(|bias| bias.tensor()))
+                let bias = bias.as_ref().map(|bias| bias.tensor());
+                [Some(a), Some(b), bias, None]
             }
         };
-        [a, b].into_iter().chain(bias)
+        inputs.into_iter().flatten()
     }
 
     /// Return true if this must run before a later operation that reads `inputs` and
@@ -101,10 +141,13 @@ impl PendingOp {
             || self.inputs().any(|input| input.shares_buffer(output))
     }
 
-    /// Return true if the backend can combine this operation with an activation.
-    pub fn supports_activation(&self, commands: &dyn Commands) -> bool {
+    /// Return true if it may be possible to combine this operation with a later one.
+    pub fn can_combine(&self, commands: &dyn Commands) -> bool {
         match self.computation {
             Computation::Binary { .. } => true,
+            // This can be combined with a matmul. It is only used if this is supported.
+            Computation::AttentionWeights { .. } => true,
+            Computation::Attention { .. } => false,
             Computation::Conv { .. } | Computation::MatMul { .. } => {
                 commands.supports_bias_and_activation()
             }
@@ -116,7 +159,12 @@ impl PendingOp {
     ///
     /// Returns true if successful.
     pub fn set_activation(&mut self, activation: UnaryOp, tensor: &Tensor) -> bool {
-        if self.activation != UnaryOp::Identity || !tensor.has_same_data(&self.out) {
+        let is_supported = matches!(
+            self.computation,
+            Computation::Binary { .. } | Computation::Conv { .. } | Computation::MatMul { .. }
+        );
+        if !is_supported || self.activation != UnaryOp::Identity || !tensor.has_same_data(&self.out)
+        {
             return false;
         }
         self.activation = activation;
@@ -139,6 +187,47 @@ impl PendingOp {
         // created with valid parameters.
         unsafe {
             match &self.computation {
+                Computation::AttentionWeights {
+                    scores: ScoreInputs { q, k, params },
+                    bias,
+                    op,
+                    params: softmax_params,
+                    grid,
+                } => {
+                    let matmul = MatMul {
+                        a: q.data(),
+                        b: k.data(),
+                        out,
+                        bias: None,
+                        activation: UnaryOp::Identity,
+                        params: *params,
+                    };
+                    commands.matmul(&matmul, pool)?;
+                    // Each thread reads elements before it overwrites them, and doesn't access
+                    // elements that other threads write to.
+                    let bias = bias.as_ref().map_or(out, |bias| bias.data());
+                    let buffers = [out, bias, out];
+                    SOFTMAX.dispatch(commands, op.code(), buffers, softmax_params, *grid)
+                }
+                Computation::Attention {
+                    q,
+                    k,
+                    v,
+                    bias,
+                    flush_nans,
+                    params,
+                } => {
+                    let op = Attention {
+                        q: q.data(),
+                        k: k.data(),
+                        v: v.data(),
+                        out,
+                        bias: bias.as_ref().map(|bias| bias.data()),
+                        flush_nans: *flush_nans,
+                        params: *params,
+                    };
+                    commands.attention(&op)
+                }
                 Computation::Binary {
                     op,
                     a,
