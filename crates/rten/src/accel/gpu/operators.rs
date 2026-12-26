@@ -399,6 +399,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         Conv(op) => conv(op, node),
         ConvTranspose(op) => conv_transpose(op, node),
         GlobalAveragePool(_) => global_average_pool(node),
+        GridSample(op) => grid_sample(op.align_corners, node),
         MaxPool(op) => {
             pool(PoolOp::Max, &op.kernel_size, &op.padding, &op.strides, op.ceil_mode, node)
         },
@@ -472,21 +473,35 @@ fn binary(op: BinaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
 
 fn matmul(alpha: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, y, bias) = (node.float(0)?, node.float(1)?, node.optional_float(2)?);
-    for index in 0..2 {
-        if node.dims(index)?.len() < 2 {
-            return unsupported("vector inputs are not supported");
-        }
+    let [x_is_vector, y_is_vector] = [node.dims(0)?.len() == 1, node.dims(1)?.len() == 1];
+    if (x_is_vector || y_is_vector) && bias.is_some() {
+        return unsupported("vector inputs are not supported with a bias");
     }
     node.set_support_from_weights(MIN_HEAVY_WEIGHTS);
 
     Ok(one_output(move |inputs, encoder| {
         let bias = bias.map(|bias| inputs.float(bias));
-        let result = if inputs.can_overwrite[x.0] && bias.is_none() {
-            encoder.matmul_overwrite(inputs.float(x), inputs.float(y), alpha)
+        let can_overwrite = inputs.can_overwrite[x.0] && bias.is_none();
+        let (mut x, mut y) = (inputs.float(x).clone(), inputs.float(y).clone());
+        // Convert vectors to matrices with one row or column.
+        if x_is_vector {
+            x = x.unsqueeze(0)?;
+        }
+        if y_is_vector {
+            y = y.unsqueeze(1)?;
+        }
+        let mut result = if can_overwrite {
+            encoder.matmul_overwrite(&x, &y, alpha)?
         } else {
-            encoder.matmul_add(inputs.float(x), inputs.float(y), alpha, bias)
+            encoder.matmul_add(&x, &y, alpha, bias)?
         };
-        Ok(result?)
+        if y_is_vector {
+            result = result.squeeze(result.ndim() - 1)?;
+        }
+        if x_is_vector {
+            result = result.squeeze(result.ndim() - 1 - !y_is_vector as usize)?;
+        }
+        Ok(result)
     }))
 }
 
@@ -1076,6 +1091,13 @@ fn reshape(op: &ops::Reshape, node: &mut OpBuilder) -> Result<EncodeFn> {
             allow_zero,
         )?;
         Ok(encoder.reshape(x, &shape)?)
+    }))
+}
+
+fn grid_sample(align_corners: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, coords) = (node.float(0)?, node.float(1)?);
+    Ok(one_output(move |inputs, encoder| {
+        Ok(encoder.grid_sample(inputs.float(x), inputs.float(coords), align_corners)?)
     }))
 }
 

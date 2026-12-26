@@ -50,6 +50,16 @@ struct ResizeParams {
     float offset_y;
     float offset_x;
 };
+struct GridSampleParams {
+    uint channels;
+    uint in_h;
+    uint in_w;
+    uint out_h;
+    uint out_w;
+    float scale_y;
+    float scale_x;
+    float offset;
+};
 struct MatMulParams {
     float alpha;
     uint rows;

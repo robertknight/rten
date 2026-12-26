@@ -731,6 +731,43 @@ kernel void resize_linear(
     result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = v0;
 }
 
+FUNCTION float grid_sample_pixel_position(float coord, float scale, uint size, constant GridSampleParams& params) {
+    float position = (coord + 1.0f) * 0.5f * scale + params.offset;
+    return min(max(position, -2.0f), float(size) + 1.0f);
+}
+
+FUNCTION float grid_sample_load_pixel(uint image, int y, int x, Floats a, constant GridSampleParams& params) {
+    if (uint(y) < params.in_h && uint(x) < params.in_w) {
+        return a[image + uint(y) * params.in_w + uint(x)];
+    }
+    return 0.0f;
+}
+
+kernel void grid_sample(
+    Floats a [[buffer(0)]],
+    Floats coords [[buffer(1)]],
+    OutFloats result [[buffer(2)]],
+    constant GridSampleParams& params [[buffer(3)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+    uint batch = pos.z / params.channels;
+    uint coord_index = ((batch * params.out_h + pos.y) * params.out_w + pos.x) * 2u;
+    float x = grid_sample_pixel_position(coords[coord_index], params.scale_x, params.in_w, params);
+    float y = grid_sample_pixel_position(coords[coord_index + 1u], params.scale_y, params.in_h, params);
+    int x0 = int(floor(x));
+    int y0 = int(floor(y));
+    float weight_x = x - floor(x);
+    float weight_y = y - floor(y);
+    uint image = pos.z * params.in_h * params.in_w;
+    float top_left = grid_sample_load_pixel(image, y0, x0, a, params);
+    float top_right = grid_sample_load_pixel(image, y0, x0 + 1, a, params);
+    float bottom_left = grid_sample_load_pixel(image, y0 + 1, x0, a, params);
+    float bottom_right = grid_sample_load_pixel(image, y0 + 1, x0 + 1, a, params);
+    float top = top_left + (top_right - top_left) * weight_x;
+    float bottom = bottom_left + (bottom_right - bottom_left) * weight_x;
+    result[(pos.z * params.out_h + pos.y) * params.out_w + pos.x] = top + (bottom - top) * weight_y;
+}
+
 kernel void im2col(
     Floats a [[buffer(0)]],
     OutFloats result [[buffer(1)]],

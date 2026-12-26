@@ -520,7 +520,7 @@ mod tests {
 
     use super::{GpuExecutor, OpSupport};
     use crate::accel::test_ops::{
-        check_invalid_op_case, check_op_case, invalid_op_cases, op_cases,
+        check_invalid_op_case, check_op_case, gpu_op_cases, invalid_op_cases, op_cases,
     };
     use crate::graph::builder::{Expr, OutputMeta};
     use crate::graph::{Dimension, Graph, NodeId};
@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn test_ops() {
         for device in devices() {
-            for case in op_cases() {
+            for case in op_cases().into_iter().chain(gpu_op_cases()) {
                 let name = case.name;
                 let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph)
                     .unwrap_or_else(|err| panic!("{name}: {err}"));

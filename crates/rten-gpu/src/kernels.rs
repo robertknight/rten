@@ -5,10 +5,10 @@ use crate::device::Grid;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
-    AttentionParams, COL2IM, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRU_STEP,
-    GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
-    RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY,
-    WindowParams,
+    AttentionParams, COL2IM, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRID_SAMPLE,
+    GRU_STEP, GatherParams, GridSampleParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams,
+    POOL, REDUCE, RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams,
+    SoftmaxParams, UNARY, WindowParams,
 };
 use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
@@ -1169,6 +1169,47 @@ impl Encoder<'_> {
         let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
         self.dispatch(&POOL, op as i32, [&a, &out], &params, grid)?;
+        Ok(out)
+    }
+
+    /// Sample an `[N, C, H, W]` input at positions given by a grid, using bilinear
+    /// interpolation. Pixels outside the input are zero.
+    ///
+    /// `coords` has shape `[N, out_h, out_w, 2]` and contains X and Y coordinates in the range
+    /// `[-1, 1]`. These refer to the centers of pixels at the edges if `align_corners` is
+    /// true, or their outer edges otherwise.
+    pub fn grid_sample(
+        &mut self,
+        a: &Tensor,
+        coords: &Tensor,
+        align_corners: bool,
+    ) -> Result<Tensor, GpuError> {
+        let (&[batch, channels, in_h, in_w], &[coords_batch, out_h, out_w, 2]) =
+            (a.shape(), coords.shape())
+        else {
+            return Err(GpuError::InvalidArgument(
+                "grid_sample inputs have wrong shape",
+            ));
+        };
+        if batch != coords_batch {
+            return Err(GpuError::InvalidArgument("batch sizes don't match"));
+        }
+        let a = self.contiguous(a)?;
+        let coords = self.contiguous(coords)?;
+        let out = self.alloc(&[batch, channels, out_h, out_w])?;
+        let scale = |size: usize| size as f32 - if align_corners { 1. } else { 0. };
+        let params = GridSampleParams {
+            channels: to_u32(channels)?,
+            in_h: to_u32(in_h)?,
+            in_w: to_u32(in_w)?,
+            out_h: to_u32(out_h)?,
+            out_w: to_u32(out_w)?,
+            scale_y: scale(in_h),
+            scale_x: scale(in_w),
+            offset: if align_corners { 0. } else { -0.5 },
+        };
+        let grid = Grid::Elements([out_w, out_h, batch * channels]);
+        self.dispatch(&GRID_SAMPLE, 0, [&a, &coords, &out], &params, grid)?;
         Ok(out)
     }
 

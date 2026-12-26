@@ -673,6 +673,55 @@ pub fn op_cases() -> Vec<Case> {
     cases
 }
 
+/// Create graphs which test operators that are only supported by GPU backends.
+#[cfg(feature = "gpu")]
+pub fn gpu_op_cases() -> Vec<Case> {
+    let x = float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]);
+    let vector = || Expr::constant(test_tensor(&[N_COLS], 3));
+    let reshape = |shape: &[i32]| {
+        let shape = Expr::constant(Tensor::from(shape.to_vec()));
+        x.binary(ops::Reshape { allow_zero: false }, shape)
+    };
+    let grid_sample = |align_corners| {
+        let (image, coords) = (reshape(&[-1, 4, 4, 6]), reshape(&[-1, 3, 16, 2]));
+        image.binary(ops::GridSample { align_corners }, coords)
+    };
+    let columns = x.unary(ops::Transpose { perm: None });
+    let mean_row = x.unary(ops::ReduceMean {
+        axes: Some(vec![0]),
+        keep_dims: false,
+        noop_with_empty_axes: false,
+    });
+
+    [
+        ("GridSample", grid_sample(false)),
+        ("GridSample, align corners", grid_sample(true)),
+        (
+            "MatMul of matrix and vector",
+            x.binary(ops::MatMul {}, vector()),
+        ),
+        (
+            "MatMul of batch and vector",
+            reshape(&[-1, 1, N_COLS as i32]).binary(ops::MatMul {}, vector()),
+        ),
+        (
+            "MatMul of vector and matrix",
+            vector().binary(ops::MatMul {}, columns),
+        ),
+        (
+            "MatMul of vectors",
+            mean_row.binary(ops::MatMul {}, vector()),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, output)| {
+        let mut graph = Expr::make_graph([x.clone()], [output]);
+        add_shapes(&mut graph);
+        Case { name, graph }
+    })
+    .collect()
+}
+
 /// Create graphs which the CPU rejects when they are run, because an operator's inputs
 /// or attributes are invalid.
 pub fn invalid_op_cases() -> Vec<Case> {

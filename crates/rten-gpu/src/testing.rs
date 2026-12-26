@@ -31,6 +31,7 @@ macro_rules! device_tests {
             test_rows
             test_windows
             test_resize_linear
+            test_grid_sample
             test_select
             test_softmax
             test_attention
@@ -1811,6 +1812,76 @@ pub fn test_empty_inputs(device: &dyn Device) {
     let weights = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
     let result = eval(&|enc| enc.conv(&x, &weights, None, 1, &window));
     assert!(result.unwrap().is_empty());
+}
+
+/// Test sampling images at positions which are given by a grid.
+pub fn test_grid_sample(device: &dyn Device) {
+    let [batch, channels, in_h, in_w] = [2, 3, 6, 9];
+    let [out_h, out_w] = [7, 5];
+    let x_data = values(batch * channels * in_h * in_w, 1);
+    // Include coordinates that are partly or completely outside the image.
+    let mut coords_data: Vec<f32> = values(batch * out_h * out_w * 2, 2)
+        .into_iter()
+        .map(|x| x * 1.5)
+        .collect();
+    let special = [-1., 1., 0., -1e30, 1e30, f32::INFINITY, f32::NEG_INFINITY];
+    for (i, value) in special.into_iter().enumerate() {
+        coords_data[i * 3] = value;
+    }
+    let x = device
+        .tensor(&x_data, &[batch, channels, in_h, in_w])
+        .unwrap();
+    let coords = device
+        .tensor(&coords_data, &[batch, out_h, out_w, 2])
+        .unwrap();
+
+    for align_corners in [false, true] {
+        let result = eval(device, |enc| enc.grid_sample(&x, &coords, align_corners)).unwrap();
+        let mut expected = Vec::new();
+        for image in 0..batch * channels {
+            let pixel = |y: f32, x: f32| {
+                let is_inside = (0. ..in_h as f32).contains(&y) && (0. ..in_w as f32).contains(&x);
+                let index = (image * in_h + y as usize) * in_w + x as usize;
+                if is_inside { x_data[index] } else { 0. }
+            };
+            for i in 0..out_h * out_w {
+                let coord = (image / channels * out_h * out_w + i) * 2;
+                let position = |coord: f32, size: usize| {
+                    let position = if align_corners {
+                        (coord + 1.) / 2. * (size - 1) as f32
+                    } else {
+                        (coord + 1.) / 2. * size as f32 - 0.5
+                    };
+                    position.clamp(-10., 100.)
+                };
+                let x = position(coords_data[coord], in_w);
+                let y = position(coords_data[coord + 1], in_h);
+                let (x0, y0) = (x.floor(), y.floor());
+                let (weight_x, weight_y) = (x - x0, y - y0);
+                let row = |y| pixel(y, x0) * (1. - weight_x) + pixel(y, x0 + 1.) * weight_x;
+                expected.push(row(y0) * (1. - weight_y) + row(y0 + 1.) * weight_y);
+            }
+        }
+        check_values(
+            &format!("align_corners {align_corners}"),
+            &result,
+            &expected,
+        );
+    }
+
+    // The result for NaNs is not specified, but this must not read outside the input.
+    let nans = device
+        .tensor(&[f32::NAN; 2 * 4 * 2], &[2, 1, 4, 2])
+        .unwrap();
+    eval(device, |enc| enc.grid_sample(&x, &nans, false)).unwrap();
+
+    // All pixels are outside an empty image.
+    let empty = device.tensor::<f32>(&[], &[2, 1, 0, 3]).unwrap();
+    let result = eval(device, |enc| enc.grid_sample(&empty, &coords, true)).unwrap();
+    assert_eq!(result, vec![0.; batch * out_h * out_w]);
+
+    let result = eval(device, |enc| enc.grid_sample(&x, &x, false));
+    assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
 }
 
 pub fn test_resize_linear(device: &dyn Device) {

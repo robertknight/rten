@@ -191,6 +191,19 @@ params! {
         pub offset_x: f32,
     }
 
+    pub(crate) struct GridSampleParams {
+        pub channels: u32,
+        pub in_h: u32,
+        pub in_w: u32,
+        pub out_h: u32,
+        pub out_w: u32,
+
+        /// Values which convert a coordinate in `[0, 1]` to a position in pixels.
+        pub scale_y: f32,
+        pub scale_x: f32,
+        pub offset: f32,
+    }
+
     /// Parameters for a batch of matrix multiplications.
     ///
     /// Strides are in units of elements.
@@ -436,6 +449,8 @@ pub(crate) const POOL: KernelDef<WindowParams, 2> =
     KernelDef::new("pool", Elements, [Floats, OutFloats]);
 pub(crate) const RESIZE_LINEAR: KernelDef<ResizeParams, 2> =
     KernelDef::new("resize_linear", Elements, [Floats, OutFloats]);
+pub(crate) const GRID_SAMPLE: KernelDef<GridSampleParams, 3> =
+    KernelDef::new("grid_sample", Elements, [Floats, Floats, OutFloats]);
 pub(crate) const IM2COL: KernelDef<WindowParams, 2> =
     KernelDef::new("im2col", Elements, [Floats, OutFloats]);
 pub(crate) const COL2IM: KernelDef<WindowParams, 3> =
@@ -478,6 +493,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
         CONV_DEPTHWISE.signature(),
         POOL.signature(),
         RESIZE_LINEAR.signature(),
+        GRID_SAMPLE.signature(),
         IM2COL.signature(),
         COL2IM.signature(),
         GRU_STEP.signature(),
@@ -495,7 +511,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
 /// The rten-wgsl crate translates these to the languages used by each backend. Run its
 /// tests with the environment variable `RTEN_UPDATE_KERNELS=1` after changing them.
 #[cfg(feature = "testing")]
-pub fn wgsl_sources() -> [String; 17] {
+pub fn wgsl_sources() -> [String; 18] {
     let header = wgsl_header();
     [
         concat!(
@@ -520,6 +536,7 @@ pub fn wgsl_sources() -> [String; 17] {
         ),
         include_str!("wgsl/pool.wgsl"),
         include_str!("wgsl/resize_linear.wgsl"),
+        include_str!("wgsl/grid_sample.wgsl"),
         include_str!("wgsl/im2col.wgsl"),
         include_str!("wgsl/col2im.wgsl"),
         include_str!("wgsl/gru_step.wgsl"),
@@ -659,7 +676,7 @@ const DEPTHWISE_MAX_TILED_KERNEL: u32 = {DEPTHWISE_MAX_TILED_KERNEL};
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 14] {
+fn param_sources() -> [(String, String); 15] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -673,6 +690,7 @@ fn param_sources() -> [(String, String); 14] {
         GatherParams,
         WindowParams,
         ResizeParams,
+        GridSampleParams,
         MatMulParams,
         AttentionParams,
         ReduceParams,
