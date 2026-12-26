@@ -15,7 +15,6 @@
 
 use std::fmt;
 
-mod f16;
 mod graph;
 mod program;
 

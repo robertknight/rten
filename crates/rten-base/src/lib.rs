@@ -5,6 +5,8 @@
 
 pub mod bit_set;
 pub mod byte_cast;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod f16;
 pub mod from;
 pub mod hint;
 pub mod iter;

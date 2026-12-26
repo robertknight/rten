@@ -25,16 +25,15 @@
 use std::fmt;
 
 mod e5rt;
-mod f16;
 mod hash;
 mod mil;
 mod program;
 mod weights;
 
-pub use f16::{f16_to_f32, f32_to_f16};
 pub use hash::Sha256;
 pub use mil::{Builder, Mark, Var, bool_arg, float_arg, int_arg, ints_arg, string_arg};
 pub use program::{Program, is_available};
+pub use rten_base::f16::{f16_to_f32, f32_to_f16};
 pub use weights::{WeightsLayout, WeightsWriter};
 
 /// An error from the ANE's compiler or runtime.

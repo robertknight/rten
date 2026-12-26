@@ -17,7 +17,7 @@
 //!   happens with the Kokoro text-to-speech model, for some input lengths.
 //! - `RTEN_MPSGRAPH_GPU_ONLY` prevents the ANE from being used.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rten_mpsgraph::{Device, Graph as MpsGraph, Options, Precision, Program, Var, Weight};
@@ -25,8 +25,11 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::support::{OpSupport, promote_light_ops};
-use super::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError};
+use super::recording::{self, ProgramCache};
+use super::support::OpSupport;
+use super::{
+    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError, debug_enabled,
+};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
 use crate::graph::{Graph, NodeId, OperatorNode, TypedConstant};
@@ -36,21 +39,10 @@ use crate::value::{DataType, Value};
 mod operators;
 use operators::{Recording, check_op};
 
-/// Maximum number of compiled programs to keep for each graph.
-///
-/// This must be at least the number of programs used by each run of the graph, otherwise
-/// every run has to compile them all again.
-const MAX_PROGRAMS: usize = 64;
-
 impl From<rten_mpsgraph::Error> for AcceleratorError {
     fn from(err: rten_mpsgraph::Error) -> Self {
         AcceleratorError(format!("MPSGraph error: {err}"))
     }
-}
-
-/// Return true if debug info should be printed.
-fn debug_enabled() -> bool {
-    env_flag("RTEN_ACCEL_DEBUG", false)
 }
 
 /// A program and the graph that it was compiled from.
@@ -72,8 +64,7 @@ struct MpsGraphExecutor {
     weights: FxHashMap<u32, Weight>,
     weight_ids: FxHashSet<NodeId>,
 
-    /// Programs which are not in use, with the most recently used last.
-    programs: Mutex<Vec<CompiledProgram>>,
+    programs: ProgramCache<CompiledProgram>,
 
     /// Run operators even if this is not worthwhile.
     always_use: bool,
@@ -89,23 +80,9 @@ impl std::fmt::Debug for MpsGraphExecutor {
 
 /// Return the operators in a graph which are supported.
 fn supported_ops(graph: &Graph, precision: Precision) -> FxHashMap<NodeId, OpSupport> {
-    let mut ops = FxHashMap::default();
-    for (op_id, node) in graph.iter() {
-        let Some(op_node) = node.as_operator() else {
-            continue;
-        };
-        match check_op(graph, op_node, precision) {
-            Ok(support) => {
-                ops.insert(op_id, support);
-            }
-            Err(err) if debug_enabled() => {
-                eprintln!("MPSGraph: {} unsupported: {err}", op_node.operator().name());
-            }
-            Err(_) => {}
-        }
-    }
-    promote_light_ops(graph, &mut ops, |support| support);
-    ops
+    recording::supported_ops(graph, "MPSGraph", |op_node| {
+        check_op(graph, op_node, precision)
+    })
 }
 
 impl MpsGraphExecutor {
@@ -139,7 +116,7 @@ impl MpsGraphExecutor {
             ops,
             weights,
             weight_ids,
-            programs: Mutex::new(Vec::new()),
+            programs: ProgramCache::new(),
             always_use: false,
         })
     }
@@ -150,14 +127,11 @@ impl MpsGraphExecutor {
         graph: MpsGraph,
         outputs: Vec<Var>,
     ) -> Result<CompiledProgram, AcceleratorError> {
-        {
-            let mut programs = self.programs.lock().unwrap();
-            let index = programs
-                .iter()
-                .position(|program| program.outputs == outputs && program.graph == graph);
-            if let Some(index) = index {
-                return Ok(programs.remove(index));
-            }
+        let cached = self
+            .programs
+            .take(|program| program.outputs == outputs && program.graph == graph);
+        if let Some(program) = cached {
+            return Ok(program);
         }
         let start = Instant::now();
         let weights = |key| self.weights.get(&key).cloned();
@@ -173,16 +147,6 @@ impl MpsGraphExecutor {
             outputs,
             program,
         })
-    }
-
-    /// Make a program available to use again.
-    fn return_program(&self, program: CompiledProgram) {
-        let mut programs = self.programs.lock().unwrap();
-        programs.push(program);
-        let removed = (programs.len() > MAX_PROGRAMS).then(|| programs.remove(0));
-        // Release the lock before unloading the program.
-        drop(programs);
-        drop(removed);
     }
 }
 
@@ -235,7 +199,7 @@ impl MpsGraphRun<'_> {
             self.results
                 .insert(*id, Tensor::from_data(output.shape(), data));
         }
-        self.executor.return_program(compiled);
+        self.executor.programs.put(compiled);
 
         if self.debug {
             eprintln!(

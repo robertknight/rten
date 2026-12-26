@@ -13,7 +13,11 @@ use rten_tensor::{NdTensorView, TensorView};
 use rustc_hash::FxHashMap;
 
 use crate::accel::einsum::EinsumMatMul;
-use crate::accel::support::OpSupport;
+use crate::accel::recording::{
+    MAX_F16, MIN_POSITIVE_F16, RecordOp, Reduce, ReduceKind, Result, Shaped, UnwrappedOp,
+    concat_shape, fits_half_precision, reduce_op, resolve_perm, sliced_shape, unsupported,
+};
+use crate::accel::support::{MIN_HEAVY_CONV_WEIGHTS, MIN_HEAVY_WEIGHTS, OpSupport, to_2d};
 use crate::accel::{HostValues, RunOpError};
 use crate::graph::{Constant, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::Operator;
@@ -22,20 +26,8 @@ use crate::ops::conv_transpose::conv_transpose_output_size_and_padding;
 use crate::ops::layout::{expand_output_shape, flattened_shape, resolve_shape};
 use crate::ops::pooling::{RoundMode, calc_output_size_and_padding};
 use crate::ops::resize::{calc_output_size, nearest_input_coord};
-use crate::ops::slice::slice_ranges;
-use crate::ops::split::SplitSizes;
-use crate::ops::transform_inputs::TransformInputs;
 use crate::ops::{self, Padding};
 use crate::value::{DataType, ValueType, ValueView};
-
-/// Matrix multiplications with at least this many weights are worth running on the ANE.
-const MIN_HEAVY_WEIGHTS: usize = 1 << 16;
-
-/// Convolutions with at least this many weights are worth running on the ANE.
-///
-/// This is smaller than [`MIN_HEAVY_WEIGHTS`] because each weight is usually used many
-/// more times.
-const MIN_HEAVY_CONV_WEIGHTS: usize = 1 << 14;
 
 /// Maximum number of dimensions that values can have.
 const MAX_DIMS: usize = 5;
@@ -49,21 +41,6 @@ const MAX_DIMS: usize = 5;
 /// - Matrix multiplication, if the second input is constant and only the last dimension of
 ///   the output is large. An output with 37,632 rows is rejected, but 50,368 columns work.
 pub const MAX_DIM_SIZE: usize = 1 << 14;
-
-/// Maximum number of ranges to split an input into for a `Gather` operator.
-const MAX_GATHER_RANGES: usize = 16;
-
-/// Smallest positive half precision value.
-const MIN_POSITIVE_F16: f32 = 1. / (1 << 24) as f32;
-
-/// Largest finite half precision value.
-const MAX_F16: f32 = 65504.;
-
-type Result<T> = std::result::Result<T, RunOpError>;
-
-fn unsupported<T>(reason: &'static str) -> Result<T> {
-    Err(RunOpError::unsupported(reason))
-}
 
 /// Return true if the ANE supports a kernel size for convolutions.
 ///
@@ -115,30 +92,7 @@ fn half_float_arg(value: f32) -> Result<String> {
     float_arg(value).ok_or_else(|| RunOpError::unsupported("value is too large for half precision"))
 }
 
-/// An operator, after separating it from transformations of its inputs.
-struct UnwrappedOp<'a> {
-    op: &'a dyn Operator,
-
-    /// Index and permutation of each input which is permuted, in the order that they are
-    /// applied. Dimensions are reversed if the permutation is `None`.
-    perms: Vec<(usize, Option<&'a [usize]>)>,
-}
-
-impl<'a> UnwrappedOp<'a> {
-    fn new(mut op: &'a dyn Operator) -> Self {
-        let mut perms = Vec::new();
-        while let Some(transform) = op.downcast_ref::<TransformInputs>() {
-            perms.extend(transform.permutations());
-            op = transform.inner();
-        }
-        UnwrappedOp { op, perms }
-    }
-
-    fn is_matmul(&self) -> bool {
-        self.op.downcast_ref::<ops::MatMul>().is_some()
-            || self.op.downcast_ref::<ops::FusedMatMul>().is_some()
-    }
-
+impl UnwrappedOp<'_> {
     /// Return true if the operator supports some inputs or outputs with dimensions larger
     /// than [`MAX_DIM_SIZE`].
     fn supports_large_dims(&self) -> bool {
@@ -262,7 +216,7 @@ pub fn check_op(graph: &Graph, op_node: &OperatorNode) -> Result<OpSupport> {
                 if value.ndim() > MAX_DIMS || value.is_empty() {
                     return unsupported("constant has unsupported shape");
                 }
-                if !value.iter().all(|x| x.abs() <= MAX_F16) {
+                if !fits_half_precision(&value) {
                     return unsupported("constant is too large for half precision");
                 }
             }
@@ -283,16 +237,8 @@ pub fn check_op(graph: &Graph, op_node: &OperatorNode) -> Result<OpSupport> {
     } else {
         return Ok(OpSupport::Light);
     };
-    let n_weights = op_node
-        .input_ids()
-        .get(1)
-        .and_then(|id| constant((*id)?))
-        .map(|weights| weights.layout().len());
-    Ok(if n_weights >= Some(min_weights) {
-        OpSupport::Heavy
-    } else {
-        OpSupport::Light
-    })
+    let weights = op_node.input_ids().get(1).and_then(|id| constant((*id)?));
+    Ok(OpSupport::from_weights(weights, min_weights))
 }
 
 /// Return the name of the operation which is equivalent to a binary operator.
@@ -341,35 +287,6 @@ fn unary_op(op: &dyn Operator) -> Option<(&'static str, Vec<(&'static str, f32)>
     } else {
         None
     }
-}
-
-/// A reduction over some of an input's dimensions.
-struct Reduce<'a> {
-    kind: &'static str,
-    axes: Option<&'a [i32]>,
-    keep_dims: bool,
-    noop_with_empty_axes: bool,
-}
-
-fn reduce_op(op: &dyn Operator) -> Option<Reduce<'_>> {
-    macro_rules! reduce {
-        ($op:ty, $kind:literal) => {
-            if let Some(op) = op.downcast_ref::<$op>() {
-                return Some(Reduce {
-                    kind: $kind,
-                    axes: op.axes.as_deref(),
-                    keep_dims: op.keep_dims,
-                    noop_with_empty_axes: op.noop_with_empty_axes,
-                });
-            }
-        };
-    }
-    reduce!(ops::ReduceL2, "reduce_l2_norm");
-    reduce!(ops::ReduceMax, "reduce_max");
-    reduce!(ops::ReduceMean, "reduce_mean");
-    reduce!(ops::ReduceMin, "reduce_min");
-    reduce!(ops::ReduceSum, "reduce_sum");
-    None
 }
 
 /// A constant in the weights file.
@@ -577,11 +494,103 @@ struct OpRecorder<'a, 'v> {
     large_shape: Option<Vec<usize>>,
 }
 
-impl OpRecorder<'_, '_> {
-    fn input_id(&self, index: usize) -> Option<NodeId> {
-        self.op_node.input_ids().get(index).copied().flatten()
+impl Shaped for Var {
+    fn shape(&self) -> &[usize] {
+        self.shape()
+    }
+}
+
+impl RecordOp for OpRecorder<'_, '_> {
+    type Var = Var;
+
+    fn op_node(&self) -> &OperatorNode {
+        self.op_node
     }
 
+    fn host_value(&self, id: NodeId) -> Option<ValueView<'_>> {
+        (self.host_values)(id)
+    }
+
+    fn float(&mut self, index: usize) -> Result<Var> {
+        let mut var = self.untransformed_float(index)?;
+        self.check_dim_sizes(var.shape())?;
+        let unwrapped = self.unwrapped;
+        for (_, perm) in unwrapped.perms.iter().filter(|(i, _)| *i == index) {
+            var = self.transpose(&var, *perm)?;
+        }
+        Ok(var)
+    }
+
+    fn set_shape(&mut self, x: &Var, shape: &[usize]) -> Result<Var> {
+        if shape.is_empty() || shape.len() > MAX_DIMS || shape.iter().product::<usize>() != x.len()
+        {
+            return unsupported("unsupported shape");
+        }
+        Ok(self.op(
+            "reshape",
+            shape,
+            &[("shape", &ints_arg(shape)), ("x", x.name())],
+        ))
+    }
+
+    fn concat_vars(&mut self, xs: &[Var], axis: usize) -> Result<Var> {
+        let shape = concat_shape(xs, axis)?;
+        let names: Vec<&str> = xs.iter().map(|x| x.name()).collect();
+        Ok(self.op(
+            "concat",
+            &shape,
+            &[
+                ("axis", &int_arg(axis)),
+                ("interleave", &bool_arg(false)),
+                ("values", &format!("({})", names.join(", "))),
+            ],
+        ))
+    }
+
+    fn pad_constant(&mut self, x: &Var, pads: &[(usize, usize)], value: f32) -> Result<Var> {
+        let shape: Vec<usize> = x
+            .shape()
+            .iter()
+            .zip(pads)
+            .map(|(size, (start, end))| size + start + end)
+            .collect();
+        self.check_dim_sizes(&shape)?;
+        let pads: Vec<usize> = pads
+            .iter()
+            .flat_map(|(start, end)| [*start, *end])
+            .collect();
+        let value = half_float_arg(value)?;
+        Ok(self.op(
+            "pad",
+            &shape,
+            &[
+                ("constant_val", &value),
+                ("mode", &string_arg("constant")),
+                ("pad", &ints_arg(&pads)),
+                ("x", x.name()),
+            ],
+        ))
+    }
+
+    fn slice_ranges(&mut self, x: &Var, ranges: &[(Range<usize>, usize)]) -> Result<Var> {
+        let shape = sliced_shape(ranges)?;
+        let begin: Vec<usize> = ranges.iter().map(|(range, _)| range.start).collect();
+        let end: Vec<usize> = ranges.iter().map(|(range, _)| range.end).collect();
+        let stride: Vec<usize> = ranges.iter().map(|(_, step)| *step).collect();
+        Ok(self.op(
+            "slice_by_index",
+            &shape,
+            &[
+                ("begin", &ints_arg(&begin)),
+                ("end", &ints_arg(&end)),
+                ("stride", &ints_arg(&stride)),
+                ("x", x.name()),
+            ],
+        ))
+    }
+}
+
+impl OpRecorder<'_, '_> {
     /// Return an error if a value is too large for the operator.
     fn check_dim_sizes(&self, shape: &[usize]) -> Result<()> {
         if shape.iter().any(|size| *size > MAX_DIM_SIZE) && !self.unwrapped.supports_large_dims() {
@@ -604,17 +613,6 @@ impl OpRecorder<'_, '_> {
             weight.shape.as_slice()
         };
         Some(self.recording.builder.weight(weight.offset, shape))
-    }
-
-    /// Return an input which contains floats, after transforming it.
-    fn float(&mut self, index: usize) -> Result<Var> {
-        let mut var = self.untransformed_float(index)?;
-        self.check_dim_sizes(var.shape())?;
-        let unwrapped = self.unwrapped;
-        for (_, perm) in unwrapped.perms.iter().filter(|(i, _)| *i == index) {
-            var = self.transpose(&var, *perm)?;
-        }
-        Ok(var)
     }
 
     fn untransformed_float(&mut self, index: usize) -> Result<Var> {
@@ -651,40 +649,9 @@ impl OpRecorder<'_, '_> {
         Ok(var)
     }
 
-    /// Return the value of an optional input which contains one float.
-    fn scalar(&self, index: usize, default: f32) -> Result<f32> {
-        let Some(id) = self.input_id(index) else {
-            return Ok(default);
-        };
-        match (self.host_values)(id) {
-            Some(ValueView::FloatTensor(value)) if value.len() == 1 => {
-                Ok(value.iter().copied().next().unwrap_or(default))
-            }
-            _ => unsupported("expected scalar"),
-        }
-    }
-
-    /// Return an input which is a vector of integers.
-    fn ints(&self, index: usize) -> Result<Vec<i32>> {
-        let value = self.input_id(index).and_then(|id| (self.host_values)(id));
-        match value {
-            Some(ValueView::Int32Tensor(value)) if value.ndim() == 1 => Ok(value.to_vec()),
-            _ => unsupported("expected integer vector"),
-        }
-    }
-
-    fn optional_ints(&self, index: usize) -> Result<Option<Vec<i32>>> {
-        self.input_id(index).map(|_| self.ints(index)).transpose()
-    }
-
     fn transpose(&mut self, x: &Var, perm: Option<&[usize]>) -> Result<Var> {
         let ndim = x.shape().len();
-        let perm = perm.map_or_else(|| (0..ndim).rev().collect(), |perm| perm.to_vec());
-        let mut sorted = perm.clone();
-        sorted.sort();
-        if !sorted.into_iter().eq(0..ndim) {
-            return unsupported("invalid permutation");
-        }
+        let perm = resolve_perm(ndim, perm)?;
         let shape: Vec<usize> = perm.iter().map(|dim| x.shape()[*dim]).collect();
         Ok(self.op(
             "transpose",
@@ -701,12 +668,7 @@ impl OpRecorder<'_, '_> {
         shape: &[usize],
         perm: Option<&[usize]>,
     ) -> Result<Var> {
-        let perm = perm.map_or_else(|| (0..shape.len()).rev().collect(), |perm| perm.to_vec());
-        let mut sorted = perm.clone();
-        sorted.sort();
-        if !sorted.into_iter().eq(0..shape.len()) {
-            return unsupported("invalid permutation");
-        }
+        let perm = resolve_perm(shape.len(), perm)?;
         let kept_dims: Vec<usize> = (0..shape.len()).filter(|dim| shape[*dim] != 1).collect();
         let kept_perm: Vec<usize> = perm
             .iter()
@@ -1008,26 +970,22 @@ impl OpRecorder<'_, '_> {
             return unsupported("incompatible channel counts");
         }
 
+        let padding = if n_dims == 1 {
+            op.padding.expand_1d_to_2d()?
+        } else {
+            op.padding.clone()
+        };
+        let (out_h, out_w, [top, left, bottom, right]) = calc_output_size_and_padding(
+            to_2d(in_size)?.into(),
+            to_2d(kernel)?.into(),
+            to_2d(&op.strides)?.into(),
+            padding,
+            Some(to_2d(&op.dilations)?.into()),
+            RoundMode::Floor,
+        )?;
         let mut shape = vec![batch, out_channels];
-        let mut pads = Vec::new();
-        for dim in 0..n_dims {
-            let (size, stride) = (in_size[dim], op.strides[dim]);
-            let kernel_size = (kernel[dim] - 1) * op.dilations[dim] + 1;
-            let (start, end) = match &op.padding {
-                Padding::Same => {
-                    let total =
-                        ((size.div_ceil(stride) - 1) * stride + kernel_size).saturating_sub(size);
-                    (total / 2, total.div_ceil(2))
-                }
-                Padding::Fixed(pads) if pads.len() == n_dims * 2 => (pads[dim], pads[dim + n_dims]),
-                Padding::Fixed(_) => return unsupported("invalid padding"),
-            };
-            let Some(max_offset) = (size + start + end).checked_sub(kernel_size) else {
-                return unsupported("input is smaller than kernel");
-            };
-            shape.push(max_offset / stride + 1);
-            pads.extend([start, end]);
-        }
+        shape.extend(&[out_h, out_w][2 - n_dims..]);
+        let pads = [top, bottom, left, right][4 - n_dims * 2..].to_vec();
 
         let bias = match self.input_id(2) {
             Some(_) => {
@@ -1137,12 +1095,6 @@ impl OpRecorder<'_, '_> {
 
     fn conv_transpose(&mut self, op: &ops::ConvTranspose) -> Result<Var> {
         let (x, weights) = (self.float(0)?, self.float(1)?);
-        // Treat 1D inputs as images with a height of one.
-        let to_2d = |sizes: &[usize]| match *sizes {
-            [x] => Ok([1, x]),
-            [y, x] => Ok([y, x]),
-            _ => unsupported("unsupported number of dimensions"),
-        };
         let (&[batch, in_channels, ref in_size @ ..], &[kernel_in, group_out, ref kernel @ ..]) =
             (x.shape(), weights.shape())
         else {
@@ -1297,20 +1249,17 @@ impl OpRecorder<'_, '_> {
     }
 
     fn reduce(&mut self, op: &Reduce) -> Result<Var> {
-        if op.noop_with_empty_axes {
-            return unsupported("`noop_with_empty_axes` is not supported");
-        }
         let x = self.float(0)?;
         let ndim = x.shape().len();
-        let mut axes = match (self.optional_ints(1)?, op.axes) {
-            (Some(axes), _) => ops::resolve_axes(ndim, axes.iter())?.to_vec(),
-            (None, Some(axes)) => ops::resolve_axes(ndim, axes.iter())?.to_vec(),
-            (None, None) => Vec::new(),
+        let axes = self.reduced_axes(op, ndim)?;
+        let kind = match op.kind {
+            ReduceKind::L2 => "reduce_l2_norm",
+            ReduceKind::Max => "reduce_max",
+            ReduceKind::Mean => "reduce_mean",
+            ReduceKind::Min => "reduce_min",
+            ReduceKind::Sum => "reduce_sum",
         };
-        if axes.is_empty() {
-            axes = (0..ndim).collect();
-        }
-        self.reduce_axes(op.kind, &x, &axes, op.keep_dims)
+        self.reduce_axes(kind, &x, &axes, op.keep_dims)
     }
 
     fn reduce_axes(&mut self, kind: &str, x: &Var, axes: &[usize], keep_dims: bool) -> Result<Var> {
@@ -1342,24 +1291,17 @@ impl OpRecorder<'_, '_> {
             return unsupported("equation is not supported");
         };
         let (x, y) = (self.float(0)?, self.float(1)?);
-        if x.shape().len() != einsum.a_perm.len() || y.shape().len() != einsum.b_perm.len() {
+        let Some(shapes) = einsum.shapes(x.shape(), y.shape()) else {
             return unsupported("equation doesn't match input shapes");
-        }
+        };
         let x = self.transpose(&x, Some(&einsum.a_perm))?;
         let y = self.transpose(&y, Some(&einsum.b_perm))?;
-        let (batch, x_dims) = x.shape().split_at(einsum.n_batch);
-        let (rows, x_sum) = x_dims.split_at(x_dims.len() - einsum.n_sum);
-        let (y_batch, y_dims) = y.shape().split_at(einsum.n_batch);
-        let (y_sum, cols) = y_dims.split_at(einsum.n_sum);
-        if batch != y_batch || x_sum != y_sum {
-            return unsupported("equation doesn't match input shapes");
-        }
-        let len = |dims: &[usize]| dims.iter().product::<usize>();
-        let a = self.set_shape(&x, &[len(batch), len(rows), len(x_sum)])?;
-        let b = self.set_shape(&y, &[len(batch), len(x_sum), len(cols)])?;
+        let a = self.set_shape(&x, &shapes.a)?;
+        let b = self.set_shape(&y, &shapes.b)?;
+        let ([batch, rows, _], [_, _, cols]) = (shapes.a, shapes.b);
         let result = self.op(
             "matmul",
-            &[len(batch), len(rows), len(cols)],
+            &[batch, rows, cols],
             &[
                 ("transpose_x", &bool_arg(false)),
                 ("transpose_y", &bool_arg(false)),
@@ -1367,7 +1309,7 @@ impl OpRecorder<'_, '_> {
                 ("y", b.name()),
             ],
         );
-        let result = self.set_shape(&result, &[batch, rows, cols].concat())?;
+        let result = self.set_shape(&result, &shapes.out)?;
         self.transpose(&result, Some(&einsum.out_perm))
     }
 
@@ -1504,94 +1446,6 @@ impl OpRecorder<'_, '_> {
             "tile",
             &shape,
             &[("reps", &ints_arg(&reps)), ("x", x.name())],
-        ))
-    }
-
-    fn gather(&mut self, op: &ops::Gather) -> Result<Var> {
-        let x = self.float(0)?;
-        let axis = ops::resolve_axis(x.shape().len(), op.axis)?;
-        let size = x.shape()[axis];
-        let indices = match self.input_id(1).and_then(|id| (self.host_values)(id)) {
-            Some(ValueView::Int32Tensor(indices)) => indices,
-            _ => return unsupported("expected integer indices"),
-        };
-        let mut shape = x.shape().to_vec();
-        shape.splice(axis..axis + 1, indices.shape().iter().copied());
-
-        // The ANE doesn't support selecting arbitrary elements, so slice each range of
-        // consecutive indices.
-        let mut selected: Vec<Range<usize>> = Vec::new();
-        for index in indices.iter() {
-            let index = ops::resolve_axis(size, *index as isize)?;
-            match selected.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => selected.push(index..index + 1),
-            }
-            if selected.len() > MAX_GATHER_RANGES {
-                return unsupported("too many ranges of indices");
-            }
-        }
-        let mut ranges: Vec<_> = x.shape().iter().map(|size| (0..*size, 1)).collect();
-        let slices = selected
-            .into_iter()
-            .map(|range| {
-                ranges[axis].0 = range;
-                self.slice_ranges(&x, &ranges)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let result = match slices.as_slice() {
-            [slice] => slice.clone(),
-            _ => self.concat_vars(&slices, axis)?,
-        };
-        self.set_shape(&result, &shape)
-    }
-
-    fn pad(&mut self, op: &ops::Pad) -> Result<Var> {
-        if !matches!(op.mode, ops::PadMode::Constant) || self.input_id(3).is_some() {
-            return unsupported("padding mode is not supported");
-        }
-        let x = self.float(0)?;
-        let padding = self.ints(1)?;
-        if padding.len() != x.shape().len() * 2 {
-            return unsupported("invalid padding length");
-        }
-        let (starts, ends) = padding.split_at(x.shape().len());
-        let mut pads = Vec::new();
-        for (start, end) in starts.iter().zip(ends) {
-            let (Ok(start), Ok(end)) = (usize::try_from(*start), usize::try_from(*end)) else {
-                return unsupported("negative padding is not supported");
-            };
-            pads.push((start, end));
-        }
-        let value = self.scalar(2, 0.)?;
-        self.pad_constant(&x, &pads, value)
-    }
-
-    /// Add `value` before and after each dimension of `x`.
-    ///
-    /// `pads` contains the start and end padding for each dimension.
-    fn pad_constant(&mut self, x: &Var, pads: &[(usize, usize)], value: f32) -> Result<Var> {
-        let shape: Vec<usize> = x
-            .shape()
-            .iter()
-            .zip(pads)
-            .map(|(size, (start, end))| size + start + end)
-            .collect();
-        self.check_dim_sizes(&shape)?;
-        let pads: Vec<usize> = pads
-            .iter()
-            .flat_map(|(start, end)| [*start, *end])
-            .collect();
-        let value = half_float_arg(value)?;
-        Ok(self.op(
-            "pad",
-            &shape,
-            &[
-                ("constant_val", &value),
-                ("mode", &string_arg("constant")),
-                ("pad", &ints_arg(&pads)),
-                ("x", x.name()),
-            ],
         ))
     }
 
@@ -1732,164 +1586,5 @@ impl OpRecorder<'_, '_> {
             return Ok(result);
         }
         self.set_shape(&x, &shape)
-    }
-
-    /// Change the shape of `x` without changing the order of its elements.
-    fn set_shape(&mut self, x: &Var, shape: &[usize]) -> Result<Var> {
-        if shape.is_empty() || shape.len() > MAX_DIMS || shape.iter().product::<usize>() != x.len()
-        {
-            return unsupported("unsupported shape");
-        }
-        Ok(self.op(
-            "reshape",
-            shape,
-            &[("shape", &ints_arg(shape)), ("x", x.name())],
-        ))
-    }
-
-    fn squeeze(&mut self) -> Result<Var> {
-        let x = self.float(0)?;
-        let axes = match self.optional_ints(1)? {
-            Some(axes) => ops::resolve_axes(x.shape().len(), axes.iter())?.to_vec(),
-            None => (0..x.shape().len())
-                .filter(|dim| x.shape()[*dim] == 1)
-                .collect(),
-        };
-        if axes.iter().any(|axis| x.shape()[*axis] != 1) {
-            return unsupported("axis doesn't have a size of one");
-        }
-        let shape: Vec<usize> = (0..x.shape().len())
-            .filter(|dim| !axes.contains(dim))
-            .map(|dim| x.shape()[dim])
-            .collect();
-        self.set_shape(&x, &shape)
-    }
-
-    fn unsqueeze(&mut self) -> Result<Var> {
-        let x = self.float(0)?;
-        let axes = self.ints(1)?;
-        let resolved = ops::resolve_axes(x.shape().len() + axes.len(), axes.iter())?;
-        if resolved.len() != axes.len() {
-            return unsupported("axes are not unique");
-        }
-        let mut shape = x.shape().to_vec();
-        for axis in resolved {
-            shape.insert(axis, 1);
-        }
-        self.set_shape(&x, &shape)
-    }
-
-    fn concat(&mut self, op: &ops::Concat) -> Result<Var> {
-        let xs = (0..self.op_node.input_ids().len())
-            .map(|index| self.float(index))
-            .collect::<Result<Vec<_>>>()?;
-        let Some(first) = xs.first() else {
-            return unsupported("missing input");
-        };
-        let axis = ops::resolve_axis(first.shape().len(), op.axis)?;
-        self.concat_vars(&xs, axis)
-    }
-
-    /// Concatenate `xs`, which must not be empty.
-    fn concat_vars(&mut self, xs: &[Var], axis: usize) -> Result<Var> {
-        let mut shape = xs[0].shape().to_vec();
-        shape[axis] = 0;
-        for x in xs {
-            let compatible = x.shape().len() == shape.len()
-                && (0..shape.len()).all(|dim| dim == axis || x.shape()[dim] == shape[dim]);
-            if !compatible {
-                return unsupported("incompatible shapes");
-            }
-            shape[axis] += x.shape()[axis];
-        }
-        let names: Vec<&str> = xs.iter().map(|x| x.name()).collect();
-        Ok(self.op(
-            "concat",
-            &shape,
-            &[
-                ("axis", &int_arg(axis)),
-                ("interleave", &bool_arg(false)),
-                ("values", &format!("({})", names.join(", "))),
-            ],
-        ))
-    }
-
-    /// Select elements from each dimension of `x`.
-    ///
-    /// `ranges` contains the range and step for each dimension. The ranges must be in
-    /// bounds.
-    fn slice_ranges(&mut self, x: &Var, ranges: &[(Range<usize>, usize)]) -> Result<Var> {
-        let shape: Vec<usize> = ranges
-            .iter()
-            .map(|(range, step)| range.len().div_ceil(*step))
-            .collect();
-        if shape.contains(&0) {
-            return unsupported("output is empty");
-        }
-        let begin: Vec<usize> = ranges.iter().map(|(range, _)| range.start).collect();
-        let end: Vec<usize> = ranges.iter().map(|(range, _)| range.end).collect();
-        let stride: Vec<usize> = ranges.iter().map(|(_, step)| *step).collect();
-        Ok(self.op(
-            "slice_by_index",
-            &shape,
-            &[
-                ("begin", &ints_arg(&begin)),
-                ("end", &ints_arg(&end)),
-                ("stride", &ints_arg(&stride)),
-                ("x", x.name()),
-            ],
-        ))
-    }
-
-    fn slice(&mut self) -> Result<Var> {
-        let x = self.float(0)?;
-        let (starts, ends) = (self.ints(1)?, self.ints(2)?);
-        let (axes, steps) = (self.optional_ints(3)?, self.optional_ints(4)?);
-        let ranges = slice_ranges(
-            x.shape(),
-            &starts.as_slice().into(),
-            &ends.as_slice().into(),
-            axes.as_ref().map(|axes| axes.as_slice().into()).as_ref(),
-            steps.as_ref().map(|steps| steps.as_slice().into()).as_ref(),
-        )?;
-        let ranges = ranges
-            .into_iter()
-            .zip(x.shape())
-            .map(|(range, size)| match usize::try_from(range.step()) {
-                Ok(step) => Ok((range.resolve_clamped(*size), step)),
-                Err(_) => unsupported("negative steps are not supported"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.slice_ranges(&x, &ranges)
-    }
-
-    fn split(&mut self, op: &ops::Split) -> Result<Vec<Var>> {
-        let n_outputs = self.op_node.output_ids().len();
-        if op
-            .num_outputs
-            .is_some_and(|num_outputs| num_outputs as usize != n_outputs)
-        {
-            return unsupported("some outputs are unused");
-        }
-        let x = self.float(0)?;
-        let axis = ops::resolve_axis(x.shape().len(), op.axis)?;
-        let sizes = self.optional_ints(1)?;
-        let sizes = match &sizes {
-            Some(sizes) => SplitSizes::from(sizes.as_slice()),
-            None => SplitSizes::NumSplits(n_outputs as u32),
-        };
-        let split_ranges = sizes.get_ranges(x.shape(), axis)?;
-        if split_ranges.len() < n_outputs {
-            return unsupported("too few split sizes");
-        }
-        let mut ranges: Vec<_> = x.shape().iter().map(|size| (0..*size, 1)).collect();
-        split_ranges
-            .into_iter()
-            .take(n_outputs)
-            .map(|range| {
-                ranges[axis].0 = range;
-                self.slice_ranges(&x, &ranges)
-            })
-            .collect()
     }
 }

@@ -1,8 +1,20 @@
 //! Decides which operators are worth running on an accelerator.
 
+use rten_tensor::Layout;
 use rustc_hash::FxHashMap;
 
-use crate::graph::{Graph, NodeId};
+use super::RunOpError;
+use crate::graph::{Constant, Graph, NodeId};
+
+/// Matrix multiplications with at least this many weights are worth running on an
+/// accelerator.
+pub const MIN_HEAVY_WEIGHTS: usize = 1 << 16;
+
+/// Convolutions with at least this many weights are worth running on an accelerator.
+///
+/// This is smaller than [`MIN_HEAVY_WEIGHTS`] because each weight is usually used many
+/// more times.
+pub const MIN_HEAVY_CONV_WEIGHTS: usize = 1 << 14;
 
 /// Describes when it is worthwhile to run an operator on an accelerator.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -14,6 +26,27 @@ pub enum OpSupport {
     /// The operator does enough work to make moving its inputs to the accelerator
     /// worthwhile.
     Heavy,
+}
+
+impl OpSupport {
+    /// Return `Heavy` if an operator has at least `min_weights` constant weights.
+    pub fn from_weights(weights: Option<&Constant>, min_weights: usize) -> OpSupport {
+        if weights.is_some_and(|weights| weights.layout().len() >= min_weights) {
+            OpSupport::Heavy
+        } else {
+            OpSupport::Light
+        }
+    }
+}
+
+/// Convert the size of a 1D or 2D input to 2D. 1D inputs are treated as images with a height
+/// of one.
+pub fn to_2d(sizes: &[usize]) -> Result<[usize; 2], RunOpError> {
+    match *sizes {
+        [x] => Ok([1, x]),
+        [y, x] => Ok([y, x]),
+        _ => Err(RunOpError::unsupported("unsupported number of dimensions")),
+    }
 }
 
 /// Mark light operators as worth running on an accelerator if they compute an input of an

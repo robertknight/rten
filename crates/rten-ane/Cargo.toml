@@ -8,5 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 include = ["/src", "/README.md"]
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+rten-base = { path = "../rten-base", version = "0.28.0" }
+
 [lints.clippy]
 uninlined_format_args = "allow"

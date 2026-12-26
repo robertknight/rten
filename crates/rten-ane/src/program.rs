@@ -330,9 +330,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::Program;
-    use crate::f16::{f16_to_f32, f32_to_f16};
     use crate::mil::{Builder, bool_arg};
     use crate::weights::{WeightsLayout, WeightsWriter};
+    use rten_base::f16::{f16_to_f32, f32_to_f16};
 
     /// A directory which is deleted when dropped.
     struct TestDir(PathBuf);

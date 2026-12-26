@@ -13,18 +13,13 @@ use rustc_hash::FxHashMap;
 use super::operators::{GpuInput, GpuOp, InputValues, convert_op, unsupported};
 use crate::accel::support::{OpSupport, promote_light_ops};
 use crate::accel::{
-    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError,
+    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError, debug_enabled,
 };
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::env::env_flag;
 use crate::graph::{Graph, Node, NodeId, OperatorNode, TypedConstant};
 use crate::operator::{InputList, OpRunContext};
 use crate::value::{DataType, Value, ValueType, ValueView};
-
-/// Return true if debug info should be printed.
-pub fn debug_enabled() -> bool {
-    env_flag("RTEN_ACCEL_DEBUG", false)
-}
 
 /// Return true if an operator uses the values of inputs which contain floats.
 fn uses_float_values(graph: &Graph, op_node: &OperatorNode) -> bool {

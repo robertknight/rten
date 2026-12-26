@@ -98,7 +98,7 @@ pub fn accelerate_graph(
         };
         device
             .inspect_err(|err| {
-                if executor::debug_enabled() {
+                if super::debug_enabled() {
                     eprintln!("GPU: {err}");
                 }
             })

@@ -10,6 +10,7 @@ include = ["/src"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 objc2 = "0.6.3"
+rten-base = { path = "../rten-base", version = "0.28.0" }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.objc2-foundation]
 version = "0.3.2"

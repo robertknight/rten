@@ -19,7 +19,45 @@ pub struct EinsumMatMul {
     pub out_perm: Vec<usize>,
 }
 
+/// Shapes of the matrices for an [`EinsumMatMul`], with one batch dimension.
+pub struct EinsumShapes {
+    /// Shape of the first input, after permuting and reshaping it.
+    pub a: [usize; 3],
+
+    /// Shape of the second input, after permuting and reshaping it.
+    pub b: [usize; 3],
+
+    /// Shape of the output before permuting it, with all of its dimensions.
+    pub out: Vec<usize>,
+}
+
 impl EinsumMatMul {
+    /// Return the shapes of the matrices for given input shapes, or `None` if the inputs
+    /// don't match the equation.
+    pub fn shapes(&self, a_shape: &[usize], b_shape: &[usize]) -> Option<EinsumShapes> {
+        if a_shape.len() != self.a_perm.len() || b_shape.len() != self.b_perm.len() {
+            return None;
+        }
+        let permute = |shape: &[usize], perm: &[usize]| -> Vec<usize> {
+            perm.iter().map(|dim| shape[*dim]).collect()
+        };
+        let a_shape = permute(a_shape, &self.a_perm);
+        let b_shape = permute(b_shape, &self.b_perm);
+        let (batch, a_dims) = a_shape.split_at(self.n_batch);
+        let (rows, a_sum) = a_dims.split_at(a_dims.len() - self.n_sum);
+        let (b_batch, b_dims) = b_shape.split_at(self.n_batch);
+        let (b_sum, cols) = b_dims.split_at(self.n_sum);
+        if batch != b_batch || a_sum != b_sum {
+            return None;
+        }
+        let len = |dims: &[usize]| dims.iter().product::<usize>();
+        Some(EinsumShapes {
+            a: [len(batch), len(rows), len(a_sum)],
+            b: [len(batch), len(a_sum), len(cols)],
+            out: [batch, rows, cols].concat(),
+        })
+    }
+
     /// Return the matmul for an equation, or `None` if it is unsupported.
     pub fn new(equation: &str) -> Option<EinsumMatMul> {
         let expr = EinsumExpr::parse(equation).ok()?;

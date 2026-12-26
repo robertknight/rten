@@ -15,7 +15,7 @@ use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
 use crate::accel::einsum::EinsumMatMul;
-use crate::accel::support::OpSupport;
+use crate::accel::support::{MIN_HEAVY_CONV_WEIGHTS, MIN_HEAVY_WEIGHTS, OpSupport, to_2d};
 use crate::accel::{AcceleratorError, HostValues, RunOpError};
 use crate::graph::{Constant, Dimension, Graph, NodeId, OperatorNode, TypedConstant};
 use crate::operator::{OpError, Operator};
@@ -28,16 +28,6 @@ use crate::ops::slice::slice_ranges;
 use crate::ops::split::SplitSizes;
 use crate::ops::transform_inputs::TransformInputs;
 use crate::value::{DataType, ValueType, ValueView};
-
-/// Matrix multiplications with at least this many weights are worth running on
-/// the GPU.
-const MIN_HEAVY_WEIGHTS: usize = 1 << 16;
-
-/// Convolutions with at least this many weights are worth running on the GPU.
-///
-/// This is smaller than [`MIN_HEAVY_WEIGHTS`] because each weight is usually
-/// used many more times.
-const MIN_HEAVY_CONV_WEIGHTS: usize = 1 << 14;
 
 type Result<T> = std::result::Result<T, RunOpError>;
 
@@ -74,7 +64,8 @@ pub struct GpuOp {
     pub encode: EncodeFn,
 }
 
-/// A floating point input to a [`GpuOp`].
+/// An input to an operator.
+#[derive(Clone)]
 pub struct GpuInput {
     /// ID of a value or constant.
     pub id: NodeId,
@@ -148,17 +139,11 @@ impl InputValues<'_, '_> {
     }
 }
 
-/// An operator input, before its use is known.
-struct Operand {
-    id: NodeId,
-    perm: Option<Vec<usize>>,
-}
-
 /// Provides details of an operator in a graph and collects information about how
 /// to run it.
 struct OpBuilder<'a> {
     graph: &'a Graph,
-    operands: Vec<Option<Operand>>,
+    operands: Vec<Option<GpuInput>>,
     n_outputs: usize,
     inputs: Vec<GpuInput>,
     support: OpSupport,
@@ -171,7 +156,7 @@ impl<'a> OpBuilder<'a> {
             .is_some_and(|input| input.is_some())
     }
 
-    fn operand(&self, index: usize) -> Result<&Operand> {
+    fn operand(&self, index: usize) -> Result<&GpuInput> {
         self.operands
             .get(index)
             .and_then(|operand| operand.as_ref())
@@ -180,14 +165,13 @@ impl<'a> OpBuilder<'a> {
 
     /// Declare an input which contains floats.
     fn float(&mut self, index: usize) -> Result<FloatInput> {
-        let Operand { id, perm } = self.operand(index)?;
-        let (id, perm) = (*id, perm.clone());
-        match self.graph.get_node(id).and_then(|node| node.dtype()) {
+        let input = self.operand(index)?.clone();
+        match self.graph.get_node(input.id).and_then(|node| node.dtype()) {
             Some(ValueType::Tensor(DataType::Float)) => {}
             Some(other) => return unsupported(format!("unsupported type {other}")),
             None => return unsupported("unknown type"),
         }
-        self.inputs.push(GpuInput { id, perm });
+        self.inputs.push(input);
         Ok(FloatInput(self.inputs.len() - 1))
     }
 
@@ -260,12 +244,7 @@ impl<'a> OpBuilder<'a> {
     /// Mark this operator as worth running on the GPU if its second input is a
     /// constant with at least `min_weights` elements.
     fn set_support_from_weights(&mut self, min_weights: usize) {
-        if self
-            .constant(1)
-            .is_some_and(|weights| weights.layout().len() >= min_weights)
-        {
-            self.support = OpSupport::Heavy;
-        }
+        self.support = OpSupport::from_weights(self.constant(1), min_weights);
     }
 }
 
@@ -278,7 +257,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
         operands: op_node
             .input_ids()
             .iter()
-            .map(|id| id.map(|id| Operand { id, perm: None }))
+            .map(|id| id.map(|id| GpuInput { id, perm: None }))
             .collect(),
         n_outputs: op_node.output_ids().len(),
         inputs: Vec::new(),
@@ -515,15 +494,22 @@ fn gemm(op: &ops::Gemm, node: &mut OpBuilder) -> Result<EncodeFn> {
                 Ok(x.clone())
             }
         };
-        let result = encoder.matmul(
-            &transpose(x, transpose_a)?,
-            &transpose(y, transpose_b)?,
-            alpha,
-        )?;
+        let (x, y) = (transpose(x, transpose_a)?, transpose(y, transpose_b)?);
+        let bias = bias.map(|bias| inputs.float(bias));
+
+        // Add the bias as part of the matmul if possible, as this is faster.
+        if let Some(bias) = bias
+            && beta == 1.
+            && bias.shape() == &y.shape()[1..]
+        {
+            return Ok(encoder.matmul_add(&x, &y, alpha, Some(bias))?);
+        }
+
+        let result = encoder.matmul(&x, &y, alpha)?;
         match bias {
             Some(bias) if beta != 0. => {
                 // The bias can't change the shape of the output.
-                let bias = inputs.float(bias).broadcast(result.shape())?;
+                let bias = bias.broadcast(result.shape())?;
                 let bias = if beta != 1. {
                     let beta = encoder.tensor(&[beta], &[])?;
                     encoder.binary(BinaryOp::Mul, &bias, &beta)?
@@ -572,23 +558,14 @@ fn einsum(op: &ops::Einsum, node: &mut OpBuilder) -> Result<EncodeFn> {
     };
     Ok(one_output(move |inputs, encoder| {
         let (x, y) = (inputs.float(x), inputs.float(y));
-        if x.ndim() != einsum.a_perm.len() || y.ndim() != einsum.b_perm.len() {
+        let Some(shapes) = einsum.shapes(x.shape(), y.shape()) else {
             return unsupported("equation doesn't match input shapes");
-        }
-        let (x, y) = (x.permute(&einsum.a_perm)?, y.permute(&einsum.b_perm)?);
-        let (batch, x_dims) = x.shape().split_at(einsum.n_batch);
-        let (rows, x_sum) = x_dims.split_at(x_dims.len() - einsum.n_sum);
-        let (y_batch, y_dims) = y.shape().split_at(einsum.n_batch);
-        let (y_sum, cols) = y_dims.split_at(einsum.n_sum);
-        if batch != y_batch || x_sum != y_sum {
-            return unsupported("equation doesn't match input shapes");
-        }
-        let len = |dims: &[usize]| dims.iter().product::<usize>();
-        let a = encoder.reshape(&x, &[len(batch), len(rows), len(x_sum)])?;
-        let b = encoder.reshape(&y, &[len(batch), len(x_sum), len(cols)])?;
+        };
+        let a = encoder.reshape(&x.permute(&einsum.a_perm)?, &shapes.a)?;
+        let b = encoder.reshape(&y.permute(&einsum.b_perm)?, &shapes.b)?;
         let result = encoder.matmul(&a, &b, 1.)?;
         Ok(encoder
-            .reshape(&result, &[batch, rows, cols].concat())?
+            .reshape(&result, &shapes.out)?
             .permute(&einsum.out_perm)?)
     }))
 }
@@ -605,11 +582,6 @@ fn conv_window(
     dilations: &[usize],
     round_mode: RoundMode,
 ) -> Result<Window> {
-    let to_2d = |values: &[usize]| match *values {
-        [x] => Ok([1, x]),
-        [y, x] => Ok([y, x]),
-        _ => unsupported("only 1D and 2D convolution and pooling are supported"),
-    };
     let padding = if strides.len() == 1 {
         padding.expand_1d_to_2d()?
     } else {
@@ -734,11 +706,7 @@ fn pool(
     node: &mut OpBuilder,
 ) -> Result<EncodeFn> {
     let x = node.float(0)?;
-    let kernel_size = match *kernel_size {
-        [w] => [1, w],
-        [h, w] => [h, w],
-        _ => return unsupported("only 1D and 2D pooling are supported"),
-    };
+    let kernel_size = to_2d(kernel_size)?;
     let round_mode = if ceil_mode {
         RoundMode::Ceil
     } else {

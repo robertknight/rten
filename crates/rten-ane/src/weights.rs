@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use crate::f16::f32_to_f16;
+use rten_base::f16::f32_to_f16;
 
 /// Size and alignment of the headers for the file and for each tensor.
 const HEADER_SIZE: usize = 64;

@@ -17,6 +17,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::buffer_pool::BufferPool;
+use crate::env::env_flag;
 use crate::graph::{NodeId, OperatorNode};
 use crate::operator::OpError;
 use crate::value::{DataType, Value, ValueView};
@@ -45,6 +46,12 @@ mod einsum;
 mod gpu;
 #[cfg(all(feature = "mpsgraph", target_os = "macos", target_arch = "aarch64"))]
 mod mpsgraph;
+#[cfg(all(
+    any(feature = "ane", feature = "mpsgraph"),
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod recording;
 #[cfg(any(
     feature = "gpu",
     all(
@@ -62,6 +69,12 @@ mod support;
     )
 ))]
 mod test_ops;
+
+/// Return true if debug info should be printed.
+#[allow(unused)] // Unused if no accelerators are enabled
+fn debug_enabled() -> bool {
+    env_flag("RTEN_ACCEL_DEBUG", false)
+}
 
 /// A failure of an accelerator. For example, it ran out of memory.
 #[derive(Clone, Debug, PartialEq)]

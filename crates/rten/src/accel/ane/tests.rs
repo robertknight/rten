@@ -10,9 +10,9 @@ use rten_tensor::test_util::expect_equal_with_tolerance;
 
 use super::operators::MAX_DIM_SIZE;
 use super::{
-    AneExecutor, BUNDLE_DIR, MAX_PROGRAMS, WEIGHTS_FILE, Weights, is_worthwhile, supported_ops,
-    weights_key,
+    AneExecutor, BUNDLE_DIR, WEIGHTS_FILE, Weights, is_worthwhile, supported_ops, weights_key,
 };
+use crate::accel::recording::MAX_PROGRAMS;
 use crate::accel::support::OpSupport;
 use crate::graph::builder::{Expr, OutputMeta};
 use crate::graph::{Dimension, Graph};
@@ -113,7 +113,7 @@ fn set_types(graph: &mut Graph) {
 }
 
 fn n_programs(executor: &AneExecutor) -> usize {
-    executor.programs.lock().unwrap().len()
+    executor.programs.programs.lock().unwrap().len()
 }
 
 #[test]
@@ -830,7 +830,7 @@ fn test_many_programs() {
     let input = random(&[1, 256], 1);
     // Identify programs by the addresses of their inputs.
     let program_ids = || -> Vec<*mut u16> {
-        let mut programs = executor.programs.lock().unwrap();
+        let mut programs = executor.programs.programs.lock().unwrap();
         programs
             .iter_mut()
             .map(|p| p.program.input_mut(0).as_mut_ptr())

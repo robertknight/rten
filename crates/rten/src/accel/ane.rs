@@ -17,8 +17,8 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use rten_ane::{Program, Sha256, Var, f16_to_f32};
@@ -26,24 +26,18 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::support::{OpSupport, promote_light_ops};
-use super::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError};
+use super::recording::{self, ProgramCache};
+use super::support::OpSupport;
+use super::{
+    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError, debug_enabled,
+};
 use crate::buffer_pool::BufferPool;
-use crate::env::env_flag;
 use crate::graph::{Graph, NodeId, OperatorNode};
 use crate::timing::Instant;
 use crate::value::{DataType, Value};
 
 mod operators;
 use operators::{Recording, WeightOffsets, Weights, check_op};
-
-/// Maximum number of compiled programs to keep for each graph.
-///
-/// This must be at least the number of programs used by each run of the graph, otherwise
-/// every run has to compile them all again. For example CLIP ViT-B/32 uses 28, because of
-/// operators which are not supported yet. The total for a process is limited by the system
-/// to about 128.
-const MAX_PROGRAMS: usize = 64;
 
 const WEIGHTS_FILE: &str = "weights.bin";
 
@@ -60,11 +54,6 @@ impl From<rten_ane::Error> for AcceleratorError {
 
 fn file_error(err: io::Error) -> AcceleratorError {
     AcceleratorError(format!("unable to write files for ANE: {err}"))
-}
-
-/// Return true if debug info should be printed.
-fn debug_enabled() -> bool {
-    env_flag("RTEN_ACCEL_DEBUG", false)
 }
 
 /// Return the directory which contains the files that programs are compiled from.
@@ -156,8 +145,7 @@ struct AneExecutor {
     /// Contains the weights file, and a directory for each program.
     dir: PathBuf,
 
-    /// Programs which are not in use, with the most recently used last.
-    programs: Mutex<Vec<CompiledProgram>>,
+    programs: ProgramCache<CompiledProgram>,
 
     /// Run operators on the ANE even if this is not worthwhile.
     always_use_ane: bool,
@@ -173,23 +161,7 @@ impl std::fmt::Debug for AneExecutor {
 
 /// Return the operators in a graph which can run on the ANE.
 fn supported_ops(graph: &Graph) -> FxHashMap<NodeId, OpSupport> {
-    let mut ops = FxHashMap::default();
-    for (op_id, node) in graph.iter() {
-        let Some(op_node) = node.as_operator() else {
-            continue;
-        };
-        match check_op(graph, op_node) {
-            Ok(support) => {
-                ops.insert(op_id, support);
-            }
-            Err(err) if debug_enabled() => {
-                eprintln!("ANE: {} unsupported: {err}", op_node.operator().name());
-            }
-            Err(_) => {}
-        }
-    }
-    promote_light_ops(graph, &mut ops, |support| support);
-    ops
+    recording::supported_ops(graph, "ANE", |op_node| check_op(graph, op_node))
 }
 
 /// Return true if any operators are worth running on the ANE.
@@ -221,7 +193,7 @@ impl AneExecutor {
             ops,
             weights: weights.offsets(),
             dir,
-            programs: Mutex::new(Vec::new()),
+            programs: ProgramCache::new(),
             always_use_ane: false,
         })
     }
@@ -233,11 +205,8 @@ impl AneExecutor {
         inputs: &[Var],
         outputs: &[Var],
     ) -> Result<CompiledProgram, AcceleratorError> {
-        {
-            let mut programs = self.programs.lock().unwrap();
-            if let Some(index) = programs.iter().position(|program| program.text == text) {
-                return Ok(programs.remove(index));
-            }
+        if let Some(program) = self.programs.take(|program| program.text == text) {
+            return Ok(program);
         }
 
         let start = Instant::now();
@@ -279,16 +248,6 @@ impl AneExecutor {
             );
         }
         Ok(CompiledProgram { text, program })
-    }
-
-    /// Make a program available to use again.
-    fn return_program(&self, program: CompiledProgram) {
-        let mut programs = self.programs.lock().unwrap();
-        programs.push(program);
-        let removed = (programs.len() > MAX_PROGRAMS).then(|| programs.remove(0));
-        // Release the lock before unloading the program.
-        drop(programs);
-        drop(removed);
     }
 }
 
@@ -349,7 +308,7 @@ impl AneRun<'_> {
             self.results
                 .insert(id, Tensor::from_data(&output.shape, data));
         }
-        self.executor.return_program(compiled);
+        self.executor.programs.put(compiled);
 
         if self.debug {
             eprintln!(

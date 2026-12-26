@@ -891,6 +891,9 @@ dependencies = [
 [[package]]
 name = "rten-ane"
 version = "0.28.0"
+dependencies = [
+ "rten-base",
+]
 
 [[package]]
 name = "rten-base"
@@ -1051,6 +1054,7 @@ dependencies = [
  "objc2-metal",
  "objc2-metal-performance-shaders",
  "objc2-metal-performance-shaders-graph",
+ "rten-base",
 ]
 
 [[package]]

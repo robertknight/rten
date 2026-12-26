@@ -19,11 +19,11 @@ use objc2_metal_performance_shaders_graph::{
 };
 
 use crate::Error;
-use crate::f16::{f16_to_f32, f32_to_f16};
 use crate::graph::{
     BinaryOp, ConvParams, Graph, GruDirection, Op, PoolKind, PoolParams, ReduceOp, ResizeMode,
     UnaryOp, Var,
 };
+use rten_base::f16::{f16_to_f32, f32_to_f16};
 
 type Tensor = Retained<MPSGraphTensor>;
 
