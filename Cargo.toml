@@ -15,6 +15,7 @@ members = [
   "crates/rten-imageio",
   "crates/rten-imageproc",
   "crates/rten-model-file",
+  "crates/rten-mpsgraph",
   "crates/rten-onnx",
   "crates/rten-parallel",
   "crates/rten-sequence",

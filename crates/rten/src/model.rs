@@ -9,7 +9,7 @@ use std::fs::File;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
-#[cfg(any(feature = "ane", feature = "gpu"))]
+#[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
 use crate::accel::BackendOptions;
 use crate::constant_storage::ConstantStorage;
 use crate::env::str_as_bool;
@@ -680,7 +680,7 @@ pub struct ModelOptions {
     prepack_weights: bool,
     external_data: HashMap<String, Arc<ConstantStorage>>,
     infer_shapes: ShapeInferenceMode,
-    #[cfg(any(feature = "ane", feature = "gpu"))]
+    #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
     backend: Option<BackendOptions>,
 }
 
@@ -701,7 +701,7 @@ impl ModelOptions {
             prepack_weights: false,
             external_data: HashMap::new(),
             infer_shapes: ShapeInferenceMode::On,
-            #[cfg(any(feature = "ane", feature = "gpu"))]
+            #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
             backend: None,
         }
     }
@@ -757,7 +757,7 @@ impl ModelOptions {
     ///
     /// The rest of the model runs on the CPU, as does the whole model if the backend is
     /// not available. Loading fails if there is not enough GPU memory for the weights.
-    #[cfg(any(feature = "ane", feature = "gpu"))]
+    #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
     pub fn backend(&mut self, options: BackendOptions) -> &mut Self {
         self.backend = Some(options);
         self
@@ -768,7 +768,7 @@ impl ModelOptions {
     /// `model_files` contains the files that the graph was loaded from, or is empty if it
     /// was loaded from memory.
     #[cfg_attr(
-        not(any(feature = "ane", feature = "gpu")),
+        not(any(feature = "ane", feature = "gpu", feature = "mpsgraph")),
         allow(unused_mut, unused_variables)
     )]
     fn accelerate_graph(
@@ -776,7 +776,7 @@ impl ModelOptions {
         mut graph: Graph,
         model_files: &[PathBuf],
     ) -> Result<Graph, LoadError> {
-        #[cfg(any(feature = "ane", feature = "gpu"))]
+        #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
         if let Some(options) = &self.backend {
             crate::accel::accelerate_graph(&mut graph, options, model_files)
                 .map_err(LoadErrorImpl::AcceleratorError)?;

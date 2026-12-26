@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-#[cfg(any(feature = "ane", feature = "gpu"))]
+#[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
 use crate::accel::AcceleratorError;
 use crate::graph::DuplicateNodeName;
 use crate::optimize::OptimizeError;
@@ -151,7 +151,7 @@ pub(crate) enum LoadErrorImpl {
     FormatNotEnabled,
 
     /// Preparing to run the graph on an accelerator failed.
-    #[cfg(any(feature = "ane", feature = "gpu"))]
+    #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
     AcceleratorError(AcceleratorError),
 }
 
@@ -176,7 +176,7 @@ impl LoadErrorImpl {
             #[cfg(feature = "onnx_format")]
             Self::ExternalDataError(_) => Kind::ExternalDataError,
             Self::FormatNotEnabled => Kind::FormatNotEnabled,
-            #[cfg(any(feature = "ane", feature = "gpu"))]
+            #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
             Self::AcceleratorError(_) => Kind::AcceleratorError,
         }
     }
@@ -194,7 +194,7 @@ impl LoadErrorImpl {
             #[cfg(feature = "onnx_format")]
             Self::ExternalDataError(err) => Some(err.as_ref()),
             Self::FormatNotEnabled => None,
-            #[cfg(any(feature = "ane", feature = "gpu"))]
+            #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
             Self::AcceleratorError(err) => Some(err),
         }
     }
@@ -219,7 +219,7 @@ impl Display for LoadErrorImpl {
             Self::FormatNotEnabled => {
                 write!(f, "rten was built without support for this model format")
             }
-            #[cfg(any(feature = "ane", feature = "gpu"))]
+            #[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
             Self::AcceleratorError(e) => write!(f, "accelerator error: {e}"),
         }
     }

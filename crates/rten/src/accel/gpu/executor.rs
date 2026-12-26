@@ -533,7 +533,7 @@ mod tests {
                 let name = case.name;
                 let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph)
                     .unwrap_or_else(|err| panic!("{name}: {err}"));
-                check_op_case(Arc::new(executor), case);
+                check_op_case(Arc::new(executor), case, 1e-4);
             }
         }
     }

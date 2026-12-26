@@ -60,9 +60,9 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on an accelerator using "ane", "cuda", "metal" or "vulkan", or "auto" to use the first type of GPU that is available.
+    /// run supported parts of the model on an accelerator using "ane", "cuda", "metal", "mpsgraph" or "vulkan", or "auto" to use the first type of GPU that is available.
     ///
-    /// Each backend requires the crate feature with the same name. "ane" is experimental.
+    /// Each backend requires the crate feature with the same name. "ane" and "mpsgraph" are experimental.
     #[argh(option)]
     backend: Option<String>,
 
@@ -477,6 +477,7 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
         feature = "ane",
         feature = "cuda",
         feature = "metal",
+        feature = "mpsgraph",
         feature = "vulkan"
     )),
     allow(unused_variables)
@@ -486,6 +487,7 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
         feature = "ane",
         feature = "cuda",
         feature = "metal",
+        feature = "mpsgraph",
         feature = "vulkan"
     ))]
     use rten::{Backend, BackendOptions};
@@ -493,6 +495,7 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
         feature = "ane",
         feature = "cuda",
         feature = "metal",
+        feature = "mpsgraph",
         feature = "vulkan"
     ))]
     let options = BackendOptions::new().tf32(tf32);
@@ -507,6 +510,8 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
         "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
         #[cfg(feature = "metal")]
         "metal" => model_opts.backend(options.backend(Backend::Metal)),
+        #[cfg(feature = "mpsgraph")]
+        "mpsgraph" => model_opts.backend(options.backend(Backend::MpsGraph)),
         #[cfg(feature = "vulkan")]
         "vulkan" => model_opts.backend(options.backend(Backend::Vulkan)),
         "auto" => {
@@ -515,14 +520,14 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
                     .to_string(),
             );
         }
-        "ane" | "cuda" | "metal" | "vulkan" => {
+        "ane" | "cuda" | "metal" | "mpsgraph" | "vulkan" => {
             return Err(format!(
                 "`--backend {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --backend argument. Valid options are \"auto\", \"ane\", \"cuda\", \"metal\" or \"vulkan\""
+                "Invalid --backend argument. Valid options are \"auto\", \"ane\", \"cuda\", \"metal\", \"mpsgraph\" or \"vulkan\""
                     .to_string(),
             );
         }

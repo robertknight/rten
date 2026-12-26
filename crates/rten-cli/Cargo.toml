@@ -30,6 +30,7 @@ rten-testing = { path = "../rten-testing" }
 ane = ["rten/ane"]
 cuda = ["rten/cuda"]
 metal = ["rten/metal"]
+mpsgraph = ["rten/mpsgraph"]
 rten_format = ["rten/rten_format"]
 vulkan = ["rten/vulkan"]
 

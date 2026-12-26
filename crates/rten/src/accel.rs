@@ -23,13 +23,17 @@ use crate::value::{DataType, Value, ValueView};
 
 #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
 mod ane;
-#[cfg(any(feature = "ane", feature = "gpu"))]
+#[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
 mod backend;
-#[cfg(any(feature = "ane", feature = "gpu"))]
+#[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
 pub use backend::{Backend, BackendOptions, accelerate_graph};
 #[cfg(any(
     feature = "gpu",
-    all(feature = "ane", target_os = "macos", target_arch = "aarch64")
+    all(
+        any(feature = "ane", feature = "mpsgraph"),
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
 ))]
 mod einsum;
 #[cfg(feature = "gpu")]
@@ -39,12 +43,24 @@ mod einsum;
     allow(dead_code)
 )]
 mod gpu;
+#[cfg(all(feature = "mpsgraph", target_os = "macos", target_arch = "aarch64"))]
+mod mpsgraph;
 #[cfg(any(
     feature = "gpu",
-    all(feature = "ane", target_os = "macos", target_arch = "aarch64")
+    all(
+        any(feature = "ane", feature = "mpsgraph"),
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
 ))]
 mod support;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "gpu",
+        all(feature = "mpsgraph", target_os = "macos", target_arch = "aarch64")
+    )
+))]
 mod test_ops;
 
 /// A failure of an accelerator. For example, it ran out of memory.

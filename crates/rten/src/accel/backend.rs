@@ -45,6 +45,20 @@ pub enum Backend {
     #[cfg(feature = "metal")]
     Metal,
 
+    /// Use the GPU and Apple Neural Engine (ANE) in Apple Silicon Macs, via Apple's MPSGraph
+    /// framework.
+    ///
+    /// **This is experimental**. MPSGraph chooses which hardware runs each part of the model.
+    ///
+    /// The model is compiled the first time that it is run with each combination of input
+    /// shapes after it is loaded. This can take several seconds, so models whose input shapes
+    /// change every time they are run are not suitable.
+    ///
+    /// MPSGraph ends the process if it fails to compile or run part of a model, rather than
+    /// reporting an error.
+    #[cfg(feature = "mpsgraph")]
+    MpsGraph,
+
     /// Use any GPU which supports Vulkan 1.3 and the optional features that are
     /// needed.
     ///
@@ -126,6 +140,13 @@ pub fn accelerate_graph(
         Backend::Cuda => use_gpu(graph, Some(gpu::GpuBackend::Cuda)),
         #[cfg(feature = "metal")]
         Backend::Metal => use_gpu(graph, Some(gpu::GpuBackend::Metal)),
+        #[cfg(all(feature = "mpsgraph", target_os = "macos", target_arch = "aarch64"))]
+        Backend::MpsGraph => super::mpsgraph::accelerate_graph(graph),
+        #[cfg(all(
+            feature = "mpsgraph",
+            not(all(target_os = "macos", target_arch = "aarch64"))
+        ))]
+        Backend::MpsGraph => Ok(()),
         #[cfg(feature = "vulkan")]
         Backend::Vulkan => use_gpu(graph, Some(gpu::GpuBackend::Vulkan)),
     }

@@ -1,0 +1,65 @@
+[package]
+name = "rten-mpsgraph"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Experimental support for running graphs on Apple GPUs and the Neural Engine using MPSGraph"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+objc2 = "0.6.3"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSValue", "std"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.objc2-metal]
+version = "0.3.2"
+default-features = false
+features = [
+  "MTLAllocation",
+  "MTLBuffer",
+  "MTLCommandBuffer",
+  "MTLCommandQueue",
+  "MTLDevice",
+  "MTLResource",
+  "std",
+]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.objc2-metal-performance-shaders]
+version = "0.3.2"
+default-features = false
+features = ["MPSCommandBuffer", "MPSCore", "MPSCoreTypes", "std"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.objc2-metal-performance-shaders-graph]
+version = "0.3.2"
+default-features = false
+features = [
+  "MPSGraph",
+  "MPSGraphActivationOps",
+  "MPSGraphArithmeticOps",
+  "MPSGraphConvolutionOps",
+  "MPSGraphConvolutionTransposeOps",
+  "MPSGraphCore",
+  "MPSGraphDevice",
+  "MPSGraphExecutable",
+  "MPSGraphMatrixMultiplicationOps",
+  "MPSGraphMemoryOps",
+  "MPSGraphNormalizationOps",
+  "MPSGraphOperation",
+  "MPSGraphPoolingOps",
+  "MPSGraphRNNOps",
+  "MPSGraphReductionOps",
+  "MPSGraphResizeOps",
+  "MPSGraphTensor",
+  "MPSGraphTensorData",
+  "MPSGraphTensorShapeOps",
+  "objc2-metal-performance-shaders",
+  "std",
+]
+
+[lints.clippy]
+uninlined_format_args = "allow"

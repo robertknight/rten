@@ -788,7 +788,13 @@ pub fn check_invalid_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut
 }
 
 /// Run a test case and compare the results with the CPU.
-pub fn check_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }: Case) {
+///
+/// `tolerance` is the maximum difference between values.
+pub fn check_op_case(
+    accelerator: Arc<dyn Accelerator>,
+    Case { name, mut graph }: Case,
+    tolerance: f32,
+) {
     let input_names: Vec<Option<String>> = graph
         .input_ids()
         .iter()
@@ -822,7 +828,7 @@ pub fn check_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }
         let expected = run(&tensors, None);
         assert_eq!(outputs.len(), expected.len());
         for (output, expected) in outputs.into_iter().zip(expected) {
-            expect_equal_with_tolerance(&output, &expected, 1e-4, 0.)
+            expect_equal_with_tolerance(&output, &expected, tolerance, 0.)
                 .unwrap_or_else(|err| panic!("{name}: {err} for size {size}"));
         }
     }

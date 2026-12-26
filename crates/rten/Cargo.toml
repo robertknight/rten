@@ -36,6 +36,7 @@ typeid = { workspace = true}
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 rten-ane = { path = "../rten-ane", version = "0.28.0", optional = true }
+rten-mpsgraph = { path = "../rten-mpsgraph", version = "0.28.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rten-metal = { path = "../rten-metal", version = "0.28.0", optional = true }
@@ -63,6 +64,9 @@ contrib = ["onnx_format"]
 cuda = ["dep:rten-cuda", "gpu"]
 # Enable running models on the GPU on macOS, using Metal.
 metal = ["dep:rten-metal", "gpu"]
+# Enable running models on the GPU and Neural Engine on macOS, using MPSGraph. This is
+# experimental.
+mpsgraph = ["dep:rten-mpsgraph"]
 # Enable running models on GPUs which support Vulkan 1.3.
 vulkan = ["dep:rten-vulkan", "gpu"]
 # Code that is shared by GPU backends. This is enabled by the features for each

@@ -192,7 +192,7 @@ mod wasm_api;
 
 pub mod ops;
 
-#[cfg(any(feature = "ane", feature = "gpu"))]
+#[cfg(any(feature = "ane", feature = "gpu", feature = "mpsgraph"))]
 pub use accel::{Backend, BackendOptions};
 pub use buffer_pool::{BufferPool, ExtractBuffer, PoolRef};
 pub use graph::{Dimension, NodeId, RunError, RunErrorKind, RunOptions};
