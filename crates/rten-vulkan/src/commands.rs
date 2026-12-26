@@ -2,7 +2,8 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use ash::vk;
-use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col};
+use rten_gpu::util::{HostMemory, Staging, Timer, conv_with_im2col, finish_matmul};
+use rten_gpu::winograd::{conv_winograd, use_winograd};
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul, Params,
 };
@@ -531,6 +532,10 @@ unsafe impl Commands for VulkanCommands<'_> {
         true
     }
 
+    fn supports_combined_ops(&self) -> bool {
+        true
+    }
+
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
         let params = &op.params;
         let grid = [
@@ -549,11 +554,17 @@ unsafe impl Commands for VulkanCommands<'_> {
             grid.map(|size| size as u32),
             grid.iter().product(),
             MATMUL_WORKGROUP_SIZE,
-        )
+        )?;
+        // Safety: The caller ensures that this is safe.
+        unsafe { finish_matmul(self, op) }
     }
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
         let device = self.device;
+        if use_winograd(op) {
+            // Safety: The caller ensures that this is safe.
+            return unsafe { conv_winograd(self, device, op, pool) };
+        }
         // Safety: The caller ensures that this is safe.
         unsafe { conv_with_im2col(self, device, op, pool) }
     }

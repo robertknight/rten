@@ -1142,6 +1142,168 @@ kernel void layer_norm(
     }
 }
 
+FUNCTION float matmul_output_erf(float x) {
+    float y = 0.0f;
+    float y_ = 0.0f;
+    float x_abs = abs(x);
+    float square = x * x;
+    if (x_abs > 0.9277344f) {
+        float high = fma(x_abs, -1.7285347e-5f, 0.00038319713f);
+        float low = fma(x_abs, -0.0038839644f, 0.024254622f);
+        y = fma(high, square, low);
+        y = fma(y, x_abs, -0.10677788f);
+        y = fma(y, x_abs, -0.6348467f);
+        y = fma(y, x_abs, -0.12871751f);
+        y = 1.0f - exp(fma(y, x_abs, -x_abs));
+        return x < 0.0f ? -y : y;
+    }
+    y_ = fma(square, -0.0005967617f, 0.0049911942f);
+    y_ = fma(y_, square, -0.026768135f);
+    y_ = fma(y_, square, 0.112819925f);
+    y_ = fma(y_, square, -0.37612534f);
+    y_ = fma(y_, square, 0.12837917f);
+    return fma(y_, x, x);
+}
+
+FUNCTION float matmul_output_sin_cos(float x, float quadrant) {
+    float r = 0.0f;
+    float s = 0.0f;
+    float c = 0.0f;
+    float n = rint(x * 0.63661975f);
+    r = fma(n, -1.5703125f, x);
+    r = fma(n, -0.0004837513f, r);
+    r = fma(n, -7.54979e-8f, r);
+    float square = r * r;
+    s = fma(square, 2.8656796e-6f, -0.00019855992f);
+    s = fma(s, square, 0.008333386f);
+    s = fma(s, square, -0.16666667f);
+    s = fma(s, square * r, r);
+    c = fma(square, 2.4467707e-5f, -0.001388773f);
+    c = fma(c, square, 0.041666657f);
+    c = fma(c, square, -0.5f);
+    c = fma(c, square, 1.0f);
+    float sum = n + quadrant;
+    float q = sum - 4.0f * floor(sum * 0.25f);
+    bool is_even = floor(q * 0.5f) == q * 0.5f;
+    float value = is_even ? s : c;
+    return q < 2.0f ? value : -value;
+}
+
+FUNCTION float matmul_output_safe_tanh(float x) {
+    return tanh(min(max(x, -20.0f), 20.0f));
+}
+
+FUNCTION float matmul_output_apply_unary(int op, float x, float arg0, float arg1) {
+    switch (op) {
+        case 1: {
+            float v0 = matmul_output_erf(x);
+            return v0;
+        }
+        case 2: {
+            return exp(x);
+        }
+        case 3: {
+            float v1 = matmul_output_erf(x * 0.70710677f);
+            return x * 0.5f * (1.0f + v1);
+        }
+        case 4: {
+            float y = 0.7978846f * (x + 0.044715f * x * x * x);
+            float v2 = matmul_output_safe_tanh(y);
+            return 0.5f * x * (1.0f + v2);
+        }
+        case 5: {
+            return -x;
+        }
+        case 6: {
+            return max(x, 0.0f);
+        }
+        case 7: {
+            return 1.0f / (1.0f + exp(-x));
+        }
+        case 8: {
+            return x / (1.0f + exp(-x));
+        }
+        case 9: {
+            return sqrt(x);
+        }
+        case 10: {
+            float v3 = matmul_output_safe_tanh(x);
+            return v3;
+        }
+        case 11: {
+            return abs(x);
+        }
+        case 12: {
+            float v4 = matmul_output_sin_cos(x, 1.0f);
+            return v4;
+        }
+        case 13: {
+            float v5 = matmul_output_sin_cos(x, 0.0f);
+            return v5;
+        }
+        case 14: {
+            return log(x);
+        }
+        case 15: {
+            return 1.0f / x;
+        }
+        case 16: {
+            return ceil(x);
+        }
+        case 17: {
+            return floor(x);
+        }
+        case 18: {
+            return max(x, 0.0f) + log(1.0f + exp(-abs(x)));
+        }
+        case 19: {
+            return x * min(max(x / 6.0f + 0.5f, 0.0f), 1.0f);
+        }
+        case 20: {
+            return x < 0.0f ? x * arg0 : x;
+        }
+        case 21: {
+            return min(max(x, arg0), arg1);
+        }
+        case 22: {
+            return min(max(x * arg0 + arg1, 0.0f), 1.0f);
+        }
+        case 23: {
+            return x < 0.0f ? arg0 * (exp(x) - 1.0f) : x;
+        }
+        case 24: {
+            return x / (1.0f + exp(-arg0 * x));
+        }
+        default: {
+            return x;
+        }
+    }
+}
+
+kernel void matmul_output(
+    Floats products [[buffer(0)]],
+    Floats bias [[buffer(1)]],
+    Floats addend [[buffer(2)]],
+    OutFloats result [[buffer(3)]],
+    constant MatMulOutputParams& params [[buffer(4)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+    float value = 0.0f;
+    uint index = (pos.z * params.rows + pos.y) * params.cols + pos.x;
+    value = products[index];
+    if ((VARIANT & 1) != 0) {
+        value = value + bias[pos.y];
+    }
+    if ((VARIANT & 2) != 0) {
+        value = value + bias[pos.x];
+    }
+    if ((VARIANT & 4) != 0) {
+        value = value + addend[index];
+    }
+    float v0 = matmul_output_apply_unary(VARIANT >> 8u, value, params.args[0], params.args[1]);
+    result[index] = v0;
+}
+
 kernel void winograd_weights(
     Floats weights [[buffer(0)]],
     OutFloats result [[buffer(1)]],

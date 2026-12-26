@@ -15,7 +15,7 @@ macro_rules! shaders {
 }
 
 /// Names and SPIR-V code of kernels, in alphabetical order.
-const SHADERS: [(&str, &[u8]); 19] = shaders![
+const SHADERS: [(&str, &[u8]); 20] = shaders![
     "binary",
     "col2im",
     "conv_depthwise",
@@ -26,6 +26,7 @@ const SHADERS: [(&str, &[u8]); 19] = shaders![
     "im2col",
     "layer_norm",
     "matmul",
+    "matmul_output",
     "pool",
     "reduce",
     "resize_linear",

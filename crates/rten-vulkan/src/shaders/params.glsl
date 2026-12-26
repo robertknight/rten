@@ -107,6 +107,11 @@ struct GruParams {
     uint step;
     uint reverse_dirs;
 };
+struct MatMulOutputParams {
+    uint rows;
+    uint cols;
+    float args[2];
+};
 struct WinogradParams {
     uint in_channels;
     uint out_channels;

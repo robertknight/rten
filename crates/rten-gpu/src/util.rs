@@ -2,8 +2,19 @@
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias};
+use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
-use crate::interface::{IM2COL, MatMulParams};
+use crate::interface::{IM2COL, MATMUL_OUTPUT, MatMulOutputParams, MatMulParams};
+
+/// Flag for the `matmul_output` kernel, indicating that there is a bias for each row.
+pub(crate) const MATMUL_HAS_ROW_BIAS: i32 = 1;
+
+/// Flag for the `matmul_output` kernel, indicating that there is a bias for each column.
+pub(crate) const MATMUL_HAS_COLUMN_BIAS: i32 = 2;
+
+/// Flag for the `matmul_output` kernel, indicating that there is a tensor to add to the
+/// output.
+pub(crate) const MATMUL_HAS_ADDEND: i32 = 4;
 
 /// Measures the time spent on commands with each label.
 ///
@@ -174,6 +185,41 @@ impl<M: HostMemory> Staging<M> {
         self.buffers.drain(..self.buffers.len().saturating_sub(1));
         self.used = 0;
     }
+}
+
+/// Apply the bias, addend and activation of a matrix multiplication to its output, which
+/// must contain `a @ b * alpha`.
+///
+/// This does nothing if there are none of these.
+///
+/// # Safety
+///
+/// See [`Commands::matmul`].
+pub unsafe fn finish_matmul(commands: &mut dyn Commands, op: &MatMul) -> Result<(), GpuError> {
+    if op.bias.is_none() && op.addend.is_none() && op.activation == UnaryOp::Identity {
+        return Ok(());
+    }
+    // Pass any buffer in place of the bias and addend if they are not used.
+    let (mut variant, bias) = match op.bias {
+        Some(MatMulBias::Rows(bias)) => (MATMUL_HAS_ROW_BIAS, bias),
+        Some(MatMulBias::Columns(bias)) => (MATMUL_HAS_COLUMN_BIAS, bias),
+        None => (0, op.out),
+    };
+    if op.addend.is_some() {
+        variant |= MATMUL_HAS_ADDEND;
+    }
+    variant |= op.activation.code() << 8;
+    let MatMulParams { rows, cols, .. } = op.params;
+    let params = MatMulOutputParams {
+        rows,
+        cols,
+        args: op.activation.args(),
+    };
+    let grid = Grid::Elements([cols as usize, rows as usize, op.params.batch_size()]);
+    let buffers = [op.out, bias, op.addend.unwrap_or(op.out), op.out];
+    // Safety: The grid covers the elements of the output. Each thread reads and then writes
+    // one of them. The caller ensures that the buffers are valid.
+    unsafe { MATMUL_OUTPUT.dispatch(commands, variant, buffers, &params, grid) }
 }
 
 /// Compute a convolution using a matrix multiplication.

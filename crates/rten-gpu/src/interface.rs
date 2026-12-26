@@ -301,6 +301,15 @@ params! {
         pub args: [f32; N_ARGS],
     }
 
+    /// Parameters for the operations after a matrix multiplication.
+    pub(crate) struct MatMulOutputParams {
+        pub rows: u32,
+        pub cols: u32,
+
+        /// Additional parameters used by some activations. See [`UnaryOp::args`].
+        pub args: [f32; N_ARGS],
+    }
+
     /// Parameters for one time step of a GRU.
     pub(crate) struct GruParams {
         pub seq_len: u32,
@@ -463,6 +472,11 @@ pub(crate) const SOFTMAX: KernelDef<SoftmaxParams, 3> =
     KernelDef::new("softmax", Rows, [Floats, Floats, OutFloats]);
 pub(crate) const LAYER_NORM: KernelDef<LayerNormParams, 4> =
     KernelDef::new("layer_norm", Rows, [Floats, Floats, Floats, OutFloats]);
+pub(crate) const MATMUL_OUTPUT: KernelDef<MatMulOutputParams, 4> = KernelDef::new(
+    "matmul_output",
+    Elements,
+    [Floats, Floats, Floats, OutFloats],
+);
 pub(crate) const WINOGRAD_WEIGHTS: KernelDef<WinogradParams, 2> =
     KernelDef::new("winograd_weights", Elements, [Floats, OutFloats]);
 pub(crate) const WINOGRAD_INPUT: KernelDef<WinogradParams, 2> =
@@ -500,6 +514,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
         REDUCE.signature(),
         SOFTMAX.signature(),
         LAYER_NORM.signature(),
+        MATMUL_OUTPUT.signature(),
         WINOGRAD_WEIGHTS.signature(),
         WINOGRAD_INPUT.signature(),
         WINOGRAD_OUTPUT.signature(),
@@ -511,7 +526,7 @@ pub fn kernel_signatures() -> Vec<KernelSignature> {
 /// The rten-wgsl crate translates these to the languages used by each backend. Run its
 /// tests with the environment variable `RTEN_UPDATE_KERNELS=1` after changing them.
 #[cfg(feature = "testing")]
-pub fn wgsl_sources() -> [String; 18] {
+pub fn wgsl_sources() -> [String; 19] {
     let header = wgsl_header();
     [
         concat!(
@@ -553,6 +568,10 @@ pub fn wgsl_sources() -> [String; 18] {
             include_str!("wgsl/layer_norm.wgsl")
         ),
         concat!(
+            include_str!("wgsl/unary_ops.wgsl"),
+            include_str!("wgsl/matmul_output.wgsl")
+        ),
+        concat!(
             include_str!("wgsl/winograd.wgsl"),
             include_str!("wgsl/winograd_weights.wgsl")
         ),
@@ -578,6 +597,7 @@ fn wgsl_header() -> String {
         GRU_HAS_BIAS, PoolOp,
     };
     use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+    use crate::util::{MATMUL_HAS_ADDEND, MATMUL_HAS_COLUMN_BIAS, MATMUL_HAS_ROW_BIAS};
     use crate::winograd::{WINOGRAD_HAS_ADDEND, WINOGRAD_HAS_BIAS};
 
     // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
@@ -634,6 +654,9 @@ fn wgsl_header() -> String {
         .code()
     };
     let flags = [
+        ("MATMUL_HAS_ROW_BIAS", MATMUL_HAS_ROW_BIAS),
+        ("MATMUL_HAS_COLUMN_BIAS", MATMUL_HAS_COLUMN_BIAS),
+        ("MATMUL_HAS_ADDEND", MATMUL_HAS_ADDEND),
         ("LAYER_NORM_HAS_SCALE", layer_norm(true, false, false)),
         ("LAYER_NORM_HAS_BIAS", layer_norm(false, true, false)),
         ("LAYER_NORM_RMS", layer_norm(false, false, true)),
@@ -676,7 +699,7 @@ const DEPTHWISE_MAX_TILED_KERNEL: u32 = {DEPTHWISE_MAX_TILED_KERNEL};
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 15] {
+fn param_sources() -> [(String, String); 16] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -697,6 +720,7 @@ fn param_sources() -> [(String, String); 15] {
         SoftmaxParams,
         LayerNormParams,
         GruParams,
+        MatMulOutputParams,
         WinogradParams,
     ]
 }
