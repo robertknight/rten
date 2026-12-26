@@ -36,6 +36,9 @@ constant bool PARTIAL_DEPTH = VARIANT & 16;
 constant bool HAS_ROW_BIAS = VARIANT & 32;
 constant bool HAS_COL_BIAS = VARIANT & 64;
 
+// True if a tensor with the same shape as a matmul's output is added to it.
+constant bool HAS_ADDEND = VARIANT & 128;
+
 // A `UnaryOp` which is applied to a matmul's output. This is zero if there isn't one.
 constant int ACTIVATION = VARIANT >> 8;
 
@@ -155,7 +158,7 @@ static void multiply_add(
     }
 }
 
-// Compute `activation(a @ b * alpha + bias)`.
+// Compute `activation(a @ b * alpha + bias + addend)`.
 //
 // Each threadgroup computes a 16x32 tile of the output using 8x8 matrices. The
 // depth dimension is divided between the SIMD groups in the threadgroup. This
@@ -170,7 +173,8 @@ kernel void matmul(
     device const float* b [[buffer(1)]],
     device float* out [[buffer(2)]],
     device const float* bias [[buffer(3)]],
-    constant MatMulKernelParams& kernel_params [[buffer(4)]],
+    device const float* addend [[buffer(4)]],
+    constant MatMulKernelParams& kernel_params [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]
@@ -185,7 +189,9 @@ kernel void matmul(
     threadgroup float4* b_block = temp[simd_group];
 
     uint batch = group.z;
-    out += ulong(batch) * params.rows * params.cols;
+    ulong out_offset = ulong(batch) * params.rows * params.cols;
+    out += out_offset;
+    addend += out_offset;
     for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
         uint index = batch % params.batch_shape[dim];
         a += index * params.a_batch_strides[dim];
@@ -325,7 +331,7 @@ kernel void matmul(
     }
 
     bool full_tile = (group.y + 1) * MR * BLOCK <= params.rows && (group.x + 1) * NR * BLOCK <= params.cols;
-    if (N_SIMD_GROUPS == 1 && full_tile && params.alpha == 1.0f && !HAS_ROW_BIAS && !HAS_COL_BIAS && ACTIVATION == 0) {
+    if (N_SIMD_GROUPS == 1 && full_tile && params.alpha == 1.0f && !HAS_ROW_BIAS && !HAS_COL_BIAS && !HAS_ADDEND && ACTIVATION == 0) {
         for (uint r = 0; r < MR; r++) {
             for (uint c = 0; c < NR; c++) {
                 device float* dest = out + ulong(rows[r].start) * params.cols + cols[c].start;
@@ -365,6 +371,9 @@ kernel void matmul(
         if (HAS_COL_BIAS) {
             sum += load_row4(bias, col, params.cols, 1, true);
         }
+        if (HAS_ADDEND) {
+            sum += load_row4(addend + ulong(row) * params.cols, col, params.cols, 1, true);
+        }
         sum = apply_activation(sum, kernel_params);
         device float* dest = out + ulong(row) * params.cols + col;
         if (col >= cols[c].first_new && col + 4 <= params.cols) {
@@ -389,7 +398,7 @@ template [[host_name("matmul_4")]] kernel decltype(matmul<4>) matmul<4>;
 // Number of SIMD groups in each threadgroup in `matmul_few_rows`.
 constant constexpr uint FEW_ROWS_SIMD_GROUPS = 16;
 
-// Compute `activation(a @ b * alpha + bias)`, where `a` has few rows and either the rows or the
+// Compute `activation(a @ b * alpha + bias + addend)`, where `a` has few rows and either the rows or the
 // columns of `b` are contiguous.
 //
 // Each element of `b` is used few times, so the speed depends on how fast it can
@@ -400,7 +409,8 @@ kernel void matmul_few_rows(
     device const float* b [[buffer(1)]],
     device float* out [[buffer(2)]],
     device const float* bias [[buffer(3)]],
-    constant MatMulKernelParams& kernel_params [[buffer(4)]],
+    device const float* addend [[buffer(4)]],
+    constant MatMulKernelParams& kernel_params [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint width [[threads_per_simdgroup]],
@@ -408,7 +418,9 @@ kernel void matmul_few_rows(
 ) {
     constant MatMulParams& params = kernel_params.matmul;
     uint batch = group.z;
-    out += (ulong(batch) * params.rows + group.y) * params.cols;
+    ulong out_offset = (ulong(batch) * params.rows + group.y) * params.cols;
+    out += out_offset;
+    addend += out_offset;
     for (int dim = 0; dim < MAX_DIMS - 2; dim++) {
         uint index = batch % params.batch_shape[dim];
         a += index * params.a_batch_strides[dim];
@@ -446,6 +458,9 @@ kernel void matmul_few_rows(
             if (HAS_COL_BIAS) {
                 acc += load_row4(bias, col, params.cols, 1, true);
             }
+            if (HAS_ADDEND) {
+                acc += load_row4(addend, col, params.cols, 1, true);
+            }
             acc = apply_activation(acc, kernel_params);
             for (uint i = 0; i < n_cols; i++) {
                 out[col + i] = acc[i];
@@ -471,6 +486,9 @@ kernel void matmul_few_rows(
     }
     if (HAS_COL_BIAS) {
         acc += bias[col];
+    }
+    if (HAS_ADDEND) {
+        acc += addend[col];
     }
     if (lane == 0) {
         out[col] = apply_activation(acc, kernel_params);

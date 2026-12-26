@@ -1,12 +1,13 @@
 // Transform the products of a Winograd convolution into tiles of the `[N, C, H, W]`
-// output, and apply a bias and activation.
+// output, add a bias and another tensor, and apply an activation.
 //
-// `products` is a `[36, C, n_tiles]` tensor. `VARIANT` contains a flag in the low 8 bits
-// which is set if there is a bias, and a `UnaryOp` in the others.
+// `products` is a `[36, C, n_tiles]` tensor. `VARIANT` contains `WINOGRAD_*` flags in the low
+// 8 bits, and a `UnaryOp` in the others. `addend` has the same shape as the output.
 
 @group(0) @binding(0) var<storage, read> products: array<f32>;
 @group(0) @binding(1) var<storage, read> bias: array<f32>;
-@group(0) @binding(2) var<storage, read_write> result: array<f32>;
+@group(0) @binding(2) var<storage, read> addend: array<f32>;
+@group(0) @binding(3) var<storage, read_write> result: array<f32>;
 @group(1) @binding(0) var<storage, read> params: WinogradParams;
 
 @compute @workgroup_size(WORKGROUP_SIZE)
@@ -66,8 +67,12 @@ fn winograd_output(@builtin(global_invocation_id) pos: vec3<u32>) {
         let out_start = image_start + (out_y + y) * params.out_w + out_x;
         for (var x = 0u; x < OUT_SIZE; x++) {
             if out_x + x < params.out_w {
+                var value = row[x] + offset;
+                if (VARIANT & WINOGRAD_HAS_ADDEND) != 0 {
+                    value += addend[out_start + x];
+                }
                 result[out_start + x] =
-                    apply_unary(VARIANT >> 8, row[x] + offset, params.args[0], params.args[1]);
+                    apply_unary(VARIANT >> 8, value, params.args[0], params.args[1]);
             }
         }
     }

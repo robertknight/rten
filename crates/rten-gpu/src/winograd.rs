@@ -17,6 +17,10 @@ use crate::interface::{
 /// Flag for the kernel which transforms the output, indicating that there is a bias.
 pub(crate) const WINOGRAD_HAS_BIAS: i32 = 1;
 
+/// Flag for the kernel which transforms the output, indicating that there is a tensor to add
+/// to the output.
+pub(crate) const WINOGRAD_HAS_ADDEND: i32 = 2;
+
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;
 
@@ -133,10 +137,12 @@ pub unsafe fn conv_winograd(
     // `pool`. The caller ensures that `op.weights` is valid.
     unsafe { WINOGRAD_WEIGHTS.dispatch(commands, 0, [op.weights, weights], &params, grid) }?;
 
-    let output_variant =
-        (op.bias.is_some() as i32 * WINOGRAD_HAS_BIAS) | (op.activation.code() << 8);
-    // Pass any buffer in place of the bias if there isn't one.
+    let output_variant = (op.bias.is_some() as i32 * WINOGRAD_HAS_BIAS)
+        | (op.addend.is_some() as i32 * WINOGRAD_HAS_ADDEND)
+        | (op.activation.code() << 8);
+    // Pass any buffer in place of the bias and addend if they are not used.
     let bias = op.bias.unwrap_or(op.input);
+    let addend = op.addend.unwrap_or(op.input);
     for first_tile in (0..total_tiles).step_by(chunk_tiles) {
         let n_tiles = chunk_tiles.min(total_tiles - first_tile);
         params.first_tile = first_tile as u32;
@@ -146,6 +152,7 @@ pub unsafe fn conv_winograd(
             b: input,
             out: products,
             bias: None,
+            addend: None,
             activation: UnaryOp::Identity,
             params: MatMulParams {
                 alpha: 1.,
@@ -161,7 +168,7 @@ pub unsafe fn conv_winograd(
         };
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
-        let output_buffers = [products, bias, op.out];
+        let output_buffers = [products, bias, addend, op.out];
         // Safety: `input` and `products` have 36 elements for each position in the grids, and
         // are kept alive by `pool`. Kernels only access parts of tiles which are inside the
         // images. The caller ensures that the other buffers are valid.
@@ -270,6 +277,7 @@ mod tests {
                 weights: buffer,
                 out: buffer,
                 bias: None,
+                addend: None,
                 activation: UnaryOp::Identity,
                 batch: 1,
                 groups,

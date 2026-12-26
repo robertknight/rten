@@ -131,6 +131,10 @@ pub struct MatMul<'a> {
 
     pub bias: Option<MatMulBias<'a>>,
 
+    /// Contiguous tensor with the same shape as the output, which is added to it before
+    /// applying the activation.
+    pub addend: Option<BufferSlice<'a>>,
+
     /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
     pub activation: UnaryOp,
     pub params: MatMulParams,
@@ -149,6 +153,10 @@ pub struct Conv<'a> {
     /// Contiguous values to add to each output channel. This must be `None` if there
     /// are several groups.
     pub bias: Option<BufferSlice<'a>>,
+
+    /// Contiguous tensor with the same shape as the output, which is added to it before
+    /// applying the activation.
+    pub addend: Option<BufferSlice<'a>>,
 
     /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
     pub activation: UnaryOp,
@@ -240,9 +248,9 @@ pub unsafe trait Commands {
     /// size and `[row, column]` strides.
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
 
-    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a bias
-    /// and activation. If not, callers must apply these separately.
-    fn supports_bias_and_activation(&self) -> bool {
+    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a bias,
+    /// addend and activation. If not, callers must apply these separately.
+    fn supports_combined_ops(&self) -> bool {
         false
     }
 

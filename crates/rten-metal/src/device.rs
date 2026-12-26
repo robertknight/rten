@@ -306,13 +306,17 @@ fn matmul_kernel(
 }
 
 /// Return the flags for the bias and activation in matmul kernels.
-fn bias_and_activation_flags(bias: Option<MatMulBias>, activation: UnaryOp) -> i32 {
+fn combined_op_flags(
+    bias: Option<MatMulBias>,
+    addend: Option<BufferSlice>,
+    activation: UnaryOp,
+) -> i32 {
     let bias = match bias {
         Some(MatMulBias::Rows(_)) => 32,
         Some(MatMulBias::Columns(_)) => 64,
         None => 0,
     };
-    bias | (activation.code() << 8)
+    bias | ((addend.is_some() as i32) << 7) | (activation.code() << 8)
 }
 
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -498,7 +502,7 @@ unsafe impl Commands for MetalCommands<'_> {
         rows.min(cols) < MATMUL_BLOCK || strides.contains(&1)
     }
 
-    fn supports_bias_and_activation(&self) -> bool {
+    fn supports_combined_ops(&self) -> bool {
         true
     }
 
@@ -515,14 +519,14 @@ unsafe impl Commands for MetalCommands<'_> {
             b_strides: [b_row_stride, b_col_stride],
             ..
         } = op.params;
-        // Pass any buffer in place of the bias if there isn't one.
+        // Pass any buffer in place of the bias and addend if they are not used.
         let bias = match op.bias {
             Some(MatMulBias::Rows(bias) | MatMulBias::Columns(bias)) => bias,
             None => op.a,
         };
-        let buffers = [op.a, op.b, op.out, bias];
+        let buffers = [op.a, op.b, op.out, bias, op.addend.unwrap_or(op.a)];
         let variant =
-            op.params.contiguous_rows() | bias_and_activation_flags(op.bias, op.activation);
+            op.params.contiguous_rows() | combined_op_flags(op.bias, op.addend, op.activation);
         let batch = op.params.batch_size();
 
         if rows <= MAX_FEW_ROWS && (b_row_stride == 1 || b_col_stride == 1) {
@@ -578,9 +582,17 @@ unsafe impl Commands for MetalCommands<'_> {
             activation_args: op.activation.args(),
         };
         let n_matrices = batch as usize * groups as usize;
-        let flags = 1 | 4 | bias_and_activation_flags(op.bias.map(MatMulBias::Rows), op.activation);
+        let flags =
+            1 | 4 | combined_op_flags(op.bias.map(MatMulBias::Rows), op.addend, op.activation);
         let (kernel, grid) = matmul_kernel(flags, rows, cols, depth, n_matrices);
-        let buffers = [op.weights, op.input, op.out, op.bias.unwrap_or(op.weights)];
+        // Pass any buffer in place of the bias and addend if they are not used.
+        let buffers = [
+            op.weights,
+            op.input,
+            op.out,
+            op.bias.unwrap_or(op.weights),
+            op.addend.unwrap_or(op.weights),
+        ];
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }
 

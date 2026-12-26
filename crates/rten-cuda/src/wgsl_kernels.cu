@@ -1426,6 +1426,7 @@ FUNCTION float winograd_output_apply_unary(int op, float x, float arg0, float ar
 extern "C" __global__ void winograd_output(
     Floats products,
     Floats bias,
+    Floats addend,
     OutFloats result,
     const WinogradParams params,
     int variant,
@@ -1441,6 +1442,7 @@ extern "C" __global__ void winograd_output(
     float row[4] = {};
     uint y = 0u;
     uint x_ = 0u;
+    float value = 0.0f;
     uint start = pos.y * params.n_tiles + pos.x;
     uint stride = params.out_channels * params.n_tiles;
     for (; x < 6u; x = x + 1u) {
@@ -1490,8 +1492,12 @@ extern "C" __global__ void winograd_output(
         x_ = 0u;
         for (; x_ < 4u; x_ = x_ + 1u) {
             if (out_x + x_ < params.out_w) {
+                value = row[x_] + offset;
+                if ((variant & 2) != 0) {
+                    value = value + addend[out_start + x_];
+                }
                 uint v0 = out_start + x_;
-                float v1 = winograd_output_apply_unary(variant >> 8u, row[x_] + offset, params.args[0], params.args[1]);
+                float v1 = winograd_output_apply_unary(variant >> 8u, value, params.args[0], params.args[1]);
                 result[v0] = v1;
             }
         }

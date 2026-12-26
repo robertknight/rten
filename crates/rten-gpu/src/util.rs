@@ -235,6 +235,7 @@ pub unsafe fn conv_with_im2col(
         b: columns,
         out: op.out,
         bias: op.bias.map(MatMulBias::Rows),
+        addend: op.addend,
         activation: op.activation,
         params: MatMulParams {
             alpha: 1.,

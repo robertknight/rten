@@ -34,6 +34,7 @@ macro_rules! device_tests {
             test_select
             test_softmax
             test_attention
+            test_addend
             test_gru
             test_timings
             test_gather_and_concat
@@ -759,6 +760,111 @@ pub fn test_softmax(device: &dyn Device) {
     assert!(max_diff(&result, &expected) < 1e-6);
 }
 
+/// Test adding a tensor to the output of an operation, which can be combined with it.
+pub fn test_addend(device: &dyn Device) {
+    const RELU: UnaryOp = UnaryOp::LeakyRelu { alpha: 0.1 };
+    let tensor = |shape: &[usize], seed| {
+        device
+            .tensor(&values(shape.iter().product(), seed), shape)
+            .unwrap()
+    };
+
+    // Compare the result with separate operations. `compute` returns the inputs of the
+    // addition.
+    let check = |name: &str,
+                 can_overwrite: [bool; 2],
+                 is_combined: bool,
+                 compute: &dyn Fn(&mut Encoder) -> Result<[Tensor; 2], GpuError>| {
+        let result = eval(device, |enc| {
+            let [x, y] = compute(enc)?;
+            let sum = enc.binary_overwrite(BinaryOp::Add, &x, &y, can_overwrite)?;
+            assert_eq!(
+                sum.has_same_data(&x) || sum.has_same_data(&y),
+                is_combined && enc.supports_combined_ops(),
+                "{name}"
+            );
+            enc.unary_overwrite(RELU, &sum)
+        });
+        let expected = eval(device, |enc| {
+            let [x, y] = compute(enc)?;
+            let sum = enc.binary(BinaryOp::Add, &x, &y)?;
+            enc.unary(RELU, &sum)
+        });
+        let diff = max_diff(&result.unwrap(), &expected.unwrap());
+        assert!(diff < 1e-4, "{name} {can_overwrite:?}: {diff}");
+    };
+
+    // Matrix multiplications. These include outputs that are not a multiple of the size of
+    // tiles, that have few rows, and that are smaller than a tile.
+    for [rows, cols, depth] in [[40, 70, 33], [64, 64, 300], [3, 90, 40], [20, 5, 9]] {
+        let (a, b) = (tensor(&[2, rows, depth], 1), tensor(&[depth, cols], 2));
+        let b_transposed = tensor(&[cols, depth], 2).permute(&[1, 0]).unwrap();
+        let (bias, other) = (tensor(&[cols], 3), tensor(&[2, rows, cols], 4));
+        for (bias, b) in [(None, &b), (Some(&bias), &b), (Some(&bias), &b_transposed)] {
+            check("matmul", [true, false], true, &|enc| {
+                Ok([enc.matmul_add(&a, b, 0.5, bias)?, other.clone()])
+            });
+            check("matmul", [false, true], true, &|enc| {
+                Ok([other.clone(), enc.matmul_add(&a, b, 0.5, bias)?])
+            });
+            // Both inputs of the addition are deferred.
+            check("two matmuls", [true, true], true, &|enc| {
+                let x = enc.matmul_add(&a, b, 0.5, bias)?;
+                Ok([x, enc.matmul(&a, b, 0.1)?])
+            });
+            check("two matmuls", [true, false], true, &|enc| {
+                let x = enc.matmul_add(&a, b, 0.5, bias)?;
+                Ok([x, enc.matmul(&a, b, 0.1)?])
+            });
+        }
+
+        // Tensors with a different shape or layout can't be combined.
+        let row = tensor(&[1, cols], 4);
+        let transposed = tensor(&[2, cols, rows], 4).permute(&[0, 2, 1]).unwrap();
+        for other in [row, transposed] {
+            check("matmul with other layout", [true, false], false, &|enc| {
+                Ok([enc.matmul(&a, &b, 0.5)?, other.clone()])
+            });
+        }
+    }
+
+    // Convolutions, including one that is large enough to use Winograd's algorithm.
+    for (kernel, channels, size, groups) in [
+        (3, 40, 34, 1),
+        (3, 6, 9, 1),
+        (5, 24, 13, 1),
+        (1, 20, 9, 1),
+        (3, 8, 9, 2),
+    ] {
+        let x = tensor(&[2, channels, size, size + 1], 1);
+        let weights = tensor(&[channels, channels / groups, kernel, kernel], 2);
+        let bias = tensor(&[channels], 3);
+        let window = Window {
+            strides: [1, 1],
+            dilations: [1, 1],
+            pad_start: [kernel / 2; 2],
+            out_size: [size, size + 1],
+        };
+        for bias in [None, Some(&bias)] {
+            check(
+                "conv",
+                [true, false],
+                groups == 1 || bias.is_none(),
+                &|enc| Ok([enc.conv(&x, &weights, bias, groups, &window)?, x.clone()]),
+            );
+            check(
+                "two convs",
+                [true, true],
+                groups == 1 || bias.is_none(),
+                &|enc| {
+                    let y = enc.conv(&x, &weights, bias, groups, &window)?;
+                    Ok([y.clone(), enc.conv(&y, &weights, bias, groups, &window)?])
+                },
+            );
+        }
+    }
+}
+
 /// Test a matmul, softmax and matmul which can be combined.
 pub fn test_attention(device: &dyn Device) {
     #[derive(Clone, Debug)]
@@ -1146,6 +1252,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             b: input.data(),
             out: out.data(),
             bias: None,
+            addend: None,
             activation: UnaryOp::Identity,
             params: MatMulParams {
                 alpha: 1.,
@@ -1168,6 +1275,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             weights: input.data(),
             out: out.data(),
             bias: None,
+            addend: None,
             activation: UnaryOp::Identity,
             batch,
             groups: 1,

@@ -298,6 +298,46 @@ impl Encoder<'_> {
         )
     }
 
+    /// Compute [`binary`](Self::binary) where the content of inputs may not be needed
+    /// afterwards.
+    ///
+    /// This can overwrite an input if its entry in `can_overwrite` is true, and any tensors
+    /// which share its buffer. An addition can be combined with the operation that computes
+    /// this input.
+    pub fn binary_overwrite(
+        &mut self,
+        op: BinaryOp,
+        a: &Tensor,
+        b: &Tensor,
+        can_overwrite: [bool; 2],
+    ) -> Result<Tensor, GpuError> {
+        if op == BinaryOp::Add {
+            // If both inputs have been deferred, combine this with the later one.
+            let combined = self
+                .pending
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find_map(|(index, op)| {
+                    if can_overwrite[0] && op.set_addend(b, a) {
+                        Some((index, a))
+                    } else if can_overwrite[1] && op.set_addend(a, b) {
+                        Some((index, b))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((index, out)) = combined {
+                // The other input can be computed by an operation which was deferred after
+                // this one, so record that first.
+                let pending = self.pending.remove(index);
+                self.defer_op(pending)?;
+                return Ok(out.clone());
+            }
+        }
+        self.binary(op, a, b)
+    }
+
     /// Apply an operation to pairs of elements from two tensors, which are
     /// broadcast together.
     pub fn binary(&mut self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
@@ -513,6 +553,7 @@ impl Encoder<'_> {
                 a: q,
                 b: k,
                 bias: None,
+                addend: None,
                 params,
             } if op.activation == UnaryOp::Identity => {
                 // Assume that `v` has the usual layout.
@@ -689,7 +730,7 @@ impl Encoder<'_> {
             return Err(GpuError::InvalidArgument("matmul bias has wrong shape"));
         }
         // Add the bias separately if the backend can't do this.
-        let (bias, separate_bias) = if self.commands.supports_bias_and_activation() {
+        let (bias, separate_bias) = if self.commands.supports_combined_ops() {
             let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
             (bias.map(Bias::Columns), None)
         } else {
@@ -807,6 +848,7 @@ impl Encoder<'_> {
             a: a.clone(),
             b: b.clone(),
             bias,
+            addend: None,
             params: MatMulParams {
                 alpha,
                 rows: to_u32(*rows)?,
@@ -858,7 +900,7 @@ impl Encoder<'_> {
             // use a shared kernel which can.
             let is_depthwise = groups > 1 && weights.shape().get(1) == Some(&1);
             let is_supported =
-                is_depthwise || (groups == 1 && self.commands.supports_bias_and_activation());
+                is_depthwise || (groups == 1 && self.commands.supports_combined_ops());
             if !is_supported {
                 let result = self.conv(a, weights, None, groups, window)?;
                 let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
@@ -938,6 +980,7 @@ impl Encoder<'_> {
             input: a,
             weights,
             bias,
+            addend: None,
             batch: to_u32(batch)?,
             groups: to_u32(groups)?,
             params,

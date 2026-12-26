@@ -1391,10 +1391,12 @@ void main() {
 #ifdef KERNEL_winograd_output
 BUFFER(0, Floats, products);
 BUFFER(1, Floats, bias);
-BUFFER(2, OutFloats, result);
+BUFFER(2, Floats, addend);
+BUFFER(3, OutFloats, result);
 layout(push_constant, scalar) uniform Push {
     uint START_products;
     uint START_bias;
+    uint START_addend;
     uint START_result;
     WinogradParams params;
     uvec3 grid;
@@ -1549,6 +1551,7 @@ void main() {
     float row[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
     uint y = 0u;
     uint x_ = 0u;
+    float value = 0.0f;
     uint start = pos.y * params.n_tiles + pos.x;
     uint stride = params.out_channels * params.n_tiles;
     for (; x < 6u; x = x + 1u) {
@@ -1598,8 +1601,12 @@ void main() {
         x_ = 0u;
         for (; x_ < 4u; x_ = x_ + 1u) {
             if (out_x + x_ < params.out_w) {
+                value = row[x_] + offset;
+                if ((VARIANT & 2) != 0) {
+                    value = value + load(addend, out_start + x_);
+                }
                 uint v0 = out_start + x_;
-                float v1 = winograd_output_apply_unary(VARIANT >> 8u, row[x_] + offset, params.args[0], params.args[1]);
+                float v1 = winograd_output_apply_unary(VARIANT >> 8u, value, params.args[0], params.args[1]);
                 store(result, v0, v1);
             }
         }

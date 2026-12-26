@@ -1352,8 +1352,9 @@ FUNCTION float winograd_output_apply_unary(int op, float x, float arg0, float ar
 kernel void winograd_output(
     Floats products [[buffer(0)]],
     Floats bias [[buffer(1)]],
-    OutFloats result [[buffer(2)]],
-    constant WinogradParams& params [[buffer(3)]],
+    Floats addend [[buffer(2)]],
+    OutFloats result [[buffer(3)]],
+    constant WinogradParams& params [[buffer(4)]],
     uint3 pos [[thread_position_in_grid]]
 ) {
     float temp[24] = {};
@@ -1362,6 +1363,7 @@ kernel void winograd_output(
     float row[4] = {};
     uint y = 0u;
     uint x_ = 0u;
+    float value = 0.0f;
     uint start = pos.y * params.n_tiles + pos.x;
     uint stride = params.out_channels * params.n_tiles;
     for (; x < 6u; x = x + 1u) {
@@ -1411,8 +1413,12 @@ kernel void winograd_output(
         x_ = 0u;
         for (; x_ < 4u; x_ = x_ + 1u) {
             if (out_x + x_ < params.out_w) {
+                value = row[x_] + offset;
+                if ((VARIANT & 2) != 0) {
+                    value = value + addend[out_start + x_];
+                }
                 uint v0 = out_start + x_;
-                float v1 = winograd_output_apply_unary(VARIANT >> 8u, row[x_] + offset, params.args[0], params.args[1]);
+                float v1 = winograd_output_apply_unary(VARIANT >> 8u, value, params.args[0], params.args[1]);
                 result[v0] = v1;
             }
         }

@@ -244,6 +244,12 @@ impl<'a> Encoder<'a> {
         unsafe { kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid) }
     }
 
+    /// Return true if the backend can combine operations with the ones that follow them.
+    #[cfg(feature = "testing")]
+    pub(crate) fn supports_combined_ops(&self) -> bool {
+        self.commands.supports_combined_ops()
+    }
+
     /// Record an operation, but wait before passing it to the backend if it could be
     /// combined with a later one.
     ///

@@ -452,8 +452,11 @@ pub(crate) const WINOGRAD_WEIGHTS: KernelDef<WinogradParams, 2> =
     KernelDef::new("winograd_weights", Elements, [Floats, OutFloats]);
 pub(crate) const WINOGRAD_INPUT: KernelDef<WinogradParams, 2> =
     KernelDef::new("winograd_input", Elements, [Floats, OutFloats]);
-pub(crate) const WINOGRAD_OUTPUT: KernelDef<WinogradParams, 3> =
-    KernelDef::new("winograd_output", Elements, [Floats, Floats, OutFloats]);
+pub(crate) const WINOGRAD_OUTPUT: KernelDef<WinogradParams, 4> = KernelDef::new(
+    "winograd_output",
+    Elements,
+    [Floats, Floats, Floats, OutFloats],
+);
 
 /// Describes a kernel that is shared by all backends.
 pub struct KernelSignature {
@@ -558,7 +561,7 @@ fn wgsl_header() -> String {
         GRU_HAS_BIAS, PoolOp,
     };
     use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
-    use crate::winograd::WINOGRAD_HAS_BIAS;
+    use crate::winograd::{WINOGRAD_HAS_ADDEND, WINOGRAD_HAS_BIAS};
 
     // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
     let constant_name = |debug: String| {
@@ -624,6 +627,7 @@ fn wgsl_header() -> String {
         ("DEPTHWISE_HAS_BIAS", DEPTHWISE_HAS_BIAS),
         ("GRU_HAS_BIAS", GRU_HAS_BIAS),
         ("WINOGRAD_HAS_BIAS", WINOGRAD_HAS_BIAS),
+        ("WINOGRAD_HAS_ADDEND", WINOGRAD_HAS_ADDEND),
     ];
     variants.extend(flags.map(|(name, value)| (name.to_string(), value)));
 

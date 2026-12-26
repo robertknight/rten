@@ -68,6 +68,7 @@ pub(crate) enum Computation {
         input: Tensor,
         weights: Tensor,
         bias: Option<Tensor>,
+        addend: Option<Tensor>,
         batch: u32,
         groups: u32,
         params: WindowParams,
@@ -86,6 +87,7 @@ pub(crate) enum Computation {
         a: Tensor,
         b: Tensor,
         bias: Option<Bias>,
+        addend: Option<Tensor>,
         params: MatMulParams,
     },
 }
@@ -135,17 +137,20 @@ impl PendingOp {
                 input,
                 weights,
                 bias,
+                addend,
                 ..
-            }
-            | Computation::ConvDepthwise {
+            } => [Some(input), Some(weights), bias.as_ref(), addend.as_ref()],
+            Computation::ConvDepthwise {
                 input,
                 weights,
                 bias,
                 ..
             } => [Some(input), Some(weights), bias.as_ref(), None],
-            Computation::MatMul { a, b, bias, .. } => {
+            Computation::MatMul {
+                a, b, bias, addend, ..
+            } => {
                 let bias = bias.as_ref().map(|bias| bias.tensor());
-                [Some(a), Some(b), bias, None]
+                [Some(a), Some(b), bias, addend.as_ref()]
             }
         };
         inputs.into_iter().flatten()
@@ -167,7 +172,7 @@ impl PendingOp {
             Computation::AttentionWeights { .. } => true,
             Computation::Attention { .. } => false,
             Computation::Conv { .. } | Computation::MatMul { .. } => {
-                commands.supports_bias_and_activation()
+                commands.supports_combined_ops()
             }
         }
     }
@@ -187,6 +192,32 @@ impl PendingOp {
         }
         self.activation = activation;
         true
+    }
+
+    /// Add `other` to the output, if `tensor` has the same elements as the output, this is
+    /// supported by the operation, and there is no activation or other tensor to add yet.
+    ///
+    /// Returns true if successful. In that case this operation must run after the one that
+    /// computes `other`.
+    pub fn set_addend(&mut self, other: &Tensor, tensor: &Tensor) -> bool {
+        // The shape of `self.out` can be different, as some dimensions may have been merged.
+        if self.activation != UnaryOp::Identity
+            || !tensor.has_same_data(&self.out)
+            || other.shape() != tensor.shape()
+            || !other.is_contiguous()
+            || other.shares_buffer(&self.out)
+        {
+            return false;
+        }
+        match &mut self.computation {
+            Computation::Conv { addend, .. } | Computation::MatMul { addend, .. }
+                if addend.is_none() =>
+            {
+                *addend = Some(other.clone());
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Pass the operation to the backend.
@@ -217,6 +248,7 @@ impl PendingOp {
                         b: k.data(),
                         out,
                         bias: None,
+                        addend: None,
                         activation: UnaryOp::Identity,
                         params: *params,
                     };
@@ -264,6 +296,7 @@ impl PendingOp {
                     input,
                     weights,
                     bias,
+                    addend,
                     batch,
                     groups,
                     params,
@@ -273,6 +306,7 @@ impl PendingOp {
                         weights: weights.data(),
                         out,
                         bias: bias.as_ref().map(|bias| bias.data()),
+                        addend: addend.as_ref().map(|addend| addend.data()),
                         activation,
                         batch: *batch,
                         groups: *groups,
@@ -301,7 +335,13 @@ impl PendingOp {
                     let buffers = [input.data(), weights.data(), bias.data(), out];
                     CONV_DEPTHWISE.dispatch(commands, variant, buffers, &params, *grid)
                 }
-                Computation::MatMul { a, b, bias, params } => {
+                Computation::MatMul {
+                    a,
+                    b,
+                    bias,
+                    addend,
+                    params,
+                } => {
                     let op = MatMul {
                         a: a.data(),
                         b: b.data(),
@@ -310,6 +350,7 @@ impl PendingOp {
                             Bias::Rows(bias) => MatMulBias::Rows(bias.data()),
                             Bias::Columns(bias) => MatMulBias::Columns(bias.data()),
                         }),
+                        addend: addend.as_ref().map(|addend| addend.data()),
                         activation,
                         params: *params,
                     };

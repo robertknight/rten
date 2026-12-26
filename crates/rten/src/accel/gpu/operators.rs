@@ -465,7 +465,8 @@ fn binary(op: BinaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     }
     let (x, y) = (node.float(0)?, node.float(1)?);
     Ok(one_output(move |inputs, encoder| {
-        Ok(encoder.binary(op, inputs.float(x), inputs.float(y))?)
+        let can_overwrite = [x, y].map(|input| inputs.can_overwrite[input.0]);
+        Ok(encoder.binary_overwrite(op, inputs.float(x), inputs.float(y), can_overwrite)?)
     }))
 }
 
