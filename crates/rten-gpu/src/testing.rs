@@ -1482,6 +1482,15 @@ pub fn test_conv(device: &dyn Device) {
             pad: [0, 5],
             ..default
         },
+        // Large output with many channels. The Metal backend uses a separate method for this.
+        Case {
+            in_shape: [1, 4, 1, 1200],
+            out_channels: 512,
+            kernel: [1, 3],
+            strides: [1, 2],
+            pad: [0, 1],
+            ..default
+        },
         // Pointwise convolutions, with and without strides.
         Case {
             in_shape: [2, 16, 7, 7],

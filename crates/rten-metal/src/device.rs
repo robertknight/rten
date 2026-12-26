@@ -15,6 +15,7 @@ use objc2_metal::{
     MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
+use rten_gpu::util::conv_with_im2col;
 use rten_gpu::winograd::{conv_winograd, use_winograd};
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
@@ -285,6 +286,39 @@ params! {
 enum ThreadGrid {
     Threads([usize; 3]),
     Groups([usize; 3], usize),
+}
+
+/// Return true if a convolution is expected to be faster if the input is first converted to a
+/// matrix.
+///
+/// The `matmul` kernel can read elements for a convolution from the image, but this is slower
+/// than reading a matrix. The time saved is proportional to the number of output channels,
+/// and the time to create the matrix is not.
+fn use_im2col(op: &Conv) -> bool {
+    // These limits were measured on an M3 Pro.
+    const MIN_CHANNELS: usize = 384;
+    const MIN_OUTPUT_LEN: usize = 256 * 1024;
+
+    // Limit on the memory used for the matrix.
+    const MAX_MATRIX_BYTES: usize = 256 * 1024 * 1024;
+
+    let window = &op.params;
+    let channels = (window.out_channels / op.groups) as usize;
+    let positions = window.out_h as usize * window.out_w as usize;
+    let depth = [
+        window.in_channels,
+        window.kernel_h,
+        window.kernel_w,
+        op.batch,
+    ];
+    let matrix_bytes = depth
+        .iter()
+        .fold(positions * size_of::<f32>(), |size, &dim| {
+            size.saturating_mul(dim as usize)
+        });
+    channels >= MIN_CHANNELS
+        && channels * positions >= MIN_OUTPUT_LEN
+        && matrix_bytes <= MAX_MATRIX_BYTES
 }
 
 /// Return the version of the `matmul` kernel and the grid for matrices with a given
@@ -607,6 +641,11 @@ unsafe impl Commands for MetalCommands<'_> {
             let device = self.device;
             // Safety: This has the same requirements.
             return unsafe { conv_winograd(self, device, op, pool) };
+        }
+        if use_im2col(op) {
+            let device = self.device;
+            // Safety: This has the same requirements.
+            return unsafe { conv_with_im2col(self, device, op, pool) };
         }
         let &Conv {
             batch,
