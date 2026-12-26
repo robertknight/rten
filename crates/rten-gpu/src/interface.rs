@@ -5,6 +5,8 @@ use std::marker::PhantomData;
 use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Grid, Kernel};
 use crate::elementwise::N_ARGS;
+#[cfg(doc)]
+use crate::elementwise::UnaryOp;
 use crate::kernels::MAX_DIMS;
 use crate::tensor::DataType;
 
@@ -136,7 +138,7 @@ params! {
         pub a_strides: Dims,
         pub b_strides: Dims,
 
-        /// Additional parameters used by some unary operations.
+        /// Additional parameters used by some unary operations. See [`UnaryOp::args`].
         pub args: [f32; N_ARGS],
     }
 
@@ -422,10 +424,12 @@ pub fn wgsl_sources() -> [String; 14] {
     [
         concat!(
             include_str!("wgsl/elementwise.wgsl"),
+            include_str!("wgsl/unary_ops.wgsl"),
             include_str!("wgsl/unary.wgsl")
         ),
         concat!(
             include_str!("wgsl/elementwise.wgsl"),
+            include_str!("wgsl/unary_ops.wgsl"),
             include_str!("wgsl/binary.wgsl")
         ),
         concat!(

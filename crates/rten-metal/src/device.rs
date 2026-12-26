@@ -17,7 +17,7 @@ use objc2_metal::{
 
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError, Grid, Kernel, MatMul,
-    MatMulParams, Params, WindowParams, params, params_source,
+    MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params, params_source,
 };
 
 /// Number of threads in a SIMD group.
@@ -241,6 +241,8 @@ params! {
 
         /// Parameters of the convolution, if the kernel is computing one.
         window: WindowParams,
+
+        activation_args: [f32; N_ARGS],
     }
 }
 
@@ -288,9 +290,14 @@ fn matmul_kernel(
     )
 }
 
-/// Return the `HAS_BIAS` flag for matmul kernels.
-fn bias_flag(bias: Option<BufferSlice>) -> i32 {
-    bias.is_some() as i32 * 32
+/// Return the flags for the bias and activation in matmul kernels.
+fn bias_and_activation_flags(bias: Option<MatMulBias>, activation: UnaryOp) -> i32 {
+    let bias = match bias {
+        Some(MatMulBias::Rows(_)) => 32,
+        Some(MatMulBias::Columns(_)) => 64,
+        None => 0,
+    };
+    bias | (activation.code() << 8)
 }
 
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -476,7 +483,7 @@ unsafe impl Commands for MetalCommands<'_> {
         rows.min(cols) < MATMUL_BLOCK || strides.contains(&1)
     }
 
-    fn supports_bias(&self) -> bool {
+    fn supports_bias_and_activation(&self) -> bool {
         true
     }
 
@@ -484,6 +491,7 @@ unsafe impl Commands for MetalCommands<'_> {
         let params = MatMulKernelParams {
             matmul: op.params,
             window: WindowParams::default(),
+            activation_args: op.activation.args(),
         };
         let MatMulParams {
             rows,
@@ -493,8 +501,13 @@ unsafe impl Commands for MetalCommands<'_> {
             ..
         } = op.params;
         // Pass any buffer in place of the bias if there isn't one.
-        let buffers = [op.a, op.b, op.out, op.bias.unwrap_or(op.a)];
-        let variant = op.params.contiguous_rows() | bias_flag(op.bias);
+        let bias = match op.bias {
+            Some(MatMulBias::Rows(bias) | MatMulBias::Columns(bias)) => bias,
+            None => op.a,
+        };
+        let buffers = [op.a, op.b, op.out, bias];
+        let variant =
+            op.params.contiguous_rows() | bias_and_activation_flags(op.bias, op.activation);
         let batch = op.params.batch_size();
 
         if rows <= MAX_FEW_ROWS && (b_row_stride == 1 || b_col_stride == 1) {
@@ -542,10 +555,11 @@ unsafe impl Commands for MetalCommands<'_> {
                 b_batch_strides: [group_in_channels * in_len, window.in_channels * in_len, 0],
             },
             window,
+            activation_args: op.activation.args(),
         };
         let n_matrices = batch as usize * groups as usize;
-        let (kernel, grid) =
-            matmul_kernel(1 | 4 | bias_flag(op.bias), rows, cols, depth, n_matrices);
+        let flags = 1 | 4 | bias_and_activation_flags(op.bias.map(MatMulBias::Rows), op.activation);
+        let (kernel, grid) = matmul_kernel(flags, rows, cols, depth, n_matrices);
         let buffers = [op.weights, op.input, op.out, op.bias.unwrap_or(op.weights)];
         self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
     }

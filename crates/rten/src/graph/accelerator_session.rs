@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{Graph, Node, NodeId, OperatorNode, RunError, RunOptions};
-use crate::accel::{AcceleratorRun, HostValues, RunOpError};
+use crate::accel::{AcceleratorRun, HostValues, IsLastUse, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::timing::{Instant, Profiler, TimingRecord};
 use crate::value::{DataType, Value, ValueMeta, ValueType, ValueView};
@@ -84,6 +84,7 @@ impl<'g> AcceleratorSession<'g> {
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError> {
         let start = Instant::now();
@@ -93,7 +94,8 @@ impl<'g> AcceleratorSession<'g> {
             Vec::new()
         };
 
-        self.run.run_op(op_id, op_node, host_values, pool)?;
+        self.run
+            .run_op(op_id, op_node, host_values, is_last_use, pool)?;
 
         if self.verbose {
             let op_times = self.run.take_timings()?;

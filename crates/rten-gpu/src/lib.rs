@@ -22,14 +22,15 @@ mod elementwise;
 mod encoder;
 mod interface;
 mod kernels;
+mod pending;
 mod rows;
 mod tensor;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod util;
 
-pub use device::{Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul};
-pub use elementwise::{BinaryOp, UnaryOp};
+pub use device::{Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul, MatMulBias};
+pub use elementwise::{BinaryOp, N_ARGS, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
 #[cfg(feature = "testing")]
 pub use interface::wgsl_sources;

@@ -1,17 +1,18 @@
 //! Operations implemented by the kernels in each backend.
 
 use crate::GpuError;
-use crate::device::{Conv, Grid, MatMul};
+use crate::device::Grid;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::encoder::Encoder;
 use crate::interface::{
-    BINARY, COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRU_STEP,
+    COL2IM, CONV_DEPTHWISE, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRU_STEP,
     GatherParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams, POOL, REDUCE,
     RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams, SoftmaxParams, UNARY,
     WindowParams,
 };
+use crate::pending::{Bias, Computation};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
-use crate::tensor::{DataType, Tensor, broadcast_shapes, checked_len};
+use crate::tensor::{Tensor, broadcast_shapes, checked_len};
 
 /// Maximum number of dimensions in elementwise operations.
 pub const MAX_DIMS: usize = 5;
@@ -211,13 +212,14 @@ impl Encoder<'_> {
             b_strides: b_strides.into(),
             args: [0.; N_ARGS],
         };
-        self.dispatch(
-            &BINARY,
-            op.code(),
-            [a, b, &out],
-            &params,
-            elementwise_grid(&shape),
-        )?;
+        let computation = Computation::Binary {
+            op,
+            a: a.clone(),
+            b: b.clone(),
+            params,
+            grid: elementwise_grid(&shape),
+        };
+        self.defer(computation, &out)?;
         Ok(out)
     }
 
@@ -510,6 +512,18 @@ impl Encoder<'_> {
     /// Other dimensions are broadcast together. The result is filled with zeros if
     /// the dimension that is summed over is empty.
     pub fn matmul(&mut self, a: &Tensor, b: &Tensor, alpha: f32) -> Result<Tensor, GpuError> {
+        self.matmul_add(a, b, alpha, None)
+    }
+
+    /// Compute [`matmul`](Self::matmul) and add `bias`, which contains an element for each
+    /// column of the matrices in the output.
+    pub fn matmul_add(
+        &mut self,
+        a: &Tensor,
+        b: &Tensor,
+        alpha: f32,
+        bias: Option<&Tensor>,
+    ) -> Result<Tensor, GpuError> {
         let ([a_batch @ .., rows, depth], [b_batch @ .., b_rows, cols]) = (a.shape(), b.shape())
         else {
             return Err(GpuError::Unsupported("matmul with vector input"));
@@ -517,6 +531,16 @@ impl Encoder<'_> {
         if depth != b_rows {
             return Err(GpuError::InvalidArgument("matmul shapes don't match"));
         }
+        if bias.is_some_and(|bias| bias.shape() != [*cols]) {
+            return Err(GpuError::InvalidArgument("matmul bias has wrong shape"));
+        }
+        // Add the bias separately if the backend can't do this.
+        let (bias, separate_bias) = if self.commands.supports_bias_and_activation() {
+            let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
+            (bias.map(Bias::Columns), None)
+        } else {
+            (None, bias)
+        };
         let batch_shape = broadcast_shapes(a_batch, b_batch)?;
         let out = self.alloc(&[&batch_shape, &[*rows, *cols][..]].concat())?;
 
@@ -529,27 +553,31 @@ impl Encoder<'_> {
                 b,
                 &out.with_shape(&[total_rows, *cols]),
                 alpha,
-                None,
+                bias,
             )?;
         } else {
-            self.matmul_into(a, b, &out, alpha, None)?;
+            self.matmul_into(a, b, &out, alpha, bias)?;
         }
-        Ok(out)
+        match separate_bias {
+            Some(bias) => self.binary(BinaryOp::Add, &out, bias),
+            None => Ok(out),
+        }
     }
 
-    /// Set `out` to `a @ b * alpha`, and add an element of `bias` to each row.
+    /// Set `out` to `a @ b * alpha + bias`.
     ///
-    /// `bias` must be contiguous, and must be `None` if the backend doesn't support it.
+    /// `out` and `bias` must be contiguous. `bias` must have the expected length, and must
+    /// be `None` if the backend doesn't support it.
     fn matmul_into(
         &mut self,
         a: &Tensor,
         b: &Tensor,
         out: &Tensor,
         alpha: f32,
-        bias: Option<&Tensor>,
+        bias: Option<Bias>,
     ) -> Result<(), GpuError> {
-        let a = &self.supported_matrix(a)?;
-        let b = &self.supported_matrix(b)?;
+        let a = self.supported_matrix(a)?;
+        let b = self.supported_matrix(b)?;
 
         let ([.., depth], [batch_shape @ .., rows, cols]) = (a.shape(), out.shape()) else {
             unreachable!("inputs have at least two dims");
@@ -566,11 +594,10 @@ impl Encoder<'_> {
         let (merged_batch, [a_batch_strides, b_batch_strides]) =
             merge_dims(batch_shape, [a_batch_strides, b_batch_strides])?;
 
-        let op = MatMul {
-            a: a.data(),
-            b: b.data(),
-            out: out.data(),
-            bias: bias.map(|bias| bias.data()),
+        let computation = Computation::MatMul {
+            a: a.clone(),
+            b: b.clone(),
+            bias,
             params: MatMulParams {
                 alpha,
                 rows: to_u32(*rows)?,
@@ -583,10 +610,7 @@ impl Encoder<'_> {
                 b_batch_strides,
             },
         };
-        self.use_tensors([a, b, out, bias.unwrap_or(out)], [DataType::Float32; 4])?;
-        // Safety: The buffers are kept alive. The shapes and strides are those of the
-        // tensors.
-        unsafe { self.commands.matmul(&op, &mut self.pool) }
+        self.defer(computation, out)
     }
 
     /// Copy a matmul input if the backend doesn't support its strides.
@@ -623,7 +647,7 @@ impl Encoder<'_> {
             }
             // Add the bias separately if the backend can't do this. `groups` is more than
             // one for depthwise convolutions, which are done by a different kernel.
-            if groups != 1 || !self.commands.supports_bias() {
+            if groups != 1 || !self.commands.supports_bias_and_activation() {
                 let result = self.conv(a, weights, None, groups, window)?;
                 let bias = bias.unsqueeze(1)?.unsqueeze(2)?;
                 return self.binary(BinaryOp::Add, &result, &bias);
@@ -678,27 +702,22 @@ impl Encoder<'_> {
                 &a.with_shape(&[batch, groups, group_in_channels, in_len]),
                 &out.with_shape(&[batch, groups, group_out_channels, in_len]),
                 1.,
-                bias.as_ref(),
+                bias.map(Bias::Rows),
             )?;
             return Ok(out);
         }
 
         // Backends can calculate offsets in the weights as 32-bit integers.
         to_u32(weights.len())?;
-        let op = Conv {
-            input: a.data(),
-            weights: weights.data(),
-            out: out.data(),
-            bias: bias.as_ref().map(|bias| bias.data()),
+        let computation = Computation::Conv {
+            input: a,
+            weights,
+            bias,
             batch: to_u32(batch)?,
             groups: to_u32(groups)?,
             params,
         };
-        let bias = bias.as_ref().unwrap_or(&out);
-        self.use_tensors([&a, &weights, &out, bias], [DataType::Float32; 4])?;
-        // Safety: The buffers are kept alive. The parameters match the shapes of the
-        // tensors, which are contiguous.
-        unsafe { self.commands.conv(&op, &mut self.pool) }?;
+        self.defer(computation, &out)?;
         Ok(out)
     }
 

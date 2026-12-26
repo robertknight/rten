@@ -1,6 +1,6 @@
-// Apply an operation to pairs of elements.
+// Apply an operation to pairs of elements, followed by a unary operation.
 //
-// `VARIANT` is a `BinaryOp`.
+// `VARIANT` contains a `BinaryOp` in the low 8 bits and a `UnaryOp` in the others.
 
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
@@ -23,7 +23,7 @@ fn power(x: f32, y: f32) -> f32 {
 }
 
 fn apply(x: f32, y: f32) -> f32 {
-    switch VARIANT {
+    switch VARIANT & 0xff {
         case BINARY_SUB: { return x - y; }
         case BINARY_MUL: { return x * y; }
         case BINARY_DIV: { return x / y; }
@@ -39,5 +39,6 @@ fn apply(x: f32, y: f32) -> f32 {
 fn binary(@builtin(global_invocation_id) pos: vec3<u32>) {
     let x = a[element_index(pos, params.shape, params.a_strides)];
     let y = b[element_index(pos, params.shape, params.b_strides)];
-    result[element_index(pos, params.shape, params.out_strides)] = apply(x, y);
+    let value = apply_unary(VARIANT >> 8, apply(x, y), params.args[0], params.args[1]);
+    result[element_index(pos, params.shape, params.out_strides)] = value;
 }

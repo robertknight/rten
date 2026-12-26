@@ -1,7 +1,7 @@
 //! Utilities for implementing [`Commands`].
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul};
+use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias};
 use crate::encoder::BufferPool;
 use crate::interface::{IM2COL, MatMulParams};
 
@@ -234,7 +234,8 @@ pub unsafe fn conv_with_im2col(
         a: op.weights,
         b: columns,
         out: op.out,
-        bias: op.bias,
+        bias: op.bias.map(MatMulBias::Rows),
+        activation: op.activation,
         params: MatMulParams {
             alpha: 1.,
             rows,

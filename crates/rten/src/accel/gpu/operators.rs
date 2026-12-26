@@ -124,6 +124,9 @@ enum IntInput {
 pub struct InputValues<'a, 'v> {
     /// Tensors for each entry in [`GpuOp::inputs`].
     pub tensors: Vec<GpuTensor>,
+
+    /// Whether the operator can overwrite each of `tensors`.
+    pub can_overwrite: Vec<bool>,
     pub host_values: &'a HostValues<'v>,
 }
 
@@ -447,7 +450,12 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn unary(op: UnaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
-        Ok(encoder.unary(op, inputs.float(x))?)
+        let result = if inputs.can_overwrite[x.0] {
+            encoder.unary_overwrite(op, inputs.float(x))
+        } else {
+            encoder.unary(op, inputs.float(x))
+        };
+        Ok(result?)
     }))
 }
 
@@ -471,15 +479,8 @@ fn matmul(alpha: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
     node.set_support_from_weights(MIN_HEAVY_WEIGHTS);
 
     Ok(one_output(move |inputs, encoder| {
-        let result = encoder.matmul(inputs.float(x), inputs.float(y), alpha)?;
-        match bias {
-            Some(bias) => {
-                let bias = inputs.float(bias);
-                check_vector(bias, result.shape()[result.ndim() - 1])?;
-                Ok(encoder.binary(BinaryOp::Add, &result, bias)?)
-            }
-            None => Ok(result),
-        }
+        let bias = bias.map(|bias| inputs.float(bias));
+        Ok(encoder.matmul_add(inputs.float(x), inputs.float(y), alpha, bias)?)
     }))
 }
 

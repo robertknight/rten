@@ -10,9 +10,11 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::operators::{GpuOp, InputValues, convert_op, unsupported};
+use super::operators::{GpuInput, GpuOp, InputValues, convert_op, unsupported};
 use crate::accel::support::{OpSupport, promote_light_ops};
-use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
+use crate::accel::{
+    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError,
+};
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::env::env_flag;
 use crate::graph::{Graph, Node, NodeId, OperatorNode, TypedConstant};
@@ -245,6 +247,7 @@ impl GpuRun<'_> {
         op: &GpuOp,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError> {
         let tensors = op
@@ -258,8 +261,22 @@ impl GpuRun<'_> {
                 })
             })
             .collect::<Result<Vec<_>, RunOpError>>()?;
+        // Other values can use the same buffer, if they are the result of an operator such
+        // as `Reshape`.
+        let can_overwrite = |(input, tensor): (&GpuInput, &GpuTensor)| {
+            is_last_use(input.id)
+                && self
+                    .tensors
+                    .iter()
+                    .all(|(id, other)| *id == input.id || !other.shares_buffer(tensor))
+                && !self.executor.constants.contains_key(&input.id)
+                // The input is also used to verify the output.
+                && !self.verify
+        };
+        let can_overwrite = op.inputs.iter().zip(&tensors).map(can_overwrite).collect();
         let inputs = InputValues {
             tensors,
+            can_overwrite,
             host_values,
         };
         let outputs = (op.encode)(&inputs, &mut self.encoder)?;
@@ -359,6 +376,7 @@ impl AcceleratorRun for GpuRun<'_> {
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError> {
         let executor = self.executor;
@@ -380,7 +398,7 @@ impl AcceleratorRun for GpuRun<'_> {
         if self.profile {
             self.encoder.set_label(Some(op_id.as_u32()));
         }
-        let result = self.encode(op, op_node, host_values, pool);
+        let result = self.encode(op, op_node, host_values, is_last_use, pool);
         if self.profile {
             self.encoder.set_label(None);
         }
@@ -655,6 +673,86 @@ mod tests {
         // The CPU is not used if there is a GPU, but the weights don't fit.
         let err = GpuExecutor::new(|| Some(Arc::new(FullDevice)), &graph).unwrap_err();
         assert!(err.to_string().contains(OUT_OF_MEMORY));
+    }
+
+    /// Test that an activation doesn't overwrite its input if that is still needed.
+    #[test]
+    fn test_activation_input_is_used_later() {
+        for device in devices() {
+            check_activation_input_is_used_later(device);
+        }
+    }
+
+    fn check_activation_input_is_used_later(device: Arc<dyn Device>) {
+        let mut graph = Graph::new();
+        let shape = |shape: &[usize]| Some(shape.iter().copied().map(Dimension::Fixed).collect());
+        let mut value = |name, dims: &[usize]| {
+            let dtype = Some(ValueType::Tensor(DataType::Float));
+            graph.add_value(Some(name), shape(dims), dtype).unwrap()
+        };
+        let x = value("x", &[3, 64]);
+        let product = value("product", &[3, 64]);
+        let flat = value("flat", &[192]);
+        let flat_relu = value("flat_relu", &[192]);
+        let relu = value("relu", &[3, 64]);
+        let sum = value("sum", &[3, 64]);
+
+        let mut rng = XorShiftRng::new(1234);
+        let weights = Tensor::from_simple_fn(&[64, 64], || rng.next_f32() - 0.5);
+        let weights = graph
+            .add_constant(Some("weights"), weights.into_arc())
+            .unwrap();
+        let flat_shape = graph
+            .add_constant(Some("flat_shape"), Tensor::from([192i32]).into_arc())
+            .unwrap();
+        let mut add_op = |name, op: Arc<dyn Operator + Send + Sync>, inputs: &[NodeId], output| {
+            let inputs: Vec<_> = inputs.iter().copied().map(Some).collect();
+            graph
+                .add_op(Some(name), op, &inputs, &[Some(output)])
+                .unwrap();
+        };
+        add_op(
+            "matmul_op",
+            Arc::new(ops::MatMul {}),
+            &[x, weights],
+            product,
+        );
+        // `flat` is only used once, but has the same buffer as `product`.
+        let reshape = ops::Reshape { allow_zero: false };
+        add_op(
+            "reshape_op",
+            Arc::new(reshape),
+            &[product, flat_shape],
+            flat,
+        );
+        add_op("flat_relu_op", Arc::new(ops::Relu {}), &[flat], flat_relu);
+        add_op("relu_op", Arc::new(ops::Relu {}), &[product], relu);
+        add_op("sum_op", Arc::new(ops::Add {}), &[relu, product], sum);
+
+        let executor = Arc::new(GpuExecutor::new_for_testing(device, &graph).unwrap());
+        let input = Tensor::from_simple_fn(&[3, 64], || rng.next_f32() - 0.5);
+        let mut run = |outputs: &[NodeId], accelerator| {
+            graph.set_accelerator(accelerator);
+            graph
+                .run(vec![(x, input.view().into())], outputs, None, None)
+                .unwrap()
+        };
+        for outputs in [
+            vec![relu],
+            vec![relu, product],
+            vec![flat_relu],
+            vec![flat_relu, product],
+            vec![flat_relu, sum],
+            vec![flat_relu, flat],
+        ] {
+            let expected = run(&outputs, None);
+            let actual = run(&outputs, Some(executor.clone()));
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                let actual: Tensor<f32> = actual.try_into().unwrap();
+                let expected: Tensor<f32> = expected.try_into().unwrap();
+                expect_equal_with_tolerance(&actual, &expected, 1e-4, 0.).unwrap();
+            }
+        }
     }
 
     /// Test a graph which moves values between the GPU and CPU.

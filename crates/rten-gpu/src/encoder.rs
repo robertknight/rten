@@ -4,7 +4,9 @@ use std::sync::atomic::{Ordering, fence};
 
 use crate::GpuError;
 use crate::device::{Buffer, Commands, Device, Grid};
+use crate::elementwise::UnaryOp;
 use crate::interface::{KernelDef, Params};
+use crate::pending::{Computation, PendingOp};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// Buffers for temporary values which can be reused by later operations.
@@ -89,6 +91,11 @@ impl BufferPool {
     }
 }
 
+/// Maximum number of operations to keep in [`Encoder::pending`].
+///
+/// These keep the buffers for their inputs in use.
+const MAX_PENDING_OPS: usize = 8;
+
 const NOT_COMPLETE: GpuError =
     GpuError::InvalidArgument("operations which write to the tensor have not completed");
 
@@ -97,7 +104,7 @@ const NOT_COMPLETE: GpuError =
 /// The results of operations can be used by later operations in the same encoder.
 /// They can only be used by other encoders after calling [`finish`](Self::finish).
 ///
-/// Operations run in the order they are recorded. The GPU can start running them
+/// Operations behave as if they run in the order they are recorded. The GPU can start running them
 /// before [`finish`](Self::finish) is called.
 pub struct Encoder<'a> {
     device: &'a dyn Device,
@@ -109,6 +116,16 @@ pub struct Encoder<'a> {
 
     /// Buffers used by pending operations, which may not be kept alive by `pool`.
     retained: Vec<Arc<dyn Buffer>>,
+
+    /// Operations which have not been passed to `commands` yet, so that later operations
+    /// can be combined with them.
+    ///
+    /// These don't depend on each other. They are passed to `commands` before recording an
+    /// operation that depends on them.
+    pending: Vec<PendingOp>,
+
+    /// Label for operations which are recorded next.
+    label: Option<u32>,
 
     /// Operations recorded since the last call to [`finish`](Self::finish).
     batch: Batch,
@@ -128,6 +145,8 @@ impl<'a> Encoder<'a> {
             commands: device.commands()?,
             pool,
             retained: Vec::new(),
+            pending: Vec::new(),
+            label: None,
             batch: Batch::default(),
             unreported_time: 0.,
         })
@@ -206,7 +225,8 @@ impl<'a> Encoder<'a> {
     /// Record a kernel. This does nothing if the grid is empty, and fails if
     /// [`use_tensors`](Self::use_tensors) does.
     ///
-    /// The kernel must only access elements of `tensors`, given `params` and `grid`.
+    /// The kernel must only access elements of `tensors`, given `params` and `grid`. It must
+    /// only write to the last tensor.
     pub(crate) fn dispatch<P: Params, const N: usize>(
         &mut self,
         kernel: &KernelDef<P, N>,
@@ -215,6 +235,8 @@ impl<'a> Encoder<'a> {
         params: &P,
         grid: Grid,
     ) -> Result<(), GpuError> {
+        let (inputs, output) = tensors.split_at(N - 1);
+        self.record_dependencies(inputs, output[0])?;
         self.use_tensors(tensors, kernel.dtypes())?;
         let buffers = tensors.map(|tensor| tensor.data());
         // Safety: `use_tensors` keeps the buffers alive. Callers only pass parameters
@@ -222,12 +244,86 @@ impl<'a> Encoder<'a> {
         unsafe { kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid) }
     }
 
+    /// Record an operation, but wait before passing it to the backend if it could be
+    /// combined with a later one.
+    ///
+    /// Fails if [`use_tensors`](Self::use_tensors) does.
+    pub(crate) fn defer(&mut self, computation: Computation, out: &Tensor) -> Result<(), GpuError> {
+        let op = PendingOp::new(computation, out.clone(), self.label);
+        let inputs: Vec<&Tensor> = op.inputs().collect();
+        self.record_dependencies(&inputs, out)?;
+        for tensor in inputs.into_iter().chain([out]) {
+            self.use_tensors([tensor], [DataType::Float32])?;
+        }
+        if !op.supports_activation(self.commands.as_ref()) {
+            // Safety: `use_tensors` keeps the buffers alive.
+            return unsafe { op.record(self.commands.as_mut(), &mut self.pool) };
+        }
+        self.pending.push(op);
+        if self.pending.len() > MAX_PENDING_OPS {
+            self.record_pending(|index, _| index == 0)?;
+        }
+        Ok(())
+    }
+
+    /// Pass pending operations to the backend which must run before an operation that
+    /// reads `inputs` and writes to `output`.
+    fn record_dependencies(&mut self, inputs: &[&Tensor], output: &Tensor) -> Result<(), GpuError> {
+        self.record_pending(|_, op| op.must_run_before(inputs, output))
+    }
+
+    /// Pass pending operations to the backend for which a function returns true, given
+    /// their index.
+    fn record_pending(
+        &mut self,
+        mut should_record: impl FnMut(usize, &PendingOp) -> bool,
+    ) -> Result<(), GpuError> {
+        let mut index = 0;
+        let ready = self.pending.extract_if(.., |op| {
+            index += 1;
+            should_record(index - 1, op)
+        });
+        for op in ready {
+            self.commands.set_label(op.label);
+            // Safety: `defer` called `use_tensors`, which keeps the buffers alive.
+            unsafe { op.record(self.commands.as_mut(), &mut self.pool) }.map_err(
+                |err| match err {
+                    // Callers would think that a later operation is unsupported.
+                    GpuError::Unsupported(details) => GpuError::Framework(details.to_string()),
+                    err => err,
+                },
+            )?;
+        }
+        self.commands.set_label(self.label);
+        Ok(())
+    }
+
+    /// Apply an operation to each element of a tensor whose content is not needed
+    /// afterwards.
+    ///
+    /// This is the same as [`unary`](Self::unary), except that it can overwrite `a` and
+    /// any tensors which share its buffer. It is faster if it can be combined with the
+    /// operation that computes `a`. This requires that no other operations have used `a`,
+    /// and few were recorded in between.
+    pub fn unary_overwrite(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
+        let is_combined = self
+            .pending
+            .iter_mut()
+            .any(|pending| pending.set_activation(op, a));
+        if is_combined {
+            return Ok(a.clone());
+        }
+        self.unary(op, a)
+    }
+
     /// Set the label for operations recorded after this call.
     ///
     /// The time spent running labeled operations is available from
-    /// [`take_timings`](Self::take_timings). Changing the label adds some
+    /// [`take_timings`](Self::take_timings). If operations are combined, this uses the
+    /// label of the first one. Changing the label adds some
     /// overhead.
     pub fn set_label(&mut self, label: Option<u32>) {
+        self.label = label;
         self.commands.set_label(label);
     }
 
@@ -251,6 +347,7 @@ impl<'a> Encoder<'a> {
 
     /// Wait for the operations recorded so far, and update `unreported_time`.
     fn wait(&mut self) -> Result<(), GpuError> {
+        self.record_pending(|_, _| true)?;
         self.unreported_time += self.commands.finish()?;
         self.retained.clear();
         std::mem::take(&mut self.batch).set_complete();
@@ -303,6 +400,7 @@ impl<'a> Encoder<'a> {
     ///
     /// The encoder continues with an empty pool.
     pub fn take_pool(&mut self) -> BufferPool {
+        self.pending.clear();
         self.commands.cancel();
         self.retained.clear();
         // Results of operations which were discarded can't be used.

@@ -3,7 +3,7 @@
 use std::mem::discriminant;
 
 /// Number of arguments that are passed to kernels for unary operations.
-pub(crate) const N_ARGS: usize = 2;
+pub const N_ARGS: usize = 2;
 
 /// Elementwise operations with one input.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -84,7 +84,9 @@ impl UnaryOp {
     ];
 
     /// Return the value that identifies this operation in kernels.
-    pub(crate) fn code(self) -> i32 {
+    ///
+    /// The code for [`Identity`](Self::Identity) is zero.
+    pub fn code(self) -> i32 {
         Self::ALL
             .iter()
             .position(|op| discriminant(op) == discriminant(&self))
@@ -92,7 +94,7 @@ impl UnaryOp {
     }
 
     /// Return the operation's arguments, padded with zeros.
-    pub(crate) fn args(self) -> [f32; N_ARGS] {
+    pub fn args(self) -> [f32; N_ARGS] {
         match self {
             Self::LeakyRelu { alpha } | Self::Elu { alpha } | Self::Swish { alpha } => [alpha, 0.],
             Self::Clip { min, max } => [min, max],

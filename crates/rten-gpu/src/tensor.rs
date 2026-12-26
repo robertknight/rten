@@ -313,6 +313,22 @@ impl Tensor {
         Ok(strides)
     }
 
+    /// Return true if two tensors use the same buffer. Their elements may not overlap.
+    pub fn shares_buffer(&self, other: &Tensor) -> bool {
+        Arc::ptr_eq(&self.buffer, &other.buffer)
+    }
+
+    /// Return true if two tensors contain the same elements of a buffer, in the same order.
+    ///
+    /// Their shapes can be different. This returns false if either is not contiguous.
+    pub(crate) fn has_same_data(&self, other: &Tensor) -> bool {
+        self.shares_buffer(other)
+            && self.offset == other.offset
+            && self.len() == other.len()
+            && self.is_contiguous()
+            && other.is_contiguous()
+    }
+
     pub(crate) fn buffer(&self) -> &Arc<dyn Buffer> {
         &self.buffer
     }

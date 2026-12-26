@@ -131,6 +131,9 @@ impl From<OpError> for RunOpError {
 /// is only available on the accelerator.
 pub type HostValues<'a> = dyn Fn(NodeId) -> Option<ValueView<'a>> + 'a;
 
+/// Function which returns true if an operator is the last one to use a value.
+pub type IsLastUse<'a> = dyn Fn(NodeId) -> bool + 'a;
+
 /// Runs operators from a particular graph on an accelerator.
 pub trait Accelerator: fmt::Debug + Send + Sync {
     /// Prepare to run the graph.
@@ -147,11 +150,15 @@ pub trait Accelerator: fmt::Debug + Send + Sync {
 pub trait AcceleratorRun {
     /// Run an operator and store its outputs, if the accelerator supports it and it is
     /// worthwhile.
+    ///
+    /// The operator can overwrite inputs in the accelerator's memory for which
+    /// `is_last_use` returns true.
     fn run_op(
         &mut self,
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError>;
 

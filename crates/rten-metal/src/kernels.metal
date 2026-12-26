@@ -32,8 +32,25 @@ constant bool SMALL_OUTPUT = VARIANT & 8;
 // True if the depth is not a multiple of the block size in the `matmul` kernel.
 constant bool PARTIAL_DEPTH = VARIANT & 16;
 
-// True if an element of `bias` is added to each row of a matmul's output.
-constant bool HAS_BIAS = VARIANT & 32;
+// True if an element of `bias` is added to each row or column of a matmul's output.
+constant bool HAS_ROW_BIAS = VARIANT & 32;
+constant bool HAS_COL_BIAS = VARIANT & 64;
+
+// A `UnaryOp` which is applied to a matmul's output. This is zero if there isn't one.
+constant int ACTIVATION = VARIANT >> 8;
+
+static float apply_activation(float x, constant MatMulKernelParams& params) {
+    return ACTIVATION == 0
+        ? x
+        : unary_apply_unary(ACTIVATION, x, params.activation_args[0], params.activation_args[1]);
+}
+
+static float4 apply_activation(float4 x, constant MatMulKernelParams& params) {
+    for (uint i = 0; i < 4 && ACTIVATION != 0; i++) {
+        x[i] = apply_activation(x[i], params);
+    }
+    return x;
+}
 
 // Read 4 elements from a row of a matrix, replacing elements after the end of
 // the row with zeros.
@@ -138,7 +155,7 @@ static void multiply_add(
     }
 }
 
-// Compute `a @ b * alpha + bias`.
+// Compute `activation(a @ b * alpha + bias)`.
 //
 // Each threadgroup computes a 16x32 tile of the output using 8x8 matrices. The
 // depth dimension is divided between the SIMD groups in the threadgroup. This
@@ -308,7 +325,7 @@ kernel void matmul(
     }
 
     bool full_tile = (group.y + 1) * MR * BLOCK <= params.rows && (group.x + 1) * NR * BLOCK <= params.cols;
-    if (N_SIMD_GROUPS == 1 && full_tile && params.alpha == 1.0f && !HAS_BIAS) {
+    if (N_SIMD_GROUPS == 1 && full_tile && params.alpha == 1.0f && !HAS_ROW_BIAS && !HAS_COL_BIAS && ACTIVATION == 0) {
         for (uint r = 0; r < MR; r++) {
             for (uint c = 0; c < NR; c++) {
                 device float* dest = out + ulong(rows[r].start) * params.cols + cols[c].start;
@@ -342,9 +359,13 @@ kernel void matmul(
         if (row < rows[r].first_new || row >= params.rows) {
             continue;
         }
-        if (HAS_BIAS) {
+        if (HAS_ROW_BIAS) {
             sum += bias[row];
         }
+        if (HAS_COL_BIAS) {
+            sum += load_row4(bias, col, params.cols, 1, true);
+        }
+        sum = apply_activation(sum, kernel_params);
         device float* dest = out + ulong(row) * params.cols + col;
         if (col >= cols[c].first_new && col + 4 <= params.cols) {
             *(device packed_float4*)dest = sum;
@@ -368,7 +389,7 @@ template [[host_name("matmul_4")]] kernel decltype(matmul<4>) matmul<4>;
 // Number of SIMD groups in each threadgroup in `matmul_few_rows`.
 constant constexpr uint FEW_ROWS_SIMD_GROUPS = 16;
 
-// Compute `a @ b * alpha + bias`, where `a` has few rows and either the rows or the
+// Compute `activation(a @ b * alpha + bias)`, where `a` has few rows and either the rows or the
 // columns of `b` are contiguous.
 //
 // Each element of `b` is used few times, so the speed depends on how fast it can
@@ -419,9 +440,13 @@ kernel void matmul_few_rows(
                 acc += partial[i][lane];
             }
             acc *= params.alpha;
-            if (HAS_BIAS) {
+            if (HAS_ROW_BIAS) {
                 acc += bias[group.y];
             }
+            if (HAS_COL_BIAS) {
+                acc += load_row4(bias, col, params.cols, 1, true);
+            }
+            acc = apply_activation(acc, kernel_params);
             for (uint i = 0; i < n_cols; i++) {
                 out[col + i] = acc[i];
             }
@@ -441,10 +466,13 @@ kernel void matmul_few_rows(
         acc += dot(a_block, load_row4(b, k, params.depth, 1, true));
     }
     acc = simd_sum(acc) * params.alpha;
-    if (HAS_BIAS) {
+    if (HAS_ROW_BIAS) {
         acc += bias[group.y];
     }
+    if (HAS_COL_BIAS) {
+        acc += bias[col];
+    }
     if (lane == 0) {
-        out[col] = acc;
+        out[col] = apply_activation(acc, kernel_params);
     }
 }

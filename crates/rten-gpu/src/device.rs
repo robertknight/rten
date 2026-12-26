@@ -6,6 +6,7 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use crate::GpuError;
+use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
 use crate::interface::{MatMulParams, WindowParams};
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
@@ -106,7 +107,19 @@ pub enum Grid {
     Rows { count: usize, row_len: usize },
 }
 
-/// A batch of matrix multiplications which compute `out = a @ b * alpha + bias`.
+/// Contiguous values to add to the output of a matrix multiplication. These are the
+/// same for every matrix in the batch.
+#[derive(Copy, Clone)]
+pub enum MatMulBias<'a> {
+    /// Contains an element to add to each row.
+    Rows(BufferSlice<'a>),
+
+    /// Contains an element to add to each column.
+    Columns(BufferSlice<'a>),
+}
+
+/// A batch of matrix multiplications which compute
+/// `out = activation(a @ b * alpha + bias)`.
 ///
 /// The output is written contiguously. If the depth is zero, `a @ b` is filled with
 /// zeros.
@@ -116,9 +129,10 @@ pub struct MatMul<'a> {
     pub b: BufferSlice<'a>,
     pub out: BufferSlice<'a>,
 
-    /// Contiguous values to add to each row of the output. These are the same for
-    /// every matrix in the batch.
-    pub bias: Option<BufferSlice<'a>>,
+    pub bias: Option<MatMulBias<'a>>,
+
+    /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
+    pub activation: UnaryOp,
     pub params: MatMulParams,
 }
 
@@ -135,6 +149,9 @@ pub struct Conv<'a> {
     /// Contiguous values to add to each output channel. This must be `None` if there
     /// are several groups.
     pub bias: Option<BufferSlice<'a>>,
+
+    /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
+    pub activation: UnaryOp,
     pub batch: u32,
 
     /// Number of groups. This must not be zero, and must divide the number of input
@@ -203,9 +220,9 @@ pub unsafe trait Commands {
     /// size and `[row, column]` strides.
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
 
-    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a
-    /// bias. If not, callers must add it separately.
-    fn supports_bias(&self) -> bool {
+    /// Return true if [`matmul`](Self::matmul) and [`conv`](Self::conv) support a bias
+    /// and activation. If not, callers must apply these separately.
+    fn supports_bias_and_activation(&self) -> bool {
         false
     }
 

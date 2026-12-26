@@ -7,7 +7,9 @@ use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::accel::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
+use crate::accel::{
+    Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError,
+};
 use crate::buffer_pool::BufferPool;
 use crate::graph::accelerator_session::ACCELERATOR_OVERHEAD;
 use crate::graph::{Graph, NodeId, OperatorNode, RunError, RunErrorKind, RunOptions};
@@ -82,6 +84,7 @@ impl AcceleratorRun for FakeRun<'_> {
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        _is_last_use: &IsLastUse,
         pool: &BufferPool,
     ) -> Result<(), RunOpError> {
         self.accelerator

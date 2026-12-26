@@ -21,6 +21,8 @@ macro_rules! device_tests {
             test_conv
             test_layout
             test_matmul
+            test_matmul_bias
+            test_activation
             test_binary
             test_elementwise
             test_rows
@@ -80,6 +82,17 @@ fn eval(
     let mut data = Vec::new();
     encoder.read(&out, &mut data)?;
     Ok(data)
+}
+
+/// Compute a tensor which can be used by other encoders.
+fn eval_tensor(
+    device: &dyn Device,
+    op: impl FnOnce(&mut Encoder) -> Result<Tensor, GpuError>,
+) -> Tensor {
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let out = op(&mut encoder).unwrap();
+    encoder.finish().unwrap();
+    out
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -190,6 +203,152 @@ pub fn test_matmul(device: &dyn Device) {
             "{batch}x{rows}x{depth}x{cols} {transpose_a} {transpose_b} {single_b}: {diff}"
         );
     }
+}
+
+/// Test adding a bias to each column of a matmul's output.
+pub fn test_matmul_bias(device: &dyn Device) {
+    // Cover cases that use different kernels.
+    for [batch, rows, depth, cols] in [[1, 1, 40, 70], [2, 3, 16, 130], [2, 40, 24, 67]] {
+        let a_data = values(batch * rows * depth, 1);
+        let b_data = values(depth * cols, 2);
+        let bias_data = values(cols * 2, 3);
+        let a = device.tensor(&a_data, &[batch, rows, depth]).unwrap();
+        let b = device.tensor(&b_data, &[depth, cols]).unwrap();
+        // Use a bias which is not contiguous.
+        let bias = device.tensor(&bias_data, &[cols, 2]).unwrap();
+        let bias = bias.slice(1, 0, 1).unwrap().squeeze(1).unwrap();
+
+        for transpose in [false, true] {
+            let b = if transpose {
+                eval_tensor(device, |enc| enc.contiguous(&b.permute(&[1, 0])?))
+                    .permute(&[1, 0])
+                    .unwrap()
+            } else {
+                b.clone()
+            };
+            let result = eval(device, |enc| enc.matmul_add(&a, &b, 0.5, Some(&bias))).unwrap();
+            let expected: Vec<f32> = (0..batch * rows * cols)
+                .map(|i| {
+                    let (row, col) = (i / cols, i % cols);
+                    let product: f32 = (0..depth)
+                        .map(|k| a_data[row * depth + k] * b_data[k * cols + col])
+                        .sum();
+                    product * 0.5 + bias_data[col * 2]
+                })
+                .collect();
+            assert!(max_diff(&result, &expected) < 1e-4);
+        }
+    }
+
+    let a = device.tensor(&[1f32; 4], &[2, 2]).unwrap();
+    let bias = device.tensor(&[1f32], &[1]).unwrap();
+    let result = eval(device, |enc| enc.matmul_add(&a, &a, 1., Some(&bias)));
+    assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+}
+
+/// Test operations which can be combined with the unary operation after them.
+pub fn test_activation(device: &dyn Device) {
+    type Compute<'a> = &'a dyn Fn(&mut Encoder) -> Result<Tensor, GpuError>;
+
+    let x = device
+        .tensor(&values(2 * 3 * 12 * 13, 1), &[2, 3, 12, 13])
+        .unwrap();
+    let weights = device
+        .tensor(&values(20 * 3 * 9, 2), &[20, 3, 3, 3])
+        .unwrap();
+    let pointwise_weights = device.tensor(&values(20 * 3, 2), &[20, 3, 1, 1]).unwrap();
+    let bias = device.tensor(&values(20, 3), &[20]).unwrap();
+    let matrix = device.tensor(&values(13 * 35, 4), &[13, 35]).unwrap();
+    let window = |pad: usize| Window {
+        strides: [1, 1],
+        dilations: [1, 1],
+        pad_start: [pad, pad],
+        out_size: [12, 13],
+    };
+
+    let computations: [(&str, Compute); 6] = [
+        ("conv", &|enc| {
+            enc.conv(&x, &weights, Some(&bias), 1, &window(1))
+        }),
+        ("pointwise conv", &|enc| {
+            enc.conv(&x, &pointwise_weights, None, 1, &window(0))
+        }),
+        ("matmul", &|enc| enc.matmul(&x, &matrix, 0.5)),
+        ("matmul with few rows", &|enc| {
+            enc.matmul(&x.slice(2, 0, 2)?, &matrix, 0.5)
+        }),
+        ("matmul with few rows, transposed", &|enc| {
+            enc.matmul(&x.slice(2, 0, 2)?, &x.permute(&[0, 1, 3, 2])?, 0.5)
+        }),
+        ("binary", &|enc| {
+            enc.binary(BinaryOp::Sub, &x, &x.slice(3, 1, 2)?)
+        }),
+    ];
+    for (name, compute) in computations {
+        for op in UnaryOp::ALL {
+            let result = eval(device, |enc| {
+                let y = compute(enc)?;
+                let y = enc.reshape(&y, &[y.len()])?;
+                enc.unary_overwrite(op, &y)
+            });
+            let expected = eval(device, |enc| {
+                let y = compute(enc)?;
+                enc.unary(op, &y)
+            });
+            for (actual, expected) in result.unwrap().into_iter().zip(expected.unwrap()) {
+                let tolerance = 1e-5 * expected.abs().max(1.);
+                assert!(
+                    (actual - expected).abs() <= tolerance
+                        || (actual == expected || !expected.is_finite()),
+                    "{name} {op:?}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    // Check cases where operations can't be combined, or are not adjacent.
+    let a = device.tensor(&[1f32, 2., 3.], &[3]).unwrap();
+    let result = eval(device, |enc| {
+        // There is already an activation.
+        let sum = enc.binary(BinaryOp::Add, &a, &a)?;
+        let sum = enc.unary_overwrite(UnaryOp::Neg, &sum)?;
+        let sum = enc.unary_overwrite(UnaryOp::Exp, &sum)?;
+
+        // The activation is applied to part of the output.
+        let product = enc.binary(BinaryOp::Mul, &a, &a)?;
+        let part = enc.unary_overwrite(UnaryOp::Neg, &product.slice(0, 1, 3)?)?;
+
+        // There is an unrelated operation in between.
+        let unrelated = enc.binary(BinaryOp::Add, &a, &a)?;
+        let other = enc.unary(UnaryOp::Neg, &a)?;
+        let unrelated = enc.unary_overwrite(UnaryOp::Neg, &unrelated)?;
+
+        // Another operation uses the output first.
+        let difference = enc.binary(BinaryOp::Sub, &a, &product)?;
+        let copy = enc.unary(UnaryOp::Identity, &difference)?;
+        let difference = enc.unary_overwrite(UnaryOp::Neg, &difference)?;
+        enc.concat(&[sum, part, other, unrelated, copy, difference], 0)
+    });
+    let expected = [
+        (-2f32).exp(),
+        (-4f32).exp(),
+        (-6f32).exp(),
+        -4.,
+        -9.,
+        -1.,
+        -2.,
+        -3.,
+        -2.,
+        -4.,
+        -6.,
+        0.,
+        -2.,
+        -6.,
+        0.,
+        2.,
+        6.,
+    ];
+    assert!(max_diff(&result.unwrap(), &expected) < 1e-5);
 }
 
 /// Test a binary operation with transposed and broadcast inputs.
@@ -767,17 +926,24 @@ pub fn test_timings(device: &dyn Device) {
     for _ in 0..100 {
         encoder.unary(UnaryOp::Exp, &x).unwrap();
     }
+    // Use the result of each labeled operation in the next one, so that they don't run at
+    // the same time.
     encoder.set_label(Some(5));
-    encoder.matmul(&x, &x, 1.).unwrap();
+    let y = encoder.matmul(&x, &x, 1.).unwrap();
     encoder.set_label(Some(3));
-    encoder.unary(UnaryOp::Exp, &x).unwrap();
+    let y = encoder.unary(UnaryOp::Exp, &y).unwrap();
+    // A combined operation has the label of the first part.
+    encoder.set_label(Some(4));
+    let sum = encoder.binary(BinaryOp::Add, &y, &y).unwrap();
+    encoder.set_label(Some(6));
+    encoder.unary_overwrite(UnaryOp::Exp, &sum).unwrap();
     encoder.set_label(None);
     encoder.unary(UnaryOp::Exp, &x).unwrap();
 
     let total = encoder.finish().unwrap();
     let timings = encoder.take_timings();
     let labels: Vec<u32> = timings.iter().map(|(label, _)| *label).collect();
-    assert_eq!(labels, [5, 3]);
+    assert_eq!(labels, [5, 3, 4]);
     assert!(timings.iter().all(|(_, time)| *time > 0.));
     assert!(timings.iter().map(|(_, time)| time).sum::<f64>() < total);
     assert!(encoder.take_timings().is_empty());
@@ -828,6 +994,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             b: input.data(),
             out: out.data(),
             bias: None,
+            activation: UnaryOp::Identity,
             params: MatMulParams {
                 alpha: 1.,
                 rows,
@@ -849,6 +1016,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             weights: input.data(),
             out: out.data(),
             bias: None,
+            activation: UnaryOp::Identity,
             batch,
             groups: 1,
             params: WindowParams {

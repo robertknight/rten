@@ -26,7 +26,7 @@ use rten_tensor::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::support::{OpSupport, promote_light_ops};
-use super::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, RunOpError};
+use super::{Accelerator, AcceleratorError, AcceleratorRun, HostValues, IsLastUse, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
 use crate::graph::{Graph, NodeId, OperatorNode, TypedConstant};
@@ -256,6 +256,7 @@ impl AcceleratorRun for MpsGraphRun<'_> {
         op_id: NodeId,
         op_node: &OperatorNode,
         host_values: &HostValues,
+        _is_last_use: &IsLastUse,
         _pool: &BufferPool,
     ) -> Result<(), RunOpError> {
         let Some(support) = self.executor.ops.get(&op_id) else {

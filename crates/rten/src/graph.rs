@@ -1108,7 +1108,9 @@ impl Graph {
                         .or_else(|| temp_values.get(id).map(|value| value.as_view()))
                         .or_else(|| get_value_from_capture(&self.nodes, captures.as_ref(), id))
                 };
-                match accelerator.run_op(step, op_node_id, op_node, &host_value, pool) {
+                let is_last_use = |id: NodeId| temp_value_refcount.count(id) == 1;
+                match accelerator.run_op(step, op_node_id, op_node, &host_value, &is_last_use, pool)
+                {
                     Ok(()) => {
                         self.release_inputs(
                             op_node,
