@@ -10,7 +10,7 @@ use cuda_async::device_operation::DeviceOp;
 use cuda_core::{DType, Stream};
 use cutile::tensor::{IntoPartition, Partition, Tensor};
 use cutile::tile_kernel::TileKernel;
-use rten_gpu::{BufferSlice, GpuError, Grid, MatMulParams};
+use rten_gpu::{BufferSlice, GpuError, Grid, MatMul, MatMulBias};
 
 use crate::commands::{TOO_LARGE, matrix_layout};
 use crate::device::CutileBuffer;
@@ -20,9 +20,6 @@ use crate::kernels::{LANES, kernels};
 const MAX_DIMS: usize = 5;
 
 // Flags in the variants of kernels. These match the WGSL constants with the same names.
-const MATMUL_HAS_ROW_BIAS: i32 = 1;
-const MATMUL_HAS_COLUMN_BIAS: i32 = 2;
-const MATMUL_HAS_ADDEND: i32 = 4;
 const GRU_HAS_BIAS: i32 = 1;
 const COL2IM_HAS_BIAS: i32 = 1;
 const DEPTHWISE_HAS_BIAS: i32 = 16;
@@ -78,6 +75,16 @@ fn generics(values: &[&dyn ToString]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
 
+/// Return the numbers of rows and columns in the tiles used by a kernel which processes rows,
+/// and the size of a row rounded up to a multiple of the number of columns.
+fn row_tiles(rows: usize, row_len: usize) -> [usize; 3] {
+    const MAX_TILE_LEN: usize = 1024;
+    let padded_len = row_len.next_power_of_two();
+    let cols = padded_len.clamp(16, MAX_TILE_LEN);
+    let tile_rows = rows.next_power_of_two().min(MAX_TILE_LEN / cols);
+    [tile_rows, cols, padded_len.max(cols)]
+}
+
 /// Split the variant of a kernel into a set of flags and the code for a unary operation.
 fn split_variant(variant: i32) -> (i32, i32) {
     (variant & 0xff, variant >> 8)
@@ -129,9 +136,10 @@ impl Launcher<'_> {
         let mut dim_strides = Vec::with_capacity(N);
         for (size, stride) in shape.into_iter().zip(strides) {
             dims.push(int(size)?);
-            // The strides of dimensions with one element don't matter. Use a fixed value,
-            // because a different version of the kernel is compiled if they are one.
-            dim_strides.push(if size == 1 { 1 } else { int(stride)? });
+            // The strides of dimensions with one element don't matter. Use a fixed value, because
+            // a different version of the kernel is compiled for some strides. Matrix
+            // multiplications are slower if this is one.
+            dim_strides.push(if size == 1 { 16 } else { int(stride)? });
         }
         // Safety: The elements are inside the buffer. The caller ensures that it is valid.
         Ok(unsafe {
@@ -281,9 +289,6 @@ impl Launcher<'_> {
                 ("binary", _) => self.binary(variant, buffers, params),
                 ("select", _) => self.select(buffers, params),
                 ("gather", Grid::Elements(size)) => self.gather(buffers, size),
-                ("matmul_output", Grid::Elements(size)) => {
-                    self.matmul_output(variant, buffers, params, size)
-                }
                 ("gru_step", Grid::Elements(size)) => self.gru_step(variant, buffers, params, size),
                 ("im2col", Grid::Elements([.., images])) => self.im2col(buffers, params, images),
                 ("col2im", Grid::Elements([.., images])) => {
@@ -441,48 +446,6 @@ impl Launcher<'_> {
             let indices = self.contiguous(buffers[1], [n_indices])?;
             let out = self.contiguous(buffers[2], [n_indices, row_len])?;
             self.launch(kernels::gather(out.partition([1, LANES]), a, indices))
-        }
-    }
-
-    unsafe fn matmul_output(
-        &self,
-        variant: i32,
-        buffers: &[BufferSlice],
-        mut params: Params,
-        [cols, rows, batch]: [usize; 3],
-    ) -> Result<(), GpuError> {
-        let _shape: [usize; 2] = params.sizes();
-        let args = [params.f32(), params.f32()];
-        let (flags, op) = split_variant(variant);
-        let [has_row_bias, has_col_bias, has_addend] = [
-            MATMUL_HAS_ROW_BIAS,
-            MATMUL_HAS_COLUMN_BIAS,
-            MATMUL_HAS_ADDEND,
-        ]
-        .map(|flag| flags & flag != 0);
-        let bias_len = if has_row_bias { rows } else { cols };
-        let shape = [batch, rows, cols];
-        let tile_cols = cols.next_power_of_two().min(LANES);
-        let tile_rows = LANES / tile_cols;
-        // Safety: The caller ensures that this is safe.
-        unsafe {
-            // The first buffer contains the products and is the same as the output.
-            let out = self.contiguous(buffers[3], shape)?;
-            let bias = self.optional(has_row_bias || has_col_bias, buffers[1], [bias_len], [1])?;
-            let strides = contiguous_strides(shape);
-            let addend = self.optional(has_addend, buffers[2], shape, strides)?;
-            let out = out.partition([1, tile_rows, tile_cols]);
-            let generics = generics(&[
-                &has_row_bias,
-                &has_col_bias,
-                &has_addend,
-                &op,
-                &tile_rows,
-                &tile_cols,
-            ]);
-            self.launch(
-                kernels::matmul_output(out, bias, addend, args[0], args[1]).generics(generics),
-            )
         }
     }
 
@@ -881,29 +844,35 @@ impl Launcher<'_> {
         }
         let [s0, s1, s2, s3] = params.sizes();
         let [b0, b1, b2, b3] = params.sizes();
+        let [tile_rows, tile_cols, row_tile] = row_tiles(s0, row_len);
+        let shape = [rows / s0, s0, row_len];
         // Safety: The caller ensures that this is safe.
         unsafe {
-            let a = self.contiguous(buffers[0], [rows, row_len])?;
+            let a = self.contiguous(buffers[0], shape)?;
             let bias = self.optional(
                 has_bias,
                 buffers[1],
                 [s3, s2, s1, s0, row_len],
                 [b3, b2, b1, b0, bias_stride],
             )?;
-            let row_tile = row_len.next_power_of_two().max(LANES);
-            let out = self.contiguous(buffers[2], [rows, row_len])?;
+            let out = self.contiguous(buffers[2], shape)?;
             self.launch(
                 kernels::softmax(
-                    out.partition([1, row_tile]),
+                    out.partition([1, tile_rows, row_tile]),
                     a,
                     bias,
                     int(row_len)?,
-                    int(s0)?,
                     int(s1)?,
                     int(s2)?,
-                    int(s3)?,
                 )
-                .generics(generics(&[&has_bias, &flush_nans, &is_log, &row_tile])),
+                .generics(generics(&[
+                    &has_bias,
+                    &flush_nans,
+                    &is_log,
+                    &tile_rows,
+                    &tile_cols,
+                    &row_tile,
+                ])),
             )
         }
     }
@@ -933,11 +902,12 @@ impl Launcher<'_> {
             let a = self.contiguous(buffers[0], [rows, row_len])?;
             let scale = self.optional(has_scale, buffers[1], [param_len], [1])?;
             let bias = self.optional(has_bias, buffers[2], [param_len], [1])?;
-            let row_tile = row_len.next_power_of_two().max(LANES);
+            let max_rows = if is_instance_norm { 1 } else { rows };
+            let [tile_rows, tile_cols, row_tile] = row_tiles(max_rows, row_len);
             let out = self.contiguous(buffers[3], [rows, row_len])?;
             self.launch(
                 kernels::layer_norm(
-                    out.partition([1, row_tile]),
+                    out.partition([tile_rows, row_tile]),
                     a,
                     scale,
                     bias,
@@ -950,23 +920,21 @@ impl Launcher<'_> {
                     &has_bias,
                     &!is_rms,
                     &is_instance_norm,
+                    &tile_rows,
+                    &tile_cols,
                     &row_tile,
                 ])),
             )
         }
     }
 
-    /// Multiply matrices, without the operations that follow this.
+    /// Multiply matrices.
     ///
     /// # Safety
     ///
     /// See [`Commands::matmul`](rten_gpu::Commands::matmul).
-    pub unsafe fn matmul(
-        &self,
-        params: &MatMulParams,
-        [a, b, out]: [BufferSlice; 3],
-        tf32: bool,
-    ) -> Result<(), GpuError> {
+    pub unsafe fn matmul(&self, op: &MatMul, tf32: bool) -> Result<(), GpuError> {
+        let params = &op.params;
         let [rows, cols, depth] =
             [params.rows, params.cols, params.depth].map(|size| size as usize);
         let [b0, b1, b2] = params.batch_shape.map(|size| size as usize);
@@ -988,23 +956,42 @@ impl Launcher<'_> {
             }?;
             Ok::<_, GpuError>((tensor, is_transposed))
         };
-        let (a, a_trans) = input(a, rows, depth, params.a_strides, params.a_batch_strides)?;
-        let (b, b_trans) = input(b, depth, cols, params.b_strides, params.b_batch_strides)?;
+        let (a, a_trans) = input(op.a, rows, depth, params.a_strides, params.a_batch_strides)?;
+        let (b, b_trans) = input(op.b, depth, cols, params.b_strides, params.b_batch_strides)?;
 
-        let tile_size = |size: usize| size.next_power_of_two().clamp(16, 64);
-        let [tile_rows, tile_cols, tile_depth] = [tile_size(rows), tile_size(cols), 32];
+        // Tiles are small so that there are enough of them to use the whole GPU. These sizes were
+        // the fastest overall for the shapes used by several models on a DGX Spark.
+        let [max_cols, tile_depth] = if rows == 1 { [32, 64] } else { [64, 16] };
+        let tile_rows = rows.next_power_of_two().min(32);
+        let tile_cols = cols.next_power_of_two().min(max_cols);
         // Safety: The caller ensures that this is safe.
         unsafe {
-            let out = self.contiguous(out, [params.batch_size(), rows, cols])?;
+            let shape = [params.batch_size(), rows, cols];
+            let out = self.contiguous(op.out, shape)?;
+            let (bias, bias_len) = match op.bias {
+                Some(MatMulBias::Rows(bias)) => (Some(bias), rows),
+                Some(MatMulBias::Columns(bias)) => (Some(bias), cols),
+                None => (None, 1),
+            };
+            let bias = self.contiguous(bias.unwrap_or(self.unused), [bias_len])?;
+            let addend = match op.addend {
+                Some(addend) => self.contiguous(addend, shape)?,
+                None => self.contiguous(self.unused, [1; 3])?,
+            };
+            let [arg0, arg1] = op.activation.args();
             self.launch(
                 kernels::matmul(
                     out.partition([1, tile_rows, tile_cols]),
                     a,
                     b,
+                    bias,
+                    addend,
                     params.alpha,
                     int(depth)?,
                     int(b0)?,
                     int(b1)?,
+                    arg0,
+                    arg1,
                 )
                 .generics(generics(&[
                     &tile_rows,
@@ -1013,6 +1000,10 @@ impl Launcher<'_> {
                     &a_trans,
                     &b_trans,
                     &tf32,
+                    &matches!(op.bias, Some(MatMulBias::Rows(_))),
+                    &matches!(op.bias, Some(MatMulBias::Columns(_))),
+                    &op.addend.is_some(),
+                    &op.activation.code(),
                 ])),
             )
         }

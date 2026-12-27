@@ -4,7 +4,7 @@ use std::sync::Arc;
 use cuda_core::event::Event;
 use cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT;
 use cuda_core::{Context, Stream, memory};
-use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul};
+use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::winograd::conv_with_matmul;
 use rten_gpu::{Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul};
 
@@ -235,12 +235,10 @@ unsafe impl Commands for CutileCommands<'_> {
         if params.rows == 0 || params.cols == 0 || params.batch_size() == 0 {
             return Ok(());
         }
-        let buffers = [op.a, op.b, op.out];
         // Safety: The caller ensures that this is safe.
         unsafe {
             self.begin_command()?;
-            self.launcher().matmul(params, buffers, self.tf32)?;
-            finish_matmul(self, op)
+            self.launcher().matmul(op, self.tf32)
         }
     }
 

@@ -18,8 +18,8 @@ pub(crate) mod kernels {
     // `cutile::module` replaces types such as `Tile` with a type for each number of dimensions,
     // such as `Tile_1`.
     use cutile::core::{
-        Latency, LoadTileLike, LoadTileMutAtCurrentBlock, PartitionMut_2, PointerTile_0,
-        PointerTile_1, Reshape, ReshapePtr, Shape_0, Shape_1, Shape_2, Shape_3, Shape_4, Shape_5,
+        Latency, LoadTileLike, PartitionMut_2, PartitionMut_3, PointerTile_0, PointerTile_1,
+        Reshape, ReshapePtr, Shape_0, Shape_1, Shape_2, Shape_3, Shape_4, Shape_5,
         StoreTileAtCurrentBlock, Tensor_1, Tensor_2, Tensor_3, Tensor_4, Tensor_5, Tile_0, Tile_1,
         Tile_2, Tile_3, Tile_4, Tile_5, Token, absf, broadcast_scalar, cat, ceil, ceil_div,
         constant, convert_scalar, convert_tile, cos, eq_tile, exp, exti, floor, fma, ftz, ge_tile,
@@ -39,6 +39,14 @@ pub(crate) mod kernels {
 
     fn splatf(x: f32) -> Tile<f32, { [256] }> {
         broadcast_scalar(x, shape![256])
+    }
+
+    fn splat_2d<const R: i32, const C: i32>(x: f32) -> Tile<f32, { [R, C] }> {
+        broadcast_scalar(x, shape![R, C])
+    }
+
+    fn clamp(x: Tile<f32, { [256] }>, low: f32, high: f32) -> Tile<f32, { [256] }> {
+        min_tile(max_tile(x, splatf(low)), splatf(high))
     }
 
     /// Return the position of each lane in the grid, in row-major order.
@@ -86,48 +94,70 @@ pub(crate) mod kernels {
     }
 
     /// Return `a * b + c`.
-    fn muladd(a: Tile<f32, { [256] }>, b: Tile<f32, { [256] }>, c: f32) -> Tile<f32, { [256] }> {
-        fma(a, b, splatf(c), rounding::NearestEven, ftz::Disabled)
+    fn muladd<const R: i32, const C: i32>(
+        a: Tile<f32, { [R, C] }>,
+        b: Tile<f32, { [R, C] }>,
+        c: f32,
+    ) -> Tile<f32, { [R, C] }> {
+        fma(
+            a,
+            b,
+            splat_2d::<R, C>(c),
+            rounding::NearestEven,
+            ftz::Disabled,
+        )
     }
 
-    fn erf(x: Tile<f32, { [256] }>) -> Tile<f32, { [256] }> {
+    fn erf<const R: i32, const C: i32>(x: Tile<f32, { [R, C] }>) -> Tile<f32, { [R, C] }> {
         let x_abs = absf(x);
         let square = x * x;
 
-        let high = muladd(x_abs, splatf(-1.72853470e-5f32), 3.83197126e-4f32);
-        let low = muladd(x_abs, splatf(-3.88396438e-3f32), 2.42546219e-2f32);
+        let high = muladd::<R, C>(x_abs, splat_2d::<R, C>(-1.72853470e-5f32), 3.83197126e-4f32);
+        let low = muladd::<R, C>(x_abs, splat_2d::<R, C>(-3.88396438e-3f32), 2.42546219e-2f32);
         let y = fma(high, square, low, rounding::NearestEven, ftz::Disabled);
-        let y = muladd(y, x_abs, -1.06777877e-1f32);
-        let y = muladd(y, x_abs, -6.34846687e-1f32);
-        let y = muladd(y, x_abs, -1.28717512e-1f32);
+        let y = muladd::<R, C>(y, x_abs, -1.06777877e-1f32);
+        let y = muladd::<R, C>(y, x_abs, -6.34846687e-1f32);
+        let y = muladd::<R, C>(y, x_abs, -1.28717512e-1f32);
         let y = fma(y, x_abs, negf(x_abs), rounding::NearestEven, ftz::Disabled);
-        let y = splatf(1.0f32) - exp(y);
-        let large = select(lt_tile(x, splatf(0.0f32)), negf(y), y);
+        let y = splat_2d::<R, C>(1.0f32) - exp(y);
+        let large = select(lt_tile(x, splat_2d::<R, C>(0.0f32)), negf(y), y);
 
-        let y = muladd(square, splatf(-5.96761703e-4f32), 4.99119423e-3f32);
-        let y = muladd(y, square, -2.67681349e-2f32);
-        let y = muladd(y, square, 1.12819925e-1f32);
-        let y = muladd(y, square, -3.76125336e-1f32);
-        let y = muladd(y, square, 1.28379166e-1f32);
+        let y = muladd::<R, C>(
+            square,
+            splat_2d::<R, C>(-5.96761703e-4f32),
+            4.99119423e-3f32,
+        );
+        let y = muladd::<R, C>(y, square, -2.67681349e-2f32);
+        let y = muladd::<R, C>(y, square, 1.12819925e-1f32);
+        let y = muladd::<R, C>(y, square, -3.76125336e-1f32);
+        let y = muladd::<R, C>(y, square, 1.28379166e-1f32);
         let small = fma(y, x, x, rounding::NearestEven, ftz::Disabled);
 
-        select(gt_tile(x_abs, splatf(0.927734375f32)), large, small)
+        select(
+            gt_tile(x_abs, splat_2d::<R, C>(0.927734375f32)),
+            large,
+            small,
+        )
     }
 
-    fn sigmoid(x: Tile<f32, { [256] }>) -> Tile<f32, { [256] }> {
-        splatf(1.0f32) / (splatf(1.0f32) + exp(negf(x)))
+    fn sigmoid<const R: i32, const C: i32>(x: Tile<f32, { [R, C] }>) -> Tile<f32, { [R, C] }> {
+        splat_2d::<R, C>(1.0f32) / (splat_2d::<R, C>(1.0f32) + exp(negf(x)))
     }
 
-    fn clamp(x: Tile<f32, { [256] }>, low: f32, high: f32) -> Tile<f32, { [256] }> {
-        min_tile(max_tile(x, splatf(low)), splatf(high))
+    fn clamp_2d<const R: i32, const C: i32>(
+        x: Tile<f32, { [R, C] }>,
+        low: f32,
+        high: f32,
+    ) -> Tile<f32, { [R, C] }> {
+        min_tile(max_tile(x, splat_2d::<R, C>(low)), splat_2d::<R, C>(high))
     }
 
     /// Apply a `UnaryOp`.
-    fn apply_unary<const OP: i32>(
-        x: Tile<f32, { [256] }>,
+    fn apply_unary<const OP: i32, const R: i32, const C: i32>(
+        x: Tile<f32, { [R, C] }>,
         arg0: f32,
         arg1: f32,
-    ) -> Tile<f32, { [256] }> {
+    ) -> Tile<f32, { [R, C] }> {
         const UNARY_IDENTITY: i32 = 0;
         const UNARY_ERF: i32 = 1;
         const UNARY_EXP: i32 = 2;
@@ -154,24 +184,24 @@ pub(crate) mod kernels {
         const UNARY_ELU: i32 = 23;
         const UNARY_SWISH: i32 = 24;
 
-        let one = splatf(1.0f32);
-        let zero = splatf(0.0f32);
+        let one = splat_2d::<R, C>(1.0f32);
+        let zero = splat_2d::<R, C>(0.0f32);
         if OP == UNARY_ERF {
-            erf(x)
+            erf::<R, C>(x)
         } else if OP == UNARY_EXP {
             exp(x)
         } else if OP == UNARY_GELU {
-            x * splatf(0.5f32) * (one + erf(x * splatf(0.70710678f32)))
+            x * splat_2d::<R, C>(0.5f32) * (one + erf::<R, C>(x * splat_2d::<R, C>(0.70710678f32)))
         } else if OP == UNARY_APPROX_GELU {
             let cube = x * x * x;
-            let y = splatf(0.79788456f32) * (x + splatf(0.044715f32) * cube);
-            splatf(0.5f32) * x * (one + tanh(y))
+            let y = splat_2d::<R, C>(0.79788456f32) * (x + splat_2d::<R, C>(0.044715f32) * cube);
+            splat_2d::<R, C>(0.5f32) * x * (one + tanh(y))
         } else if OP == UNARY_NEG {
             negf(x)
         } else if OP == UNARY_RELU {
             max_tile(x, zero)
         } else if OP == UNARY_SIGMOID {
-            sigmoid(x)
+            sigmoid::<R, C>(x)
         } else if OP == UNARY_SILU {
             x / (one + exp(negf(x)))
         } else if OP == UNARY_SQRT {
@@ -195,17 +225,25 @@ pub(crate) mod kernels {
         } else if OP == UNARY_SOFTPLUS {
             max_tile(x, zero) + log(one + exp(negf(absf(x))))
         } else if OP == UNARY_HARD_SWISH {
-            x * clamp(x / splatf(6.0f32) + splatf(0.5f32), 0.0f32, 1.0f32)
+            x * clamp_2d::<R, C>(
+                x / splat_2d::<R, C>(6.0f32) + splat_2d::<R, C>(0.5f32),
+                0.0f32,
+                1.0f32,
+            )
         } else if OP == UNARY_LEAKY_RELU {
-            select(lt_tile(x, zero), x * splatf(arg0), x)
+            select(lt_tile(x, zero), x * splat_2d::<R, C>(arg0), x)
         } else if OP == UNARY_CLIP {
-            clamp(x, arg0, arg1)
+            clamp_2d::<R, C>(x, arg0, arg1)
         } else if OP == UNARY_HARD_SIGMOID {
-            clamp(x * splatf(arg0) + splatf(arg1), 0.0f32, 1.0f32)
+            clamp_2d::<R, C>(
+                x * splat_2d::<R, C>(arg0) + splat_2d::<R, C>(arg1),
+                0.0f32,
+                1.0f32,
+            )
         } else if OP == UNARY_ELU {
-            select(lt_tile(x, zero), splatf(arg0) * (exp(x) - one), x)
+            select(lt_tile(x, zero), splat_2d::<R, C>(arg0) * (exp(x) - one), x)
         } else if OP == UNARY_SWISH {
-            x / (one + exp(negf(splatf(arg0) * x)))
+            x / (one + exp(negf(splat_2d::<R, C>(arg0) * x)))
         } else {
             x
         }
@@ -449,8 +487,8 @@ pub(crate) mod kernels {
                 sum = sum + value * weight.broadcast(shape![256]);
             }
         }
-        let value = apply_unary::<OP>(sum, arg0, arg1);
-        out.store(value.reshape(shape![1, 256]));
+        let sum: Tile<f32, { [1, 256] }> = sum.reshape(shape![1, 256]);
+        out.store(apply_unary::<OP, 1, 256>(sum, arg0, arg1));
     }
 
     fn lerp(
@@ -743,8 +781,8 @@ pub(crate) mod kernels {
         arg1: f32,
     ) {
         let x: Tile<f32, S> = a.load_like(out);
-        let x: Tile<f32, { [256] }> = x.reshape(shape![256]);
-        let value = apply_unary::<OP>(x, arg0, arg1);
+        let x: Tile<f32, { [1, 256] }> = x.reshape(shape![1, 256]);
+        let value = apply_unary::<OP, 1, 256>(x, arg0, arg1);
         out.store(value.reshape(out.shape()));
     }
 
@@ -760,7 +798,9 @@ pub(crate) mod kernels {
         let x: Tile<f32, { [256] }> = x.reshape(shape![256]);
         let y: Tile<f32, S> = b.load_like(out);
         let y: Tile<f32, { [256] }> = y.reshape(shape![256]);
-        let value = apply_unary::<UNARY_OP>(apply_binary::<OP>(x, y), arg0, arg1);
+        let value = apply_binary::<OP>(x, y);
+        let value: Tile<f32, { [1, 256] }> = value.reshape(shape![1, 256]);
+        let value = apply_unary::<UNARY_OP, 1, 256>(value, arg0, arg1);
         out.store(value.reshape(out.shape()));
     }
 
@@ -790,39 +830,6 @@ pub(crate) mod kernels {
         let row: i32 = tile_to_scalar(row);
         let value: Tile<f32, { [1, 256] }> = a.load_tile(shape![1, 256], [row, program_id(1)]);
         out.store(value);
-    }
-
-    /// Finish a batch of matrix multiplications. The output contains the products.
-    #[cutile::entry()]
-    fn matmul_output<
-        const HAS_ROW_BIAS: bool,
-        const HAS_COLUMN_BIAS: bool,
-        const HAS_ADDEND: bool,
-        const OP: i32,
-        const R: i32,
-        const C: i32,
-    >(
-        out: &mut Tensor<f32, { [1, R, C] }>,
-        bias: &Tensor<f32, { [-1] }>,
-        addend: &Tensor<f32, { [-1, -1, -1] }>,
-        arg0: f32,
-        arg1: f32,
-    ) {
-        let mut value: Tile<f32, { [1, R, C] }> = out.load();
-        if HAS_ROW_BIAS {
-            let row: Tile<f32, { [R] }> = bias.load_tile(shape![R], [program_id(1)]);
-            value = value + row.reshape(shape![1, R, 1]).broadcast(shape![1, R, C]);
-        }
-        if HAS_COLUMN_BIAS {
-            let col: Tile<f32, { [C] }> = bias.load_tile(shape![C], [program_id(2)]);
-            value = value + col.reshape(shape![1, 1, C]).broadcast(shape![1, R, C]);
-        }
-        if HAS_ADDEND {
-            let y: Tile<f32, { [1, R, C] }> = addend.load_like(out);
-            value = value + y;
-        }
-        let value: Tile<f32, { [256] }> = value.reshape(shape![256]);
-        out.store(apply_unary::<OP>(value, arg0, arg1).reshape(shape![1, R, C]));
     }
 
     /// Load part of a row of the inputs for one gate of a GRU.
@@ -878,8 +885,9 @@ pub(crate) mod kernels {
             hidden_input = hidden_input + load_gate(from_input, dir, input_bias, 2i32, col);
             hidden_state = hidden_state + load_gate(from_input, dir, state_bias, 2i32, col);
         }
-        let update = sigmoid(update);
-        let reset = sigmoid(reset);
+        let one = splatf(1.0f32);
+        let update = one / (one + exp(negf(update)));
+        let reset = one / (one + exp(negf(reset)));
         let new_state = tanh(hidden_input + reset * hidden_state);
         let old_state: Tile<f32, { [1, 1, 256] }> = state.load_like(out);
         let old_state: Tile<f32, { [256] }> = old_state.reshape(shape![256]);
@@ -896,16 +904,6 @@ pub(crate) mod kernels {
     /// Return a mask of lanes which are inside a row.
     fn row_mask(row_len: i32, tile: i32) -> Tile<bool, { [256] }> {
         lt_tile(splat(tile * N) + iota(shape![256]), splat(row_len))
-    }
-
-    fn sum_lanes(x: Tile<f32, { [256] }>) -> Tile<f32, { [256] }> {
-        let sum: Tile<f32, { [] }> = reduce_sum(x, 0i32);
-        splatf(tile_to_scalar(sum))
-    }
-
-    fn max_lanes(x: Tile<f32, { [256] }>) -> Tile<f32, { [256] }> {
-        let highest: Tile<f32, { [] }> = reduce_max(x, 0i32);
-        splatf(tile_to_scalar(highest))
     }
 
     /// Reduce each row of `a` using a `ReduceOp`.
@@ -948,106 +946,156 @@ pub(crate) mod kernels {
         out.store(value);
     }
 
-    /// Load part of a row of the input for softmax. `s0` to `s3` are the outer dimensions of
-    /// `bias`, innermost first.
-    fn load_softmax_input<const HAS_BIAS: bool>(
-        a: &Tensor<f32, { [-1, -1] }>,
+    /// Return a mask of lanes which are inside rows, for a tile which contains parts of `R` rows.
+    fn rows_mask<const R: i32, const C: i32>(row_len: i32, tile: i32) -> Tile<bool, { [R, C] }> {
+        let first: Tile<i32, { [C] }> = broadcast_scalar(tile * C, shape![C]);
+        let index: Tile<i32, { [C] }> = first + iota(shape![C]);
+        let index: Tile<i32, { [R, C] }> = index.reshape(shape![1, C]).broadcast(shape![R, C]);
+        lt_tile(index, broadcast_scalar(row_len, shape![R, C]))
+    }
+
+    /// Return the sum of each row.
+    fn sum_rows<const R: i32, const C: i32>(x: Tile<f32, { [R, C] }>) -> Tile<f32, { [R, C] }> {
+        let sum: Tile<f32, { [R] }> = reduce_sum(x, 1i32);
+        sum.reshape(shape![R, 1]).broadcast(shape![R, C])
+    }
+
+    /// Load parts of `R` rows of the input for softmax. `s1` and `s2` are the sizes of the middle
+    /// dimensions of `bias`.
+    fn load_softmax_input<const HAS_BIAS: bool, const R: i32, const C: i32>(
+        a: &Tensor<f32, { [-1, -1, -1] }>,
         bias: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
+        matrix: i32,
         row: i32,
         tile: i32,
-        s0: i32,
         s1: i32,
         s2: i32,
-        s3: i32,
-    ) -> Tile<f32, { [256] }> {
-        let mut x = load_row(a, row, tile);
+    ) -> Tile<f32, { [R, C] }> {
+        let x: Tile<f32, { [1, R, C] }> = a.load_tile(shape![1, R, C], [matrix, row, tile]);
+        let mut x: Tile<f32, { [R, C] }> = x.reshape(shape![R, C]);
         if HAS_BIAS {
-            let rest1: i32 = row / s0;
-            let rest2: i32 = rest1 / s1;
-            let rest3: i32 = rest2 / s2;
-            let y: Tile<f32, { [1, 1, 1, 1, 256] }> = bias.load_tile(
-                shape![1, 1, 1, 1, 256],
-                [rest3 % s3, rest2 % s2, rest1 % s1, row % s0, tile],
+            let rest: i32 = matrix / s1;
+            let y: Tile<f32, { [1, 1, 1, R, C] }> = bias.load_tile(
+                shape![1, 1, 1, R, C],
+                [rest / s2, rest % s2, matrix % s1, row, tile],
             );
-            x = x + y.reshape(shape![256]);
+            x = x + y.reshape(shape![R, C]);
         }
         x
     }
 
-    /// `W` is the size of rows, rounded up to a multiple of the tile size.
+    /// Each tile block computes `R` rows, using tiles with `C` columns. `W` is the size of rows,
+    /// rounded up to a multiple of `C`.
     #[cutile::entry()]
-    fn softmax<const HAS_BIAS: bool, const FLUSH_NANS: bool, const IS_LOG: bool, const W: i32>(
-        out: &mut Tensor<f32, { [1, W] }>,
-        a: &Tensor<f32, { [-1, -1] }>,
+    fn softmax<
+        const HAS_BIAS: bool,
+        const FLUSH_NANS: bool,
+        const IS_LOG: bool,
+        const R: i32,
+        const C: i32,
+        const W: i32,
+    >(
+        out: &mut Tensor<f32, { [1, R, W] }>,
+        a: &Tensor<f32, { [-1, -1, -1] }>,
         bias: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
         row_len: i32,
-        s0: i32,
         s1: i32,
         s2: i32,
-        s3: i32,
     ) {
-        let row: i32 = program_id(0);
-        let n_tiles: i32 = ceil_div(row_len, N);
+        let matrix: i32 = program_id(0);
+        let row: i32 = program_id(1);
+        let mut n_tiles: i32 = 1;
+        if W != C {
+            n_tiles = ceil_div(row_len, C);
+        }
+        let lowest = splat_2d::<R, C>(LOWEST);
+        let zero = splat_2d::<R, C>(0.0f32);
+
+        // If rows fit in one tile, it is only loaded once.
+        let first = load_softmax_input::<HAS_BIAS, R, C>(a, bias, matrix, row, 0i32, s1, s2);
 
         // This is finite even if all elements are negative infinity.
-        let mut highest = splatf(LOWEST);
+        let mut highest = lowest;
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
-            highest = max_tile(highest, select(row_mask(row_len, i), x, splatf(LOWEST)));
+            let mut x = first;
+            if W != C {
+                x = load_softmax_input::<HAS_BIAS, R, C>(a, bias, matrix, row, i, s1, s2);
+            }
+            highest = max_tile(highest, select(rows_mask::<R, C>(row_len, i), x, lowest));
         }
-        let highest = max_lanes(highest);
+        let highest: Tile<f32, { [R] }> = reduce_max(highest, 1i32);
+        let highest: Tile<f32, { [R, C] }> = highest.reshape(shape![R, 1]).broadcast(shape![R, C]);
 
-        let mut sum = splatf(0.0f32);
+        let mut sum = zero;
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
-            sum = sum + select(row_mask(row_len, i), exp(x - highest), splatf(0.0f32));
+            let mut x = first;
+            if W != C {
+                x = load_softmax_input::<HAS_BIAS, R, C>(a, bias, matrix, row, i, s1, s2);
+            }
+            sum = sum + select(rows_mask::<R, C>(row_len, i), exp(x - highest), zero);
         }
-        let sum = sum_lanes(sum);
+        let sum = sum_rows::<R, C>(sum);
 
-        let mut scale = splatf(1.0f32) / sum;
+        let mut scale = splat_2d::<R, C>(1.0f32) / sum;
         if FLUSH_NANS {
             // The sum is zero if all elements are negative infinity.
-            scale = select(gt_tile(sum, splatf(0.0f32)), scale, splatf(0.0f32));
+            scale = select(gt_tile(sum, zero), scale, zero);
         }
-        let mut out_tiles: PartitionMut<f32, { [1, 256] }> = out.partition_mut(shape![1, 256]);
+        let mut out_tiles: PartitionMut<f32, { [1, R, C] }> = out.partition_mut(shape![1, R, C]);
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
+            let mut x = first;
+            if W != C {
+                x = load_softmax_input::<HAS_BIAS, R, C>(a, bias, matrix, row, i, s1, s2);
+            }
             let mut value = x - highest;
             if IS_LOG {
                 value = value - log(sum);
             } else {
                 value = exp(value) * scale;
             }
-            out_tiles.store(value.reshape(shape![1, 256]), [0i32, i]);
+            out_tiles.store(value.reshape(shape![1, R, C]), [0i32, 0i32, i]);
         }
     }
 
     /// Load the scale or bias for part of a row. This has one element for each column, or for
     /// each channel if `IS_INSTANCE_NORM` is set.
-    fn load_norm_param<const IS_INSTANCE_NORM: bool>(
+    fn load_norm_param<const IS_INSTANCE_NORM: bool, const R: i32, const C: i32>(
         x: &Tensor<f32, { [-1] }>,
         channel: i32,
         tile: i32,
-    ) -> Tile<f32, { [256] }> {
+    ) -> Tile<f32, { [R, C] }> {
         if IS_INSTANCE_NORM {
             let value: Tile<f32, { [1] }> = x.load_tile(shape![1], [channel]);
-            value.broadcast(shape![256])
+            value.reshape(shape![1, 1]).broadcast(shape![R, C])
         } else {
-            let value: Tile<f32, { [256] }> = x.load_tile(shape![256], [tile]);
-            value
+            let value: Tile<f32, { [C] }> = x.load_tile(shape![C], [tile]);
+            value.reshape(shape![1, C]).broadcast(shape![R, C])
         }
     }
 
-    /// `W` is the size of rows, rounded up to a multiple of the tile size.
+    /// Load parts of `R` rows of a matrix. Elements after the end of the rows are zero.
+    fn load_rows<const R: i32, const C: i32>(
+        x: &Tensor<f32, { [-1, -1] }>,
+        row: i32,
+        tile: i32,
+    ) -> Tile<f32, { [R, C] }> {
+        let value: Tile<f32, { [R, C] }> = x.load_tile(shape![R, C], [row, tile]);
+        value
+    }
+
+    /// Each tile block computes `R` rows, using tiles with `C` columns. `W` is the size of rows,
+    /// rounded up to a multiple of `C`. `R` is one if `IS_INSTANCE_NORM` is set.
     #[cutile::entry()]
     fn layer_norm<
         const HAS_SCALE: bool,
         const HAS_BIAS: bool,
         const SUBTRACT_MEAN: bool,
         const IS_INSTANCE_NORM: bool,
+        const R: i32,
+        const C: i32,
         const W: i32,
     >(
-        out: &mut Tensor<f32, { [1, W] }>,
+        out: &mut Tensor<f32, { [R, W] }>,
         a: &Tensor<f32, { [-1, -1] }>,
         scale: &Tensor<f32, { [-1] }>,
         bias: &Tensor<f32, { [-1] }>,
@@ -1057,50 +1105,69 @@ pub(crate) mod kernels {
     ) {
         let row: i32 = program_id(0);
         let channel: i32 = row % channels;
-        let n_tiles: i32 = ceil_div(row_len, N);
+        let mut n_tiles: i32 = 1;
+        if W != C {
+            n_tiles = ceil_div(row_len, C);
+        }
         let len: f32 = convert_scalar(row_len);
-        let len = splatf(len);
+        let len = splat_2d::<R, C>(len);
+        let zero = splat_2d::<R, C>(0.0f32);
 
-        let mut mean = splatf(0.0f32);
+        // If rows fit in one tile, it is only loaded once.
+        let first = load_rows::<R, C>(a, row, 0i32);
+
+        let mut mean = zero;
         if SUBTRACT_MEAN {
-            let mut sum = splatf(0.0f32);
+            let mut sum = zero;
             for i in 0i32..n_tiles {
-                sum = sum + load_row(a, row, i);
+                let mut x = first;
+                if W != C {
+                    x = load_rows::<R, C>(a, row, i);
+                }
+                sum = sum + x;
             }
-            mean = sum_lanes(sum) / len;
+            mean = sum_rows::<R, C>(sum) / len;
         }
 
-        let mut sum = splatf(0.0f32);
+        let mut sum = zero;
         for i in 0i32..n_tiles {
-            let x = load_row(a, row, i) - mean;
-            sum = sum + select(row_mask(row_len, i), x * x, splatf(0.0f32));
+            let mut x = first;
+            if W != C {
+                x = load_rows::<R, C>(a, row, i);
+            }
+            let x = x - mean;
+            sum = sum + select(rows_mask::<R, C>(row_len, i), x * x, zero);
         }
-        let variance = sum_lanes(sum) / len;
-        let multiplier = splatf(1.0f32)
+        let variance = sum_rows::<R, C>(sum) / len;
+        let multiplier = splat_2d::<R, C>(1.0f32)
             / sqrt(
-                variance + splatf(epsilon),
+                variance + splat_2d::<R, C>(epsilon),
                 rounding::NearestEven,
                 ftz::Disabled,
             );
 
-        let mut out_tiles: PartitionMut<f32, { [1, 256] }> = out.partition_mut(shape![1, 256]);
+        let mut out_tiles: PartitionMut<f32, { [R, C] }> = out.partition_mut(shape![R, C]);
         for i in 0i32..n_tiles {
-            let mut value = (load_row(a, row, i) - mean) * multiplier;
+            let mut x = first;
+            if W != C {
+                x = load_rows::<R, C>(a, row, i);
+            }
+            let mut value = (x - mean) * multiplier;
             if HAS_SCALE {
-                value = value * load_norm_param::<IS_INSTANCE_NORM>(scale, channel, i);
+                value = value * load_norm_param::<IS_INSTANCE_NORM, R, C>(scale, channel, i);
             }
             if HAS_BIAS {
-                value = value + load_norm_param::<IS_INSTANCE_NORM>(bias, channel, i);
+                value = value + load_norm_param::<IS_INSTANCE_NORM, R, C>(bias, channel, i);
             }
-            out_tiles.store(value.reshape(shape![1, 256]), [0i32, i]);
+            out_tiles.store(value, [0i32, i]);
         }
     }
 
-    /// Multiply matrices.
+    /// Compute `activation(a @ b * alpha + bias + addend)`.
     ///
     /// The inputs have three batch dimensions, with sizes `[_, batch1, batch0]`. If `A_TRANS`
     /// or `B_TRANS` are set, the rows and columns of that input are swapped.
-    #[cutile::entry()]
+    #[cutile::entry(optimization_hints = (sm_100 = (occupancy = 2,), sm_121 = (occupancy = 2,),))]
     fn matmul<
         const BM: i32,
         const BN: i32,
@@ -1108,14 +1175,22 @@ pub(crate) mod kernels {
         const A_TRANS: bool,
         const B_TRANS: bool,
         const TF32: bool,
+        const HAS_ROW_BIAS: bool,
+        const HAS_COLUMN_BIAS: bool,
+        const HAS_ADDEND: bool,
+        const OP: i32,
     >(
         out: &mut Tensor<f32, { [1, BM, BN] }>,
         a: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
         b: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
+        bias: &Tensor<f32, { [-1] }>,
+        addend: &Tensor<f32, { [-1, -1, -1] }>,
         alpha: f32,
         depth: i32,
         batch0: i32,
         batch1: i32,
+        arg0: f32,
+        arg1: f32,
     ) {
         let batch: i32 = program_id(0);
         let m: i32 = program_id(1);
@@ -1124,40 +1199,56 @@ pub(crate) mod kernels {
         let i1: i32 = batch / batch0 % batch1;
         let i2: i32 = batch / batch0 / batch1;
 
-        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
+        // Compute the transposed product, `transpose(b) @ transpose(a)`. The compiler generates
+        // much faster code for this.
+        let mut acc: Tile<f32, { [BN, BM] }> = constant(0.0f32, shape![BN, BM]);
         for k in 0i32..ceil_div(depth, BK) {
-            let a_tile: Tile<f32, { [BM, BK] }> = if A_TRANS {
+            let a_tile: Tile<f32, { [BK, BM] }> = if A_TRANS {
                 let tile: Tile<f32, { [1, 1, 1, BK, BM] }> =
                     a.load_tile(shape![1, 1, 1, BK, BM], [i2, i1, i0, k, m]);
                 let tile: Tile<f32, { [BK, BM] }> = tile.reshape(shape![BK, BM]);
-                tile.transpose()
+                tile
             } else {
                 let tile: Tile<f32, { [1, 1, 1, BM, BK] }> =
                     a.load_tile(shape![1, 1, 1, BM, BK], [i2, i1, i0, m, k]);
                 let tile: Tile<f32, { [BM, BK] }> = tile.reshape(shape![BM, BK]);
-                tile
+                tile.transpose()
             };
-            let b_tile: Tile<f32, { [BK, BN] }> = if B_TRANS {
+            let b_tile: Tile<f32, { [BN, BK] }> = if B_TRANS {
                 let tile: Tile<f32, { [1, 1, 1, BN, BK] }> =
                     b.load_tile(shape![1, 1, 1, BN, BK], [i2, i1, i0, n, k]);
                 let tile: Tile<f32, { [BN, BK] }> = tile.reshape(shape![BN, BK]);
-                tile.transpose()
+                tile
             } else {
                 let tile: Tile<f32, { [1, 1, 1, BK, BN] }> =
                     b.load_tile(shape![1, 1, 1, BK, BN], [i2, i1, i0, k, n]);
                 let tile: Tile<f32, { [BK, BN] }> = tile.reshape(shape![BK, BN]);
-                tile
+                tile.transpose()
             };
             if TF32 {
-                let a_tile: Tile<tf32, { [BM, BK] }> = convert_tile(a_tile);
-                let b_tile: Tile<tf32, { [BK, BN] }> = convert_tile(b_tile);
-                acc = mma(a_tile, b_tile, acc);
+                let a_tile: Tile<tf32, { [BK, BM] }> = convert_tile(a_tile);
+                let b_tile: Tile<tf32, { [BN, BK] }> = convert_tile(b_tile);
+                acc = mma(b_tile, a_tile, acc);
             } else {
-                acc = mma(a_tile, b_tile, acc);
+                acc = mma(b_tile, a_tile, acc);
             }
         }
-        let acc = acc * broadcast_scalar(alpha, shape![BM, BN]);
-        out.store(acc.reshape(shape![1, BM, BN]));
+        let acc: Tile<f32, { [BM, BN] }> = acc.transpose();
+        let mut value = acc * broadcast_scalar(alpha, shape![BM, BN]);
+        if HAS_ROW_BIAS {
+            let row: Tile<f32, { [BM] }> = bias.load_tile(shape![BM], [m]);
+            value = value + row.reshape(shape![BM, 1]).broadcast(shape![BM, BN]);
+        }
+        if HAS_COLUMN_BIAS {
+            let col: Tile<f32, { [BN] }> = bias.load_tile(shape![BN], [n]);
+            value = value + col.reshape(shape![1, BN]).broadcast(shape![BM, BN]);
+        }
+        if HAS_ADDEND {
+            let y: Tile<f32, { [1, BM, BN] }> = addend.load_like(out);
+            value = value + y.reshape(shape![BM, BN]);
+        }
+        let value = apply_unary::<OP, BM, BN>(value, arg0, arg1);
+        out.store(value.reshape(shape![1, BM, BN]));
     }
 
     fn winograd_transform_weights(
@@ -1375,7 +1466,8 @@ pub(crate) mod kernels {
             let y: Tile<f32, { [1, 4, 64] }> = addend.load_like(out);
             value = value + y.reshape(shape![256]);
         }
-        let value = apply_unary::<OP>(value, arg0, arg1);
+        let value: Tile<f32, { [1, 256] }> = value.reshape(shape![1, 256]);
+        let value = apply_unary::<OP, 1, 256>(value, arg0, arg1);
         out.store(value.reshape(out.shape()));
     }
 }
