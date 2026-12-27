@@ -2,9 +2,12 @@
 //!
 //! These have the same behavior as the WGSL kernels in rten-gpu with the same names.
 //!
-//! Kernels are launched by the functions in `launch.rs`. Their arguments are tensors where
-//! possible. Some are unsafe because they use a pointer for one input. All kernels write to their
-//! output using safe operations.
+//! Kernels are safe functions which are launched by the functions in `launch.rs`.
+//!
+//! Operations are identified by `i32` constants, because const generic parameters can't be enums.
+//! These match the WGSL constants with the same names. They are defined in the functions that use
+//! them, because cuTile adds all of a module's constants to the generated code each time that a
+//! function is called, which makes compiling kernels take twice as long.
 
 /// Number of elements that each tile block computes, for kernels which compute elements of a
 /// grid.
@@ -19,10 +22,10 @@ pub(crate) mod kernels {
         PointerTile_1, Reshape, ReshapePtr, Shape_0, Shape_1, Shape_2, Shape_3, Shape_4, Shape_5,
         StoreTileAtCurrentBlock, Tensor_1, Tensor_2, Tensor_3, Tensor_4, Tensor_5, Tile_0, Tile_1,
         Tile_2, Tile_3, Tile_4, Tile_5, Token, absf, broadcast_scalar, cat, ceil, ceil_div,
-        constant, convert_scalar, convert_tile, cos, eq_tile, exp, floor, fma, ftz, ge_tile,
-        gt_tile, iota, load_ptr_tko, log, lt_tile, max_tile, min_tile, mma, ne_tile, negf,
-        ordering, pointer_to_tile, pow, program_id, reduce_max, reduce_sum, rounding, scope,
-        select, sin, sqrt, tanh, tf32, tile_to_scalar,
+        constant, convert_scalar, convert_tile, cos, eq_tile, exp, exti, floor, fma, ftz, ge_tile,
+        get_tensor_stride, gt_tile, iota, load_ptr_tko, log, lt_tile, max_tile, min_tile, mma,
+        ne_tile, negf, ordering, pointer_to_tile, pow, program_id, reduce_max, reduce_sum,
+        rounding, scope, select, sin, sqrt, tanh, tf32, tile_to_scalar,
     };
 
     // This must match `LANES`.
@@ -49,17 +52,25 @@ pub(crate) mod kernels {
         ge_tile(x, splat(0i32)) & lt_tile(x, splat(size))
     }
 
-    /// Load the elements where `mask` is true. Others are set to `fill`.
-    unsafe fn load(
-        ptr: *const f32,
+    /// Load the elements where `mask` is true and `index` is inside the tensor. Others are set
+    /// to `fill`.
+    fn gather_elements(
+        x: &Tensor<f32, { [-1] }>,
         index: Tile<i32, { [256] }>,
         mask: Tile<bool, { [256] }>,
         fill: f32,
     ) -> Tile<f32, { [256] }> {
-        let base: PointerTile<*const f32, { [] }> = pointer_to_tile(ptr);
+        let len: i32 = x.shape()[0];
+        let mask = mask & in_range(index, len);
+        let index: Tile<i64, { [256] }> = exti(index);
+        let stride: Tile<i32, { [256] }> = splat(get_tensor_stride(x, 0i32));
+        let stride: Tile<i64, { [256] }> = exti(stride);
+        let base: PointerTile<*const f32, { [] }> = pointer_to_tile(x.as_ptr());
         let base: PointerTile<*const f32, { [1] }> = base.reshape(shape![1]);
         let base: PointerTile<*const f32, { [256] }> = base.broadcast(shape![256]);
-        let ptrs: PointerTile<*const f32, { [256] }> = base.offset_tile(index);
+        let ptrs: PointerTile<*const f32, { [256] }> = base.offset_tile(index * stride);
+        // Safety: Lanes where `mask` is false are not loaded. This includes all lanes where `index`
+        // is outside the tensor.
         let result: (Tile<f32, { [256] }>, Token) = unsafe {
             load_ptr_tko(
                 ptrs,
@@ -117,57 +128,83 @@ pub(crate) mod kernels {
         arg0: f32,
         arg1: f32,
     ) -> Tile<f32, { [256] }> {
+        const UNARY_IDENTITY: i32 = 0;
+        const UNARY_ERF: i32 = 1;
+        const UNARY_EXP: i32 = 2;
+        const UNARY_GELU: i32 = 3;
+        const UNARY_APPROX_GELU: i32 = 4;
+        const UNARY_NEG: i32 = 5;
+        const UNARY_RELU: i32 = 6;
+        const UNARY_SIGMOID: i32 = 7;
+        const UNARY_SILU: i32 = 8;
+        const UNARY_SQRT: i32 = 9;
+        const UNARY_TANH: i32 = 10;
+        const UNARY_ABS: i32 = 11;
+        const UNARY_COS: i32 = 12;
+        const UNARY_SIN: i32 = 13;
+        const UNARY_LOG: i32 = 14;
+        const UNARY_RECIPROCAL: i32 = 15;
+        const UNARY_CEIL: i32 = 16;
+        const UNARY_FLOOR: i32 = 17;
+        const UNARY_SOFTPLUS: i32 = 18;
+        const UNARY_HARD_SWISH: i32 = 19;
+        const UNARY_LEAKY_RELU: i32 = 20;
+        const UNARY_CLIP: i32 = 21;
+        const UNARY_HARD_SIGMOID: i32 = 22;
+        const UNARY_ELU: i32 = 23;
+        const UNARY_SWISH: i32 = 24;
+
         let one = splatf(1.0f32);
         let zero = splatf(0.0f32);
-        if OP == 1i32 {
+        if OP == UNARY_ERF {
             erf(x)
-        } else if OP == 2i32 {
+        } else if OP == UNARY_EXP {
             exp(x)
-        } else if OP == 3i32 {
+        } else if OP == UNARY_GELU {
             x * splatf(0.5f32) * (one + erf(x * splatf(0.70710678f32)))
-        } else if OP == 4i32 {
+        } else if OP == UNARY_APPROX_GELU {
             let cube = x * x * x;
             let y = splatf(0.79788456f32) * (x + splatf(0.044715f32) * cube);
             splatf(0.5f32) * x * (one + tanh(y))
-        } else if OP == 5i32 {
+        } else if OP == UNARY_NEG {
             negf(x)
-        } else if OP == 6i32 {
+        } else if OP == UNARY_RELU {
             max_tile(x, zero)
-        } else if OP == 7i32 {
+        } else if OP == UNARY_SIGMOID {
             sigmoid(x)
-        } else if OP == 8i32 {
+        } else if OP == UNARY_SILU {
             x / (one + exp(negf(x)))
-        } else if OP == 9i32 {
+        } else if OP == UNARY_SQRT {
             sqrt(x, rounding::NearestEven, ftz::Disabled)
-        } else if OP == 10i32 {
+        } else if OP == UNARY_TANH {
             tanh(x)
-        } else if OP == 11i32 {
+        } else if OP == UNARY_ABS {
             absf(x)
-        } else if OP == 12i32 {
+        } else if OP == UNARY_COS {
             cos(x)
-        } else if OP == 13i32 {
+        } else if OP == UNARY_SIN {
             sin(x)
-        } else if OP == 14i32 {
+        } else if OP == UNARY_LOG {
             log(x)
-        } else if OP == 15i32 {
+        } else if OP == UNARY_RECIPROCAL {
             one / x
-        } else if OP == 16i32 {
+        } else if OP == UNARY_CEIL {
             ceil(x)
-        } else if OP == 17i32 {
+        } else if OP == UNARY_FLOOR {
             floor(x)
-        } else if OP == 18i32 {
+        } else if OP == UNARY_SOFTPLUS {
             max_tile(x, zero) + log(one + exp(negf(absf(x))))
-        } else if OP == 19i32 {
+        } else if OP == UNARY_HARD_SWISH {
             x * clamp(x / splatf(6.0f32) + splatf(0.5f32), 0.0f32, 1.0f32)
-        } else if OP == 20i32 {
+        } else if OP == UNARY_LEAKY_RELU {
             select(lt_tile(x, zero), x * splatf(arg0), x)
-        } else if OP == 21i32 {
+        } else if OP == UNARY_CLIP {
             clamp(x, arg0, arg1)
-        } else if OP == 22i32 {
+        } else if OP == UNARY_HARD_SIGMOID {
             clamp(x * splatf(arg0) + splatf(arg1), 0.0f32, 1.0f32)
-        } else if OP == 23i32 {
+        } else if OP == UNARY_ELU {
             select(lt_tile(x, zero), splatf(arg0) * (exp(x) - one), x)
-        } else if OP == 24i32 {
+        } else if OP == UNARY_SWISH {
             x / (one + exp(negf(splatf(arg0) * x)))
         } else {
             x
@@ -193,17 +230,25 @@ pub(crate) mod kernels {
         x: Tile<f32, { [256] }>,
         y: Tile<f32, { [256] }>,
     ) -> Tile<f32, { [256] }> {
-        if OP == 1i32 {
+        const BINARY_ADD: i32 = 0;
+        const BINARY_SUB: i32 = 1;
+        const BINARY_MUL: i32 = 2;
+        const BINARY_DIV: i32 = 3;
+        const BINARY_POW: i32 = 4;
+        const BINARY_MIN: i32 = 5;
+        const BINARY_MAX: i32 = 6;
+
+        if OP == BINARY_SUB {
             x - y
-        } else if OP == 2i32 {
+        } else if OP == BINARY_MUL {
             x * y
-        } else if OP == 3i32 {
+        } else if OP == BINARY_DIV {
             x / y
-        } else if OP == 4i32 {
+        } else if OP == BINARY_POW {
             power(x, y)
-        } else if OP == 5i32 {
+        } else if OP == BINARY_MIN {
             min_tile(x, y)
-        } else if OP == 6i32 {
+        } else if OP == BINARY_MAX {
             max_tile(x, y)
         } else {
             x + y
@@ -211,14 +256,14 @@ pub(crate) mod kernels {
     }
 
     // The following kernels load from an image at positions which can't be expressed as aligned
-    // tiles of a tensor, so they use a pointer for this input.
+    // tiles of a tensor. The image is a 1D tensor which contains `[images, in_h, in_w]` elements.
 
     /// `out` contains the elements of a `[images, kernel_h * kernel_w, positions]` tensor, where
     /// `positions` is the size of the convolution's output.
     #[cutile::entry()]
-    unsafe fn im2col(
+    fn im2col(
         out: &mut Tensor<f32, { [256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         len: i32,
         in_h: i32,
         in_w: i32,
@@ -244,14 +289,14 @@ pub(crate) mod kernels {
         let y = position / splat(out_w) * splat(stride_y) + ky * splat(dilation_y) - splat(pad_top);
         let x =
             position % splat(out_w) * splat(stride_x) + kx * splat(dilation_x) - splat(pad_left);
-        out.store(unsafe { load_pixel(a, image, y, x, in_h, in_w, mask) });
+        out.store(load_pixel(a, image, y, x, in_h, in_w, mask));
     }
 
     /// The shape of the output is `[images, out_h * out_w]`.
     #[cutile::entry()]
-    unsafe fn col2im<const HAS_BIAS: i32>(
+    fn col2im<const HAS_BIAS: bool>(
         out: &mut Tensor<f32, { [1, 256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         bias: &Tensor<f32, { [-1] }>,
         out_channels: i32,
         in_h: i32,
@@ -277,7 +322,7 @@ pub(crate) mod kernels {
         let matrix = splat(image * kernel_h * kernel_w);
 
         let mut sum = splatf(0.0f32);
-        if HAS_BIAS != 0i32 {
+        if HAS_BIAS {
             let offset: Tile<f32, { [1] }> = bias.load_tile(shape![1], [image % out_channels]);
             sum = offset.broadcast(shape![256]);
         }
@@ -292,7 +337,7 @@ pub(crate) mod kernels {
                 let in_x = last_x - splat(j);
                 let row_mask = row_mask & lt_tile(kx, splat(kernel_w));
                 let row = (matrix + ky * splat(kernel_w) + kx) * splat(in_h * in_w);
-                sum = sum + unsafe { load_pixel(a, row, in_y, in_x, in_h, in_w, row_mask) };
+                sum = sum + load_pixel(a, row, in_y, in_x, in_h, in_w, row_mask);
             }
         }
         out.store(sum.reshape(shape![1, 256]));
@@ -300,9 +345,9 @@ pub(crate) mod kernels {
 
     /// `out` contains the elements of an `[images, out_h, out_w]` tensor.
     #[cutile::entry()]
-    unsafe fn pool<const OP: i32>(
+    fn pool<const OP: i32>(
         out: &mut Tensor<f32, { [256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         len: i32,
         in_h: i32,
         in_w: i32,
@@ -315,6 +360,10 @@ pub(crate) mod kernels {
         pad_top: i32,
         pad_left: i32,
     ) {
+        const POOL_MAX: i32 = 0;
+        const POOL_AVERAGE: i32 = 1;
+        const POOL_AVERAGE_WITH_PADDING: i32 = 2;
+
         let index = grid_index();
         let mask = lt_tile(index, splat(len));
         let rest = index / splat(out_w);
@@ -332,17 +381,17 @@ pub(crate) mod kernels {
                 let x = first_x + splat(kx);
                 let is_inside = row_mask & in_range(x, in_w);
                 let source = (image * splat(in_h) + y) * splat(in_w) + x;
-                if OP == 0i32 {
-                    highest = max_tile(highest, unsafe { load(a, source, is_inside, LOWEST) });
+                if OP == POOL_MAX {
+                    highest = max_tile(highest, gather_elements(a, source, is_inside, LOWEST));
                 } else {
-                    sum = sum + unsafe { load(a, source, is_inside, 0.0f32) };
+                    sum = sum + gather_elements(a, source, is_inside, 0.0f32);
                     count = count + select(is_inside, splatf(1.0f32), splatf(0.0f32));
                 }
             }
         }
-        if OP == 0i32 {
+        if OP == POOL_MAX {
             out.store(highest);
-        } else if OP == 1i32 {
+        } else if OP == POOL_AVERAGE {
             out.store(sum / count);
         } else {
             let len: f32 = convert_scalar(kernel_h * kernel_w);
@@ -353,9 +402,9 @@ pub(crate) mod kernels {
     /// The shape of the output is `[images, out_h * out_w]` and the shape of `weights` is
     /// `[out_channels, kernel_h * kernel_w]`.
     #[cutile::entry()]
-    unsafe fn conv_depthwise<const HAS_BIAS: i32, const OP: i32>(
+    fn conv_depthwise<const HAS_BIAS: bool, const OP: i32>(
         out: &mut Tensor<f32, { [1, 256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         weights: &Tensor<f32, { [-1, -1] }>,
         bias: &Tensor<f32, { [-1] }>,
         in_channels: i32,
@@ -385,7 +434,7 @@ pub(crate) mod kernels {
         let first_x = position % splat(out_w) * splat(stride_x) - splat(pad_left);
 
         let mut sum = splatf(0.0f32);
-        if HAS_BIAS != 0i32 {
+        if HAS_BIAS {
             let offset: Tile<f32, { [1] }> = bias.load_tile(shape![1], [channel]);
             sum = offset.broadcast(shape![256]);
         }
@@ -393,7 +442,7 @@ pub(crate) mod kernels {
             let y = first_y + splat(ky * dilation_y);
             for kx in 0i32..kernel_w {
                 let x = first_x + splat(kx * dilation_x);
-                let value = unsafe { load_pixel(a, image, y, x, in_h, in_w, mask) };
+                let value = load_pixel(a, image, y, x, in_h, in_w, mask);
                 let weight: Tile<f32, { [1, 1] }> =
                     weights.load_tile(shape![1, 1], [channel, ky * kernel_w + kx]);
                 let weight: Tile<f32, { [1] }> = weight.reshape(shape![1]);
@@ -414,9 +463,9 @@ pub(crate) mod kernels {
 
     /// `out` contains the elements of an `[images, out_h, out_w]` tensor.
     #[cutile::entry()]
-    unsafe fn resize_linear(
+    fn resize_linear(
         out: &mut Tensor<f32, { [256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         len: i32,
         in_h: i32,
         in_w: i32,
@@ -462,26 +511,22 @@ pub(crate) mod kernels {
         let y0_float: Tile<f32, { [256] }> = convert_tile(y0);
         let x0_float: Tile<f32, { [256] }> = convert_tile(x0);
         let weight_x = x - x0_float;
-        let top = unsafe {
-            lerp(
-                load(a, row0 + x0, mask, 0.0f32),
-                load(a, row0 + x1, mask, 0.0f32),
-                weight_x,
-            )
-        };
-        let bottom = unsafe {
-            lerp(
-                load(a, row1 + x0, mask, 0.0f32),
-                load(a, row1 + x1, mask, 0.0f32),
-                weight_x,
-            )
-        };
+        let top = lerp(
+            gather_elements(a, row0 + x0, mask, 0.0f32),
+            gather_elements(a, row0 + x1, mask, 0.0f32),
+            weight_x,
+        );
+        let bottom = lerp(
+            gather_elements(a, row1 + x0, mask, 0.0f32),
+            gather_elements(a, row1 + x1, mask, 0.0f32),
+            weight_x,
+        );
         out.store(lerp(top, bottom, y - y0_float));
     }
 
     /// Return elements of an image, or zero for positions outside it.
-    unsafe fn load_pixel(
-        a: *const f32,
+    fn load_pixel(
+        a: &Tensor<f32, { [-1] }>,
         image: Tile<i32, { [256] }>,
         y: Tile<i32, { [256] }>,
         x: Tile<i32, { [256] }>,
@@ -490,15 +535,15 @@ pub(crate) mod kernels {
         mask: Tile<bool, { [256] }>,
     ) -> Tile<f32, { [256] }> {
         let is_inside = mask & in_range(y, in_h) & in_range(x, in_w);
-        unsafe { load(a, image + y * splat(in_w) + x, is_inside, 0.0f32) }
+        gather_elements(a, image + y * splat(in_w) + x, is_inside, 0.0f32)
     }
 
     /// The shape of the output is `[images, out_h * out_w]` and the shape of `coords` is
     /// `[batch, out_h * out_w, 2]`.
     #[cutile::entry()]
-    unsafe fn grid_sample(
+    fn grid_sample(
         out: &mut Tensor<f32, { [1, 256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         coords: &Tensor<f32, { [-1, -1, -1] }>,
         n_positions: i32,
         channels: i32,
@@ -537,10 +582,10 @@ pub(crate) mod kernels {
         let weight_y = y - floor(y);
 
         let image = splat(out_image * in_h * in_w);
-        let top_left = unsafe { load_pixel(a, image, y0, x0, in_h, in_w, mask) };
-        let top_right = unsafe { load_pixel(a, image, y0, x1, in_h, in_w, mask) };
-        let bottom_left = unsafe { load_pixel(a, image, y1, x0, in_h, in_w, mask) };
-        let bottom_right = unsafe { load_pixel(a, image, y1, x1, in_h, in_w, mask) };
+        let top_left = load_pixel(a, image, y0, x0, in_h, in_w, mask);
+        let top_right = load_pixel(a, image, y0, x1, in_h, in_w, mask);
+        let bottom_left = load_pixel(a, image, y1, x0, in_h, in_w, mask);
+        let bottom_right = load_pixel(a, image, y1, x1, in_h, in_w, mask);
         let top = top_left + (top_right - top_left) * weight_x;
         let bottom = bottom_left + (bottom_right - bottom_left) * weight_x;
         let value = top + (bottom - top) * weight_y;
@@ -548,8 +593,8 @@ pub(crate) mod kernels {
     }
 
     /// Load a column of a tile for a Winograd convolution and transform it.
-    unsafe fn winograd_input_column(
-        a: *const f32,
+    fn winograd_input_column(
+        a: &Tensor<f32, { [-1] }>,
         image: Tile<i32, { [256] }>,
         y: Tile<i32, { [256] }>,
         x: Tile<i32, { [256] }>,
@@ -564,12 +609,12 @@ pub(crate) mod kernels {
         Tile<f32, { [256] }>,
         Tile<f32, { [256] }>,
     ) {
-        let d0 = unsafe { load_pixel(a, image, y + splat(0i32), x, in_h, in_w, mask) };
-        let d1 = unsafe { load_pixel(a, image, y + splat(1i32), x, in_h, in_w, mask) };
-        let d2 = unsafe { load_pixel(a, image, y + splat(2i32), x, in_h, in_w, mask) };
-        let d3 = unsafe { load_pixel(a, image, y + splat(3i32), x, in_h, in_w, mask) };
-        let d4 = unsafe { load_pixel(a, image, y + splat(4i32), x, in_h, in_w, mask) };
-        let d5 = unsafe { load_pixel(a, image, y + splat(5i32), x, in_h, in_w, mask) };
+        let d0 = load_pixel(a, image, y + splat(0i32), x, in_h, in_w, mask);
+        let d1 = load_pixel(a, image, y + splat(1i32), x, in_h, in_w, mask);
+        let d2 = load_pixel(a, image, y + splat(2i32), x, in_h, in_w, mask);
+        let d3 = load_pixel(a, image, y + splat(3i32), x, in_h, in_w, mask);
+        let d4 = load_pixel(a, image, y + splat(4i32), x, in_h, in_w, mask);
+        let d5 = load_pixel(a, image, y + splat(5i32), x, in_h, in_w, mask);
         winograd_transform_input(d0, d1, d2, d3, d4, d5)
     }
 
@@ -606,9 +651,9 @@ pub(crate) mod kernels {
 
     /// The shape of the output is `[36, in_channels * n_tiles]`.
     #[cutile::entry()]
-    unsafe fn winograd_input(
+    fn winograd_input(
         out: &mut Tensor<f32, { [36, 256] }>,
-        a: *const f32,
+        a: &Tensor<f32, { [-1] }>,
         len: i32,
         in_channels: i32,
         in_h: i32,
@@ -630,12 +675,12 @@ pub(crate) mod kernels {
         let image = (batch * splat(in_channels) + channel) * splat(in_h * in_w);
         let y = tile_y * splat(4i32) - splat(pad_top);
         let x = tile_x * splat(4i32) - splat(pad_left);
-        let c0 = unsafe { winograd_input_column(a, image, y, x + splat(0i32), in_h, in_w, mask) };
-        let c1 = unsafe { winograd_input_column(a, image, y, x + splat(1i32), in_h, in_w, mask) };
-        let c2 = unsafe { winograd_input_column(a, image, y, x + splat(2i32), in_h, in_w, mask) };
-        let c3 = unsafe { winograd_input_column(a, image, y, x + splat(3i32), in_h, in_w, mask) };
-        let c4 = unsafe { winograd_input_column(a, image, y, x + splat(4i32), in_h, in_w, mask) };
-        let c5 = unsafe { winograd_input_column(a, image, y, x + splat(5i32), in_h, in_w, mask) };
+        let c0 = winograd_input_column(a, image, y, x + splat(0i32), in_h, in_w, mask);
+        let c1 = winograd_input_column(a, image, y, x + splat(1i32), in_h, in_w, mask);
+        let c2 = winograd_input_column(a, image, y, x + splat(2i32), in_h, in_w, mask);
+        let c3 = winograd_input_column(a, image, y, x + splat(3i32), in_h, in_w, mask);
+        let c4 = winograd_input_column(a, image, y, x + splat(4i32), in_h, in_w, mask);
+        let c5 = winograd_input_column(a, image, y, x + splat(5i32), in_h, in_w, mask);
         let mut rows: PartitionMut<f32, { [1, 256] }> = out.partition_mut(shape![1, 256]);
         let row = winograd_transform_input(c0.0, c1.0, c2.0, c3.0, c4.0, c5.0);
         rows.store(row.0.reshape(shape![1, 256]), [0i32, 0i32]);
@@ -681,8 +726,8 @@ pub(crate) mod kernels {
         rows.store(row.5.reshape(shape![1, 256]), [35i32, 0i32]);
     }
 
-    // The following kernels only use safe operations. Each tile block has exclusive access to
-    // one part of the output.
+    // In the following kernels, each tile block computes a tile of the output using aligned tiles
+    // of the inputs.
 
     #[cutile::entry()]
     fn fill(out: &mut Tensor<f32, { [256] }>, value: f32) {
@@ -749,7 +794,14 @@ pub(crate) mod kernels {
 
     /// Finish a batch of matrix multiplications. The output contains the products.
     #[cutile::entry()]
-    fn matmul_output<const FLAGS: i32, const OP: i32, const R: i32, const C: i32>(
+    fn matmul_output<
+        const HAS_ROW_BIAS: bool,
+        const HAS_COLUMN_BIAS: bool,
+        const HAS_ADDEND: bool,
+        const OP: i32,
+        const R: i32,
+        const C: i32,
+    >(
         out: &mut Tensor<f32, { [1, R, C] }>,
         bias: &Tensor<f32, { [-1] }>,
         addend: &Tensor<f32, { [-1, -1, -1] }>,
@@ -757,15 +809,15 @@ pub(crate) mod kernels {
         arg1: f32,
     ) {
         let mut value: Tile<f32, { [1, R, C] }> = out.load();
-        if FLAGS & 1i32 != 0i32 {
+        if HAS_ROW_BIAS {
             let row: Tile<f32, { [R] }> = bias.load_tile(shape![R], [program_id(1)]);
             value = value + row.reshape(shape![1, R, 1]).broadcast(shape![1, R, C]);
         }
-        if FLAGS & 2i32 != 0i32 {
+        if HAS_COLUMN_BIAS {
             let col: Tile<f32, { [C] }> = bias.load_tile(shape![C], [program_id(2)]);
             value = value + col.reshape(shape![1, 1, C]).broadcast(shape![1, R, C]);
         }
-        if FLAGS & 4i32 != 0i32 {
+        if HAS_ADDEND {
             let y: Tile<f32, { [1, R, C] }> = addend.load_like(out);
             value = value + y;
         }
@@ -787,9 +839,9 @@ pub(crate) mod kernels {
     }
 
     /// The shape of `from_input` is `[directions, rows, gates, hidden_size]`. Each row is an
-    /// element of the sequence and batch, followed by two rows of biases if `FLAGS` is 1.
+    /// element of the sequence and batch, followed by two rows of biases if `HAS_BIAS` is set.
     #[cutile::entry()]
-    fn gru_step<const FLAGS: i32>(
+    fn gru_step<const HAS_BIAS: bool>(
         out: &mut Tensor<f32, { [1, 1, 256] }>,
         from_input: &Tensor<f32, { [-1, -1, 3, -1] }>,
         from_state: &Tensor<f32, { [-1, -1, 3, -1] }>,
@@ -814,7 +866,7 @@ pub(crate) mod kernels {
             + load_gate(from_state, dir, row, 1i32, col);
         let mut hidden_input = load_gate(from_input, dir, x_row, 2i32, col);
         let mut hidden_state = load_gate(from_state, dir, row, 2i32, col);
-        if FLAGS == 1i32 {
+        if HAS_BIAS {
             let input_bias: i32 = seq_len * batch;
             let state_bias: i32 = input_bias + 1i32;
             update = update
@@ -863,29 +915,34 @@ pub(crate) mod kernels {
         a: &Tensor<f32, { [-1, -1] }>,
         row_len: i32,
     ) {
+        const REDUCE_MEAN: i32 = 0;
+        const REDUCE_SUM: i32 = 1;
+        const REDUCE_L2: i32 = 2;
+        const REDUCE_MAX: i32 = 3;
+
         let row: i32 = program_id(0);
         let mut highest = splatf(LOWEST);
         let mut sum = splatf(0.0f32);
         for i in 0i32..ceil_div(row_len, N) {
             let x = load_row(a, row, i);
-            if OP == 3i32 {
+            if OP == REDUCE_MAX {
                 highest = max_tile(highest, select(row_mask(row_len, i), x, splatf(LOWEST)));
-            } else if OP == 2i32 {
+            } else if OP == REDUCE_L2 {
                 sum = sum + x * x;
             } else {
                 sum = sum + x;
             }
         }
         let mut value: Tile<f32, { [] }> = reduce_sum(sum, 0i32);
-        if OP == 3i32 {
+        if OP == REDUCE_MAX {
             value = reduce_max(highest, 0i32);
         }
         let mut value: Tile<f32, { [1] }> = value.reshape(shape![1]);
-        if OP == 0i32 {
+        if OP == REDUCE_MEAN {
             let len: f32 = convert_scalar(row_len);
             value = value / broadcast_scalar(len, shape![1]);
         }
-        if OP == 2i32 {
+        if OP == REDUCE_L2 {
             value = sqrt(value, rounding::NearestEven, ftz::Disabled);
         }
         out.store(value);
@@ -893,7 +950,7 @@ pub(crate) mod kernels {
 
     /// Load part of a row of the input for softmax. `s0` to `s3` are the outer dimensions of
     /// `bias`, innermost first.
-    fn load_softmax_input<const FLAGS: i32>(
+    fn load_softmax_input<const HAS_BIAS: bool>(
         a: &Tensor<f32, { [-1, -1] }>,
         bias: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
         row: i32,
@@ -904,7 +961,7 @@ pub(crate) mod kernels {
         s3: i32,
     ) -> Tile<f32, { [256] }> {
         let mut x = load_row(a, row, tile);
-        if FLAGS & 1i32 != 0i32 {
+        if HAS_BIAS {
             let rest1: i32 = row / s0;
             let rest2: i32 = rest1 / s1;
             let rest3: i32 = rest2 / s2;
@@ -919,7 +976,7 @@ pub(crate) mod kernels {
 
     /// `W` is the size of rows, rounded up to a multiple of the tile size.
     #[cutile::entry()]
-    fn softmax<const FLAGS: i32, const W: i32>(
+    fn softmax<const HAS_BIAS: bool, const FLUSH_NANS: bool, const IS_LOG: bool, const W: i32>(
         out: &mut Tensor<f32, { [1, W] }>,
         a: &Tensor<f32, { [-1, -1] }>,
         bias: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
@@ -935,28 +992,28 @@ pub(crate) mod kernels {
         // This is finite even if all elements are negative infinity.
         let mut highest = splatf(LOWEST);
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<FLAGS>(a, bias, row, i, s0, s1, s2, s3);
+            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
             highest = max_tile(highest, select(row_mask(row_len, i), x, splatf(LOWEST)));
         }
         let highest = max_lanes(highest);
 
         let mut sum = splatf(0.0f32);
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<FLAGS>(a, bias, row, i, s0, s1, s2, s3);
+            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
             sum = sum + select(row_mask(row_len, i), exp(x - highest), splatf(0.0f32));
         }
         let sum = sum_lanes(sum);
 
         let mut scale = splatf(1.0f32) / sum;
-        if FLAGS & 2i32 != 0i32 {
+        if FLUSH_NANS {
             // The sum is zero if all elements are negative infinity.
             scale = select(gt_tile(sum, splatf(0.0f32)), scale, splatf(0.0f32));
         }
         let mut out_tiles: PartitionMut<f32, { [1, 256] }> = out.partition_mut(shape![1, 256]);
         for i in 0i32..n_tiles {
-            let x = load_softmax_input::<FLAGS>(a, bias, row, i, s0, s1, s2, s3);
+            let x = load_softmax_input::<HAS_BIAS>(a, bias, row, i, s0, s1, s2, s3);
             let mut value = x - highest;
-            if FLAGS & 4i32 != 0i32 {
+            if IS_LOG {
                 value = value - log(sum);
             } else {
                 value = exp(value) * scale;
@@ -966,13 +1023,13 @@ pub(crate) mod kernels {
     }
 
     /// Load the scale or bias for part of a row. This has one element for each column, or for
-    /// each channel if the `INSTANCE` flag is set.
-    fn load_norm_param<const FLAGS: i32>(
+    /// each channel if `IS_INSTANCE_NORM` is set.
+    fn load_norm_param<const IS_INSTANCE_NORM: bool>(
         x: &Tensor<f32, { [-1] }>,
         channel: i32,
         tile: i32,
     ) -> Tile<f32, { [256] }> {
-        if FLAGS & 8i32 != 0i32 {
+        if IS_INSTANCE_NORM {
             let value: Tile<f32, { [1] }> = x.load_tile(shape![1], [channel]);
             value.broadcast(shape![256])
         } else {
@@ -983,7 +1040,13 @@ pub(crate) mod kernels {
 
     /// `W` is the size of rows, rounded up to a multiple of the tile size.
     #[cutile::entry()]
-    fn layer_norm<const FLAGS: i32, const W: i32>(
+    fn layer_norm<
+        const HAS_SCALE: bool,
+        const HAS_BIAS: bool,
+        const SUBTRACT_MEAN: bool,
+        const IS_INSTANCE_NORM: bool,
+        const W: i32,
+    >(
         out: &mut Tensor<f32, { [1, W] }>,
         a: &Tensor<f32, { [-1, -1] }>,
         scale: &Tensor<f32, { [-1] }>,
@@ -999,7 +1062,7 @@ pub(crate) mod kernels {
         let len = splatf(len);
 
         let mut mean = splatf(0.0f32);
-        if FLAGS & 4i32 == 0i32 {
+        if SUBTRACT_MEAN {
             let mut sum = splatf(0.0f32);
             for i in 0i32..n_tiles {
                 sum = sum + load_row(a, row, i);
@@ -1023,11 +1086,11 @@ pub(crate) mod kernels {
         let mut out_tiles: PartitionMut<f32, { [1, 256] }> = out.partition_mut(shape![1, 256]);
         for i in 0i32..n_tiles {
             let mut value = (load_row(a, row, i) - mean) * multiplier;
-            if FLAGS & 2i32 != 0i32 {
-                value = value * load_norm_param::<FLAGS>(scale, channel, i);
+            if HAS_SCALE {
+                value = value * load_norm_param::<IS_INSTANCE_NORM>(scale, channel, i);
             }
-            if FLAGS & 1i32 != 0i32 {
-                value = value + load_norm_param::<FLAGS>(bias, channel, i);
+            if HAS_BIAS {
+                value = value + load_norm_param::<IS_INSTANCE_NORM>(bias, channel, i);
             }
             out_tiles.store(value.reshape(shape![1, 256]), [0i32, i]);
         }
@@ -1042,9 +1105,9 @@ pub(crate) mod kernels {
         const BM: i32,
         const BN: i32,
         const BK: i32,
-        const A_TRANS: i32,
-        const B_TRANS: i32,
-        const TF32: i32,
+        const A_TRANS: bool,
+        const B_TRANS: bool,
+        const TF32: bool,
     >(
         out: &mut Tensor<f32, { [1, BM, BN] }>,
         a: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
@@ -1063,7 +1126,7 @@ pub(crate) mod kernels {
 
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
         for k in 0i32..ceil_div(depth, BK) {
-            let a_tile: Tile<f32, { [BM, BK] }> = if A_TRANS == 1i32 {
+            let a_tile: Tile<f32, { [BM, BK] }> = if A_TRANS {
                 let tile: Tile<f32, { [1, 1, 1, BK, BM] }> =
                     a.load_tile(shape![1, 1, 1, BK, BM], [i2, i1, i0, k, m]);
                 let tile: Tile<f32, { [BK, BM] }> = tile.reshape(shape![BK, BM]);
@@ -1074,7 +1137,7 @@ pub(crate) mod kernels {
                 let tile: Tile<f32, { [BM, BK] }> = tile.reshape(shape![BM, BK]);
                 tile
             };
-            let b_tile: Tile<f32, { [BK, BN] }> = if B_TRANS == 1i32 {
+            let b_tile: Tile<f32, { [BK, BN] }> = if B_TRANS {
                 let tile: Tile<f32, { [1, 1, 1, BN, BK] }> =
                     b.load_tile(shape![1, 1, 1, BN, BK], [i2, i1, i0, n, k]);
                 let tile: Tile<f32, { [BN, BK] }> = tile.reshape(shape![BN, BK]);
@@ -1085,7 +1148,7 @@ pub(crate) mod kernels {
                 let tile: Tile<f32, { [BK, BN] }> = tile.reshape(shape![BK, BN]);
                 tile
             };
-            if TF32 == 1i32 {
+            if TF32 {
                 let a_tile: Tile<tf32, { [BM, BK] }> = convert_tile(a_tile);
                 let b_tile: Tile<tf32, { [BK, BN] }> = convert_tile(b_tile);
                 acc = mma(a_tile, b_tile, acc);
@@ -1276,7 +1339,7 @@ pub(crate) mod kernels {
     ///
     /// Each tile block computes the output for 16 adjacent Winograd tiles.
     #[cutile::entry()]
-    fn winograd_output<const FLAGS: i32, const OP: i32>(
+    fn winograd_output<const HAS_BIAS: bool, const HAS_ADDEND: bool, const OP: i32>(
         out: &mut Tensor<f32, { [1, 4, 64] }>,
         products: &Tensor<f32, { [-1, -1, -1, -1, -1] }>,
         bias: &Tensor<f32, { [-1] }>,
@@ -1304,11 +1367,11 @@ pub(crate) mod kernels {
         let bottom: Tile<f32, { [2, 64] }> = cat(row2, row3, 0i32);
         let value: Tile<f32, { [4, 64] }> = cat(top, bottom, 0i32);
         let mut value: Tile<f32, { [256] }> = value.reshape(shape![256]);
-        if FLAGS & 1i32 != 0i32 {
+        if HAS_BIAS {
             let offset: Tile<f32, { [1] }> = bias.load_tile(shape![1], [channel]);
             value = value + offset.broadcast(shape![256]);
         }
-        if FLAGS & 2i32 != 0i32 {
+        if HAS_ADDEND {
             let y: Tile<f32, { [1, 4, 64] }> = addend.load_like(out);
             value = value + y.reshape(shape![256]);
         }

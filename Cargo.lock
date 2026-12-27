@@ -317,9 +317,8 @@ dependencies = [
 
 [[package]]
 name = "cuda-async"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb788b82bf8a71380bdb897e240f3157a110a2776194819ed6a52de49babc856"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "anyhow",
  "cuda-bindings",
@@ -334,9 +333,8 @@ dependencies = [
 
 [[package]]
 name = "cuda-bindings"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4f9b152cd65e1ac389a663d09377ff1df313ddc8c7be341d98cba5715ad629"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "bindgen",
  "libloading 0.8.9",
@@ -348,9 +346,8 @@ dependencies = [
 
 [[package]]
 name = "cuda-core"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e78348fcbfc8c0b96dd57634db66ae4ed1736f57454ab180ad12f245cf8f194"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -363,9 +360,8 @@ dependencies = [
 
 [[package]]
 name = "cuda-core-derive"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0af486f17d8b89848ec7487eeefe186d4ea67e02ea00137aa47522bca60638e"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -374,9 +370,8 @@ dependencies = [
 
 [[package]]
 name = "cuda-repr"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fb845d2f06a43c19fc84186a4b454bb8095b74d6d849d48f1b6aacf9a2d929"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 
 [[package]]
 name = "cudarc"
@@ -389,9 +384,8 @@ dependencies = [
 
 [[package]]
 name = "cutile"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08ff54e7d771cbe7f7ac127f11d49edd9aa9d7cccd97e47e50f3735dc34de981"
+version = "0.6.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -413,9 +407,8 @@ dependencies = [
 
 [[package]]
 name = "cutile-compiler"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f149312f0ea727d9794d664c744498a97db3671a4973dfe87a9ced618c127ba0"
+version = "0.6.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -435,9 +428,8 @@ dependencies = [
 
 [[package]]
 name = "cutile-ir"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aae8e31dd05ef9800ae01089d7f3c88942a705b8582b04fc24819d381be4a6b"
+version = "0.6.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "half",
  "indexmap",
@@ -447,9 +439,8 @@ dependencies = [
 
 [[package]]
 name = "cutile-macro"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fcbea79eeac3bbc3435d7abd0ec780ecad97fda336156b074fbffc233c1953e"
+version = "0.6.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=92b68869333f8dc16146657942d95db292932b78#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "convert_case",
  "cutile-compiler",

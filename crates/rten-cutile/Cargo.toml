@@ -12,9 +12,11 @@ include = ["/src"]
 rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
 
 # Building `cuda-bindings`, which these use, requires headers from the CUDA toolkit.
-cuda-async = "0.5.1"
-cuda-core = "0.5.1"
-cutile = "0.5.1"
+#
+# These use a version from git because `get_tensor_stride` is not in a release yet.
+cuda-async = { git = "https://github.com/NVIDIA/cuda-rust", rev = "92b68869333f8dc16146657942d95db292932b78", version = "0.5.0" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "92b68869333f8dc16146657942d95db292932b78", version = "0.5.0" }
+cutile = { git = "https://github.com/NVIDIA/cuda-rust", rev = "92b68869333f8dc16146657942d95db292932b78", version = "0.6.0" }
 
 [dev-dependencies]
 rten-gpu = { path = "../rten-gpu", features = ["testing"] }
