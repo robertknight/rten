@@ -1,6 +1,8 @@
 //! Tests and benchmarks which are run by each backend.
 
+use std::cell::Cell;
 use std::mem::MaybeUninit;
+use std::sync::Mutex;
 
 use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
@@ -60,6 +62,57 @@ macro_rules! device_tests {
             }
         )*
     };
+}
+
+thread_local! {
+    static FEWER_CASES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a test, using fewer combinations of parameters.
+///
+/// This is for devices which compile a kernel for each combination, which can take much longer
+/// than running it. See [`pairs`].
+pub fn run_with_fewer_cases(test: fn(&dyn Device), device: &dyn Device) {
+    FEWER_CASES.set(true);
+    test(device);
+    FEWER_CASES.set(false);
+}
+
+/// Return combinations of items from two lists to use as test cases.
+///
+/// This returns all combinations, unless the test was started by [`run_with_fewer_cases`]. In that
+/// case each item is used at least once, but not with every item from the other list.
+fn pairs<A: Clone, B: Clone>(a: &[A], b: &[B]) -> Vec<(A, B)> {
+    if FEWER_CASES.get() {
+        return (0..a.len().max(b.len()))
+            .map(|i| (a[i % a.len()].clone(), b[i % b.len()].clone()))
+            .collect();
+    }
+    a.iter()
+        .flat_map(|a| b.iter().map(|b| (a.clone(), b.clone())))
+        .collect()
+}
+
+/// Call a function with each item, using several threads.
+///
+/// This reduces the time for tests which use many kernels, on devices where compiling them is slow.
+fn for_each_parallel<T: Send>(
+    items: impl IntoIterator<Item = T, IntoIter: Send>,
+    check: impl Fn(T) + Sync,
+) {
+    const N_THREADS: usize = 8;
+
+    let items = Mutex::new(items.into_iter());
+    let next = || items.lock().unwrap().next();
+    std::thread::scope(|scope| {
+        for _ in 0..N_THREADS {
+            scope.spawn(|| {
+                while let Some(item) = next() {
+                    check(item);
+                }
+            });
+        }
+    });
 }
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -186,7 +239,7 @@ pub fn test_matmul(device: &dyn Device) {
     }
 
     let mut cases = Vec::new();
-    for (batch, rows, depth, cols) in [
+    let sizes = [
         (1, 1, 1, 1),
         (1, 1, 576, 300),
         (2, 4, 37, 129),
@@ -199,21 +252,21 @@ pub fn test_matmul(device: &dyn Device) {
         (1, 50, 200, 49),
         (2, 9, 130, 100),
         (1, 100, 128, 5),
-    ] {
-        for flags in 0..8 {
-            cases.push(Case {
-                batch,
-                rows,
-                depth,
-                cols,
-                transpose_a: flags & 1 != 0,
-                transpose_b: flags & 2 != 0,
-                single_b: flags & 4 != 0,
-            });
-        }
+    ];
+    let flags: Vec<i32> = (0..8).collect();
+    for ((batch, rows, depth, cols), flags) in pairs(&sizes, &flags) {
+        cases.push(Case {
+            batch,
+            rows,
+            depth,
+            cols,
+            transpose_a: flags & 1 != 0,
+            transpose_b: flags & 2 != 0,
+            single_b: flags & 4 != 0,
+        });
     }
 
-    for case in cases {
+    for_each_parallel(cases, |case| {
         let Case {
             batch,
             rows,
@@ -271,23 +324,25 @@ pub fn test_matmul(device: &dyn Device) {
             diff < 1e-4,
             "{batch}x{rows}x{depth}x{cols} {transpose_a} {transpose_b} {single_b}: {diff}"
         );
-    }
+    });
 }
 
 /// Test adding a bias to each column of a matmul's output.
 pub fn test_matmul_bias(device: &dyn Device) {
     // Cover cases that use different kernels.
-    for [batch, rows, depth, cols] in [[1, 1, 40, 70], [2, 3, 16, 130], [2, 40, 24, 67]] {
-        let a_data = values(batch * rows * depth, 1);
-        let b_data = values(depth * cols, 2);
-        let bias_data = values(cols * 2, 3);
-        let a = device.tensor(&a_data, &[batch, rows, depth]).unwrap();
-        let b = device.tensor(&b_data, &[depth, cols]).unwrap();
-        // Use a bias which is not contiguous.
-        let bias = device.tensor(&bias_data, &[cols, 2]).unwrap();
-        let bias = bias.slice(1, 0, 1).unwrap().squeeze(1).unwrap();
+    let sizes = [[1, 1, 40, 70], [2, 3, 16, 130], [2, 40, 24, 67]];
+    for_each_parallel(
+        pairs(&sizes, &[false, true]),
+        |([batch, rows, depth, cols], transpose)| {
+            let a_data = values(batch * rows * depth, 1);
+            let b_data = values(depth * cols, 2);
+            let bias_data = values(cols * 2, 3);
+            let a = device.tensor(&a_data, &[batch, rows, depth]).unwrap();
+            let b = device.tensor(&b_data, &[depth, cols]).unwrap();
+            // Use a bias which is not contiguous.
+            let bias = device.tensor(&bias_data, &[cols, 2]).unwrap();
+            let bias = bias.slice(1, 0, 1).unwrap().squeeze(1).unwrap();
 
-        for transpose in [false, true] {
             let b = if transpose {
                 eval_tensor(device, |enc| enc.contiguous(&b.permute(&[1, 0])?))
                     .permute(&[1, 0])
@@ -306,8 +361,8 @@ pub fn test_matmul_bias(device: &dyn Device) {
                 })
                 .collect();
             assert!(max_diff(&result, &expected) < 1e-4);
-        }
-    }
+        },
+    );
 
     let a = device.tensor(&[1f32; 4], &[2, 2]).unwrap();
     let bias = device.tensor(&[1f32], &[1]).unwrap();
@@ -317,7 +372,7 @@ pub fn test_matmul_bias(device: &dyn Device) {
 
 /// Test operations which can be combined with the unary operation after them.
 pub fn test_activation(device: &dyn Device) {
-    type Compute<'a> = &'a dyn Fn(&mut Encoder) -> Result<Tensor, GpuError>;
+    type Compute<'a> = &'a (dyn Fn(&mut Encoder) -> Result<Tensor, GpuError> + Sync);
 
     let x = device
         .tensor(&values(2 * 3 * 12 * 13, 1), &[2, 3, 12, 13])
@@ -353,8 +408,9 @@ pub fn test_activation(device: &dyn Device) {
             enc.binary(BinaryOp::Sub, &x, &x.slice(3, 1, 2)?)
         }),
     ];
-    for (name, compute) in computations {
-        for op in UnaryOp::ALL {
+    for_each_parallel(
+        pairs(&computations, &UnaryOp::ALL),
+        |((name, compute), op)| {
             let result = eval(device, |enc| {
                 let y = compute(enc)?;
                 let y = enc.reshape(&y, &[y.len()])?;
@@ -372,8 +428,8 @@ pub fn test_activation(device: &dyn Device) {
                     "{name} {op:?}: {actual} vs {expected}"
                 );
             }
-        }
-    }
+        },
+    );
 
     // Check cases where operations can't be combined, or are not adjacent.
     let a = device.tensor(&[1f32, 2., 3.], &[3]).unwrap();
@@ -539,7 +595,7 @@ pub fn test_elementwise(device: &dyn Device) {
     };
 
     let a = device.tensor(&x, &[x.len()]).unwrap();
-    for op in UnaryOp::ALL {
+    for_each_parallel(UnaryOp::ALL, |op| {
         let result = eval(device, |enc| enc.unary(op, &a)).unwrap();
         for (x, actual) in x.iter().zip(result) {
             // These are not accurate for large inputs.
@@ -549,29 +605,42 @@ pub fn test_elementwise(device: &dyn Device) {
             let expected = unary_reference(op, *x as f64);
             check(&format!("{op:?}"), [*x, 0.], actual, expected);
         }
-    }
+    });
 
     let y = [-3., -2., -0.5, 0., 0.5, 1., 2., 3., f32::NEG_INFINITY];
     let a = device.tensor(&x, &[x.len(), 1]).unwrap();
     let b = device.tensor(&y, &[1, y.len()]).unwrap();
-    for op in BinaryOp::ALL {
+    for_each_parallel(BinaryOp::ALL, |op| {
         let result = eval(device, |enc| enc.binary(op, &a, &b)).unwrap();
         for (i, actual) in result.into_iter().enumerate() {
             let inputs = [x[i / y.len()], y[i % y.len()]];
             let expected = binary_reference(op, inputs[0] as f64, inputs[1] as f64);
             check(&format!("{op:?}"), inputs, actual, expected);
         }
-    }
+    });
 }
 
 /// Check the results of operations on rows.
 pub fn test_rows(device: &dyn Device) {
-    for len in [1, 31, 70, 600, 3000] {
-        check_rows(device, len);
-    }
+    let lengths = [1, 31, 70, 600, 3000];
+    for_each_parallel(pairs(&lengths, &ReduceOp::ALL), |(len, op)| {
+        check_rows(device, len, RowOp::Reduce(op));
+    });
+    for_each_parallel(pairs(&lengths, &LayerNormOp::all()), |(len, op)| {
+        check_rows(device, len, RowOp::LayerNorm(op));
+    });
+    for_each_parallel(pairs(&lengths, &SoftmaxOp::all()), |(len, op)| {
+        check_rows(device, len, RowOp::Softmax(op));
+    });
 }
 
-fn check_rows(device: &dyn Device, len: usize) {
+enum RowOp {
+    Reduce(ReduceOp),
+    LayerNorm(LayerNormOp),
+    Softmax(SoftmaxOp),
+}
+
+fn check_rows(device: &dyn Device, len: usize, op: RowOp) {
     let n_rows = 3;
     let data = values(n_rows * len, 1);
     let (scale_data, bias_data) = (values(len, 2), values(len, 3));
@@ -595,63 +664,65 @@ fn check_rows(device: &dyn Device, len: usize) {
     let mean = |row: &[f64]| row.iter().sum::<f64>() / len as f64;
     let square = |row: &[f64]| row.iter().map(|x| x * x).collect::<Vec<_>>();
 
-    for op in ReduceOp::ALL {
-        let result = eval(device, |enc| enc.reduce(op, &a, 1)).unwrap();
-        check(&format!("{op:?}"), &result, &|row| {
-            vec![match op {
-                ReduceOp::Mean => mean(row),
-                ReduceOp::Sum => row.iter().sum(),
-                ReduceOp::L2 => square(row).iter().sum::<f64>().sqrt(),
-                ReduceOp::Max => row.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            }]
-        });
-    }
+    match op {
+        RowOp::Reduce(op) => {
+            let result = eval(device, |enc| enc.reduce(op, &a, 1)).unwrap();
+            check(&format!("{op:?}"), &result, &|row| {
+                vec![match op {
+                    ReduceOp::Mean => mean(row),
+                    ReduceOp::Sum => row.iter().sum(),
+                    ReduceOp::L2 => square(row).iter().sum::<f64>().sqrt(),
+                    ReduceOp::Max => row.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                }]
+            });
+        }
 
-    let epsilon = 1e-3;
-    for op in LayerNormOp::all() {
-        let result = eval(device, |enc| {
-            let scale = op.has_scale.then_some(&scale);
-            let bias = op.has_bias.then_some(&bias);
-            enc.layer_norm(&a, 1, scale, bias, epsilon, op.rms)
-        })
-        .unwrap();
-        check(&format!("{op:?}"), &result, &|row| {
-            let center = if op.rms { 0. } else { mean(row) };
-            let centered: Vec<f64> = row.iter().map(|x| x - center).collect();
-            let std_dev = (mean(&square(&centered)) + epsilon as f64).sqrt();
-            let normalize = |(i, x): (usize, &f64)| {
-                let scale = if op.has_scale { scale_data[i] } else { 1. };
-                let bias = if op.has_bias { bias_data[i] } else { 0. };
-                x / std_dev * scale as f64 + bias as f64
-            };
-            centered.iter().enumerate().map(normalize).collect()
-        });
-    }
+        RowOp::LayerNorm(op) => {
+            let epsilon = 1e-3;
+            let result = eval(device, |enc| {
+                let scale = op.has_scale.then_some(&scale);
+                let bias = op.has_bias.then_some(&bias);
+                enc.layer_norm(&a, 1, scale, bias, epsilon, op.rms)
+            })
+            .unwrap();
+            check(&format!("{op:?}"), &result, &|row| {
+                let center = if op.rms { 0. } else { mean(row) };
+                let centered: Vec<f64> = row.iter().map(|x| x - center).collect();
+                let std_dev = (mean(&square(&centered)) + epsilon as f64).sqrt();
+                let normalize = |(i, x): (usize, &f64)| {
+                    let scale = if op.has_scale { scale_data[i] } else { 1. };
+                    let bias = if op.has_bias { bias_data[i] } else { 0. };
+                    x / std_dev * scale as f64 + bias as f64
+                };
+                centered.iter().enumerate().map(normalize).collect()
+            });
+        }
 
-    // Use a column of a larger tensor for the bias, so that it has a stride.
-    let mut strided_data = vec![f32::NAN; len * 2];
-    for (i, value) in bias_data.iter().enumerate() {
-        strided_data[i * 2] = *value;
-    }
-    let strided_bias = device
-        .tensor(&strided_data, &[len, 2])
-        .unwrap()
-        .permute(&[1, 0])
-        .unwrap()
-        .slice(0, 0, 1)
-        .unwrap();
-    for op in SoftmaxOp::all() {
-        let result = eval(device, |enc| {
-            enc.softmax(&a, op.has_bias.then_some(&strided_bias), op.flush_nans)
-        })
-        .unwrap();
-        check(&format!("{op:?}"), &result, &|row| {
-            let bias = |i: usize| if op.has_bias { bias_data[i] } else { 0. };
-            let exp = |(i, x): (usize, &f64)| (x + bias(i) as f64).exp();
-            let exp: Vec<f64> = row.iter().enumerate().map(exp).collect();
-            let sum: f64 = exp.iter().sum();
-            exp.iter().map(|x| x / sum).collect()
-        });
+        RowOp::Softmax(op) => {
+            // Use a column of a larger tensor for the bias, so that it has a stride.
+            let mut strided_data = vec![f32::NAN; len * 2];
+            for (i, value) in bias_data.iter().enumerate() {
+                strided_data[i * 2] = *value;
+            }
+            let strided_bias = device
+                .tensor(&strided_data, &[len, 2])
+                .unwrap()
+                .permute(&[1, 0])
+                .unwrap()
+                .slice(0, 0, 1)
+                .unwrap();
+            let result = eval(device, |enc| {
+                enc.softmax(&a, op.has_bias.then_some(&strided_bias), op.flush_nans)
+            })
+            .unwrap();
+            check(&format!("{op:?}"), &result, &|row| {
+                let bias = |i: usize| if op.has_bias { bias_data[i] } else { 0. };
+                let exp = |(i, x): (usize, &f64)| (x + bias(i) as f64).exp();
+                let exp: Vec<f64> = row.iter().enumerate().map(exp).collect();
+                let sum: f64 = exp.iter().sum();
+                exp.iter().map(|x| x / sum).collect()
+            });
+        }
     }
 }
 
@@ -802,9 +873,9 @@ pub fn test_windows(device: &dyn Device) {
 
 /// Test softmax with infinities, which are used in attention masks.
 pub fn test_softmax(device: &dyn Device) {
-    for len in [1, 70, 600, 3000] {
+    for_each_parallel([1, 70, 600, 3000], |len| {
         check_softmax(device, len);
-    }
+    });
 
     // Use a different bias for each matrix in a batch. The bias doesn't start at
     // the beginning of its buffer.
@@ -955,18 +1026,24 @@ pub fn test_addend(device: &dyn Device) {
 
     // Matrix multiplications. These include outputs that are not a multiple of the size of
     // tiles, that have few rows, and that are smaller than a tile.
-    for [rows, cols, depth] in [
+    let sizes = [
         [40, 70, 33],
         [64, 64, 300],
         [3, 90, 40],
         [20, 5, 9],
         [3, 10, 200],
         [2, 3, 70],
-    ] {
-        let (a, b) = (tensor(&[2, rows, depth], 1), tensor(&[depth, cols], 2));
-        let b_transposed = tensor(&[cols, depth], 2).permute(&[1, 0]).unwrap();
-        let (bias, other) = (tensor(&[cols], 3), tensor(&[2, rows, cols], 4));
-        for (bias, b) in [(None, &b), (Some(&bias), &b), (Some(&bias), &b_transposed)] {
+    ];
+    // Whether to add a bias, and whether the second input is transposed.
+    let options = [(false, false), (true, false), (true, true)];
+    for_each_parallel(
+        pairs(&sizes, &options),
+        |([rows, cols, depth], (use_bias, transpose_b))| {
+            let (a, b) = (tensor(&[2, rows, depth], 1), tensor(&[depth, cols], 2));
+            let b_transposed = tensor(&[cols, depth], 2).permute(&[1, 0]).unwrap();
+            let (bias, other) = (tensor(&[cols], 3), tensor(&[2, rows, cols], 4));
+            let bias = use_bias.then_some(&bias);
+            let b = if transpose_b { &b_transposed } else { &b };
             check("matmul", [true, false], true, &|enc| {
                 Ok([enc.matmul_add(&a, b, 0.5, bias)?, other.clone()])
             });
@@ -982,36 +1059,39 @@ pub fn test_addend(device: &dyn Device) {
                 let x = enc.matmul_add(&a, b, 0.5, bias)?;
                 Ok([x, enc.matmul(&a, b, 0.1)?])
             });
-        }
 
-        // Tensors with a different shape or layout can't be combined.
-        let row = tensor(&[1, cols], 4);
-        let transposed = tensor(&[2, cols, rows], 4).permute(&[0, 2, 1]).unwrap();
-        for other in [row, transposed] {
-            check("matmul with other layout", [true, false], false, &|enc| {
-                Ok([enc.matmul(&a, &b, 0.5)?, other.clone()])
-            });
-        }
-    }
+            // Tensors with a different shape or layout can't be combined.
+            let row = tensor(&[1, cols], 4);
+            let transposed = tensor(&[2, cols, rows], 4).permute(&[0, 2, 1]).unwrap();
+            for other in [row, transposed] {
+                check("matmul with other layout", [true, false], false, &|enc| {
+                    Ok([enc.matmul(&a, b, 0.5)?, other.clone()])
+                });
+            }
+        },
+    );
 
     // Convolutions, including one that is large enough to use Winograd's algorithm.
-    for (kernel, channels, size, groups) in [
+    let convs = [
         (3, 40, 34, 1),
         (3, 6, 9, 1),
         (5, 24, 13, 1),
         (1, 20, 9, 1),
         (3, 8, 9, 2),
-    ] {
-        let x = tensor(&[2, channels, size, size + 1], 1);
-        let weights = tensor(&[channels, channels / groups, kernel, kernel], 2);
-        let bias = tensor(&[channels], 3);
-        let window = Window {
-            strides: [1, 1],
-            dilations: [1, 1],
-            pad_start: [kernel / 2; 2],
-            out_size: [size, size + 1],
-        };
-        for bias in [None, Some(&bias)] {
+    ];
+    for_each_parallel(
+        pairs(&convs, &[false, true]),
+        |((kernel, channels, size, groups), use_bias)| {
+            let x = tensor(&[2, channels, size, size + 1], 1);
+            let weights = tensor(&[channels, channels / groups, kernel, kernel], 2);
+            let bias = tensor(&[channels], 3);
+            let window = Window {
+                strides: [1, 1],
+                dilations: [1, 1],
+                pad_start: [kernel / 2; 2],
+                out_size: [size, size + 1],
+            };
+            let bias = use_bias.then_some(&bias);
             check(
                 "conv",
                 [true, false],
@@ -1027,8 +1107,8 @@ pub fn test_addend(device: &dyn Device) {
                     Ok([y.clone(), enc.conv(&y, &weights, bias, groups, &window)?])
                 },
             );
-        }
-    }
+        },
+    );
 }
 
 /// Test a matmul, softmax and matmul which can be combined.
@@ -1111,7 +1191,7 @@ pub fn test_attention(device: &dyn Device) {
     ];
 
     let (batch, heads) = (2, 3);
-    for case in cases {
+    for_each_parallel(cases, |case| {
         let Case {
             rows,
             keys,
@@ -1176,7 +1256,7 @@ pub fn test_attention(device: &dyn Device) {
             enc.unary(UnaryOp::Neg, &weights)
         });
         assert!(max_diff(&weights.unwrap(), &expected.unwrap()) < 1e-5);
-    }
+    });
 }
 
 fn check_softmax(device: &dyn Device, len: usize) {
@@ -1223,12 +1303,13 @@ pub fn test_gru(device: &dyn Device) {
         .tensor(&input, &[seq_len, batch, input_size])
         .unwrap();
 
-    for (direction, reverse, use_bias, use_initial) in [
+    let cases = [
         (Direction::Forward, &[false][..], false, false),
         (Direction::Forward, &[false], true, true),
         (Direction::Reverse, &[true], true, false),
         (Direction::Bidirectional, &[false, true], true, true),
-    ] {
+    ];
+    for_each_parallel(cases, |(direction, reverse, use_bias, use_initial)| {
         let n_dirs = reverse.len();
         // Weights are scaled so that gates aren't saturated.
         let param = |shape: &[usize], seed| {
@@ -1305,7 +1386,7 @@ pub fn test_gru(device: &dyn Device) {
             }
         }
         assert!(max_diff(&result, &expected) < 1e-5);
-    }
+    });
 }
 
 /// Test that matrix multiplication is only less accurate when TF32 is enabled.
@@ -1577,7 +1658,7 @@ pub fn test_conv(device: &dyn Device) {
         },
     ];
 
-    for case in cases {
+    for_each_parallel(pairs(&cases, &[false, true]), |(case, use_bias)| {
         let [batch, channels, in_h, in_w] = case.in_shape;
         let [kernel_h, kernel_w] = case.kernel;
         let out_channels = case.out_channels;
@@ -1601,24 +1682,22 @@ pub fn test_conv(device: &dyn Device) {
         let weights = device.tensor(&weights_data, &weights_shape).unwrap();
         let bias = device.tensor(&bias_data, &[out_channels]).unwrap();
 
-        for use_bias in [false, true] {
-            let bias_data = use_bias.then_some(bias_data.as_slice());
-            let expected = conv_reference(
-                &x_data,
-                case.in_shape,
-                &weights_data,
-                weights_shape,
-                bias_data,
-                &window,
-            );
-            let result = eval(device, |enc| {
-                let bias = use_bias.then_some(&bias);
-                enc.conv(&x, &weights, bias, case.groups, &window)
-            });
-            let diff = max_diff(&result.unwrap(), &expected);
-            assert!(diff < 1e-4, "{case:?} bias {use_bias}: {diff}");
-        }
-    }
+        let bias_data = use_bias.then_some(bias_data.as_slice());
+        let expected = conv_reference(
+            &x_data,
+            case.in_shape,
+            &weights_data,
+            weights_shape,
+            bias_data,
+            &window,
+        );
+        let result = eval(device, |enc| {
+            let bias = use_bias.then_some(&bias);
+            enc.conv(&x, &weights, bias, case.groups, &window)
+        });
+        let diff = max_diff(&result.unwrap(), &expected);
+        assert!(diff < 1e-4, "{case:?} bias {use_bias}: {diff}");
+    });
 
     // The bias must have an element for each output channel.
     let x = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
@@ -1693,6 +1772,7 @@ pub fn test_conv_depthwise(device: &dyn Device) {
 
 /// Test transposed convolutions.
 pub fn test_conv_transpose(device: &dyn Device) {
+    #[derive(Clone)]
     struct Case {
         in_shape: [usize; 4],
         out_channels: usize,
@@ -1737,15 +1817,15 @@ pub fn test_conv_transpose(device: &dyn Device) {
             extra: [0, 0],
         },
     ];
-    for Case {
-        in_shape,
-        out_channels,
-        kernel,
-        strides,
-        pad,
-        extra,
-    } in cases
-    {
+    for_each_parallel(pairs(&cases, &[false, true]), |(case, use_bias)| {
+        let Case {
+            in_shape,
+            out_channels,
+            kernel,
+            strides,
+            pad,
+            extra,
+        } = case;
         let [batch, in_channels, in_h, in_w] = in_shape;
         let out_size = [0, 1].map(|dim| {
             (in_shape[dim + 2] - 1) * strides[dim] + kernel[dim] - 2 * pad[dim] + extra[dim]
@@ -1764,40 +1844,39 @@ pub fn test_conv_transpose(device: &dyn Device) {
         let weights = device.tensor(&weights_data, &weights_shape).unwrap();
         let bias = device.tensor(&bias_data, &[out_channels]).unwrap();
 
-        for use_bias in [false, true] {
-            let out_len = out_size[0] * out_size[1];
-            let mut expected = vec![0.; batch * out_channels * out_len];
-            if use_bias {
-                for (i, x) in expected.iter_mut().enumerate() {
-                    *x = bias_data[i / out_len % out_channels];
-                }
+        let out_len = out_size[0] * out_size[1];
+        let mut expected = vec![0.; batch * out_channels * out_len];
+        if use_bias {
+            for (i, x) in expected.iter_mut().enumerate() {
+                *x = bias_data[i / out_len % out_channels];
             }
-            for (i, value) in x_data.iter().enumerate() {
-                let (in_x, in_y) = (i % in_w, i / in_w % in_h);
-                let (in_c, n) = (i / (in_h * in_w) % in_channels, i / (x_data.len() / batch));
-                for k in 0..out_channels * kernel[0] * kernel[1] {
-                    let (kx, ky) = (k % kernel[1], k / kernel[1] % kernel[0]);
-                    let out_c = k / (kernel[0] * kernel[1]);
-                    let out_y = (in_y * strides[0] + ky).wrapping_sub(pad[0]);
-                    let out_x = (in_x * strides[1] + kx).wrapping_sub(pad[1]);
-                    if out_y < out_size[0] && out_x < out_size[1] {
-                        let weight = weights_data[in_c * weights_data.len() / in_channels + k];
-                        let image = n * out_channels + out_c;
-                        expected[image * out_len + out_y * out_size[1] + out_x] += value * weight;
-                    }
-                }
-            }
-            let result = eval(device, |enc| {
-                enc.conv_transpose(&x, &weights, use_bias.then_some(&bias), &window)
-            });
-            let name = format!("conv_transpose {in_shape:?} bias {use_bias}");
-            check_values(&name, &result.unwrap(), &expected);
         }
-    }
+        for (i, value) in x_data.iter().enumerate() {
+            let (in_x, in_y) = (i % in_w, i / in_w % in_h);
+            let (in_c, n) = (i / (in_h * in_w) % in_channels, i / (x_data.len() / batch));
+            for k in 0..out_channels * kernel[0] * kernel[1] {
+                let (kx, ky) = (k % kernel[1], k / kernel[1] % kernel[0]);
+                let out_c = k / (kernel[0] * kernel[1]);
+                let out_y = (in_y * strides[0] + ky).wrapping_sub(pad[0]);
+                let out_x = (in_x * strides[1] + kx).wrapping_sub(pad[1]);
+                if out_y < out_size[0] && out_x < out_size[1] {
+                    let weight = weights_data[in_c * weights_data.len() / in_channels + k];
+                    let image = n * out_channels + out_c;
+                    expected[image * out_len + out_y * out_size[1] + out_x] += value * weight;
+                }
+            }
+        }
+        let result = eval(device, |enc| {
+            enc.conv_transpose(&x, &weights, use_bias.then_some(&bias), &window)
+        });
+        let name = format!("conv_transpose {in_shape:?} bias {use_bias}");
+        check_values(&name, &result.unwrap(), &expected);
+    });
 }
 
 /// Test convolutions with 3x3 kernels, which can use a different algorithm to other sizes.
 pub fn test_conv_3x3(device: &dyn Device) {
+    #[derive(Clone)]
     struct Case {
         in_shape: [usize; 4],
         out_channels: usize,
@@ -1827,13 +1906,18 @@ pub fn test_conv_3x3(device: &dyn Device) {
             out_size: [34, 32],
         },
     ];
-    for Case {
-        in_shape,
-        out_channels,
-        pad,
-        out_size,
-    } in cases
-    {
+    let options = [
+        (false, UnaryOp::Identity),
+        (true, UnaryOp::Identity),
+        (true, UnaryOp::LeakyRelu { alpha: 0.1 }),
+    ];
+    for_each_parallel(pairs(&cases, &options), |(case, (use_bias, activation))| {
+        let Case {
+            in_shape,
+            out_channels,
+            pad,
+            out_size,
+        } = case;
         let in_channels = in_shape[1];
         let x = device
             .tensor(&values(in_shape.iter().product(), 1), &in_shape)
@@ -1860,22 +1944,17 @@ pub fn test_conv_3x3(device: &dyn Device) {
             pad_start: pad,
             out_size,
         };
-        for (bias, activation) in [
-            (None, UnaryOp::Identity),
-            (Some(&bias), UnaryOp::Identity),
-            (Some(&bias), UnaryOp::LeakyRelu { alpha: 0.1 }),
-        ] {
-            let conv = |weights: &Tensor| {
-                let result = eval(device, |enc| {
-                    let y = enc.conv(&x, weights, bias, 1, &window)?;
-                    enc.unary_overwrite(activation, &y)
-                });
-                result.unwrap()
-            };
-            let diff = max_diff(&conv(&weights), &conv(&wide_weights));
-            assert!(diff < 1e-3, "{in_shape:?} {activation:?}: {diff}");
-        }
-    }
+        let bias = use_bias.then_some(&bias);
+        let conv = |weights: &Tensor| {
+            let result = eval(device, |enc| {
+                let y = enc.conv(&x, weights, bias, 1, &window)?;
+                enc.unary_overwrite(activation, &y)
+            });
+            result.unwrap()
+        };
+        let diff = max_diff(&conv(&weights), &conv(&wide_weights));
+        assert!(diff < 1e-3, "{in_shape:?} {activation:?}: {diff}");
+    });
 }
 
 /// Test operations whose inputs are empty.

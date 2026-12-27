@@ -23,3 +23,12 @@ rten-gpu = { path = "../rten-gpu", features = ["testing"] }
 
 [lints.clippy]
 uninlined_format_args = "allow"
+
+# Kernels are compiled when tests are run, which is very slow if the compiler is not optimized.
+[profile.dev.package."*"]
+opt-level = 3
+
+# If this has debug info, kernels are compiled without optimizations.
+[profile.dev.package.cutile-compiler]
+opt-level = 3
+debug = false

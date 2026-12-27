@@ -178,7 +178,7 @@ mod tests {
     static DEVICE: LazyLock<CutileDevice> = LazyLock::new(|| CutileDevice::new().unwrap());
 
     fn run_test(test: fn(&dyn Device)) {
-        test(&*DEVICE);
+        testing::run_with_fewer_cases(test, &*DEVICE);
     }
 
     rten_gpu::device_tests!(run_test);

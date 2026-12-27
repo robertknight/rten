@@ -505,7 +505,7 @@ impl Drop for GpuRun<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use rten_gpu::{Buffer, Commands, Device, GpuError};
     use rten_tensor::Tensor;
@@ -546,12 +546,23 @@ mod tests {
     #[test]
     fn test_ops() {
         for device in devices() {
-            for case in op_cases().into_iter().chain(gpu_op_cases()) {
-                let name = case.name;
-                let executor = GpuExecutor::new_for_testing(device.clone(), &case.graph)
-                    .unwrap_or_else(|err| panic!("{name}: {err}"));
-                check_op_case(Arc::new(executor), case, 1e-4);
-            }
+            // Use several threads, because some devices are slow to compile the kernels that are
+            // used by each case.
+            let cases = Mutex::new(op_cases().into_iter().chain(gpu_op_cases()));
+            let next_case = || cases.lock().unwrap().next();
+            std::thread::scope(|scope| {
+                for _ in 0..16 {
+                    scope.spawn(|| {
+                        while let Some(case) = next_case() {
+                            let name = case.name;
+                            let executor =
+                                GpuExecutor::new_for_testing(device.clone(), &case.graph)
+                                    .unwrap_or_else(|err| panic!("{name}: {err}"));
+                            check_op_case(Arc::new(executor), case, 1e-4);
+                        }
+                    });
+                }
+            });
         }
     }
 
