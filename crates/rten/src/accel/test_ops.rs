@@ -12,7 +12,7 @@ use crate::graph::{Dimension, Graph};
 use crate::infer_shapes::{InferShapeOptions, Shape, infer_shapes};
 use crate::ops;
 use crate::ops::transform_inputs::TransformInputsBuilder;
-use crate::value::{DataType, Value, ValueType};
+use crate::value::{DataType, Scalar, Value, ValueType};
 
 fn float_input(name: &str, shape: &[Dimension]) -> Expr {
     Expr::value_with_info(name, ValueType::Tensor(DataType::Float), shape)
@@ -561,6 +561,17 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
+    for mode in [
+        ops::DepthToSpaceMode::DepthColumnRow,
+        ops::DepthToSpaceMode::ColumnRowDepth,
+    ] {
+        let op = ops::DepthToSpace {
+            block_size: 2,
+            mode,
+        };
+        let image = reshape(&a, &[-1, 8, 2, half / 8]);
+        add_case("DepthToSpace", &[&a], &[image.unary(op)]);
+    }
 
     add_case(
         "Pad",
@@ -713,6 +724,7 @@ pub fn op_cases() -> Vec<Case> {
 
     cases.extend(other_op_cases());
     cases.extend(elementwise_op_cases());
+    cases.extend(indexing_op_cases());
     cases
 }
 
@@ -784,6 +796,16 @@ impl CaseList {
 
 fn constant_floats(shape: &[usize]) -> Expr {
     Expr::constant(test_tensor(shape, 3))
+}
+
+fn constant_ints(values: &[i32]) -> Expr {
+    Expr::constant(Tensor::from(values.to_vec()))
+}
+
+/// Return metadata for an output with a given type, whose dimensions are not known.
+fn dynamic_output(dtype: DataType, ndim: usize) -> OutputMeta {
+    let dims = (0..ndim).map(|i| Dimension::Symbolic(format!("dim{i}")));
+    OutputMeta::Meta((dtype, dims.collect()))
 }
 
 /// Create graphs which test operators that compute each element from the same position in the
@@ -863,6 +885,110 @@ fn elementwise_op_cases() -> Vec<Case> {
     });
     let to_float = to_int.binary(ops::CastLike {}, x.clone());
     cases.add("Cast", &[to_int, to_float]);
+
+    cases.cases
+}
+
+/// Create graphs which test operators that generate tensors, or select elements by position.
+fn indexing_op_cases() -> Vec<Case> {
+    let mut cases = CaseList::new();
+    let x = cases.x.clone();
+    let images = x.binary(
+        ops::Reshape { allow_zero: false },
+        constant_ints(&[-1, 2, 6, 8]),
+    );
+    let one = |dtype| [dynamic_output(dtype, 2)];
+
+    for (upper, k) in [(false, 0), (true, 2), (true, -3)] {
+        let output = images.binary(ops::Trilu { upper }, Expr::constant(k));
+        cases.add("Trilu", &[output]);
+    }
+    let eye = x.unary(ops::EyeLike { dtype: None, k: 1 });
+    cases.add("EyeLike", &[eye]);
+
+    // Range with a limit that depends on the input.
+    let limit = x.unary(ops::ReduceMax {
+        axes: None,
+        keep_dims: false,
+        noop_with_empty_axes: false,
+    });
+    let range = Expr::constant(-3.).apply(
+        ops::Range {},
+        &[limit, Expr::constant(0.25)],
+        &[dynamic_output(DataType::Float, 1)],
+    );
+    cases.add("Range", &[range]);
+
+    let shape = x.unary(ops::Shape {
+        start: None,
+        end: None,
+    });
+    let constant = shape.apply(
+        ops::ConstantOfShape {
+            value: Scalar::Float(2.5),
+        },
+        &[],
+        &one(DataType::Float),
+    );
+    cases.add("ConstantOfShape", &[constant * x.clone()]);
+
+    let arg_max = |axis| {
+        x.unary(ops::ArgMax {
+            axis,
+            keep_dims: true,
+        })
+    };
+    for axis in [0, 1] {
+        let output = x.binary(ops::GatherElements { axis }, arg_max(axis));
+        cases.add("GatherElements", &[output]);
+    }
+
+    let indices =
+        |shape: &[usize], values: &[i32]| Expr::constant(Tensor::from_data(shape, values.to_vec()));
+    let transposed = images.unary(ops::Transpose {
+        perm: Some(vec![1, 2, 0, 3]),
+    });
+    for (batch_dims, indices) in [
+        (0, indices(&[2, 2], &[1, 0, 0, -1])),
+        (1, indices(&[2, 3, 1], &[5, 0, 1, -1, 2, 2])),
+    ] {
+        let output = transposed.apply(
+            ops::GatherND { batch_dims },
+            &[indices],
+            &[dynamic_output(
+                DataType::Float,
+                5 - 2 * (1 - batch_dims) - 1,
+            )],
+        );
+        cases.add("GatherND", &[output]);
+    }
+
+    for axis in [-1, 0] {
+        let positions = x.unary(ops::ArgMax {
+            axis: 1,
+            keep_dims: false,
+        });
+        let output = positions.apply(
+            ops::OneHot { axis },
+            &[
+                Expr::constant(N_COLS as i32),
+                Expr::constant(Tensor::from(vec![-1f32, 2.])),
+            ],
+            &one(DataType::Float),
+        );
+        cases.add("OneHot", &[output]);
+    }
+
+    for (batch_axis, time_axis, lengths) in [(0, 1, &[4, 1][..]), (1, 0, &[1, 2, 0, 2, 1, 2])] {
+        let op = ops::ReverseSequence {
+            batch_axis,
+            time_axis,
+        };
+        cases.add(
+            "ReverseSequence",
+            &[transposed.binary(op, constant_ints(lengths))],
+        );
+    }
 
     cases.cases
 }

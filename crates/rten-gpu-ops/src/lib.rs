@@ -20,6 +20,7 @@ mod matmul;
 mod op_encoder;
 mod params;
 mod pending;
+mod positions;
 mod tiles;
 mod winograd;
 

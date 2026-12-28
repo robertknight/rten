@@ -147,7 +147,10 @@ pub(crate) fn to_u32(value: usize) -> Result<u32, GpuError> {
 }
 
 /// Split a shape into the last `n_dims` dimensions and the ones before them.
-fn split_last_dims(shape: &[usize], n_dims: usize) -> Result<(&[usize], &[usize]), GpuError> {
+pub(crate) fn split_last_dims(
+    shape: &[usize],
+    n_dims: usize,
+) -> Result<(&[usize], &[usize]), GpuError> {
     let n_outer = shape
         .len()
         .checked_sub(n_dims)
@@ -161,7 +164,7 @@ fn split_last_dims(shape: &[usize], n_dims: usize) -> Result<(&[usize], &[usize]
 /// `strides` contains the strides of each tensor that is accessed. The returned
 /// shape and strides have the innermost dimension first, and are padded to `N`
 /// dimensions.
-fn merge_dims<const N: usize, const T: usize>(
+pub(crate) fn merge_dims<const N: usize, const T: usize>(
     shape: &[usize],
     strides: [&[usize]; T],
 ) -> Result<([u32; N], [[u32; N]; T]), GpuError> {
@@ -199,7 +202,7 @@ fn merge_dims<const N: usize, const T: usize>(
 }
 
 /// Return the size of the grid for an elementwise operation.
-fn elementwise_grid(shape: &[u32; MAX_DIMS]) -> Grid {
+pub(crate) fn elementwise_grid(shape: &[u32; MAX_DIMS]) -> Grid {
     let [x, y, rest @ ..] = shape.map(|size| size as usize);
     Grid::Elements([x, y, rest.iter().product()])
 }

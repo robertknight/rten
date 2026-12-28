@@ -28,7 +28,7 @@ mod convert;
 mod einsum;
 mod embedding;
 mod gather;
-mod generate;
+pub(crate) mod generate;
 mod grid_sample;
 mod identity;
 pub(crate) mod layout;
@@ -254,7 +254,7 @@ fn invalid_index_err(index: i32, size: usize) -> OpError {
 }
 
 /// Resolve a signed index to a positive index in `[0, size)`.
-fn try_resolve_index(size: usize, index: i32) -> Result<usize, OpError> {
+pub(crate) fn try_resolve_index(size: usize, index: i32) -> Result<usize, OpError> {
     resolve_index(size, index as isize).ok_or_else(|| invalid_index_err(index, size))
 }
 

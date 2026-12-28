@@ -5,6 +5,7 @@ mod elementwise;
 mod gru;
 mod images;
 mod matmul;
+mod positions;
 mod rows;
 #[cfg(test)]
 mod variants;
@@ -23,6 +24,10 @@ pub(crate) use images::{
 pub(crate) use matmul::{
     BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileConvParams, TileMatMul,
     TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
+};
+pub(crate) use positions::{
+    DiagonalParams, Eye, GatherElements, GatherElementsParams, OneHot, OneHotParams, Range,
+    RangeParams, ReverseSequence, ReverseSequenceParams, Triangle,
 };
 pub(crate) use rows::{
     ArgMax, LayerNorm, LayerNormParams, LpNorm, Reduce, ReduceParams, Softmax, SoftmaxParams,

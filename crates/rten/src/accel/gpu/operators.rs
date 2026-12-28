@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use rten_gpu::{DataType as GpuDataType, GpuError, Tensor as GpuTensor};
+use rten_gpu::{DataType as GpuDataType, Element as GpuElement, GpuError, Tensor as GpuTensor};
 use rten_gpu_ops::{
     BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp,
     Window,
@@ -22,13 +22,14 @@ use crate::graph::{Constant, Dimension, Graph, NodeId, OperatorNode, TypedConsta
 use crate::operator::{OpError, Operator};
 use crate::ops;
 use crate::ops::conv_transpose::conv_transpose_output_size_and_padding;
+use crate::ops::generate::ArithmeticSeq;
 use crate::ops::layout::{expand_output_shape, flattened_shape, resolve_shape};
 use crate::ops::pooling::{RoundMode, calc_output_size_and_padding};
 use crate::ops::resize::{calc_output_size, input_coord_transform, nearest_input_coord};
 use crate::ops::slice::slice_ranges;
 use crate::ops::split::SplitSizes;
 use crate::ops::transform_inputs::TransformInputs;
-use crate::value::{DataType, ValueType, ValueView};
+use crate::value::{DataType, Scalar, ValueType, ValueView};
 
 type Result<T> = std::result::Result<T, RunOpError>;
 
@@ -104,6 +105,12 @@ enum IntInput {
     Value(NodeId),
 }
 
+/// Refers to an operator's input containing a single float, which is read by the CPU.
+enum FloatInput {
+    Constant(f32),
+    Value(NodeId),
+}
+
 /// Values of an operator's inputs.
 pub struct InputValues<'a, 'v> {
     /// Tensors for each entry in [`GpuOp::inputs`].
@@ -136,6 +143,25 @@ impl InputValues<'_, '_> {
 
     fn optional_int_vec(&self, input: &Option<IntInput>) -> Result<Option<Vec<i32>>> {
         input.as_ref().map(|input| self.int_vec(input)).transpose()
+    }
+
+    /// Get the value of an input which should contain a single integer.
+    fn int_scalar(&self, input: &IntInput) -> Result<i32> {
+        self.int(input)?
+            .item()
+            .copied()
+            .ok_or_else(|| RunOpError::unsupported("expected a single integer"))
+    }
+
+    fn float_scalar(&self, input: &FloatInput) -> Result<f32> {
+        match input {
+            FloatInput::Constant(value) => Ok(*value),
+            FloatInput::Value(id) => match (self.host_values)(*id) {
+                Some(ValueView::FloatTensor(view)) => view.item().copied(),
+                _ => None,
+            }
+            .ok_or_else(|| RunOpError::unsupported("expected a single float")),
+        }
     }
 
     /// Get the value of an input which should be a vector of sizes.
@@ -222,6 +248,19 @@ impl<'a> OpBuilder<'a> {
 
     fn optional_int(&mut self, index: usize) -> Result<Option<IntInput>> {
         self.has_input(index).then(|| self.int(index)).transpose()
+    }
+
+    /// Declare an input which contains a single float that the CPU reads.
+    fn float_scalar(&mut self, index: usize) -> Result<FloatInput> {
+        if self.constant(index).is_some() {
+            return Ok(FloatInput::Constant(self.constant_scalar(index, 0.)?));
+        }
+        if self.dtype(index)? != ValueType::Tensor(DataType::Float) {
+            return unsupported("expected float input");
+        }
+        let id = self.operand(index)?.id;
+        self.cpu_inputs.push(id);
+        Ok(FloatInput::Value(id))
     }
 
     /// Declare an input which contains either floats or integers.
@@ -476,19 +515,30 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         ReduceSum(op) => reduce_op!(op, ReduceOp::Sum),
         ReduceSumSquare(op) => reduce_op!(op, ReduceOp::SumSquare),
 
+        // Generators
+        ConstantOfShape(op) => constant_of_shape(op.value, node),
+        EyeLike(op) => eye_like(op, node),
+        OneHot(op) => one_hot(op.axis, node),
+        Range(_) => range(node),
+
         // Layout and indexing
         Concat(op) => concat(op, node),
+        DepthToSpace(op) => depth_to_space(op, node),
         Expand(_) => expand(node),
         Flatten(op) => flatten(op, node),
         Gather(op) => gather(op, node),
+        GatherElements(op) => gather_elements(op.axis, node),
+        GatherND(op) => gather_nd(op.batch_dims, node),
         Pad(op) => pad(op, node),
         Reshape(op) => reshape(op, node),
         Resize(op) => resize(op, node),
+        ReverseSequence(op) => reverse_sequence(op, node),
         Slice(_) => slice(node),
         Split(op) => split(op, node),
         Squeeze(_) => squeeze(node),
         Tile(_) => tile(node),
         Transpose(op) => transpose(op, node),
+        Trilu(op) => trilu(op.upper, node),
         Unsqueeze(_) => unsqueeze(node),
         Where(_) => where_op(node),
     }
@@ -1123,6 +1173,79 @@ fn arg_max(axis: isize, keep_dims: bool, min: bool, node: &mut OpBuilder) -> Res
     }))
 }
 
+fn constant_of_shape(value: Scalar, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let shape = node.int(0)?;
+    match value {
+        Scalar::Float(value) => Ok(filled(value, shape)),
+        Scalar::Int32(value) => Ok(filled(value, shape)),
+        _ => unsupported("unsupported type"),
+    }
+}
+
+/// Create a tensor where every element is `value`.
+fn filled<T: GpuElement + Send + Sync + 'static>(value: T, shape: IntInput) -> EncodeFn {
+    one_output(move |inputs, encoder| {
+        let shape = inputs.sizes(&shape)?;
+        Ok(encoder.tensor(&[value], &[])?.broadcast(&shape)?)
+    })
+}
+
+fn eye_like(op: &ops::EyeLike, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let dtype = match op.dtype {
+        Some(dtype) => ValueType::Tensor(dtype),
+        None => node.dtype(0)?,
+    };
+    if dtype != ValueType::Tensor(DataType::Float) {
+        return unsupported(format!("unsupported type {dtype}"));
+    }
+    let x = node.float_or_int(0)?;
+    let k = op.k;
+    Ok(one_output(move |inputs, encoder| {
+        let &[rows, cols] = inputs.tensor(x).shape() else {
+            return unsupported("input is not a matrix");
+        };
+        Ok(encoder.eye([rows, cols], k)?)
+    }))
+}
+
+fn one_hot(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (indices, depth) = (node.tensor(0, DataType::Int32)?, node.int(1)?);
+    let values = node.constant_floats(2).map(|values| values.to_vec());
+    let Some(&[off_value, on_value]) = values.as_deref() else {
+        return unsupported("values are not two constant floats");
+    };
+    Ok(one_output(move |inputs, encoder| {
+        let indices = inputs.tensor(indices);
+        let axis = ops::resolve_axis(indices.ndim() + 1, axis)?;
+        let depth = inputs.int_scalar(&depth)?;
+        let depth = usize::try_from(depth)
+            .ok()
+            .filter(|depth| *depth > 0)
+            .ok_or_else(|| RunOpError::unsupported("`depth` is not positive"))?;
+        let result = encoder.one_hot(indices, depth, on_value, off_value)?;
+        // Move the last dimension to its position in the output.
+        let perm: Vec<usize> = (0..axis)
+            .chain([indices.ndim()])
+            .chain(axis..indices.ndim())
+            .collect();
+        Ok(result.permute(&perm)?)
+    }))
+}
+
+fn range(node: &mut OpBuilder) -> Result<EncodeFn> {
+    let start = node.float_scalar(0)?;
+    let limit = node.float_scalar(1)?;
+    let delta = node.float_scalar(2)?;
+    Ok(one_output(move |inputs, encoder| {
+        let start = inputs.float_scalar(&start)?;
+        let limit = inputs.float_scalar(&limit)?;
+        let delta = inputs.float_scalar(&delta)?;
+        let len = f32::seq_len(start, limit, delta)
+            .map_err(|_| RunOpError::unsupported("invalid range"))?;
+        Ok(encoder.range(start, delta, len)?)
+    }))
+}
+
 fn concat(op: &ops::Concat, node: &mut OpBuilder) -> Result<EncodeFn> {
     let xs = (0..node.operands.len())
         .map(|index| node.float(index))
@@ -1136,6 +1259,33 @@ fn concat(op: &ops::Concat, node: &mut OpBuilder) -> Result<EncodeFn> {
         let axis = ops::resolve_axis(x.ndim(), axis)?;
         let tensors: Vec<GpuTensor> = xs.iter().map(|x| inputs.tensor(*x).clone()).collect();
         Ok(encoder.concat(&tensors, axis)?)
+    }))
+}
+
+fn depth_to_space(op: &ops::DepthToSpace, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    let (block, mode) = (op.block_size as usize, op.mode);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let &[batch, channels, height, width] = x.shape() else {
+            return unsupported("input is not 4D");
+        };
+        if block == 0 || !channels.is_multiple_of(block * block) {
+            return unsupported("channels are not a multiple of the block's area");
+        }
+        let new_channels = channels / (block * block);
+        let blocks = match mode {
+            ops::DepthToSpaceMode::DepthColumnRow => x
+                .split_dim(1, &[block, block, new_channels])?
+                .permute(&[0, 3, 4, 1, 5, 2])?,
+            ops::DepthToSpaceMode::ColumnRowDepth => x
+                .split_dim(1, &[new_channels, block, block])?
+                .permute(&[0, 1, 4, 2, 5, 3])?,
+        };
+        Ok(encoder.reshape(
+            &blocks,
+            &[batch, new_channels, height * block, width * block],
+        )?)
     }))
 }
 
@@ -1168,7 +1318,7 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
         let indices = inputs.int(&indices)?;
         let resolved = indices
             .iter()
-            .map(|&index| Ok(ops::resolve_axis(size, index as isize)? as i32))
+            .map(|&index| Ok(ops::try_resolve_index(size, index)? as i32))
             .collect::<std::result::Result<Vec<i32>, OpError>>()
             .map_err(|_| RunOpError::unsupported("invalid index"))?;
         if indices.ndim() == 0 {
@@ -1177,6 +1327,57 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
         } else {
             Ok(encoder.gather(x, axis, &resolved, indices.shape())?)
         }
+    }))
+}
+
+fn gather_elements(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, indices) = (node.float(0)?, node.tensor(1, DataType::Int32)?);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let axis = ops::resolve_axis(x.ndim(), axis)?;
+        Ok(encoder.gather_elements(x, inputs.tensor(indices), axis)?)
+    }))
+}
+
+/// Select entries using indices for several dimensions.
+fn gather_nd(batch_dims: usize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, indices) = (node.float(0)?, node.int(1)?);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let indices = inputs.int(&indices)?;
+        let Some((&index_len, out_shape)) = indices.shape().split_last() else {
+            return unsupported("indices are a scalar");
+        };
+        let n_dims = batch_dims + index_len;
+        if index_len == 0
+            || n_dims > x.ndim()
+            || batch_dims > out_shape.len()
+            || x.shape()[..batch_dims] != out_shape[..batch_dims]
+        {
+            return unsupported("shape of indices doesn't match the input");
+        }
+
+        // Combine the dimensions which are indexed, and convert the indices to match.
+        let (outer_shape, entry_shape) = x.shape().split_at(n_dims);
+        let index_shape = &outer_shape[batch_dims..];
+        let batch_len: usize = index_shape.iter().product();
+        let n_batches: usize = out_shape[..batch_dims].iter().product();
+        let n_indices: usize = out_shape[batch_dims..].iter().product();
+        let entries: usize = outer_shape.iter().product();
+        if i32::try_from(entries).is_err() {
+            return unsupported("tensor is too large");
+        }
+        let index_values = indices.to_vec();
+        let mut resolved = Vec::with_capacity(n_batches * n_indices);
+        for (i, index) in index_values.chunks(index_len).enumerate() {
+            let mut entry = 0;
+            for (&index, &size) in index.iter().zip(index_shape) {
+                entry = entry * size + ops::try_resolve_index(size, index)?;
+            }
+            resolved.push((i / n_indices * batch_len + entry) as i32);
+        }
+        let x = encoder.reshape(x, &[&[entries], entry_shape].concat())?;
+        Ok(encoder.gather(&x, 0, &resolved, out_shape)?)
     }))
 }
 
@@ -1312,6 +1513,28 @@ fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
     }))
 }
 
+fn reverse_sequence(op: &ops::ReverseSequence, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let time_first = match (op.batch_axis, op.time_axis) {
+        (0, 1) => false,
+        (1, 0) => true,
+        _ => return unsupported("axes are not the first two"),
+    };
+    let (x, lengths) = (node.float(0)?, node.int(1)?);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let lengths = inputs.int_vec(&lengths)?;
+        if x.ndim() < 2 {
+            return unsupported("input has too few dimensions");
+        }
+        let mut perm: Vec<usize> = (0..x.ndim()).collect();
+        if time_first {
+            perm.swap(0, 1);
+        }
+        let result = encoder.reverse_sequence(&x.permute(&perm)?, &lengths)?;
+        Ok(result.permute(&perm)?)
+    }))
+}
+
 fn slice(node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     let (starts, ends) = (node.int(1)?, node.int(2)?);
@@ -1423,6 +1646,17 @@ fn transpose(op: &ops::Transpose, node: &mut OpBuilder) -> Result<EncodeFn> {
             Some(perm) => x.permute(perm)?,
             None => x.permute(&(0..x.ndim()).rev().collect::<Vec<_>>())?,
         })
+    }))
+}
+
+fn trilu(upper: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, k) = (node.float(0)?, node.optional_int(1)?);
+    Ok(one_output(move |inputs, encoder| {
+        let k = match &k {
+            Some(k) => inputs.int_scalar(k)?,
+            None => 0,
+        };
+        Ok(encoder.triangle(inputs.tensor(x), k, upper)?)
     }))
 }
 
