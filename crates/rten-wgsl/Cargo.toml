@@ -14,6 +14,7 @@ naga = { version = "31.0.1", default-features = false, features = ["wgsl-in"] }
 
 [dev-dependencies]
 rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+rten-tile = { path = "../rten-tile" }
 
 [lints.clippy]
 uninlined_format_args = "allow"

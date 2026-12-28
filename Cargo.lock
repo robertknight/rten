@@ -1702,6 +1702,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rten-tile"
+version = "0.28.0"
+
+[[package]]
 name = "rten-vecmath"
 version = "0.28.0"
 dependencies = [
@@ -1725,6 +1729,7 @@ version = "0.28.0"
 dependencies = [
  "naga",
  "rten-gpu",
+ "rten-tile",
 ]
 
 [[package]]

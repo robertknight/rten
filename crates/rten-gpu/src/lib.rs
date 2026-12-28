@@ -35,12 +35,12 @@ pub use device::{
 };
 pub use elementwise::{BinaryOp, N_ARGS, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
-#[cfg(feature = "testing")]
-pub use interface::wgsl_sources;
 pub use interface::{
     AttentionParams, BufferType, KernelSignature, MatMulParams, Params, WindowParams,
     kernel_signatures, params_source,
 };
+#[cfg(feature = "testing")]
+pub use interface::{wgsl_header, wgsl_sources};
 pub use kernels::{Direction, MAX_DIMS, PoolOp, ResizeAxis, Window};
 pub use rows::ReduceOp;
 pub use tensor::{DataType, Element, Tensor};

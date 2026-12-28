@@ -1,0 +1,12 @@
+[package]
+name = "rten-tile"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Prototype of a portable library for writing GPU kernels using tiles"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+publish = false
+
+[lints.clippy]
+uninlined_format_args = "allow"

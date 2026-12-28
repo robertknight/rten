@@ -34,6 +34,7 @@ members = [
   # Development crates. These are not published.
   "crates/rten-bench",
   "crates/rten-testing",
+  "crates/rten-tile",
   "crates/rten-wgsl",
 ]
 # This is excluded because it can't be built without headers from the CUDA toolkit. It can

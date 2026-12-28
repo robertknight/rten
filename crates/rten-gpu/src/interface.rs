@@ -607,7 +607,7 @@ pub fn wgsl_sources() -> [String; 19] {
 
 /// Return the definitions that are available to all WGSL kernels.
 #[cfg(feature = "testing")]
-fn wgsl_header() -> String {
+pub fn wgsl_header() -> String {
     use crate::elementwise::{BinaryOp, UnaryOp};
     use crate::kernels::{
         COL2IM_HAS_BIAS, DEPTHWISE_HAS_BIAS, DEPTHWISE_MAX_TILED_KERNEL, DEPTHWISE_TILE,
