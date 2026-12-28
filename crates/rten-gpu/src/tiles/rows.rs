@@ -15,7 +15,7 @@ pub fn reduce(g: &Group, op: ReduceOp) {
     let sum = || chunks.sum(|c| a.load(c));
     out.store(match op {
         ReduceOp::Sum => sum(),
-        ReduceOp::Mean => sum() / g.param_value(row_len).to_f32(),
+        ReduceOp::Mean => sum() / g.size_value(row_len).to_f32(),
         ReduceOp::L2 => {
             let sum = chunks.sum(|c| {
                 let x = a.load(c);
@@ -60,7 +60,7 @@ pub fn layer_norm(g: &Group, op: LayerNormOp) {
     let out = g.output_rows("result", row_len);
 
     let chunks = g.chunks(row_len);
-    let float_len = g.param_value(row_len).to_f32();
+    let float_len = g.size_value(row_len).to_f32();
     let mean = (!op.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
     let centered = |c: Chunk| {
         let x = a.load(c);
@@ -313,7 +313,7 @@ mod tests {
                 ..valid
             },
             Case {
-                error: Some("size of zero"),
+                error: Some("divisor is zero"),
                 outer_shape: [2, 1, 0, 1],
                 ..valid
             },

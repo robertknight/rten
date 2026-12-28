@@ -46,26 +46,40 @@
 //! value in each lane, and only exists while processing a [`Chunk`] of a row or grid. Lanes after
 //! the end are inactive: they don't load, store or contribute to reductions.
 //!
+//! # Computed positions
+//!
+//! Kernels which process a [`Grid`] can also use:
+//!
+//! - [`IndexedInput`]s, whose elements are loaded from any position. There is no unchecked load.
+//!   Positions outside of the input are either clamped or replaced with a default value.
+//! - [`BlockOutput`]s, where each thread stores several elements. The position of the block is
+//!   given by the thread's [`Coord`]s, so that blocks don't overlap.
+//! - Loops within each thread, using [`Group::sum_over`] and [`Group::max_over`].
+//!
 //! # Guarantees
 //!
 //! - The result doesn't depend on the number of lanes, except for rounding.
 //! - All threads reach the same barriers, because the only operations which use them are
 //!   reductions and matrix multiplications, which can't be used inside loops.
 //! - If [`Kernel::check_launch`] succeeds, accesses are in bounds and each element of the output
-//!   is written once. There are no data races, unless the output overlaps an input whose elements
+//!   is written at most once. There are no data races, unless the output overlaps an input whose elements
 //!   are in different positions. The caller must check for this.
 
+mod indexed;
 mod interpreter;
 mod ir;
 mod matrix;
 mod record;
+mod size;
 mod source;
 
+pub use indexed::{BlockOutput, IndexedInput};
 pub use interpreter::{Buffers, LaunchGrid, Params};
-pub use ir::{Kernel, MatrixLayout, Param, Stride};
+pub use ir::{BlockDim, Coord, Kernel, MatrixLayout, Param, Stride};
 pub use matrix::{DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, StepProduct};
 pub use record::{
     Chunk, Chunks, Element, Grid, Group, Input, InputValue, IntoTile, Number, Output, OutputValue,
     Scalar, Tile,
 };
+pub use size::Size;
 pub use source::Language;

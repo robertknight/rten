@@ -142,7 +142,7 @@ impl<'g> MatrixGrid<'g> {
     }
 
     fn contiguous(self) -> Access {
-        let [rows, cols] = [self.rows, self.cols].map(|size| self.group.param_value(size));
+        let [rows, cols] = [self.rows, self.cols].map(|size| self.group.size_value(size));
         let start = (self.index() * rows * cols).id;
         Access::Matrix { start }
     }

@@ -8,9 +8,10 @@ use std::fmt::Write;
 mod matrix;
 
 use crate::ir::{
-    Access, Axis, BinaryOp, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp, Side, Stride,
-    UnaryOp, ValueId,
+    Access, Axis, BinaryOp, ElementType, Extent, Kernel, Literal, Loads, LoopBody, Op, Param,
+    ReduceOp, Side, Stride, UnaryOp, ValueId, ValueType,
 };
+use crate::size::Size;
 
 /// Languages that kernels can be translated to.
 ///
@@ -21,11 +22,11 @@ pub enum Language {
     /// Requires the `WORKGROUP_SIZE` override and the `MAX_SUBGROUPS` constant.
     Wgsl,
 
-    /// Requires the `Floats` and `OutFloats` types, and the `WORKGROUP_SIZE` constant.
+    /// Requires the `Floats`, `Ints` and `OutFloats` types, and the `WORKGROUP_SIZE` constant.
     /// SIMD groups must have 32 threads.
     Metal,
 
-    /// Requires the `Floats`, `OutFloats`, `uint` and `Grid` types, and the `grid_position`,
+    /// Requires the `Floats`, `Ints`, `OutFloats`, `uint` and `Grid` types, and the `grid_position`,
     /// `subgroup_add` and `subgroup_max` functions.
     Cuda,
 }
@@ -48,6 +49,7 @@ impl Kernel {
         let mut reductions: Vec<ReduceOp> = Vec::new();
         for info in &self.loops {
             if let LoopBody::Reduce(op, _) = info.body
+                && matches!(info.extent, Extent::Row(_))
                 && !reductions.contains(&op)
             {
                 reductions.push(op);
@@ -68,17 +70,32 @@ impl Kernel {
             source += &matrix::shared_arrays(self, language);
         }
 
-        let buffers = || self.inputs.iter().chain([&self.output]).map(|b| b.name);
+        // Names of buffers and the types that pass them to the kernel.
+        let mut buffers: Vec<_> = (self.inputs.iter())
+            .map(|input| {
+                let ty = match (language, input.element) {
+                    (Language::Wgsl, ElementType::F32) => "array<f32>",
+                    (Language::Wgsl, ElementType::I32) => "array<i32>",
+                    (_, ElementType::F32) => "Floats",
+                    (_, ElementType::I32) => "Ints",
+                };
+                (input.name, ty)
+            })
+            .collect();
+        buffers.push(match language {
+            Language::Wgsl => (self.output.name, "array<f32>"),
+            _ => (self.output.name, "OutFloats"),
+        });
         let n_inputs = self.inputs.len();
         let is_grid = self.grid.is_some();
         let layout = self.matrices.as_ref().map(|matrices| matrices.layout);
         match language {
             Language::Wgsl => {
                 source += "\n";
-                for (i, buffer) in buffers().enumerate() {
+                for (i, (buffer, ty)) in buffers.iter().enumerate() {
                     let access = if i == n_inputs { "read_write" } else { "read" };
                     source += &format!(
-                        "@group(0) @binding({i}) var<storage, {access}> {buffer}: array<f32>;\n"
+                        "@group(0) @binding({i}) var<storage, {access}> {buffer}: {ty};\n"
                     );
                 }
                 let workgroup_size = layout.map_or("WORKGROUP_SIZE".to_string(), |layout| {
@@ -106,8 +123,7 @@ fn {name}(\n"
             }
             Language::Metal => {
                 source += &format!("\nkernel void {name}(\n");
-                for (i, buffer) in buffers().enumerate() {
-                    let ty = if i == n_inputs { "OutFloats" } else { "Floats" };
+                for (i, (buffer, ty)) in buffers.iter().enumerate() {
                     source += &format!("    {ty} {buffer} [[buffer({i})]],\n");
                 }
                 let binding = n_inputs + 1;
@@ -130,8 +146,7 @@ fn {name}(\n"
             }
             Language::Cuda => {
                 source += &format!("\nextern \"C\" __global__ void {name}(\n");
-                for (i, buffer) in buffers().enumerate() {
-                    let ty = if i == n_inputs { "OutFloats" } else { "Floats" };
+                for (buffer, ty) in &buffers {
                     source += &format!("    {ty} {buffer},\n");
                 }
                 source +=
@@ -160,8 +175,8 @@ fn {name}(\n"
         }
         if language == Language::Wgsl {
             // Refer to unused inputs, as otherwise they are not part of the kernel's interface.
-            for (index, input) in self.inputs.iter().enumerate() {
-                if !self.is_loaded(index) {
+            for input in &self.inputs {
+                if input.loads == Loads::None {
                     source += &format!("    _ = &{};\n", input.name);
                 }
             }
@@ -267,6 +282,7 @@ fn write_literal(literal: Literal) -> Result<String, String> {
             Err(format!("the constant {value} is not supported"))
         }
         Literal::F32(value) => Ok(format!("{value:?}f")),
+        Literal::I32(value) => Ok(format!("({value})")),
         Literal::U32(value) => Ok(format!("{value}u")),
         Literal::Bool(value) => Ok(value.to_string()),
     }
@@ -277,6 +293,10 @@ fn write_param(param: Param) -> String {
         Some(index) => format!("params.{}[{index}]", param.name),
         None => format!("params.{}", param.name),
     }
+}
+
+fn write_size(size: Size) -> String {
+    size.write(write_param)
 }
 
 fn write_unary(op: UnaryOp, x: &str, language: Language) -> String {
@@ -304,6 +324,8 @@ fn write_unary(op: UnaryOp, x: &str, language: Language) -> String {
         UnaryOp::Tanh => "tanh",
         UnaryOp::ToFloat if language == Language::Wgsl => "f32",
         UnaryOp::ToFloat => "float",
+        UnaryOp::ToUint if language == Language::Wgsl => "u32",
+        UnaryOp::ToUint => "uint",
     };
     format!("{function}({})", strip_parens(x))
 }
@@ -358,55 +380,19 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn new(kernel: &'a Kernel, language: Language) -> Writer<'a> {
-        // Find the loops where each value is used, starting from the end so that uses by unused
-        // values are ignored.
-        let mut uses: Vec<Vec<Option<usize>>> = vec![Vec::new(); kernel.values.len()];
-        for (index, info) in kernel.loops.iter().enumerate() {
-            if let LoopBody::Store(id) = info.body {
-                uses[id].push(Some(index));
-                if let Some(start) = kernel.output.access.start() {
-                    uses[start].push(Some(index));
-                }
-            }
-        }
-        if let Some(id) = kernel.row_value {
-            uses[id].push(None);
-        }
-        for id in (0..kernel.values.len()).rev() {
-            if uses[id].is_empty() {
-                continue;
-            }
-            let value = &kernel.values[id];
-            for operand in value.op.operands() {
-                uses[operand].push(value.parent);
-            }
-            match value.op {
-                Op::Load(index) => {
-                    if let Some(start) = kernel.inputs[index].access.start() {
-                        uses[start].push(value.parent);
-                    }
-                }
-                Op::Reduce(index) => {
-                    if let LoopBody::Reduce(_, id) = kernel.loops[index].body {
-                        uses[id].push(Some(index));
-                    }
-                }
-                Op::Product => {
-                    let matmul = kernel.matmul.as_ref().expect("kernel has no matmul");
-                    for index in [matmul.left, matmul.right] {
-                        if let LoopBody::Operand(id) = kernel.loops[index].body {
-                            uses[id].push(Some(index));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
+        let uses = kernel.find_uses();
         let is_inline = std::iter::zip(&kernel.values, &uses).map(|(value, uses)| match value.op {
-            Op::Literal(_) | Op::Param(_) | Op::FloatParam(_) | Op::Row | Op::Matrix => true,
+            Op::Literal(_)
+            | Op::Size(_)
+            | Op::FloatParam(_)
+            | Op::Row
+            | Op::Matrix
+            | Op::Position(_)
+            | Op::RangeIndex(_) => true,
             // Load values before anything is stored, in case an input overlaps the output.
-            Op::Load(_) | Op::Reduce(_) | Op::Product => false,
+            Op::Load(_) | Op::LoadAt { .. } | Op::Reduce(_) | Op::ReduceRange(_) | Op::Product => {
+                false
+            }
             // Avoid moving values into a loop, where they would be computed again for each
             // iteration.
             _ => uses.len() == 1 && uses[0] == value.parent,
@@ -427,14 +413,23 @@ impl<'a> Writer<'a> {
         self.write_values(None)?;
         self.write_matmul()?;
         for (index, info) in self.kernel.loops.iter().enumerate() {
-            let LoopBody::Store(id) = info.body else {
+            let LoopBody::Store(stores) = &info.body else {
                 continue;
             };
             self.start_loop(index)?;
-            let index = self.element_index(&self.kernel.output.access);
-            let value = strip_parens(&self.expressions[&id]);
-            let statement = format!("{}[{index}] = {value};", self.kernel.output.name);
-            self.line(&statement);
+            for store in stores {
+                let index = match store.index {
+                    Some(index) => strip_parens(&self.expressions[&index]).to_string(),
+                    None => self.element_index(&self.kernel.output.access),
+                };
+                let value = strip_parens(&self.expressions[&store.value]);
+                let mut statement = format!("{}[{index}] = {value};", self.kernel.output.name);
+                if let Some(condition) = store.condition {
+                    let condition = strip_parens(&self.expressions[&condition]);
+                    statement = format!("if ({condition}) {{ {statement} }}");
+                }
+                self.line(&statement);
+            }
             self.end_loop(info.extent);
         }
         if let Some(id) = self.kernel.row_value {
@@ -478,16 +473,22 @@ impl<'a> Writer<'a> {
                 self.indent += 1;
             }
             Extent::MatrixTile => self.start_tile_loop(),
+            Extent::Range(count) => {
+                let (_, uint) = var_types(self.language);
+                let count = strip_parens(&self.expressions[&count]);
+                let start = format!("for ({uint} n{index} = 0u; n{index} < {count}; n{index}++)");
+                self.open_block(&start);
+            }
             Extent::Operand(..) => unreachable!("operands are written by `write_matmul`"),
             Extent::Grid => {
                 // The grid's depth is the product of all dimensions after the first two.
                 let shape = self.kernel.grid.as_ref().unwrap();
                 let mut rest = "pos.z".to_string();
                 for (dim, size) in shape.iter().enumerate().skip(2) {
-                    let size = write_param(*size);
                     if dim == shape.len() - 1 {
                         self.declare(&format!("pos{dim}"), &rest);
                     } else {
+                        let size = write_size(*size);
                         self.declare(&format!("pos{dim}"), &format!("{rest} % {size}"));
                         self.declare(&format!("rest{dim}"), &format!("{rest} / {size}"));
                         rest = format!("rest{dim}");
@@ -500,7 +501,7 @@ impl<'a> Writer<'a> {
 
     fn end_loop(&mut self, extent: Extent) {
         match extent {
-            Extent::Row(_) => self.close_blocks(1),
+            Extent::Row(_) | Extent::Range(_) => self.close_blocks(1),
             Extent::MatrixTile => self.end_tile_loop(),
             Extent::Grid | Extent::Operand(..) => {}
         }
@@ -528,16 +529,20 @@ impl<'a> Writer<'a> {
             }
             Access::Grid { strides } => {
                 let terms: Vec<_> = (strides.iter().enumerate())
+                    .filter(|(_, stride)| stride.as_constant() != Some(0))
                     .map(|(dim, stride)| {
-                        let pos = match dim {
-                            0 => "pos.x".to_string(),
-                            1 => "pos.y".to_string(),
-                            _ => format!("pos{dim}"),
-                        };
-                        format!("{pos} * {}", write_param(*stride))
+                        let pos = grid_position(dim);
+                        match stride.as_constant() {
+                            Some(1) => pos,
+                            _ => format!("{pos} * {}", write_size(*stride)),
+                        }
                     })
                     .collect();
-                terms.join(" + ")
+                if terms.is_empty() {
+                    "0u".to_string()
+                } else {
+                    terms.join(" + ")
+                }
             }
             Access::Operand {
                 side,
@@ -568,6 +573,9 @@ impl<'a> Writer<'a> {
             Access::SharedRow { .. } => "i".to_string(),
             Access::RepeatedValue { index, .. } => self.expressions[index].clone(),
             Access::RowValue => "row".to_string(),
+            Access::Indexed { .. } | Access::Block { .. } => {
+                unreachable!("kernels compute the indices of these elements")
+            }
         }
     }
 
@@ -588,10 +596,26 @@ impl<'a> Writer<'a> {
         let operand = |id: ValueId| self.expressions[&id].as_str();
         let expression = match &self.kernel.values[id].op {
             Op::Literal(literal) => write_literal(*literal)?,
-            Op::Param(param) | Op::FloatParam(param) => write_param(*param),
+            Op::Size(size) => write_size(**size),
+            Op::FloatParam(param) => write_param(*param),
+            Op::Position(dim) => grid_position(*dim),
+            Op::RangeIndex(index) => format!("n{index}"),
             Op::Row => "row".to_string(),
             Op::Matrix => "tile.z".to_string(),
             Op::Product => self.product_element(),
+            Op::Unary(UnaryOp::ToUint, x) if self.kernel.value_type(*x) == ValueType::F32 => {
+                let x = strip_parens(operand(*x));
+                // The result of converting a value which is out of range is undefined in C++.
+                match language {
+                    Language::Wgsl => format!("u32(i32({x}))"),
+                    Language::Metal => {
+                        format!("uint(int(fmin(fmax({x}, -2147483648.0f), 2147483520.0f)))")
+                    }
+                    Language::Cuda => {
+                        format!("uint(int(fminf(fmaxf({x}, -2147483648.0f), 2147483520.0f)))")
+                    }
+                }
+            }
             Op::Unary(op, x) => write_unary(*op, operand(*x), language),
             Op::Binary(op, x, y) => write_binary(*op, operand(*x), operand(*y), language),
             Op::MulAdd(x, y, z) => {
@@ -620,7 +644,46 @@ impl<'a> Writer<'a> {
                 let input = &self.kernel.inputs[*index];
                 format!("{}[{}]", input.name, self.element_index(&input.access))
             }
-            Op::Reduce(index) => return self.write_reduce(*index),
+            Op::LoadAt {
+                input,
+                index,
+                otherwise,
+            } => {
+                let input = &self.kernel.inputs[*input];
+                let element = format!("{}[{}]", input.name, strip_parens(operand(*index)));
+                let Some((condition, value)) = otherwise else {
+                    let variable = self.new_variable();
+                    self.declare(&variable, &element);
+                    return Ok(variable);
+                };
+                if self.kernel.is_branch_free(&self.kernel.values[id]) {
+                    let index = operand(*index).to_string();
+                    let [condition, value] = [condition, value].map(|id| operand(*id).to_string());
+                    let select = |condition: &str, if_true: &str, if_false: &str| match language {
+                        Language::Wgsl => format!("select({if_false}, {if_true}, {condition})"),
+                        _ => format!("{condition} ? {if_true} : {if_false}"),
+                    };
+                    let [is_inside, element, result] = [(); 3].map(|_| self.new_variable());
+                    self.declare(&is_inside, strip_parens(&condition));
+                    let index = select(&is_inside, &index, "0u");
+                    self.declare(&element, &format!("{}[{index}]", input.name));
+                    self.declare(&result, &select(&is_inside, &element, &value));
+                    return Ok(result);
+                }
+                let [condition, value] = [condition, value].map(|id| strip_parens(operand(*id)));
+                let ty = match (language, input.element) {
+                    (Language::Wgsl, _) => "var",
+                    (_, ElementType::F32) => "float",
+                    (_, ElementType::I32) => "int",
+                };
+                let start = format!("= {value};");
+                let condition = format!("if ({condition})");
+                let variable = self.new_variable();
+                self.line(&format!("{ty} {variable} {start}"));
+                self.line(&format!("{condition} {{ {variable} = {element}; }}"));
+                return Ok(variable);
+            }
+            Op::Reduce(index) | Op::ReduceRange(index) => return self.write_reduce(*index),
         };
         if self.is_inline[id] {
             return Ok(expression);
@@ -647,7 +710,11 @@ impl<'a> Writer<'a> {
             self.language,
         );
         self.line(&format!("{result} = {};", strip_parens(&combined)));
-        self.end_loop(self.kernel.loops[index].extent);
+        let extent = self.kernel.loops[index].extent;
+        self.end_loop(extent);
+        if let Extent::Range(_) = extent {
+            return Ok(result);
+        }
         let partial = match self.language {
             // The function takes the array as an argument, because it can only be declared
             // in kernels.
@@ -659,6 +726,15 @@ impl<'a> Writer<'a> {
             reduce_name(op)
         ));
         Ok(result)
+    }
+}
+
+/// Return an expression for the position of the current element in a dimension of the grid.
+fn grid_position(dim: usize) -> String {
+    match dim {
+        0 => "pos.x".to_string(),
+        1 => "pos.y".to_string(),
+        _ => format!("pos{dim}"),
     }
 }
 

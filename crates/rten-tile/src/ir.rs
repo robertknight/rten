@@ -1,5 +1,7 @@
 //! Representation of recorded kernels.
 
+use crate::size::Size;
+
 /// The maximum number of threads in a workgroup.
 pub(crate) const MAX_LANES: usize = 1024;
 
@@ -18,6 +20,7 @@ pub struct Param {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Literal {
     F32(f32),
+    I32(i32),
     U32(u32),
     Bool(bool),
 }
@@ -38,6 +41,10 @@ pub(crate) enum UnaryOp {
 
     /// Convert an integer to a float.
     ToFloat,
+
+    /// Convert a float or signed integer to an unsigned one. Floats are rounded towards zero.
+    /// Negative values wrap.
+    ToUint,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -62,10 +69,11 @@ pub(crate) enum ReduceOp {
     Max,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Literal(Literal),
-    Param(Param),
+    /// This is boxed because it is much larger than other operations.
+    Size(Box<Size>),
     FloatParam(Param),
 
     /// The row that the workgroup processes.
@@ -73,6 +81,12 @@ pub(crate) enum Op {
 
     /// The matrix that the workgroup computes part of.
     Matrix,
+
+    /// Position of the element in a dimension of [`Kernel::grid`].
+    Position(usize),
+
+    /// Position in the loop with this index, whose extent is a range.
+    RangeIndex(usize),
 
     /// An element of the result of [`Kernel::matmul`].
     Product,
@@ -90,21 +104,44 @@ pub(crate) enum Op {
     /// Load elements of an input, given its position in [`Kernel::inputs`].
     Load(usize),
 
+    /// Load an element of an input, given its index in the buffer.
+    ///
+    /// `otherwise` contains a condition, and the value to use instead if it is false.
+    LoadAt {
+        input: usize,
+        index: ValueId,
+        otherwise: Option<(ValueId, ValueId)>,
+    },
+
     /// The result of the loop with this position in [`Kernel::loops`].
     Reduce(usize),
+
+    /// The result of a loop over a range, which is different for each thread.
+    ReduceRange(usize),
 }
 
 impl Op {
     pub fn operands(&self) -> Vec<ValueId> {
         match *self {
             Op::Literal(_)
-            | Op::Param(_)
+            | Op::Size(_)
             | Op::FloatParam(_)
             | Op::Row
             | Op::Matrix
+            | Op::Position(_)
+            | Op::RangeIndex(_)
             | Op::Product
             | Op::Load(_)
-            | Op::Reduce(_) => vec![],
+            | Op::Reduce(_)
+            | Op::ReduceRange(_) => vec![],
+            Op::LoadAt {
+                index, otherwise, ..
+            } => {
+                let otherwise = otherwise.into_iter();
+                (otherwise.flat_map(|(condition, value)| [condition, value]))
+                    .chain([index])
+                    .collect()
+            }
             Op::Unary(_, x) => vec![x],
             Op::Binary(_, x, y) => vec![x, y],
             Op::MulAdd(x, y, z) => vec![x, y, z],
@@ -133,6 +170,9 @@ pub(crate) enum Extent {
 
     /// Part of [`Kernel::grid`].
     Grid,
+
+    /// Integers less than a value. Each thread visits all of these.
+    Range(ValueId),
 
     /// Part of an operand of a matrix multiplication with this depth.
     Operand(Side, Param),
@@ -234,6 +274,43 @@ pub(crate) struct MatMul {
     pub right: usize,
 }
 
+/// The position of an element in a dimension of a grid, or in part of one.
+///
+/// See [`Grid::coords`](crate::Grid::coords) and [`Grid::split`](crate::Grid::split).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Coord {
+    #[doc(hidden)]
+    Grid(usize),
+    #[doc(hidden)]
+    Part { split: usize, part: usize },
+}
+
+/// A dimension of the grid which contains part of a space with several dimensions.
+///
+/// See [`Grid::split`](crate::Grid::split).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Split {
+    pub dim: usize,
+    pub first: Param,
+
+    /// Sizes of all dimensions except the last one, innermost first.
+    pub shape: Vec<Param>,
+}
+
+/// A dimension of the blocks in a [`BlockOutput`](crate::BlockOutput).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BlockDim {
+    /// Position of the block, if this dimension is divided between threads.
+    pub(crate) coord: Option<Coord>,
+
+    /// Number of elements in each block.
+    pub(crate) len: u32,
+
+    /// Number of elements in the output.
+    pub(crate) size: Size,
+    pub(crate) stride: Size,
+}
+
 /// How the elements of a buffer are accessed.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Access {
@@ -261,7 +338,23 @@ pub(crate) enum Access {
     SharedRow { row_len: Param },
 
     /// Elements of [`Kernel::grid`], with the stride of each dimension.
-    Grid { strides: Vec<Param> },
+    Grid { strides: Vec<Size> },
+
+    /// Elements whose positions are computed by the kernel.
+    Indexed {
+        /// Coordinates in the grid, and the stride for each.
+        outer: Vec<(Coord, Size)>,
+
+        /// Sizes and strides of the dimensions that the kernel computes positions in.
+        dims: Vec<[Size; 2]>,
+    },
+
+    /// A block of elements for each position in the grid.
+    Block {
+        /// Coordinates in the grid, and the stride for each.
+        outer: Vec<(Coord, Size)>,
+        block: Vec<BlockDim>,
+    },
 
     /// An operand of a matrix multiplication.
     Operand {
@@ -298,7 +391,9 @@ impl Access {
             Access::Rows { row_len, .. }
             | Access::StridedRows { row_len, .. }
             | Access::SharedRow { row_len } => Some(Extent::Row(*row_len)),
-            Access::Grid { .. } => Some(Extent::Grid),
+            Access::Grid { .. } | Access::Indexed { .. } | Access::Block { .. } => {
+                Some(Extent::Grid)
+            }
             Access::Operand { side, depth, .. } => Some(Extent::Operand(*side, *depth)),
             Access::Matrix { .. } | Access::Vector(_) => Some(Extent::MatrixTile),
             Access::RowValue | Access::RepeatedValue { .. } => None,
@@ -316,6 +411,8 @@ impl Access {
             Access::RepeatedValue { index, .. } => Some(*index),
             Access::SharedRow { .. }
             | Access::Grid { .. }
+            | Access::Indexed { .. }
+            | Access::Block { .. }
             | Access::Vector(_)
             | Access::RowValue => None,
         }
@@ -325,13 +422,46 @@ impl Access {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Buffer {
     pub name: &'static str,
+    pub element: ElementType,
+    pub loads: Loads,
     pub access: Access,
 }
 
+/// Types of elements in buffers.
 #[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum ElementType {
+    F32,
+    I32,
+}
+
+/// How a kernel loads elements of an input.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Loads {
+    /// The input isn't used.
+    None,
+
+    /// Elements are only loaded after checking that they are inside the input.
+    Checked,
+
+    /// Each launch loads elements, so the input can't be empty.
+    Always,
+}
+
+/// A value which is stored in the output.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoreValue {
+    /// Index of the element in the buffer, if it isn't given by the output's access.
+    pub index: Option<ValueId>,
+
+    /// Don't store the value if this is false.
+    pub condition: Option<ValueId>,
+    pub value: ValueId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LoopBody {
     Reduce(ReduceOp, ValueId),
-    Store(ValueId),
+    Store(Vec<StoreValue>),
 
     /// Compute an operand of [`Kernel::matmul`].
     Operand(ValueId),
@@ -339,6 +469,8 @@ pub(crate) enum LoopBody {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Loop {
+    /// The loop which contains this one.
+    pub parent: Option<usize>,
     pub extent: Extent,
     pub body: LoopBody,
 }
@@ -359,9 +491,158 @@ pub struct Kernel {
 
     /// Shape of the grid of elements that the kernel computes, innermost first. This is
     /// `None` if each workgroup computes a row or matrix tile.
-    pub(crate) grid: Option<Vec<Param>>,
+    pub(crate) grid: Option<Vec<Size>>,
+    pub(crate) splits: Vec<Split>,
+
+    /// Sizes that the kernel divides by.
+    pub(crate) divisors: Vec<Size>,
 
     /// The matrices that the kernel computes, if each workgroup computes a tile of a matrix.
     pub(crate) matrices: Option<Matrices>,
     pub(crate) matmul: Option<MatMul>,
+}
+
+/// Types of values in kernels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum ValueType {
+    F32,
+    I32,
+    U32,
+    Bool,
+}
+
+impl Kernel {
+    pub(crate) fn value_type(&self, id: ValueId) -> ValueType {
+        match &self.values[id].op {
+            Op::Literal(literal) => match literal {
+                Literal::F32(_) => ValueType::F32,
+                Literal::I32(_) => ValueType::I32,
+                Literal::U32(_) => ValueType::U32,
+                Literal::Bool(_) => ValueType::Bool,
+            },
+            Op::Size(_) | Op::Row | Op::Matrix | Op::Position(_) | Op::RangeIndex(_) => {
+                ValueType::U32
+            }
+            Op::FloatParam(_)
+            | Op::Product
+            | Op::MulAdd(..)
+            | Op::Reduce(_)
+            | Op::ReduceRange(_) => ValueType::F32,
+            Op::Unary(UnaryOp::ToUint, _) => ValueType::U32,
+            Op::Unary(..) => ValueType::F32,
+            Op::Binary(op, x, _) => match op {
+                BinaryOp::Greater | BinaryOp::Less | BinaryOp::Equal | BinaryOp::And => {
+                    ValueType::Bool
+                }
+                _ => self.value_type(*x),
+            },
+            Op::Select { if_true, .. } => self.value_type(*if_true),
+            Op::Load(input) | Op::LoadAt { input, .. } => match self.inputs[*input].element {
+                ElementType::F32 => ValueType::F32,
+                ElementType::I32 => ValueType::I32,
+            },
+        }
+    }
+
+    /// Return the loops where each value is used. `None` means outside of all loops.
+    ///
+    /// Values which don't affect the output have no uses.
+    pub(crate) fn find_uses(&self) -> Vec<Vec<Option<usize>>> {
+        // Start from the end so that uses by unused values are ignored.
+        let mut uses: Vec<Vec<Option<usize>>> = vec![Vec::new(); self.values.len()];
+        for (index, info) in self.loops.iter().enumerate() {
+            if let LoopBody::Store(stores) = &info.body {
+                for store in stores {
+                    let StoreValue {
+                        index: position,
+                        condition,
+                        value,
+                    } = *store;
+                    for id in [position, condition, Some(value)].into_iter().flatten() {
+                        uses[id].push(Some(index));
+                    }
+                }
+                if let Some(start) = self.output.access.start() {
+                    uses[start].push(Some(index));
+                }
+            }
+        }
+        if let Some(id) = self.row_value {
+            uses[id].push(None);
+        }
+        for id in (0..self.values.len()).rev() {
+            if uses[id].is_empty() {
+                continue;
+            }
+            let value = &self.values[id];
+            for operand in value.op.operands() {
+                uses[operand].push(value.parent);
+            }
+            match value.op {
+                Op::Load(index) => {
+                    if let Some(start) = self.inputs[index].access.start() {
+                        uses[start].push(value.parent);
+                    }
+                }
+                Op::Reduce(index) | Op::ReduceRange(index) => {
+                    if let Extent::Range(count) = self.loops[index].extent {
+                        uses[count].push(value.parent);
+                    }
+                    if let LoopBody::Reduce(_, id) = self.loops[index].body {
+                        uses[id].push(Some(index));
+                    }
+                }
+                Op::Product => {
+                    let matmul = self.matmul.as_ref().expect("kernel has no matmul");
+                    for index in [matmul.left, matmul.right] {
+                        if let LoopBody::Operand(id) = self.loops[index].body {
+                            uses[id].push(Some(index));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        uses
+    }
+
+    /// Return the values that integers are divided by.
+    pub(crate) fn divisors(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.values.iter().filter_map(|value| match value.op {
+            Op::Binary(BinaryOp::Div | BinaryOp::Rem, x, y)
+                if self.value_type(x) == ValueType::U32 =>
+            {
+                Some(y)
+            }
+            _ => None,
+        })
+    }
+
+    /// Return true if a load at a computed position shouldn't use a branch.
+    ///
+    /// If the position is outside of the input, the first element is loaded and then replaced.
+    /// This is faster in loops, but slower for kernels which load many separate elements.
+    pub(crate) fn is_branch_free(&self, load: &Value) -> bool {
+        (load.parent).is_some_and(|parent| matches!(self.loops[parent].extent, Extent::Range(_)))
+    }
+
+    /// Return how elements of an input are loaded.
+    pub(crate) fn find_loads(&self, index: usize) -> Loads {
+        let mut loads = Loads::None;
+        for value in &self.values {
+            match value.op {
+                Op::Load(input) if input == index => return Loads::Always,
+                Op::LoadAt {
+                    input, otherwise, ..
+                } if input == index => {
+                    if otherwise.is_none() || self.is_branch_free(value) {
+                        return Loads::Always;
+                    }
+                    loads = Loads::Checked;
+                }
+                _ => {}
+            }
+        }
+        loads
+    }
 }
