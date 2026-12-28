@@ -9,8 +9,8 @@ use rten_tile::Language;
 
 use crate::GpuError;
 use crate::encoder::BufferPool;
+use crate::kernel::TileKernel;
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
-use crate::tiles::TileKernel;
 
 /// Memory that the GPU can access.
 pub trait Buffer: Any + Debug + Send + Sync {
@@ -65,6 +65,10 @@ pub unsafe trait Device: Debug + Send + Sync {
 
     /// Return the language of the kernels that the device runs.
     fn language(&self) -> Language;
+
+    /// Compile a kernel, if it has not been used before. This is done when it is first used
+    /// otherwise.
+    fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError>;
 
     /// Allocate a buffer with at least the given size, which can be zero.
     ///

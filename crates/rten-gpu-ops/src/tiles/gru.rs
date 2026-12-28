@@ -1,10 +1,9 @@
 //! Gated Recurrent Units.
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{Group, IndexedInput, Size, Tile};
 
-use super::TileOp;
 use super::elementwise::sigmoid;
-use crate::params;
 
 params! {
     /// Parameters for one time step of a GRU.

@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use rten_gpu::{TileKernel, TileOp, tile_kernel};
+
 use super::matmul::TileSize;
 use super::{
     BiasType, Binary, Col2Im, DepthwiseConv, Fill, Gather, GridSample, GruStep, Im2Col, LayerNorm,
-    MatMulOutput, Pool, Reduce, ResizeLinear, Select, Softmax, TileKernel, TileOp, TiledMatMul,
-    Unary, WinogradInput, WinogradOutput, WinogradWeights, all_flags, tile_kernel,
+    MatMulOutput, Pool, Reduce, ResizeLinear, Select, Softmax, TiledMatMul, Unary, WinogradInput,
+    WinogradOutput, WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -17,7 +19,7 @@ const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Col
 ///
 /// For kernels which support an activation and other options, this has a variant for each
 /// activation and for each combination of the other options, but not all combinations of both.
-pub fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
+pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
     let activations = UnaryOp::ALL.map(UnaryFn);
     let identity = UnaryFn(UnaryOp::Identity);
 

@@ -2,16 +2,13 @@
 //!
 //! These use Metal features which rten-tile doesn't support.
 
-use crate::GpuError;
+use rten_gpu::{Encoder, GpuError, Grid, NativeKernel, NativeLibrary, Params, Tensor, params};
+
 use crate::conv::Conv;
-use crate::device::{Grid, NativeKernel, NativeLibrary};
 use crate::elementwise::{N_ARGS, UnaryOp, unary_op_constants};
-use crate::encoder::Encoder;
 use crate::kernels::MAX_DIMS;
 use crate::matmul::{MatMul, MatMulBias};
-use crate::params;
-use crate::params::{AttentionParams, MatMulParams, Params, WindowParams};
-use crate::tensor::Tensor;
+use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;

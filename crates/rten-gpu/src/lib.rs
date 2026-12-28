@@ -1,55 +1,45 @@
-//! The parts of rten's GPU support which are the same for all types of GPU.
+//! Infrastructure for describing kernels and running them on GPUs.
 //!
-//! This crate has no knowledge of rten's graphs or operators. Backends such as
-//! rten-metal and rten-cuda implement the [`Device`] and [`Commands`] traits,
-//! which compile and run the kernels that are used by [`OpEncoder`].
+//! This crate has no knowledge of rten's graphs or operators. Operations are
+//! implemented by the rten-gpu-ops crate.
 //!
 //! To run kernels:
 //!
 //! 1. Connect to a [`Device`] and upload data using `device.tensor(...)`.
-//! 2. Create an [`OpEncoder`] and call its methods to record operations. Each
-//!    returns a [`Tensor`] for the result, whose content is not available yet.
-//! 3. Call [`OpEncoder::read`] to wait for the operations to complete and get the
-//!    results.
+//! 2. Define a kernel by implementing [`TileOp`]. This describes the kernel using
+//!    [`rten_tile`], and is translated to the language that the device uses.
+//! 3. Create an [`Encoder`]. Allocate tensors for outputs with [`Encoder::alloc`] and
+//!    record kernels with [`Encoder::dispatch`].
+//! 4. Call [`Encoder::read`] to wait for the kernels to complete and get the results.
 //!
 //! Tensors are strided views of buffers, so operations which only change the
 //! layout, such as [`Tensor::permute`], don't use the GPU.
+//!
+//! Backends such as rten-metal and rten-cuda implement the [`Device`] and [`Commands`]
+//! traits, which compile and run kernels. In addition to those written using rten-tile,
+//! they can support kernels in their own language ([`NativeKernel`]) and a BLAS library
+//! ([`BlasMatMul`]).
 
 use std::fmt;
 
-mod conv;
 mod device;
-mod elementwise;
 mod encoder;
-mod kernels;
-mod matmul;
-mod metal;
-mod op_encoder;
+mod kernel;
 mod params;
-mod pending;
 mod tensor;
 #[cfg(feature = "testing")]
 pub mod testing;
-mod tiles;
 pub mod util;
-mod winograd;
 
 pub use device::{
     BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, NativeKernel,
     NativeLibrary,
 };
-pub use elementwise::{BinaryOp, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
-pub use kernels::{Direction, PoolOp, ReduceOp, ResizeAxis, Window};
-pub use op_encoder::OpEncoder;
+pub use kernel::{KernelId, TileKernel, TileOp, tile_kernel};
 pub use params::{ParamStruct, Params};
 pub use rten_tile::Language;
-pub use tensor::{DataType, Element, Tensor};
-#[cfg(feature = "testing")]
-pub use tiles::TileMatMul;
-#[cfg(feature = "testing")]
-pub use tiles::tile_kernel_variants;
-pub use tiles::{KernelId, TileKernel};
+pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

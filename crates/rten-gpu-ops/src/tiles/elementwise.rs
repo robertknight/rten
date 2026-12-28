@@ -3,12 +3,11 @@
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{Group, IndexedInput, Input, Scalar, Size, Tile};
 
-use super::TileOp;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
-use crate::params;
 use crate::params::Dims;
 
 params! {
@@ -284,11 +283,11 @@ fn sin_cos(x: Floats, quadrant: f32) -> Floats {
 
 #[cfg(test)]
 mod tests {
+    use rten_gpu::TileOp;
     use rten_tile::{Buffers, Kernel, LaunchGrid};
 
     use super::Binary;
     use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
-    use crate::tiles::TileOp;
 
     #[test]
     fn test_binary_strides() {

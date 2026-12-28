@@ -1,12 +1,11 @@
-//! Operations implemented by the kernels in each backend.
+//! Methods of [`OpEncoder`] which record operations.
 
-use crate::GpuError;
-use crate::device::Grid;
+use rten_gpu::{DimVec, GpuError, Grid, Tensor, checked_len};
+
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, Dims, MatMulParams, WindowParams};
 use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
-use crate::tensor::{DimVec, Tensor, broadcast_shapes, checked_len};
 use crate::tiles::{
     Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
     GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Pool, Reduce, ReduceParams,
@@ -27,7 +26,7 @@ pub enum PoolOp {
 }
 
 impl PoolOp {
-    #[cfg(feature = "testing")]
+    #[cfg(all(test, feature = "test-gpu"))]
     pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
 }
 
@@ -42,7 +41,7 @@ pub enum ReduceOp {
 }
 
 impl ReduceOp {
-    #[cfg(feature = "testing")]
+    #[cfg(all(test, feature = "test-gpu"))]
     pub(crate) const ALL: [ReduceOp; 4] = [Self::Mean, Self::Sum, Self::L2, Self::Max];
 }
 
@@ -232,6 +231,23 @@ fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, G
         row_len: *row_len,
     };
     Ok((params, grid))
+}
+
+/// Return the shape that results from broadcasting two shapes together.
+fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, GpuError> {
+    let ndim = a.len().max(b.len());
+    let size = |shape: &[usize], dim: usize| {
+        let n_pad = ndim - shape.len();
+        if dim < n_pad { 1 } else { shape[dim - n_pad] }
+    };
+    (0..ndim)
+        .map(|dim| match (size(a, dim), size(b, dim)) {
+            (a, b) if a == b => Ok(a),
+            (1, b) => Ok(b),
+            (a, 1) => Ok(a),
+            _ => Err(GpuError::InvalidArgument("shapes can't be broadcast")),
+        })
+        .collect()
 }
 
 /// Return the strides of the last two dimensions of a tensor and the ones before them, after

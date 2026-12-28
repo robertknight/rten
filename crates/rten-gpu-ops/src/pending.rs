@@ -1,16 +1,14 @@
 //! Operations which can be combined with the one that follows them.
 
-use crate::GpuError;
+use rten_gpu::{Encoder, GpuError, Grid, Tensor};
+
 use crate::conv::{Conv, conv};
-use crate::device::Grid;
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
-use crate::encoder::Encoder;
 use crate::kernels::binary_params;
 use crate::matmul::{MatMul, MatMulBias, MatMulOptions, matmul};
 use crate::metal;
 use crate::metal::Attention;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
-use crate::tensor::Tensor;
 use crate::tiles::{Binary, DepthwiseConv, ElementwiseParams, Softmax, SoftmaxParams};
 
 /// The bias of a matrix multiplication.

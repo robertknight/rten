@@ -1,12 +1,11 @@
 //! Operations on rows.
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{Chunk, Group, Input, InputValue, Tile};
 
-use super::TileOp;
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 use super::all_flags;
 use crate::kernels::{MAX_DIMS, ReduceOp};
-use crate::params;
 
 params! {
     pub(crate) struct ReduceParams {
@@ -96,7 +95,7 @@ pub(crate) struct LayerNorm {
 }
 
 impl LayerNorm {
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn all() -> impl Iterator<Item = LayerNorm> {
         all_flags().map(|[has_scale, has_bias, rms, is_instance_norm]| LayerNorm {
             has_scale,
@@ -164,7 +163,7 @@ pub(crate) struct Softmax {
 }
 
 impl Softmax {
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn all() -> impl Iterator<Item = Softmax> {
         all_flags().map(|[has_bias, flush_nans, log]| Softmax {
             has_bias,
@@ -218,11 +217,11 @@ impl TileOp for Softmax {
 
 #[cfg(test)]
 mod tests {
+    use rten_gpu::TileOp;
     use rten_tile::{Buffers, Kernel, LaunchGrid};
 
     use super::{LayerNorm, Reduce, Softmax};
     use crate::kernels::ReduceOp;
-    use crate::tiles::TileOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
 

@@ -22,6 +22,7 @@ rten-cuda = { path = "../rten-cuda", version = "0.28.0", optional = true }
 rten-fft = { path = "../rten-fft", version = "0.28.0", optional = true }
 rten-gemm = { path = "../rten-gemm", version = "0.28.0" }
 rten-gpu = { path = "../rten-gpu", version = "0.28.0", optional = true }
+rten-gpu-ops = { path = "../rten-gpu-ops", version = "0.28.0", optional = true }
 rten-model-file = { path = "../rten-model-file", version = "0.28.0", optional = true }
 rten-onnx = { path = "../rten-onnx", version = "0.28.0", optional = true }
 rten-parallel = { path = "../rten-parallel", version = "0.28.0" }
@@ -58,7 +59,7 @@ cuda = ["dep:rten-cuda", "gpu"]
 metal = ["dep:rten-metal", "gpu"]
 # Code that is shared by GPU backends. This is enabled by the features for each
 # backend and has no effect by itself.
-gpu = ["dep:rten-gpu"]
+gpu = ["dep:rten-gpu", "dep:rten-gpu-ops"]
 # Enables FFT operators (DFT, STFT etc.)
 fft = ["dep:rten-fft"]
 # Enable loading models using memory mapping

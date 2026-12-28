@@ -17,36 +17,11 @@ use crate::device::{BufferSlice, Grid};
 use crate::params::{ParamStruct, Params};
 use crate::tensor::DataType;
 
-mod elementwise;
-mod gru;
-mod images;
-mod matmul;
-mod rows;
-#[cfg(feature = "testing")]
-mod variants;
-mod winograd;
-
-pub(crate) use elementwise::{
-    Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams, Select, SelectParams, Unary,
-};
-pub(crate) use gru::{GruParams, GruStep};
-pub(crate) use images::{
-    Col2Im, DepthwiseConv, GridSample, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
-};
-pub use matmul::TileMatMul;
-pub(crate) use matmul::{
-    BiasType, MatMulOutput, MatMulOutputParams, TileMatMulParams, TiledMatMul,
-};
-pub(crate) use rows::{LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
-#[cfg(feature = "testing")]
-pub use variants::tile_kernel_variants;
-pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
-
 /// A kernel which is written using rten-tile.
 ///
 /// The value describes a variant of the kernel. Each one which is used is recorded and compiled
 /// separately, so it should not contain anything that can be a parameter instead.
-pub(crate) trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
+pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// Name of the function in the kernel's source.
     const NAME: &'static str;
 
@@ -159,6 +134,13 @@ impl TileKernel {
             Grid::Rows { count, .. } => LaunchGrid::Rows(count),
             Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
         };
+        if let Grid::Tiles { threads, .. } = grid
+            && self.kernel.tile_threads() != Some(threads)
+        {
+            return Err(GpuError::Framework(format!(
+                "wrong number of threads in launch of {self:?}"
+            )));
+        }
         let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
         self.kernel
             .check_launch(&ParamFields(params), buffer_lens, launch_grid)
@@ -166,8 +148,8 @@ impl TileKernel {
     }
 }
 
-/// Return the recorded kernel for an operation.
-pub(crate) fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
+/// Return the recorded kernel for an operation, after recording it if this is the first use.
+pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
     /// Contains a `HashMap<K, Arc<TileKernel>>` for each type of kernel.
     type Cache = HashMap<TypeId, Box<dyn Any + Send>>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
@@ -186,12 +168,6 @@ pub(crate) fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
     kernel
 }
 
-/// Return all combinations of values for some flags.
-#[cfg(any(test, feature = "testing"))]
-fn all_flags<const N: usize>() -> impl Iterator<Item = [bool; N]> {
-    (0..1 << N).map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
-}
-
 /// Looks up fields of a kernel's parameters.
 struct ParamFields<'a, P>(&'a P);
 
@@ -206,42 +182,76 @@ impl<P: Params> rten_tile::Params for ParamFields<'_, P> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Param, Params};
+    use rten_tile::{Group, MatrixLayout, Param, Params};
 
-    use super::{
-        ElementwiseParams, ParamFields, Reduce, ReduceParams, TileKernel, Unary, tile_kernel,
-    };
+    use super::{ParamFields, TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
-    use crate::elementwise::{UnaryFn, UnaryOp};
-    use crate::kernels::ReduceOp;
+    use crate::params;
+
+    params! {
+        struct Sizes {
+            rows: u32,
+            cols: u32,
+        }
+
+        struct TestParams {
+            sizes: Sizes,
+            scale: [f32; 2],
+        }
+    }
+
+    /// Computes the sum of each row, multiplied by a constant.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Sum {
+        scale: i8,
+    }
+
+    impl TileOp for Sum {
+        const NAME: &'static str = "sum";
+        type Params = Sizes;
+
+        fn record(&self, g: &Group) {
+            let row_len = g.param("cols");
+            let a = g.input_rows("a", row_len);
+            let out = g.output_value("result");
+            out.store(g.chunks(row_len).sum(|c| a.load(c) * f32::from(self.scale)));
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestBuffer;
+
+    impl Buffer for TestBuffer {
+        fn byte_len(&self) -> usize {
+            40
+        }
+    }
+
+    fn slice(byte_len: usize) -> BufferSlice<'static> {
+        BufferSlice {
+            buffer: &TestBuffer,
+            byte_offset: 0,
+            byte_len,
+        }
+    }
 
     #[test]
     fn test_param_fields() {
-        let params = ElementwiseParams {
-            out_strides: [1, 2, 3, 4, 5].into(),
-            args: [0.5, 1.5],
-            ..Default::default()
+        let params = TestParams {
+            sizes: Sizes { rows: 3, cols: 4 },
+            scale: [0.5, 1.5],
         };
         let fields = ParamFields(&params);
         let get = |name, index| fields.get(Param { name, index });
-        assert_eq!(get("out_strides.dims", Some(3)), Some(4));
-        assert_eq!(get("args", Some(1)), Some(1.5f32.to_bits()));
-        assert_eq!(get("args", Some(2)), None);
-        assert_eq!(get("out_strides.other", None), None);
+        assert_eq!(get("sizes.cols", None), Some(4));
+        assert_eq!(get("scale", Some(1)), Some(1.5f32.to_bits()));
+        assert_eq!(get("scale", Some(2)), None);
+        assert_eq!(get("sizes.other", None), None);
         assert_eq!(get("other", None), None);
     }
 
     #[test]
     fn test_check_launch() {
-        #[derive(Debug)]
-        struct TestBuffer;
-
-        impl Buffer for TestBuffer {
-            fn byte_len(&self) -> usize {
-                40
-            }
-        }
-
         struct Case {
             row_len: u32,
             byte_len: usize,
@@ -270,31 +280,75 @@ mod tests {
             is_valid,
         } in cases
         {
-            let slice = |byte_len| BufferSlice {
-                buffer: &TestBuffer,
-                byte_offset: 0,
-                byte_len,
-            };
-            let kernel = TileKernel::record(&Reduce { op: ReduceOp::Sum });
+            let kernel = TileKernel::record(&Sum { scale: 1 });
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
             };
-            let buffers = [slice(byte_len), slice(8)];
-            let result = kernel.check_launch(&buffers, &ReduceParams { row_len }, grid);
+            let params = Sizes {
+                rows: 2,
+                cols: row_len,
+            };
+            let result = kernel.check_launch(&[slice(byte_len), slice(8)], &params, grid);
+            assert_eq!(result.is_ok(), is_valid, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn test_check_launch_threads() {
+        /// Copies a matrix, using four threads for each tile.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct Copy;
+
+        impl TileOp for Copy {
+            const NAME: &'static str = "copy";
+            type Params = Sizes;
+
+            fn record(&self, g: &Group) {
+                let layout = MatrixLayout::Threads {
+                    tile: [8, 8],
+                    thread_tile: [4, 4],
+                };
+                let grid = g.matrices([g.param("rows"), g.param("cols")], [], layout);
+                let a = grid.input("a");
+                let out = grid.output("result");
+                grid.for_each(|c| out.store(c, a.load(c)));
+            }
+        }
+
+        let kernel = TileKernel::record(&Copy);
+        let params = Sizes { rows: 2, cols: 5 };
+        for (threads, is_valid) in [(4, true), (8, false)] {
+            let grid = Grid::Tiles {
+                count: [1, 1, 1],
+                threads,
+            };
+            let result = kernel.check_launch(&[slice(40), slice(40)], &params, grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }
 
     #[test]
     fn test_tile_kernel() {
-        let unary = |op| tile_kernel(&Unary { op: UnaryFn(op) }).id();
-        let clip = |max| UnaryOp::Clip { min: 0., max };
-        assert_eq!(unary(clip(1.)), unary(clip(2.)));
-        assert_ne!(unary(clip(1.)), unary(UnaryOp::Relu));
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct OtherSum {
+            scale: i8,
+        }
+
+        impl TileOp for OtherSum {
+            const NAME: &'static str = "other_sum";
+            type Params = Sizes;
+
+            fn record(&self, g: &Group) {
+                Sum { scale: self.scale }.record(g);
+            }
+        }
+
+        let sum = |scale| tile_kernel(&Sum { scale }).id();
+        assert_eq!(sum(1), sum(1));
+        assert_ne!(sum(1), sum(2));
 
         // Types of kernel with equal fields are different.
-        let sum = tile_kernel(&Reduce { op: ReduceOp::Sum });
-        assert_ne!(sum.id(), unary(UnaryOp::Identity));
+        assert_ne!(tile_kernel(&OtherSum { scale: 1 }).id(), sum(1));
     }
 }

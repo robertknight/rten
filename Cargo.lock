@@ -722,6 +722,7 @@ dependencies = [
  "rten-fft",
  "rten-gemm",
  "rten-gpu",
+ "rten-gpu-ops",
  "rten-metal",
  "rten-model-file",
  "rten-onnx",
@@ -847,6 +848,16 @@ dependencies = [
  "libc",
  "rten-tile",
  "smallvec",
+]
+
+[[package]]
+name = "rten-gpu-ops"
+version = "0.28.0"
+dependencies = [
+ "rten-cuda",
+ "rten-gpu",
+ "rten-metal",
+ "rten-tile",
 ]
 
 [[package]]

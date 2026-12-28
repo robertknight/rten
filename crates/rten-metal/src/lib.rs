@@ -1,4 +1,4 @@
-//! Kernels for Apple GPUs using [Metal](https://developer.apple.com/metal/).
+//! Runs kernels on Apple GPUs using [Metal](https://developer.apple.com/metal/).
 //!
 //! This implements the interfaces in [`rten_gpu`], which are used by rten to run
 //! parts of a model on the GPU on macOS.

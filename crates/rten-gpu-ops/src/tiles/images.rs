@@ -1,12 +1,11 @@
 //! Operations on batches of images.
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{BlockDim, Coord, Grid, Group, IndexedInput, Output, Size, Tile};
 
-use super::TileOp;
 use super::elementwise::{apply_unary, op_args};
 use crate::elementwise::UnaryFn;
 use crate::kernels::{DEPTHWISE_TILE, PoolOp};
-use crate::params;
 use crate::params::WindowParams;
 
 params! {

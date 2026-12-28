@@ -172,11 +172,18 @@ impl MetalDevice {
 
     /// Return a library that contains a kernel which is written using rten-tile.
     fn tile_library(&self, kernel: &TileKernel) -> Result<Library, GpuError> {
-        let mut libraries = self.tile_libraries.lock().unwrap();
-        if let Some(library) = libraries.get(&kernel.id()) {
-            return Ok(library.clone());
+        let existing = self
+            .tile_libraries
+            .lock()
+            .unwrap()
+            .get(&kernel.id())
+            .cloned();
+        if let Some(library) = existing {
+            return Ok(library);
         }
+        // Unlock the map, so that other threads can compile kernels at the same time.
         let library = compile_library(&self.device, &tile_source(kernel)?)?;
+        let mut libraries = self.tile_libraries.lock().unwrap();
         libraries.insert(kernel.id(), library.clone());
         Ok(library)
     }
@@ -249,6 +256,11 @@ unsafe impl Device for MetalDevice {
 
     fn language(&self) -> Language {
         Language::Metal
+    }
+
+    fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {
+        self.tile_library(kernel)?;
+        Ok(())
     }
 
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
@@ -583,81 +595,56 @@ impl Drop for MetalCommands<'_> {
 
 #[cfg(test)]
 mod tests {
-    use objc2_metal::MTLCreateSystemDefaultDevice;
-    use rten_gpu::{Device, TileMatMul, testing, tile_kernel_variants};
+    use rten_gpu::{BufferPool, Device, Encoder, Grid, NativeKernel, NativeLibrary, params};
 
-    use super::{MetalDevice, compile_library, tile_source};
-
-    fn device() -> MetalDevice {
-        MetalDevice::new().unwrap()
-    }
+    use super::MetalDevice;
 
     fn run_test(test: fn(&dyn Device)) {
-        test(&device());
+        test(&MetalDevice::new().unwrap());
     }
 
     rten_gpu::device_tests!(run_test);
 
     #[test]
-    fn test_tile_matmul() {
-        for implementation in [TileMatMul::Blocks, TileMatMul::Shared] {
-            testing::test_tile_matmul(&device(), implementation);
+    fn test_native_kernel() {
+        params! {
+            struct OffsetParams {
+                offset: f32,
+            }
         }
-    }
 
-    #[test]
-    fn test_compile_tile_kernels() {
-        let device = MTLCreateSystemDefaultDevice().unwrap();
-        testing::for_each_parallel(tile_kernel_variants(), |kernel| {
-            compile_library(&device, &tile_source(&kernel).unwrap())
-                .unwrap_or_else(|err| panic!("{kernel:?}: {err}"));
-        });
-    }
+        static LIBRARY: NativeLibrary = NativeLibrary {
+            source: || {
+                "constant int VARIANT [[function_constant(1)]];
+                kernel void add_offset(
+                    device const float* a [[buffer(0)]],
+                    device float* result [[buffer(1)]],
+                    constant float& offset [[buffer(2)]],
+                    uint index [[thread_position_in_grid]]
+                ) {
+                    result[index] = a[index] + offset + VARIANT;
+                }"
+                .to_string()
+            },
+        };
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_tile_matmul() {
-        testing::bench_tile_matmul(&device(), TileMatMul::Blocks);
-    }
-
-    #[test]
-    fn test_concurrent_encoders() {
-        testing::test_concurrent_encoders(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_matmul_few_rows() {
-        testing::bench_matmul_few_rows(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_conv_depthwise() {
-        testing::bench_conv_depthwise(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_conv_transpose() {
-        testing::bench_conv_transpose(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_attention() {
-        testing::bench_attention(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_conv() {
-        testing::bench_conv(&device());
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_matmul() {
-        testing::bench_matmul(&device());
+        let device = MetalDevice::new().unwrap();
+        let mut encoder = Encoder::new(&device, BufferPool::new()).unwrap();
+        let a = encoder.tensor(&[1f32, 2., 3.], &[3]).unwrap();
+        let grid = Grid::Elements([3, 1, 1]);
+        for variant in [0, 10] {
+            let kernel = NativeKernel {
+                library: &LIBRARY,
+                name: "add_offset",
+                variant,
+            };
+            let out = encoder.alloc(&[3]).unwrap();
+            let params = OffsetParams { offset: 0.5 };
+            // Safety: The arguments match the kernel, which accesses three elements.
+            unsafe { encoder.dispatch_native(&kernel, &[&a], &out, &params, grid) }.unwrap();
+            let mut data: Vec<f32> = Vec::new();
+            encoder.read(&out, &mut data).unwrap();
+            assert_eq!(data, [1.5, 2.5, 3.5].map(|x| x + variant as f32));
+        }
     }
 }

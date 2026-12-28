@@ -6,14 +6,13 @@
 //! This uses a quarter of the multiplications of a direct convolution, not including the
 //! transforms.
 
-use crate::GpuError;
+use rten_gpu::{Encoder, GpuError, Grid};
+
 use crate::conv::Conv;
-use crate::device::Grid;
 use crate::elementwise::{UnaryFn, UnaryOp};
-use crate::encoder::Encoder;
 use crate::kernels::to_u32;
 use crate::matmul::{MatMul, MatMulOptions, matmul};
-use crate::params::MatMulParams;
+use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
 
 /// Size of tiles in the output.
@@ -35,15 +34,14 @@ const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const MIN_CHUNK_TILES: usize = 128;
 
 /// Return the number of tiles in each dimension of an image.
-fn tile_counts(op: &Conv) -> [u32; 2] {
-    [op.params.out_h, op.params.out_w].map(|size| size.div_ceil(TILE_SIZE))
+fn tile_counts(params: &WindowParams) -> [u32; 2] {
+    [params.out_h, params.out_w].map(|size| size.div_ceil(TILE_SIZE))
 }
 
 /// Return true if [`conv_winograd`] supports a convolution and is expected to be faster
 /// than computing it directly.
-pub(crate) fn use_winograd(op: &Conv) -> bool {
-    let params = &op.params;
-    let is_supported = op.groups == 1
+pub(crate) fn use_winograd(batch: u32, groups: u32, params: &WindowParams) -> bool {
+    let is_supported = groups == 1
         && [params.kernel_h, params.kernel_w] == [3, 3]
         && [params.stride_y, params.stride_x] == [1, 1]
         && [params.dilation_y, params.dilation_x] == [1, 1];
@@ -57,8 +55,8 @@ pub(crate) fn use_winograd(op: &Conv) -> bool {
     // time saved per tile, input channel and output channel, as measured on an M3 Pro.
     const WEIGHTS_COST: f64 = 27.;
     const TILES_COST: f64 = 14.;
-    let [tiles_h, tiles_w] = tile_counts(op).map(f64::from);
-    let n_tiles = f64::from(op.batch) * tiles_h * tiles_w;
+    let [tiles_h, tiles_w] = tile_counts(params).map(f64::from);
+    let n_tiles = f64::from(batch) * tiles_h * tiles_w;
     let in_channels = f64::from(params.in_channels);
     let out_channels = f64::from(params.out_channels);
     let n_weights = in_channels * out_channels;
@@ -78,7 +76,7 @@ pub(crate) fn conv_winograd(
     let window = &op.params;
     let [in_channels, out_channels] =
         [window.in_channels, window.out_channels].map(|size| size as usize);
-    let [tiles_h, tiles_w] = tile_counts(op);
+    let [tiles_h, tiles_w] = tile_counts(window);
     let total_tiles = op.batch as usize * tiles_h as usize * tiles_w as usize;
     // Kernels use 32-bit integers for the indices of elements.
     to_u32(total_tiles)?;
@@ -158,23 +156,8 @@ pub(crate) fn conv_winograd(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::use_winograd;
-    use crate::conv::Conv;
-    use crate::device::Buffer;
-    use crate::elementwise::UnaryOp;
     use crate::params::WindowParams;
-    use crate::tensor::{DataType, Tensor};
-
-    #[derive(Debug)]
-    struct EmptyBuffer;
-
-    impl Buffer for EmptyBuffer {
-        fn byte_len(&self) -> usize {
-            0
-        }
-    }
 
     #[test]
     fn test_use_winograd() {
@@ -241,32 +224,21 @@ mod tests {
             expected,
         } in cases
         {
-            let tensor = &Tensor::from_buffer(Arc::new(EmptyBuffer), DataType::Float32, &[0], None);
-            let op = Conv {
-                input: tensor,
-                weights: tensor,
-                out: tensor,
-                bias: None,
-                addend: None,
-                activation: UnaryOp::Identity,
-                batch: 1,
-                groups,
-                params: WindowParams {
-                    in_channels,
-                    out_channels,
-                    out_h: size,
-                    out_w: size,
-                    kernel_h: 3,
-                    kernel_w,
-                    stride_y: stride,
-                    stride_x: stride,
-                    dilation_y: 1,
-                    dilation_x: 1,
-                    ..Default::default()
-                },
+            let params = WindowParams {
+                in_channels,
+                out_channels,
+                out_h: size,
+                out_w: size,
+                kernel_h: 3,
+                kernel_w,
+                stride_y: stride,
+                stride_x: stride,
+                dilation_y: 1,
+                dilation_x: 1,
+                ..Default::default()
             };
             assert_eq!(
-                use_winograd(&op),
+                use_winograd(1, groups, &params),
                 expected,
                 "{in_channels} -> {out_channels}, size {size}"
             );

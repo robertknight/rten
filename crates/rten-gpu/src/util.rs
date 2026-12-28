@@ -1,4 +1,4 @@
-//! Utilities for implementing [`Commands`].
+//! Utilities for implementing [`Commands`](crate::Commands).
 
 use crate::GpuError;
 

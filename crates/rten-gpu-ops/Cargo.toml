@@ -1,0 +1,26 @@
+[package]
+name = "rten-gpu-ops"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Machine learning operations for GPUs, used by rten"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+include = ["/src"]
+
+[features]
+# Enable tests which need a GPU. These use Metal on macOS and CUDA on other platforms.
+test-gpu = []
+
+[dependencies]
+rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
+rten-tile = { path = "../rten-tile", version = "0.28.0" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rten-metal = { path = "../rten-metal" }
+
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+rten-cuda = { path = "../rten-cuda" }
+
+[lints.clippy]
+uninlined_format_args = "allow"

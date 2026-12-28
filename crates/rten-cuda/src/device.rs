@@ -297,6 +297,12 @@ unsafe impl Device for CudaDevice {
         Language::Cuda
     }
 
+    fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {
+        self.context.bind()?;
+        self.kernel(kernel)?;
+        Ok(())
+    }
+
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
         self.context.bind()?;
         // Buffers can't be empty.
@@ -336,7 +342,7 @@ unsafe impl Device for CudaDevice {
 mod tests {
     use std::sync::LazyLock;
 
-    use rten_gpu::{Device, TileMatMul, testing};
+    use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, BufferPool, Device, Encoder};
 
     use super::CudaDevice;
 
@@ -349,35 +355,38 @@ mod tests {
     rten_gpu::device_tests!(run_test);
 
     #[test]
-    fn test_tile_matmul() {
-        testing::test_tile_matmul(&*DEVICE, TileMatMul::Shared);
-    }
+    fn test_blas_matmul() {
+        let mut encoder = Encoder::new(&*DEVICE, BufferPool::new()).unwrap();
+        let a = encoder.tensor(&[0f32, 1., 2., 3., 4.], &[5]).unwrap();
+        let b = encoder.tensor(&[1f32, 2., 3., 4.], &[4]).unwrap();
+        let matrix = |offset, transposed| BlasMatrix {
+            offset,
+            layout: BlasLayout {
+                transposed,
+                leading_dim: 2,
+            },
+            batch_stride: 0,
+        };
+        // Compute `[[1, 2], [3, 4]] @ [[1, 3], [2, 4]] * 2`.
+        let op = BlasMatMul {
+            a: matrix(1, false),
+            b: matrix(0, true),
+            out_offset: 1,
+            alpha: 2.,
+            rows: 2,
+            cols: 2,
+            depth: 2,
+            batch: 1,
+            tf32: false,
+        };
+        let out = encoder.alloc(&[5]).unwrap();
+        encoder.blas_matmul(&op, [&a, &b], &out).unwrap();
+        let mut data: Vec<f32> = Vec::new();
+        encoder.read(&out, &mut data).unwrap();
+        assert_eq!(data[1..], [10., 22., 22., 50.]);
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_tile_matmul() {
-        testing::bench_tile_matmul(&*DEVICE, TileMatMul::Shared);
-    }
-
-    #[test]
-    fn test_concurrent_encoders() {
-        testing::test_concurrent_encoders(&*DEVICE);
-    }
-
-    #[test]
-    fn test_tf32() {
-        testing::test_tf32(&*DEVICE);
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_matmul_few_rows() {
-        testing::bench_matmul_few_rows(&*DEVICE);
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_matmul() {
-        testing::bench_matmul(&*DEVICE);
+        // The last matrix is outside of the output.
+        let op = BlasMatMul { batch: 2, ..op };
+        assert!(encoder.blas_matmul(&op, [&a, &b], &out).is_err());
     }
 }

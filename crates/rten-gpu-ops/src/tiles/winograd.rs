@@ -2,13 +2,12 @@
 //!
 //! See [`crate::winograd`].
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{BlockDim, Group, Size, Tile};
 
-use super::TileOp;
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;
 use crate::elementwise::{N_ARGS, UnaryFn};
-use crate::params;
 
 params! {
     /// Parameters for the steps of a Winograd convolution.

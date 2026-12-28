@@ -1,11 +1,8 @@
-use crate::GpuError;
-use crate::device::{Device, Grid};
+use rten_gpu::{BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, Tensor, TileOp};
+
 use crate::elementwise::UnaryOp;
-use crate::encoder::{BufferPool, Encoder};
 use crate::matmul::MatMulOptions;
 use crate::pending::{Computation, PendingOp};
-use crate::tensor::{DataType, Element, Tensor};
-use crate::tiles::TileOp;
 
 /// Maximum number of operations to keep in [`OpEncoder::pending`].
 ///

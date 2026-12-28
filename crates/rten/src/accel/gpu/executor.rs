@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{BufferPool as GpuBufferPool, DataType as GpuDataType, Device, Element, OpEncoder};
+use rten_gpu::{BufferPool as GpuBufferPool, DataType as GpuDataType, Device, Element};
+use rten_gpu_ops::OpEncoder;
 use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
@@ -60,7 +61,7 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
     (ops, unsupported)
 }
 
-/// Runs operators in a graph using the kernels in rten-gpu.
+/// Runs operators in a graph using the operations in rten-gpu-ops.
 pub struct GpuExecutor {
     device: Arc<dyn Device>,
 
@@ -507,7 +508,7 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rten_gpu::{Buffer, Commands, Device, GpuError, Language};
+    use rten_gpu::{Buffer, Commands, Device, GpuError, Language, TileKernel};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;
@@ -645,6 +646,10 @@ mod tests {
 
         fn language(&self) -> Language {
             Language::Metal
+        }
+
+        fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {
+            Err(GpuError::Framework(OUT_OF_MEMORY.to_string()))
         }
 
         fn alloc(&self, _byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {

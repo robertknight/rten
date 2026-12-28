@@ -1,12 +1,11 @@
 //! Matrix multiplication.
 
+use rten_gpu::{TileOp, params};
 use rten_tile::{Group, MatrixLayout, Size, Stride};
 
-use super::TileOp;
 use super::elementwise::{apply_unary, op_args};
 use crate::elementwise::{N_ARGS, UnaryFn};
 use crate::kernels::MAX_DIMS;
-use crate::params;
 use crate::params::MatMulParams;
 
 params! {
@@ -31,7 +30,7 @@ params! {
 /// Implementations of matrix multiplication for different types of GPU.
 #[derive(Copy, Clone, Debug, PartialEq)]
 // These are not the default for any GPU yet.
-#[cfg_attr(not(feature = "testing"), expect(dead_code))]
+#[cfg_attr(not(all(test, feature = "test-gpu")), expect(dead_code))]
 pub enum TileMatMul {
     /// Uses matrix instructions which multiply 8x8 blocks. This is only supported by Metal.
     Blocks,
@@ -68,7 +67,7 @@ pub(crate) enum TileSize {
 }
 
 impl TileSize {
-    #[cfg(feature = "testing")]
+    #[cfg(all(test, feature = "test-gpu", target_os = "macos"))]
     pub const ALL: [TileSize; 11] = [
         Self::Shared { rows: 64 },
         Self::Shared { rows: 128 },

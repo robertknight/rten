@@ -7,10 +7,8 @@
 
 use std::borrow::Cow;
 
-use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{
-    BinaryOp, Direction, GpuError, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window,
-};
+use rten_gpu::{GpuError, Tensor as GpuTensor};
+use rten_gpu_ops::{BinaryOp, Direction, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 

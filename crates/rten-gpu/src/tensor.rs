@@ -86,13 +86,13 @@ pub struct Tensor {
 }
 
 /// Sizes or strides of dimensions. These are stored inline for most tensors.
-pub(crate) type DimVec = SmallVec<usize, 5>;
+pub type DimVec = SmallVec<usize, 5>;
 
 /// Return the number of elements in a tensor, or `None` if its size in bytes could
 /// exceed `isize::MAX`.
 ///
 /// This is the same for all data types, so it assumes the largest size of element.
-pub(crate) fn checked_len(shape: &[usize]) -> Option<usize> {
+pub fn checked_len(shape: &[usize]) -> Option<usize> {
     const MAX_LEN: usize = isize::MAX as usize / DataType::Float32.size();
     shape
         .iter()
@@ -277,7 +277,7 @@ impl Tensor {
     }
 
     /// Change the shape by adding and removing dimensions of size one.
-    pub(crate) fn replace_unit_dims(&self, shape: &[usize]) -> Result<Tensor, GpuError> {
+    pub fn replace_unit_dims(&self, shape: &[usize]) -> Result<Tensor, GpuError> {
         let mut dims = self
             .shape
             .iter()
@@ -333,7 +333,7 @@ impl Tensor {
     ///
     /// Panics if the tensor is not contiguous or the number of elements would
     /// change.
-    pub(crate) fn with_shape(&self, shape: &[usize]) -> Tensor {
+    pub fn with_shape(&self, shape: &[usize]) -> Tensor {
         assert!(self.is_contiguous() && Some(self.len()) == checked_len(shape));
         Tensor {
             shape: shape.into(),
@@ -343,7 +343,7 @@ impl Tensor {
     }
 
     /// Return the strides to use when broadcasting this tensor to `shape`.
-    pub(crate) fn broadcast_strides(&self, shape: &[usize]) -> Result<DimVec, GpuError> {
+    pub fn broadcast_strides(&self, shape: &[usize]) -> Result<DimVec, GpuError> {
         const ERROR: GpuError = GpuError::InvalidArgument("shapes can't be broadcast");
         if checked_len(shape).is_none() {
             return Err(GpuError::Unsupported("tensor is too large"));
@@ -370,7 +370,7 @@ impl Tensor {
     /// Return true if two tensors contain the same elements of a buffer, in the same order.
     ///
     /// Their shapes can be different. This returns false if either is not contiguous.
-    pub(crate) fn has_same_data(&self, other: &Tensor) -> bool {
+    pub fn has_same_data(&self, other: &Tensor) -> bool {
         self.shares_buffer(other)
             && self.offset == other.offset
             && self.len() == other.len()
@@ -395,21 +395,4 @@ impl Tensor {
             byte_len: self.extent() * self.dtype.size(),
         }
     }
-}
-
-/// Return the shape that results from broadcasting two shapes together.
-pub(crate) fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, GpuError> {
-    let ndim = a.len().max(b.len());
-    let size = |shape: &[usize], dim: usize| {
-        let n_pad = ndim - shape.len();
-        if dim < n_pad { 1 } else { shape[dim - n_pad] }
-    };
-    (0..ndim)
-        .map(|dim| match (size(a, dim), size(b, dim)) {
-            (a, b) if a == b => Ok(a),
-            (1, b) => Ok(b),
-            (a, 1) => Ok(a),
-            _ => Err(GpuError::InvalidArgument("shapes can't be broadcast")),
-        })
-        .collect()
 }

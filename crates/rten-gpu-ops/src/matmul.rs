@@ -1,14 +1,11 @@
 //! Matrix multiplication.
 
+use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, Tensor};
 use rten_tile::Language;
 
-use crate::GpuError;
-use crate::device::{BlasLayout, BlasMatMul, BlasMatrix, Grid};
 use crate::elementwise::{UnaryFn, UnaryOp};
-use crate::encoder::Encoder;
 use crate::metal;
 use crate::params::{AttentionParams, MatMulParams};
-use crate::tensor::Tensor;
 use crate::tiles::{
     BiasType, MatMulOutput, MatMulOutputParams, TileMatMul, TileMatMulParams, TiledMatMul,
 };
@@ -23,7 +20,7 @@ pub(crate) enum MatMulMethod {
     Blas,
 
     /// Use a kernel which is written using rten-tile.
-    #[cfg_attr(not(feature = "testing"), expect(dead_code))]
+    #[cfg_attr(not(all(test, feature = "test-gpu")), expect(dead_code))]
     Tiles(TileMatMul),
 }
 

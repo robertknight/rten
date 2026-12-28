@@ -1,14 +1,12 @@
 //! Convolutions.
 
-use crate::GpuError;
-use crate::device::Grid;
+use rten_gpu::{Encoder, GpuError, Grid, Tensor};
+
 use crate::elementwise::UnaryOp;
-use crate::encoder::Encoder;
 use crate::kernels::to_u32;
 use crate::matmul::{MatMul, MatMulBias, MatMulMethod, MatMulOptions, matmul};
 use crate::metal;
 use crate::params::{MatMulParams, WindowParams};
-use crate::tensor::Tensor;
 use crate::tiles::Im2Col;
 use crate::winograd::{conv_winograd, use_winograd};
 
@@ -50,7 +48,7 @@ pub(crate) unsafe fn conv(
     options: MatMulOptions,
     op: &Conv,
 ) -> Result<(), GpuError> {
-    if use_winograd(op) {
+    if use_winograd(op.batch, op.groups, &op.params) {
         conv_winograd(enc, options, op)
     } else if options.method == MatMulMethod::Metal && !metal::use_im2col(op) {
         // Safety: This has the same requirements.

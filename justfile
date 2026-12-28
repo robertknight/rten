@@ -60,7 +60,8 @@ lint:
     # for compiling with an older Rust version (eg. MSRV) that doesn't know about
     # some lints referenced in config/attributes.
     cargo clippy --all-targets --workspace -- -D warnings -A unknown_lints
-    # Code which uses accelerators is disabled by default.
+    # Code which uses accelerators, and tests which need them, are disabled by default.
+    cargo clippy --all-targets -p rten-gpu-ops --features test-gpu -- -D warnings -A unknown_lints
     cargo clippy --all-targets -p rten -p rten-cli --features rten-cli/cuda,rten-cli/metal -- -D warnings -A unknown_lints
 
 # Run tests under Miri.
@@ -78,6 +79,7 @@ test:
 # Run tests for a GPU backend ("cuda" or "metal"). Requires supported hardware.
 test-gpu backend:
     cargo test --no-fail-fast -p rten-{{backend}}
+    cargo test --no-fail-fast -p rten-gpu-ops --features test-gpu
     cargo test --no-fail-fast -p rten --features {{backend}} --lib accel::
 
 # Generate the C API header from the rten-capi crate. Requires cbindgen

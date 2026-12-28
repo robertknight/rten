@@ -6,9 +6,9 @@ use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid, NativeKernel};
+use crate::kernel::{TileOp, tile_kernel};
 use crate::params::Params;
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
-use crate::tiles::{TileOp, tile_kernel};
 
 /// Buffers for temporary values which can be reused by later operations.
 ///
@@ -157,7 +157,7 @@ impl<'a> Encoder<'a> {
     /// Allocate a tensor for the output of an operation, which contains floats.
     ///
     /// The content is unspecified until an operation writes to it.
-    pub(crate) fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
+    pub fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
         let len = checked_len(shape).ok_or(GpuError::Unsupported("tensor is too large"))?;
         let dtype = DataType::Float32;
         let buffer = self.pool.alloc(self.device, len * dtype.size())?;
@@ -173,7 +173,7 @@ impl<'a> Encoder<'a> {
     ///
     /// This happens if it is too large, is the output of a kernel in another encoder which has
     /// not completed, or doesn't have the given type.
-    pub(crate) fn check_tensor(&self, tensor: &Tensor, dtype: DataType) -> Result<(), GpuError> {
+    pub fn check_tensor(&self, tensor: &Tensor, dtype: DataType) -> Result<(), GpuError> {
         if tensor.dtype() != dtype {
             return Err(GpuError::Unsupported("tensor has unsupported type"));
         }
@@ -219,7 +219,7 @@ impl<'a> Encoder<'a> {
     /// wrong type, or if the kernel would access elements outside of the tensors.
     ///
     /// Panics if the number of inputs is wrong.
-    pub(crate) fn dispatch<K: TileOp>(
+    pub fn dispatch<K: TileOp>(
         &mut self,
         op: &K,
         inputs: &[&Tensor],
@@ -239,7 +239,7 @@ impl<'a> Encoder<'a> {
     /// Threads must not read elements that other threads write to. In kernels which process rows,
     /// this applies to groups of threads instead, and a group must not write to elements that it
     /// reads later.
-    pub(crate) unsafe fn dispatch_in_place<K: TileOp>(
+    pub unsafe fn dispatch_in_place<K: TileOp>(
         &mut self,
         op: &K,
         inputs: &[&Tensor],
@@ -267,7 +267,7 @@ impl<'a> Encoder<'a> {
     /// - Elements that the kernel accesses, given `params` and the grid, must be inside the
     ///   tensors.
     /// - The kernel must only write to `output`.
-    pub(crate) unsafe fn dispatch_native<P: Params>(
+    pub unsafe fn dispatch_native<P: Params>(
         &mut self,
         kernel: &NativeKernel,
         inputs: &[&Tensor],
@@ -287,7 +287,7 @@ impl<'a> Encoder<'a> {
     /// matrices are not inside the tensors.
     ///
     /// The requirements for `output` are the same as for [`dispatch`](Self::dispatch).
-    pub(crate) fn blas_matmul(
+    pub fn blas_matmul(
         &mut self,
         op: &BlasMatMul,
         inputs: [&Tensor; 2],
