@@ -63,6 +63,15 @@ impl<'a> OpEncoder<'a> {
         self.encoder.alloc(shape)
     }
 
+    /// Allocate a tensor for the output of an operation. See [`Encoder::alloc_with_type`].
+    pub(crate) fn alloc_with_type(
+        &mut self,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<Tensor, GpuError> {
+        self.encoder.alloc_with_type(dtype, shape)
+    }
+
     /// Record a kernel, after pending operations that it depends on. See [`Encoder::dispatch`].
     pub(crate) fn dispatch<K: TileOp>(
         &mut self,

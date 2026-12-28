@@ -6,10 +6,10 @@ use rten_gpu::{TileKernel, TileOp, tile_kernel};
 
 use super::matmul::AttentionTile;
 use super::{
-    BiasType, Binary, Col2Im, DepthwiseConv, Fill, Gather, GridSample, GruStep, Im2Col, LayerNorm,
-    MatMulOutput, OutputOps, Pool, Reduce, ResizeLinear, Select, Softmax, TileMatMul, TileSize,
-    TiledAttention, TiledConv, TiledMatMul, Unary, WinogradInput, WinogradOutput, WinogradWeights,
-    all_flags,
+    ArgMax, BiasType, Binary, Col2Im, DepthwiseConv, Fill, Gather, GridSample, GruStep, Im2Col,
+    LayerNorm, MatMulOutput, OutputOps, Pool, Reduce, ResizeLinear, Select, Softmax, TileMatMul,
+    TileSize, TiledAttention, TiledConv, TiledMatMul, Unary, WinogradInput, WinogradOutput,
+    WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -43,6 +43,7 @@ pub(crate) fn tile_kernel_variants(
     add(&mut kernels, [Gather]);
 
     add(&mut kernels, ReduceOp::ALL.map(|op| Reduce { op }));
+    add(&mut kernels, [ArgMax]);
     add(&mut kernels, LayerNorm::all());
     add(&mut kernels, Softmax::all());
     add(

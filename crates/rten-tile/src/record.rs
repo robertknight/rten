@@ -561,7 +561,8 @@ impl<'r> Rows<'r> {
         OutputValue(self.recorder.add_output(name, Access::RowValue))
     }
 
-    fn reduce(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Tile<'r, f32>) -> Scalar<'r, f32> {
+    /// Combine the values that `f` returns. `T` must be the type that `op` supports.
+    fn reduce<T>(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Tile<'r, T>) -> Scalar<'r, T> {
         let index = self
             .recorder
             .record_loop(Extent::Row(self.row_len), |chunk| {
@@ -583,6 +584,15 @@ impl<'r> Rows<'r> {
     /// infinity.
     pub fn max(self, f: impl FnOnce(Chunk) -> Tile<'r, f32>) -> Scalar<'r, f32> {
         self.reduce(ReduceOp::Max, f)
+    }
+
+    /// Return the position in the row of the first element for which `f` returns true, or
+    /// `u32::MAX` if there isn't one.
+    pub fn find(self, f: impl FnOnce(Chunk) -> Tile<'r, bool>) -> Scalar<'r, u32> {
+        self.reduce(ReduceOp::Min, |chunk| {
+            let position: Tile<u32> = self.recorder.tile(Op::RowPosition);
+            f(chunk).select(position, u32::MAX)
+        })
     }
 
     /// Call `f` to process each chunk of the row. This must store a tile in the output.

@@ -38,3 +38,9 @@ __device__ float subgroup_max(float value) {
     }
     return value;
 }
+__device__ uint subgroup_min(uint value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = min(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}

@@ -24,7 +24,7 @@ pub enum Language {
     Metal,
 
     /// Requires the `Floats`, `Ints`, `OutFloats`, `OutInts`, `uint` and `Grid` types, and the
-    /// `grid_position`, `subgroup_add` and `subgroup_max` functions.
+    /// `grid_position`, `subgroup_add`, `subgroup_max` and `subgroup_min` functions.
     Cuda,
 }
 
@@ -52,11 +52,18 @@ impl Kernel {
                 reductions.push(op);
             }
         }
-        if !reductions.is_empty() {
-            source += match language {
-                Language::Metal => "",
-                Language::Cuda => "\nstatic __shared__ float partial[32];\n",
-            };
+        // Shared arrays which contain a value for each subgroup.
+        let mut partial_arrays: Vec<String> = Vec::new();
+        for op in &reductions {
+            let array = format!("{} {}[32];", reduce_type(*op), partial_name(*op));
+            if !partial_arrays.contains(&array) {
+                partial_arrays.push(array);
+            }
+        }
+        if language == Language::Cuda {
+            for array in &partial_arrays {
+                source += &format!("\nstatic __shared__ {array}\n");
+            }
         }
         for op in reductions {
             source += &reduce_function(op, language);
@@ -103,10 +110,12 @@ impl Kernel {
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint row = workgroup.x;
-    const uint n_subgroups = WORKGROUP_SIZE / 32u;
-    threadgroup float partial[32];\n"
+    const uint n_subgroups = WORKGROUP_SIZE / 32u;\n"
                     }
                 };
+                for array in &partial_arrays {
+                    source += &format!("    threadgroup {array}\n");
+                }
             }
             Language::Cuda => {
                 source += &format!("\nextern \"C\" __global__ void {name}(\n");
@@ -151,40 +160,62 @@ fn reduce_name(op: ReduceOp) -> &'static str {
     match op {
         ReduceOp::Sum => "group_sum",
         ReduceOp::Max => "group_max",
+        ReduceOp::Min => "group_min",
     }
 }
 
-/// Return the operator which combines two values in a reduction.
-fn combine_op(op: ReduceOp) -> BinaryOp {
+/// Return the type of values in a reduction.
+fn reduce_type(op: ReduceOp) -> &'static str {
     match op {
-        ReduceOp::Sum => BinaryOp::Add,
-        ReduceOp::Max => BinaryOp::Max,
+        ReduceOp::Sum | ReduceOp::Max => "float",
+        ReduceOp::Min => "uint",
+    }
+}
+
+/// Return the name of the shared array which contains a value for each subgroup.
+fn partial_name(op: ReduceOp) -> &'static str {
+    match op {
+        ReduceOp::Sum | ReduceOp::Max => "partial",
+        ReduceOp::Min => "partial_uints",
+    }
+}
+
+/// Combine two values in a reduction.
+fn write_combine(op: ReduceOp, x: &str, y: &str, language: Language) -> String {
+    match op {
+        ReduceOp::Sum => write_binary(BinaryOp::Add, x, y, language),
+        ReduceOp::Max => write_binary(BinaryOp::Max, x, y, language),
+        // `BinaryOp::Min` is for floats.
+        ReduceOp::Min => format!("min({}, {})", strip_parens(x), strip_parens(y)),
     }
 }
 
 /// Return a function which combines a value from each thread in a workgroup.
 fn reduce_function(op: ReduceOp, language: Language) -> String {
     let name = reduce_name(op);
-    let identity = write_literal(Literal::F32(op.identity())).unwrap();
-    let combined = write_binary(combine_op(op), "result", "partial[i]", language);
+    let (ty, partial) = (reduce_type(op), partial_name(op));
+    let identity = write_literal(op.identity()).unwrap();
+    let combined = write_combine(op, "result", &format!("{partial}[i]"), language);
     let combined = strip_parens(&combined);
     let subgroup_op = match (op, language) {
         (ReduceOp::Sum, Language::Metal) => "simd_sum",
         (ReduceOp::Max, Language::Metal) => "simd_max",
+        (ReduceOp::Min, Language::Metal) => "simd_min",
         (ReduceOp::Sum, Language::Cuda) => "subgroup_add",
         (ReduceOp::Max, Language::Cuda) => "subgroup_max",
+        (ReduceOp::Min, Language::Cuda) => "subgroup_min",
     };
     let (function, barrier) = match language {
         Language::Metal => (
             format!(
-                "static float {name}(\n    float value,\n    uint subgroup,\n    uint lane,\n    \
-                 uint n_subgroups,\n    threadgroup float* partial\n)"
+                "static {ty} {name}(\n    {ty} value,\n    uint subgroup,\n    uint lane,\n    \
+                 uint n_subgroups,\n    threadgroup {ty}* {partial}\n)"
             ),
             "threadgroup_barrier(mem_flags::mem_threadgroup)",
         ),
         Language::Cuda => (
             format!(
-                "__device__ float {name}(float value, uint subgroup, uint lane, uint n_subgroups)"
+                "__device__ {ty} {name}({ty} value, uint subgroup, uint lane, uint n_subgroups)"
             ),
             "__syncthreads()",
         ),
@@ -193,17 +224,17 @@ fn reduce_function(op: ReduceOp, language: Language) -> String {
         "
 // Combine a value from each thread in a workgroup.
 {function} {{
-    float result = {subgroup_op}(value);
+    {ty} result = {subgroup_op}(value);
     if (n_subgroups > 1u) {{
         if (lane == 0u) {{
-            partial[subgroup] = result;
+            {partial}[subgroup] = result;
         }}
         {barrier};
         result = {identity};
         for (uint i = 0u; i < n_subgroups; i++) {{
             result = {combined};
         }}
-        // Finish reading before `partial` is used again.
+        // Finish reading before `{partial}` is used again.
         {barrier};
     }}
     return result;
@@ -329,6 +360,7 @@ impl<'a> Writer<'a> {
             | Op::Size(_)
             | Op::FloatParam(_)
             | Op::Row
+            | Op::RowPosition
             | Op::Matrix
             | Op::Position(_)
             | Op::AxisPosition(_)
@@ -546,6 +578,7 @@ impl<'a> Writer<'a> {
             Op::Position(dim) => grid_position(*dim),
             Op::RangeIndex(index) => format!("n{index}"),
             Op::Row => "row".to_string(),
+            Op::RowPosition => "i".to_string(),
             Op::Matrix => "tile.z".to_string(),
             Op::AxisPosition(axis) => matrix::axis_name(*axis).to_string(),
             Op::Product => self.product_element(),
@@ -642,15 +675,10 @@ impl<'a> Writer<'a> {
             unreachable!("loop is not a reduction");
         };
         let result = self.new_variable();
-        let initial = write_literal(Literal::F32(op.identity()))?;
-        self.line(&format!("float {result} = {initial};"));
+        let initial = write_literal(op.identity())?;
+        self.line(&format!("{} {result} = {initial};", reduce_type(op)));
         self.start_loop(index)?;
-        let combined = write_binary(
-            combine_op(op),
-            &result,
-            &self.expressions[&id],
-            self.language,
-        );
+        let combined = write_combine(op, &result, &self.expressions[&id], self.language);
         self.line(&format!("{result} = {};", strip_parens(&combined)));
         let extent = self.kernel.loops[index].extent;
         self.end_loop(extent);
@@ -660,8 +688,8 @@ impl<'a> Writer<'a> {
         let partial = match self.language {
             // The function takes the array as an argument, because it can only be declared
             // in kernels.
-            Language::Metal => ", partial",
-            Language::Cuda => "",
+            Language::Metal => format!(", {}", partial_name(op)),
+            Language::Cuda => String::new(),
         };
         self.line(&format!(
             "{result} = {}({result}, subgroup, lane, n_subgroups{partial});",

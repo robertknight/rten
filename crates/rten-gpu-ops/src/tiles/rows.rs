@@ -62,6 +62,31 @@ impl TileOp for Reduce {
     }
 }
 
+/// Find the position of the first maximum in each row.
+///
+/// The result is not specified for rows which contain NaNs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ArgMax;
+
+impl TileOp for ArgMax {
+    const NAME: &'static str = "arg_max";
+    const SPLIT_ROWS: bool = true;
+
+    type Params = ReduceParams;
+
+    fn record(&self, r: &Recorder) {
+        let rows = r.rows(r.param("row_len"));
+        let a = rows.input("a");
+        let out = rows.output_value("result");
+
+        // The highest value is at least `f32::MIN`, so replace negative infinities in order to find
+        // it in rows which only contain these.
+        let load = |c| a.load(c).max(f32::MIN);
+        let highest = rows.max(load);
+        out.store(rows.find(|c| load(c).eq(highest)).to_i32());
+    }
+}
+
 /// The scale or bias for a normalization.
 enum Weights<'r> {
     /// Contains an element for each position in a row.
@@ -216,9 +241,9 @@ impl TileOp for Softmax {
 #[cfg(test)]
 mod tests {
     use rten_gpu::TileOp;
-    use rten_tile::{Buffers, Kernel, LaunchGrid};
+    use rten_tile::{Buffers, InputData, Kernel, LaunchGrid, OutputData};
 
-    use super::{LayerNorm, Reduce, Softmax};
+    use super::{ArgMax, LayerNorm, Reduce, Softmax};
     use crate::kernels::ReduceOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
@@ -307,6 +332,29 @@ mod tests {
                 .run(&params, &mut buffers, LaunchGrid::Rows(2), 3)
                 .unwrap();
             assert_eq!(result, expected, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn test_arg_max() {
+        let a = [
+            [1., 5., 2., 5., 3.],
+            [-3., -2., -1., -4., -5.],
+            [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
+            [NEG_INF; 5],
+        ];
+        let kernel = Kernel::record(|r| ArgMax.record(r));
+        for lanes in [1, 2, 32] {
+            let mut result = [-1; 4];
+            let mut buffers = Buffers::with_types(
+                [("a", InputData::F32(a.as_flattened()))],
+                ("result", OutputData::I32(&mut result)),
+            );
+            let params = [("row_len", &[5][..])];
+            kernel
+                .run(&params, &mut buffers, LaunchGrid::Rows(4), lanes)
+                .unwrap();
+            assert_eq!(result, [1, 2, 2, 0], "{lanes} lanes");
         }
     }
 

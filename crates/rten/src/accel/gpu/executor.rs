@@ -281,6 +281,16 @@ impl GpuRun<'_> {
                     .all(|(id, other)| *id == input.id || !other.shares_buffer(tensor))
         };
         let can_overwrite = op.inputs.iter().zip(&tensors).map(can_overwrite).collect();
+
+        // Read integers which were computed by the GPU.
+        let is_missing = |id: &NodeId| host_values(*id).is_none();
+        let missing: Vec<NodeId> = op.int_inputs.iter().copied().filter(is_missing).collect();
+        let ints: FxHashMap<NodeId, Value> = self.read(&missing, pool)?.into_iter().collect();
+        let host_values = &|id: NodeId| match ints.get(&id) {
+            Some(value) => Some(value.as_view()),
+            None => host_values(id),
+        };
+
         let inputs = InputValues {
             tensors,
             can_overwrite,
@@ -620,6 +630,50 @@ mod tests {
             let err = run(&[0, invalid]).unwrap_err().to_string();
             assert!(err.contains("invalid index"), "unexpected error {err}");
         }
+    }
+
+    /// Test an operator that uses integers which were computed by the GPU.
+    #[test]
+    fn test_computed_gather_indices() {
+        for device in devices() {
+            check_computed_gather_indices(device);
+        }
+    }
+
+    fn check_computed_gather_indices(device: Arc<dyn Device>) {
+        let n = Dimension::Symbolic("n".to_string());
+        let scores = Expr::value_with_info(
+            "scores",
+            ValueType::Tensor(DataType::Float),
+            &[n.clone(), Dimension::Fixed(3)],
+        );
+        let indices = scores.apply(
+            ops::ArgMax {
+                axis: -1,
+                keep_dims: false,
+            },
+            &[],
+            &[OutputMeta::Meta((DataType::Int32, vec![n.clone()]))],
+        );
+        let weights = Expr::constant(Tensor::from([[1f32, 2.], [3., 4.], [5., 6.]]));
+        let rows = weights.apply(
+            ops::Gather { axis: 0 },
+            &[indices],
+            &[OutputMeta::Meta((
+                DataType::Float,
+                vec![n, Dimension::Fixed(2)],
+            ))],
+        );
+        let mut graph = Expr::make_graph([scores], [rows]);
+        // This fails if the GPU can't run an operator.
+        let executor = GpuExecutor::new_for_testing(device, &graph).unwrap();
+        graph.set_accelerator(Some(Arc::new(executor)));
+
+        let scores = Tensor::from([[0f32, 1., 2.], [2., 1., 0.]]);
+        let inputs = vec![(graph.input_ids()[0], scores.into())];
+        let mut outputs = graph.run(inputs, graph.output_ids(), None, None).unwrap();
+        let output: Tensor<f32> = Value::try_into(outputs.remove(0)).unwrap();
+        assert_eq!(output, Tensor::from([[5., 6.], [1., 2.]]));
     }
 
     #[test]

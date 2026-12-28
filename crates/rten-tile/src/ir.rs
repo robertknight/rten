@@ -25,6 +25,17 @@ pub(crate) enum Literal {
     Bool(bool),
 }
 
+impl Literal {
+    pub fn value_type(self) -> ValueType {
+        match self {
+            Literal::F32(_) => ValueType::F32,
+            Literal::I32(_) => ValueType::I32,
+            Literal::U32(_) => ValueType::U32,
+            Literal::Bool(_) => ValueType::Bool,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum UnaryOp {
     Neg,
@@ -68,24 +79,35 @@ pub(crate) enum BinaryOp {
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ReduceOp {
+    /// Sum of floats.
     Sum,
+
+    /// Maximum of floats.
     Max,
+
+    /// Minimum of unsigned integers.
+    Min,
 }
 
 impl ReduceOp {
     /// Return the initial value of a reduction.
-    pub fn identity(self) -> f32 {
+    pub fn identity(self) -> Literal {
         match self {
-            Self::Sum => 0.,
-            Self::Max => f32::MIN,
+            Self::Sum => Literal::F32(0.),
+            Self::Max => Literal::F32(f32::MIN),
+            Self::Min => Literal::U32(u32::MAX),
         }
     }
 
     /// Combine two values in a reduction.
-    pub fn combine(self, a: f32, b: f32) -> f32 {
-        match self {
-            Self::Sum => a + b,
-            Self::Max => a.max(b),
+    ///
+    /// Panics if they don't have the same type as [`identity`](Self::identity).
+    pub fn combine(self, a: Literal, b: Literal) -> Literal {
+        match (self, a, b) {
+            (Self::Sum, Literal::F32(a), Literal::F32(b)) => Literal::F32(a + b),
+            (Self::Max, Literal::F32(a), Literal::F32(b)) => Literal::F32(a.max(b)),
+            (Self::Min, Literal::U32(a), Literal::U32(b)) => Literal::U32(a.min(b)),
+            _ => panic!("invalid operands for {self:?}: {a:?} and {b:?}"),
         }
     }
 }
@@ -99,6 +121,9 @@ pub(crate) enum Op {
 
     /// The row that the workgroup processes.
     Row,
+
+    /// Position of the element in the workgroup's row.
+    RowPosition,
 
     /// The matrix that the workgroup computes part of.
     Matrix,
@@ -154,6 +179,7 @@ impl Op {
             | Op::Size(_)
             | Op::FloatParam(_)
             | Op::Row
+            | Op::RowPosition
             | Op::Matrix
             | Op::Position(_)
             | Op::AxisPosition(_)
@@ -734,24 +760,19 @@ impl Kernel {
 
     pub(crate) fn value_type(&self, id: ValueId) -> ValueType {
         match &self.values[id].op {
-            Op::Literal(literal) => match literal {
-                Literal::F32(_) => ValueType::F32,
-                Literal::I32(_) => ValueType::I32,
-                Literal::U32(_) => ValueType::U32,
-                Literal::Bool(_) => ValueType::Bool,
-            },
+            Op::Literal(literal) => literal.value_type(),
             Op::Size(_)
             | Op::Row
+            | Op::RowPosition
             | Op::Matrix
             | Op::Position(_)
             | Op::AxisPosition(_)
             | Op::RangeIndex(_) => ValueType::U32,
-            Op::FloatParam(_)
-            | Op::Product
-            | Op::Scores
-            | Op::MulAdd(..)
-            | Op::Reduce(_)
-            | Op::ReduceRange(_) => ValueType::F32,
+            Op::FloatParam(_) | Op::Product | Op::Scores | Op::MulAdd(..) => ValueType::F32,
+            Op::Reduce(index) | Op::ReduceRange(index) => match self.loops[*index].body {
+                LoopBody::Reduce(op, _) => op.identity().value_type(),
+                _ => unreachable!("loop is not a reduction"),
+            },
             Op::Unary(UnaryOp::ToUint, _) => ValueType::U32,
             Op::Unary(UnaryOp::ToInt, _) => ValueType::I32,
             Op::Unary(..) => ValueType::F32,

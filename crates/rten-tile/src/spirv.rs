@@ -14,7 +14,7 @@ use std::collections::HashMap;
 mod builder;
 mod matrix;
 
-use builder::{Array, Builder, BuiltIn, F32, I32, Value, Variable};
+use builder::{Array, Builder, BuiltIn, F32, I32, Type, Value, Variable};
 use matrix::MatrixState;
 
 use crate::ir::{
@@ -96,7 +96,7 @@ impl Kernel {
             range_positions: HashMap::new(),
             axis_positions: Vec::new(),
             matrix: None,
-            partial: None,
+            partial: Vec::new(),
             code,
         };
         match self.kind {
@@ -173,8 +173,8 @@ struct Writer<'a> {
     axis_positions: Vec<(Axis, Value)>,
     matrix: Option<MatrixState>,
 
-    /// Shared array which contains a value for each subgroup.
-    partial: Option<Array>,
+    /// Shared arrays which contain a value for each subgroup, and the types of the values.
+    partial: Vec<(Type, Array)>,
 }
 
 impl Writer<'_> {
@@ -301,15 +301,6 @@ impl Writer<'_> {
     }
 
     fn write_row_kernel(mut self, count: Value) -> Result<Vec<u32>, String> {
-        let has_reductions = (self.kernel.loops.iter()).any(|info| {
-            matches!(info.body, LoopBody::Reduce(..)) && matches!(info.extent, Extent::Row(_))
-        });
-        if has_reductions {
-            /// Maximum number of subgroups in a workgroup.
-            const MAX_SUBGROUPS: usize = 256;
-
-            self.partial = Some(self.code.shared_array(F32, MAX_SUBGROUPS));
-        }
         let row = self.workgroup_index();
         self.row = Some(row);
         // All threads in the workgroup have the same row, so this block can contain barriers.
@@ -471,6 +462,7 @@ impl Writer<'_> {
                 self.code.bitcast(bits, F32)
             }
             Op::Row | Op::Matrix => self.row.expect("kernel should process rows or matrices"),
+            Op::RowPosition => self.row_position.expect("value should be inside a row"),
             Op::Position(dim) => self.position[dim],
             Op::AxisPosition(axis) => self.axis_position(axis),
             Op::RangeIndex(index) => self.range_positions[&index],
@@ -524,7 +516,7 @@ impl Writer<'_> {
         let LoopBody::Reduce(op, id) = info.body else {
             unreachable!("loop is not a reduction");
         };
-        let identity = self.code.f32(op.identity());
+        let identity = self.code.literal(op.identity());
         let result = self.code.variable(identity);
         let combine = |w: &mut Self| {
             w.write_values(Some(loop_index));
@@ -551,13 +543,28 @@ impl Writer<'_> {
         self.code.get(result)
     }
 
+    /// Return a shared array which has space for a value from each subgroup.
+    ///
+    /// Reductions of values with the same type use the same array.
+    fn partial_array(&mut self, ty: Type) -> Array {
+        /// Maximum number of subgroups in a workgroup.
+        const MAX_SUBGROUPS: usize = 256;
+
+        if let Some((_, array)) = self.partial.iter().find(|(other, _)| *other == ty) {
+            return *array;
+        }
+        let array = self.code.shared_array(ty, MAX_SUBGROUPS);
+        self.partial.push((ty, array));
+        array
+    }
+
     /// Combine a variable's value in each thread of the workgroup.
     fn write_workgroup_reduce(&mut self, op: ReduceOp, result: Variable) {
         let value = self.code.get(result);
         let value = self.code.subgroup_reduce(op, value);
         self.code.set(result, value);
 
-        let partial = self.partial.expect("array should be declared");
+        let partial = self.partial_array(Type::Scalar(op.identity().value_type()));
         let [zero, one] = [0, 1].map(|value| self.code.u32(value));
         let n_subgroups = self.code.built_in(BuiltIn::NumSubgroups);
         let has_several = self.code.less(one, n_subgroups);
@@ -566,7 +573,7 @@ impl Writer<'_> {
             let subgroup = w.code.built_in(BuiltIn::SubgroupId);
             w.write_if(is_elected, |w| w.code.store(partial, subgroup, value));
             w.code.barrier();
-            let identity = w.code.f32(op.identity());
+            let identity = w.code.literal(op.identity());
             w.code.set(result, identity);
             w.write_loop([zero, n_subgroups, one], |w, index| {
                 let previous = w.code.get(result);
@@ -585,6 +592,7 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
     match op {
         ReduceOp::Sum => BinaryOp::Add,
         ReduceOp::Max => BinaryOp::Max,
+        ReduceOp::Min => BinaryOp::Min,
     }
 }
 

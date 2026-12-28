@@ -21,7 +21,9 @@ pub(crate) use matmul::{
     BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileConvParams, TileMatMul,
     TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
 };
-pub(crate) use rows::{LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
+pub(crate) use rows::{
+    ArgMax, LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams,
+};
 #[cfg(test)]
 pub(crate) use variants::tile_kernel_variants;
 pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};

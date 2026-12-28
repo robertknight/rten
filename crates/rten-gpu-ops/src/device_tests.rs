@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 
 use rten_gpu::{
-    BufferPool, DataType, Device, Encoder, GpuError, Grid, KernelFormat, Language, Tensor,
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelFormat, Language, Tensor,
 };
 
 use crate::conv::{Conv, conv};
@@ -131,6 +131,14 @@ fn eval(
     device: &dyn Device,
     op: impl FnOnce(&mut OpEncoder) -> Result<Tensor, GpuError>,
 ) -> Result<Vec<f32>, GpuError> {
+    eval_with_type(device, op)
+}
+
+/// Compute a tensor which contains elements of type `T`.
+fn eval_with_type<T: Element>(
+    device: &dyn Device,
+    op: impl FnOnce(&mut OpEncoder) -> Result<Tensor, GpuError>,
+) -> Result<Vec<T>, GpuError> {
     let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let out = op(&mut encoder)?;
     let out = encoder.contiguous(&out)?;
@@ -655,6 +663,46 @@ fn test_rows() {
     for_each_parallel(pairs(&lengths, &softmaxes), |(len, op)| {
         check_rows(device, len, RowOp::Softmax(op));
     });
+}
+
+#[test]
+fn test_arg_max() {
+    let device = device();
+    // The last length uses several subgroups.
+    for len in [1, 31, 70, 600, 3000] {
+        // Each row contains its highest value twice, except for the last one.
+        let positions = [0, len / 3, len / 2, len - 1];
+        let mut data = values(positions.len() * len, 1);
+        for (row, position) in data.chunks_exact_mut(len).zip(positions) {
+            row[position] = 2.;
+            row[(position + len / 4).min(len - 1)] = 2.;
+        }
+        // Rows which contain negative infinities.
+        let mut masked = vec![f32::NEG_INFINITY; len * 2];
+        masked[len - 1] = -5.;
+        data.extend(masked);
+        let n_rows = positions.len() + 2;
+
+        let a = device.tensor(&data, &[n_rows, len]).unwrap();
+        let result: Vec<i32> = eval_with_type(device, |enc| {
+            let result = enc.arg_max(&a)?;
+            assert_eq!(result.dtype(), DataType::Int32);
+            assert_eq!(result.shape(), [n_rows]);
+            Ok(result)
+        })
+        .unwrap();
+        let expected = positions.into_iter().chain([len - 1, 0]);
+        let expected: Vec<i32> = expected.map(|position| position as i32).collect();
+        assert_eq!(result, expected, "length {len}");
+    }
+
+    for shape in [&[2, 0][..], &[]] {
+        let a = device
+            .tensor(&vec![0.; shape.iter().product()], shape)
+            .unwrap();
+        let result = eval_with_type::<i32>(device, |enc| enc.arg_max(&a));
+        assert!(result.is_err(), "{shape:?}");
+    }
 }
 
 enum RowOp {

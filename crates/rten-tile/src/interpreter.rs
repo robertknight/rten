@@ -731,7 +731,7 @@ impl<'a> Interpreter<'a> {
             let id = self.row_values[index];
             self.values[id] = Some(match self.kernel.values[id].op {
                 Op::Row | Op::Matrix => Literal::U32(row),
-                Op::Reduce(index) => Literal::F32(self.run_loop(index, output)),
+                Op::Reduce(index) => self.run_loop(index, output),
                 _ => self.eval(id, Position::default()),
             });
         }
@@ -754,7 +754,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Run a loop and return its result, which is not meaningful if it doesn't have one.
-    fn run_loop(&mut self, index: usize, output: &mut OutputData) -> f32 {
+    fn run_loop(&mut self, index: usize, output: &mut OutputData) -> Literal {
         let kernel = self.kernel;
         let info = &kernel.loops[index];
         // The result of loops which aren't reductions is not used.
@@ -776,7 +776,7 @@ impl<'a> Interpreter<'a> {
             let values = &self.values;
             let result = &mut results[i as usize % self.lanes];
             match &info.body {
-                LoopBody::Reduce(op, id) => *result = op.combine(*result, f32_value(values, *id)),
+                LoopBody::Reduce(op, id) => *result = op.combine(*result, values[*id].unwrap()),
                 LoopBody::Store(stores) => {
                     for StoreValue {
                         index,
@@ -814,7 +814,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Return the result of a loop over a range.
-    fn eval_range(&mut self, index: usize, position: Position) -> f32 {
+    fn eval_range(&mut self, index: usize, position: Position) -> Literal {
         let info = &self.kernel.loops[index];
         let (Extent::Range(count), &LoopBody::Reduce(op, id)) = (info.extent, &info.body) else {
             unreachable!("loop is not a reduction over a range");
@@ -822,7 +822,7 @@ impl<'a> Interpreter<'a> {
         let mut result = op.identity();
         for range in 0..u32_value(&self.values, count) {
             self.eval_loop(index, Position { range, ..position });
-            result = op.combine(result, f32_value(&self.values, id));
+            result = op.combine(result, self.values[id].unwrap());
         }
         result
     }
@@ -885,7 +885,7 @@ impl<'a> Interpreter<'a> {
         let op = &kernel.values[id].op;
         match *op {
             Op::Position(dim) => return Literal::U32(self.grid_position(dim, position.index)),
-            Op::ReduceRange(index) => return Literal::F32(self.eval_range(index, position)),
+            Op::ReduceRange(index) => return self.eval_range(index, position),
             Op::AxisPosition(axis) => return Literal::U32(position.axis(axis)),
             Op::Product => return Literal::F32(self.product[position.index as usize]),
             Op::Scores => {
@@ -905,6 +905,7 @@ impl<'a> Interpreter<'a> {
             | Op::Product
             | Op::Scores => unreachable!("handled above"),
             Op::RangeIndex(_) => Literal::U32(position.range),
+            Op::RowPosition => Literal::U32(position.index),
             Op::LoadAt {
                 otherwise: Some((condition, value)),
                 ..

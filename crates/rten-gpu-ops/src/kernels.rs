@@ -1,6 +1,6 @@
 //! Methods of [`OpEncoder`] which record operations.
 
-use rten_gpu::{DimVec, GpuError, Grid, Tensor, checked_len};
+use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, checked_len};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::matmul::Bias;
@@ -8,7 +8,7 @@ use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
-    Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
+    ArgMax, Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
     GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Pool, Reduce, ReduceParams,
     ResizeLinear, ResizeParams, Select, SelectParams, Softmax, SoftmaxParams, Unary,
 };
@@ -773,6 +773,32 @@ impl OpEncoder<'_> {
             row_len,
         };
         self.dispatch(&Reduce { op }, &[&a], &out, &params, grid)?;
+        Ok(out)
+    }
+
+    /// Return the position of the first maximum in the last dimension, and remove this dimension.
+    ///
+    /// The result contains integers. It is unspecified where the input contains NaNs. Fails if the
+    /// last dimension is empty.
+    pub fn arg_max(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+        let a = self.contiguous(a)?;
+        let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
+        let row_len = last_dim[0];
+        if row_len == 0 {
+            return Err(GpuError::InvalidArgument("arg_max dimension is empty"));
+        }
+        if i32::try_from(row_len).is_err() {
+            return Err(GpuError::Unsupported("tensor is too large"));
+        }
+        let out = self.alloc_with_type(DataType::Int32, outer_shape)?;
+        let params = ReduceParams {
+            row_len: to_u32(row_len)?,
+        };
+        let grid = Grid::Rows {
+            count: out.len(),
+            row_len,
+        };
+        self.dispatch(&ArgMax, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 

@@ -56,6 +56,9 @@ pub struct GpuOp {
     /// Inputs which must be copied to the GPU before calling `encode`.
     pub inputs: Vec<GpuInput>,
 
+    /// Integer inputs which the CPU reads when calling `encode`.
+    pub int_inputs: Vec<NodeId>,
+
     pub support: OpSupport,
 
     /// Records the operator's commands and returns its outputs.
@@ -148,6 +151,7 @@ struct OpBuilder<'a> {
     operands: Vec<Option<GpuInput>>,
     n_outputs: usize,
     inputs: Vec<GpuInput>,
+    int_inputs: Vec<NodeId>,
     support: OpSupport,
 }
 
@@ -187,8 +191,8 @@ impl<'a> OpBuilder<'a> {
     }
 
     /// Declare an input which contains integers that the CPU reads.
-    fn int(&self, index: usize) -> Result<IntInput> {
-        let operand = self.operand(index)?;
+    fn int(&mut self, index: usize) -> Result<IntInput> {
+        let operand = self.operand(index)?.clone();
         if operand.perm.is_some() {
             return unsupported("transposed integer input");
         }
@@ -203,12 +207,15 @@ impl<'a> OpBuilder<'a> {
             .get_node(operand.id)
             .and_then(|node| node.dtype())
         {
-            Some(ValueType::Tensor(DataType::Int32)) => Ok(IntInput::Value(operand.id)),
+            Some(ValueType::Tensor(DataType::Int32)) => {
+                self.int_inputs.push(operand.id);
+                Ok(IntInput::Value(operand.id))
+            }
             _ => unsupported("expected integer input"),
         }
     }
 
-    fn optional_int(&self, index: usize) -> Result<Option<IntInput>> {
+    fn optional_int(&mut self, index: usize) -> Result<Option<IntInput>> {
         self.has_input(index).then(|| self.int(index)).transpose()
     }
 
@@ -268,6 +275,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
             .collect(),
         n_outputs: op_node.output_ids().len(),
         inputs: Vec::new(),
+        int_inputs: Vec::new(),
         support: OpSupport::Light,
     };
 
@@ -294,6 +302,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
     let encode = encode_fn(op, &mut node)?;
     Ok(GpuOp {
         inputs: node.inputs,
+        int_inputs: node.int_inputs,
         support: node.support,
         encode,
     })
@@ -391,6 +400,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         Softmax(op) => softmax(op.axis, op.flush_nans_to_zero, false, node),
 
         // Reduction
+        ArgMax(op) => arg_max(op, node),
         ReduceL2(op) => {
             reduce(ReduceOp::L2, &op.axes, op.keep_dims, op.noop_with_empty_axes, node)
         },
@@ -913,6 +923,25 @@ fn reduce(
         } else {
             Ok(result)
         }
+    }))
+}
+
+fn arg_max(op: &ops::ArgMax, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    let &ops::ArgMax { axis, keep_dims } = op;
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let axis = ops::resolve_axis(x.ndim(), axis)?;
+        let perm: Vec<usize> = (0..x.ndim())
+            .filter(|dim| *dim != axis)
+            .chain([axis])
+            .collect();
+        let result = encoder.arg_max(&x.permute(&perm)?)?;
+        Ok(if keep_dims {
+            result.unsqueeze(axis)?
+        } else {
+            result
+        })
     }))
 }
 

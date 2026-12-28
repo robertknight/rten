@@ -12,7 +12,7 @@ use crate::graph::{Dimension, Graph};
 use crate::infer_shapes::{InferShapeOptions, Shape, infer_shapes};
 use crate::ops;
 use crate::ops::transform_inputs::TransformInputsBuilder;
-use crate::value::{DataType, ValueType};
+use crate::value::{DataType, Value, ValueType};
 
 fn float_input(name: &str, shape: &[Dimension]) -> Expr {
     Expr::value_with_info(name, ValueType::Tensor(DataType::Float), shape)
@@ -272,6 +272,14 @@ pub fn op_cases() -> Vec<Case> {
     reduce_case!(ReduceSum);
     reduce_case!(ReduceL2);
     reduce_case!(ReduceMax);
+    unary_case!(ops::ArgMax {
+        axis: -1,
+        keep_dims: false
+    });
+    unary_case!(ops::ArgMax {
+        axis: 0,
+        keep_dims: true
+    });
 
     add_case(
         "RMSNormalization",
@@ -860,7 +868,10 @@ pub fn check_op_case(
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         outputs
             .into_iter()
-            .map(|output| output.try_into().unwrap())
+            .map(|output| match output {
+                Value::Int32Tensor(output) => output.map(|x| *x as f32),
+                output => output.try_into().unwrap(),
+            })
             .collect()
     };
 

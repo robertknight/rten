@@ -82,6 +82,7 @@ mod op {
     pub const EXECUTION_MODE_ID: u32 = 331;
     pub const GROUP_NON_UNIFORM_ELECT: u32 = 333;
     pub const GROUP_NON_UNIFORM_F_ADD: u32 = 350;
+    pub const GROUP_NON_UNIFORM_U_MIN: u32 = 354;
     pub const GROUP_NON_UNIFORM_F_MAX: u32 = 358;
 }
 
@@ -771,6 +772,7 @@ impl Builder {
         let op = match op {
             ReduceOp::Sum => op::GROUP_NON_UNIFORM_F_ADD,
             ReduceOp::Max => op::GROUP_NON_UNIFORM_F_MAX,
+            ReduceOp::Min => op::GROUP_NON_UNIFORM_U_MIN,
         };
         self.instruction(op, x.ty, &[scope, GROUP_OPERATION_REDUCE, x.id])
     }
