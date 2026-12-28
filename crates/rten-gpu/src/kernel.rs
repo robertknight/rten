@@ -37,6 +37,10 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     const SPLIT_ROWS: bool = false;
 
     /// Record the operations in the kernel.
+    ///
+    /// The kernel should write every element of its output. Any elements not written by the kernel
+    /// will have whatever value they had before the kernel ran. This will either be a fixed but
+    /// unspecified value, for newly allocated buffers, or the result of some previous operation.
     fn record(&self, r: &Recorder);
 }
 

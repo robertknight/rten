@@ -87,6 +87,9 @@ pub struct Recorder {
 impl Kernel {
     /// Record the operations used by a kernel.
     ///
+    /// The kernel should write every element of its output. Any elements not written by the kernel
+    /// will have whatever value they had before the kernel ran.
+    ///
     /// Panics if the kernel is invalid.
     pub fn record(f: impl FnOnce(&Recorder)) -> Kernel {
         let recorder = Recorder::default();
