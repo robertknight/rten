@@ -5,7 +5,7 @@ use std::io::BufWriter;
 
 use argh::FromArgs;
 use hound::{SampleFormat, WavSpec, WavWriter};
-use rten::Model;
+use rten_examples::accelerated_model_options;
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
 use serde_derive::Deserialize;
@@ -111,7 +111,7 @@ fn phonemes_to_ids(phonemes: &str, config: &ModelConfig) -> NdTensor<i32, 1> {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
 
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let config_json = std::fs::read_to_string(args.model_config)?;
     let config: ModelConfig = serde_json::from_str(&config_json)?;

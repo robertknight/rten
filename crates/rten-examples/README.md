@@ -44,6 +44,18 @@ The general steps to run an example are:
    $ cargo run -p rten-examples -r --bin <example_name> -- <...args>
    ```
 
+### Using a GPU
+
+On Apple Silicon Macs, most examples can run models on the GPU. To enable this,
+add `--features metal`:
+
+```sh
+$ cargo run -r --features metal --bin <example_name> -- <...args>
+```
+
+Models which generate one token at a time always run on the CPU. This includes the
+decoders in examples which use separate encoder and decoder models.
+
 ## Reference implementations
 
 Some of the examples have reference implementations in Python using PyTorch and

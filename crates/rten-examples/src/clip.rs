@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::{FloatOperators, Model};
+use rten::FloatOperators;
+use rten_examples::accelerated_model_options;
 use rten_imageio::read_image;
 use rten_imageproc::normalize_image;
 use rten_tensor::NdTensor;
@@ -95,7 +96,7 @@ fn preprocess_image(
 /// [^2]: https://huggingface.co/openai/clip-vit-base-patch32
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
     let tokenizer = Tokenizer::from_file(&args.tokenizer)?;
 
     // From preprocessor_config.json

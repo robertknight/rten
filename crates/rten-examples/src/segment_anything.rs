@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::{Dimension, FloatOperators, Model};
+use rten::{Dimension, FloatOperators};
+use rten_examples::accelerated_model_options;
 use rten_imageio::{read_image, write_image};
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
@@ -77,8 +78,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!("Loading model...");
-    let encoder = Model::load_file(args.encoder_model)?;
-    let decoder = Model::load_file(args.decoder_model)?;
+    let encoder = accelerated_model_options().load_file(args.encoder_model)?;
+    let decoder = accelerated_model_options().load_file(args.decoder_model)?;
 
     println!("Reading image...");
     let image = read_image(&args.image)?.with_new_axis(0); // Add batch dim

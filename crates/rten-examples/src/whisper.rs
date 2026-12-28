@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use argh::FromArgs;
 use rten::{Dimension, FloatOperators, Model};
+use rten_examples::accelerated_model_options;
 use rten_fft::{Direction, Fft};
 use rten_generate::filter::{LogitsFilter, token_id_filter};
 use rten_generate::{Generator, GeneratorConfig, GeneratorUtils, Logits};
@@ -327,12 +328,13 @@ fn format_timestamp(sec: f32) -> String {
 /// cargo run --release --bin whisper whisper-base/encoder_model.onnx whisper-base/decoder_model_merged.onnx whisper-base/tokenizer.json audio.wav
 /// ```
 ///
+/// On Apple Silicon Macs, add `--features metal` to run the encoder on the GPU.
+///
 /// [^1]: https://arxiv.org/abs/2212.04356
 /// [^2]: https://github.com/openai/whisper
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-
-    let encoder = unsafe { Model::load_mmap(args.encoder_model)? };
+    let encoder = unsafe { accelerated_model_options().load_mmap(args.encoder_model)? };
     let decoder = unsafe { Model::load_mmap(args.decoder_model)? };
     let tokenizer = Tokenizer::from_file(&args.tokenizer_config)?;
 

@@ -26,6 +26,10 @@ rten-tensor = { path = "../rten-tensor", features=["serde"] }
 rten-text = { path = "../rten-text" }
 smallvec = { workspace = true }
 
+[features]
+# Use Apple GPUs in examples which support it.
+metal = ["rten/metal"]
+
 [lints.clippy]
 # Allows use of `..Default::default()` for future compatibility even when not
 # currently needed.

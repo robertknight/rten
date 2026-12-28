@@ -3,6 +3,7 @@ use std::io::prelude::*;
 
 use argh::FromArgs;
 use rten::{FloatOperators, Model};
+use rten_examples::accelerated_model_options;
 use rten_generate::{Generator, GeneratorUtils};
 use rten_imageio::read_image;
 use rten_imageproc::normalize_image;
@@ -56,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // `Model::load_mmap` could be used here to reduce memory usage, but see
     // notes in documentation about compatible model formats.
-    let encoder_model = Model::load_file(args.encoder_model)?;
+    let encoder_model = accelerated_model_options().load_file(args.encoder_model)?;
     let decoder_model = Model::load_file(args.decoder_model)?;
 
     let tokenizer = Tokenizer::from_file(&args.tokenizer_config)?;

@@ -5,7 +5,8 @@ use std::io::BufWriter;
 
 use argh::FromArgs;
 use hound::{SampleFormat, WavSpec, WavWriter};
-use rten::{DataType, Model, Value, ValueType};
+use rten::{DataType, Value, ValueType};
+use rten_examples::accelerated_model_options;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, Tensor};
 
@@ -179,7 +180,7 @@ const BOS_ID: i32 = 0;
 /// sequence of phonemes. See [`Args::phonemes`].
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(&args.model)?;
+    let model = accelerated_model_options().load_file(&args.model)?;
 
     let phonemes = args
         .phonemes

@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use rten::{Dimension, FloatOperators, Model, Operators};
+use rten::{Dimension, FloatOperators, Operators};
+use rten_examples::accelerated_model_options;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, Tensor};
 
@@ -206,7 +207,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         default_height: args.height.unwrap_or(224) as u16,
     };
 
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let normalize_pixel = match config.norm {
         PixelNorm::NoNorm => |_, value| value,

@@ -3,6 +3,7 @@ use std::error::Error;
 use argh::FromArgs;
 use rten::ops::concat;
 use rten::{BufferPool, FloatOperators, Model, NodeId, Operators, ValueOrView};
+use rten_examples::accelerated_model_options;
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
 use rten_text::tokenizer::{EncodeOptions, Tokenizer};
@@ -146,7 +147,7 @@ fn embed_sentence_batch(
 /// ```
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
     let tokenizer = Tokenizer::from_file(&args.tokenizer)?;
 
     let mut sentences: Vec<&str> = vec![&args.query];

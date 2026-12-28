@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::{FloatOperators, Model};
+use rten::FloatOperators;
+use rten_examples::accelerated_model_options;
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::normalize_image;
 use rten_tensor::prelude::*;
@@ -51,9 +52,11 @@ fn fill_mask(mut image: NdTensorViewMut<f32, 3>, mask: NdTensorView<bool, 2>, co
 ///
 /// This will generate `output.png`, a copy of the input image with the
 /// background replaced with a fixed color.
+///
+/// On Apple Silicon Macs, add `--features metal` to run the model on the GPU.
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = Model::load_file(args.model)?;
+    let model = accelerated_model_options().load_file(args.model)?;
 
     let mut image: NdTensor<f32, 3> = read_image(&args.image)?;
 
