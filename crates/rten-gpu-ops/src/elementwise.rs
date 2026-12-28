@@ -51,8 +51,7 @@ pub enum UnaryOp {
 
 impl UnaryOp {
     /// All operations, with example values for arguments.
-    ///
-    /// The position is used to identify operations in kernels.
+    #[cfg(test)]
     pub(crate) const ALL: [UnaryOp; 25] = [
         Self::Identity,
         Self::Erf,
@@ -83,16 +82,6 @@ impl UnaryOp {
         Self::Elu { alpha: 0.5 },
         Self::Swish { alpha: 1.5 },
     ];
-
-    /// Return the value that identifies this operation in kernels.
-    ///
-    /// The code for [`Identity`](Self::Identity) is zero.
-    pub fn code(self) -> i32 {
-        Self::ALL
-            .iter()
-            .position(|op| discriminant(op) == discriminant(&self))
-            .expect("operation should be in `ALL`") as i32
-    }
 
     /// Return the operation's arguments, padded with zeros.
     pub fn args(self) -> [f32; N_ARGS] {
@@ -126,24 +115,6 @@ impl Hash for UnaryFn {
     }
 }
 
-/// Return definitions of constants for each [`UnaryOp`], such as `UNARY_RELU`, for use by
-/// kernels that a backend implements itself.
-pub fn unary_op_constants() -> String {
-    let mut result = String::new();
-    for op in UnaryOp::ALL {
-        // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
-        let mut name = "UNARY".to_string();
-        for c in (format!("{op:?}").chars()).take_while(|c| c.is_alphanumeric()) {
-            if c.is_uppercase() {
-                name.push('_');
-            }
-            name.push(c.to_ascii_uppercase());
-        }
-        result += &format!("#define {name} {}\n", op.code());
-    }
-    result
-}
-
 /// Elementwise operations with two inputs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
@@ -171,19 +142,12 @@ impl BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnaryFn, UnaryOp, unary_op_constants};
+    use super::{UnaryFn, UnaryOp};
 
     #[test]
     fn test_unary_fn() {
         let clip = |max| UnaryFn(UnaryOp::Clip { min: 0., max });
         assert_eq!(clip(1.), clip(2.));
         assert_ne!(clip(1.), UnaryFn(UnaryOp::Relu));
-    }
-
-    #[test]
-    fn test_unary_op_constants() {
-        let source = unary_op_constants();
-        assert!(source.starts_with("#define UNARY_IDENTITY 0\n"));
-        assert!(source.contains("#define UNARY_LEAKY_RELU "));
     }
 }

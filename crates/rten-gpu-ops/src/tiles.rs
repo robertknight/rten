@@ -17,7 +17,8 @@ pub(crate) use images::{
     Col2Im, DepthwiseConv, GridSample, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
 };
 pub(crate) use matmul::{
-    BiasType, MatMulOutput, MatMulOutputParams, TileMatMul, TileMatMulParams, TiledMatMul,
+    BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileConvParams, TileMatMul,
+    TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
 };
 pub(crate) use rows::{LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
 #[cfg(all(test, feature = "test-gpu", target_os = "macos"))]

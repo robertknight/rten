@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use crate::ir::{
     Access, BinaryOp, BlockDim, Coord, Extent, LoopBody, Op, Param, ReduceOp, Split, StoreValue,
 };
-use crate::record::{Chunk, Element, Grid, Group, Input, IntoTile, Tile};
+use crate::record::{Chunk, Element, Grid, Group, Input, IntoTile, Scalar, Tile};
 use crate::size::Size;
 
 impl<'g, const N: usize> Grid<'g, N> {
@@ -52,10 +52,12 @@ impl<'g, const N: usize> Grid<'g, N> {
     ) -> IndexedInput<'g, T, M> {
         let access = Access::Indexed {
             outer: known_strides(outer),
+            batch: Vec::new(),
             dims: dims.map(|dim| dim.map(Size::known)).to_vec(),
         };
         IndexedInput {
             input: self.group.add_input(name, access),
+            start: None,
             dims,
             outer: outer.to_vec(),
         }
@@ -191,12 +193,27 @@ fn element_index<'g>(
 /// the input.
 #[derive(Clone)]
 pub struct IndexedInput<'g, T, const M: usize> {
-    input: Input<'g, T>,
-    outer: Vec<(Coord, Size)>,
-    dims: [[Size; 2]; M],
+    pub(crate) input: Input<'g, T>,
+
+    /// Index of the first element that the workgroup's matrix uses, if the kernel computes
+    /// matrices.
+    pub(crate) start: Option<Scalar<'g, u32>>,
+    pub(crate) outer: Vec<(Coord, Size)>,
+    pub(crate) dims: [[Size; 2]; M],
 }
 
 impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
+    fn element_index(
+        &self,
+        dims: impl IntoIterator<Item = (Tile<'g, u32>, Size)>,
+    ) -> Tile<'g, u32> {
+        let index = element_index(self.input.group, &self.outer, dims);
+        match self.start {
+            Some(start) => start + index,
+            None => index,
+        }
+    }
+
     /// Load an element. If a position is too large, the last element in that dimension
     /// is used.
     ///
@@ -213,7 +230,7 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
             };
             (position, stride)
         });
-        let index = element_index(g, &self.outer, dims).id;
+        let index = self.element_index(dims).id;
         g.tile(Op::LoadAt {
             input: self.input.index,
             index,
@@ -224,7 +241,7 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
     /// Load an element, or return `default` if a position is outside of the input.
     ///
     /// Launches fail if the input is empty and this is used in a loop over a range, such as
-    /// [`Group::sum_over`].
+    /// [`Group::sum_over`], or to compute an operand of a matrix multiplication.
     pub fn load_or(&self, positions: [Tile<'g, u32>; M], default: T) -> Tile<'g, T> {
         let g = self.input.group;
         let is_inside = std::iter::zip(positions, self.dims)
@@ -232,7 +249,7 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
             .reduce(|x, y| x & y);
         let strides = self.dims.map(|[_, stride]| stride);
         let dims = std::iter::zip(positions, strides);
-        let index = element_index(g, &self.outer, dims).id;
+        let index = self.element_index(dims).id;
         let default = g.constant(default).id;
         g.tile(Op::LoadAt {
             input: self.input.index,

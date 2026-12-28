@@ -2,12 +2,11 @@
 
 use rten_gpu::{Encoder, GpuError, Grid, Tensor};
 
-use crate::elementwise::UnaryOp;
+use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::kernels::to_u32;
-use crate::matmul::{MatMul, MatMulBias, MatMulMethod, MatMulOptions, matmul};
-use crate::metal;
+use crate::matmul::{MatMul, MatMulBias, MatMulMethod, MatMulOptions, matmul, matmul_grid};
 use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::Im2Col;
+use crate::tiles::{BiasType, Im2Col, OutputOps, TileConvParams, TileMatMul, TiledConv};
 use crate::winograd::{conv_winograd, use_winograd};
 
 /// A 2D convolution.
@@ -40,23 +39,112 @@ pub(crate) struct Conv<'a> {
 
 /// Compute a convolution. This does nothing if the output is empty.
 ///
-/// # Safety
-///
-/// The input, weights, output, bias and addend must be inside the tensors.
-pub(crate) unsafe fn conv(
-    enc: &mut Encoder,
-    options: MatMulOptions,
-    op: &Conv,
-) -> Result<(), GpuError> {
+/// Fails if the input, weights, bias or addend are not inside the tensors.
+pub(crate) fn conv(enc: &mut Encoder, options: MatMulOptions, op: &Conv) -> Result<(), GpuError> {
     if use_winograd(op.batch, op.groups, &op.params) {
-        conv_winograd(enc, options, op)
-    } else if options.method == MatMulMethod::Metal && !metal::use_im2col(op) {
-        // Safety: This has the same requirements.
-        unsafe { metal::conv(enc, op) }
-    } else {
-        // Safety: This has the same requirements.
-        unsafe { conv_with_im2col(enc, options, op) }
+        return conv_winograd(enc, options, op);
     }
+    // The weights are empty if the input has no channels or the size of the kernel is zero.
+    let is_empty = op.weights.is_empty();
+    match options.method {
+        MatMulMethod::Tiles(implementation) if !is_empty && !use_im2col(op) => {
+            conv_direct(enc, implementation, op)
+        }
+        _ => conv_with_im2col(enc, options, op),
+    }
+}
+
+/// Return true if a convolution is expected to be faster if the input is first converted to a
+/// matrix.
+///
+/// Reading elements of the matrix from the image is slower than reading a matrix. The time saved
+/// is proportional to the number of output channels, and the time to create the matrix is not.
+fn use_im2col(op: &Conv) -> bool {
+    // These limits were measured on an M3 Pro.
+    const MIN_CHANNELS: usize = 384;
+    const MIN_OUTPUT_LEN: usize = 256 * 1024;
+
+    // Limit on the memory used for the matrix.
+    const MAX_MATRIX_BYTES: usize = 256 * 1024 * 1024;
+
+    let window = &op.params;
+    let channels = (window.out_channels / op.groups) as usize;
+    let positions = window.out_h as usize * window.out_w as usize;
+    let depth = [
+        window.in_channels,
+        window.kernel_h,
+        window.kernel_w,
+        op.batch,
+    ];
+    let matrix_bytes = depth
+        .iter()
+        .fold(positions * size_of::<f32>(), |size, &dim| {
+            size.saturating_mul(dim as usize)
+        });
+    channels >= MIN_CHANNELS
+        && channels * positions >= MIN_OUTPUT_LEN
+        && matrix_bytes <= MAX_MATRIX_BYTES
+}
+
+/// Compute a convolution without creating a matrix for the input. This does nothing if the output
+/// is empty.
+fn conv_direct(enc: &mut Encoder, implementation: TileMatMul, op: &Conv) -> Result<(), GpuError> {
+    let &Conv {
+        batch,
+        groups,
+        params: window,
+        ..
+    } = op;
+    let rows = window.out_channels / groups;
+    let group_in_channels = window.in_channels / groups;
+    let depth = group_in_channels * window.kernel_h * window.kernel_w;
+    let in_len = window.in_h * window.in_w;
+    let matmul = MatMulParams {
+        alpha: 1.,
+        rows,
+        cols: window.out_h * window.out_w,
+        depth,
+        a_strides: [depth, 1],
+        b_strides: [0, 0],
+        batch_shape: [groups, batch, 1],
+        a_batch_strides: [rows * depth, 0, 0],
+        b_batch_strides: [group_in_channels * in_len, window.in_channels * in_len, 0],
+    };
+    let params = TileConvParams {
+        matmul,
+        window: WindowParams {
+            in_channels: group_in_channels,
+            ..window
+        },
+        args: op.activation.args(),
+    };
+    let tile = implementation.conv_tile_size(&matmul);
+    let kernel = TiledConv {
+        tile,
+        kernel: [window.kernel_h, window.kernel_w],
+        output: OutputOps {
+            bias: match op.bias {
+                Some(_) => BiasType::Rows,
+                None => BiasType::None,
+            },
+            has_addend: op.addend.is_some(),
+            activation: UnaryFn(op.activation),
+        },
+    };
+    // Pass any tensor in place of the bias and addend if they are not used.
+    let inputs = [
+        op.weights,
+        op.input,
+        op.bias.unwrap_or(op.weights),
+        op.addend.unwrap_or(op.weights),
+    ];
+    enc.dispatch(
+        &kernel,
+        &inputs,
+        op.out,
+        &params,
+        matmul_grid(tile, &matmul),
+    )
 }
 
 /// Compute a convolution using a matrix multiplication.
@@ -64,15 +152,7 @@ pub(crate) unsafe fn conv(
 /// This creates a matrix for each group, with a column for each output position that
 /// contains the input elements for that position. It does nothing if the output is
 /// empty.
-///
-/// # Safety
-///
-/// See [`conv`].
-unsafe fn conv_with_im2col(
-    enc: &mut Encoder,
-    options: MatMulOptions,
-    op: &Conv,
-) -> Result<(), GpuError> {
+fn conv_with_im2col(enc: &mut Encoder, options: MatMulOptions, op: &Conv) -> Result<(), GpuError> {
     let &Conv {
         batch,
         groups,
@@ -122,7 +202,5 @@ unsafe fn conv_with_im2col(
             b_batch_strides: [to_u32(matrix_len)?, to_u32(image_len)?, 0],
         },
     };
-    // Safety: The parameters match the size of `columns`. The caller ensures that the
-    // other tensors are valid.
-    unsafe { matmul(enc, options, &product) }
+    matmul(enc, options, &product)
 }

@@ -85,11 +85,17 @@ pub(crate) enum Op {
     /// Position of the element in a dimension of [`Kernel::grid`].
     Position(usize),
 
+    /// Position of the element in a dimension of a matrix.
+    AxisPosition(Axis),
+
     /// Position in the loop with this index, whose extent is a range.
     RangeIndex(usize),
 
     /// An element of the result of [`Kernel::matmul`].
     Product,
+
+    /// An element of the result of [`Kernel::scores`].
+    Scores,
     Unary(UnaryOp, ValueId),
     Binary(BinaryOp, ValueId, ValueId),
 
@@ -129,8 +135,10 @@ impl Op {
             | Op::Row
             | Op::Matrix
             | Op::Position(_)
+            | Op::AxisPosition(_)
             | Op::RangeIndex(_)
             | Op::Product
+            | Op::Scores
             | Op::Load(_)
             | Op::Reduce(_)
             | Op::ReduceRange(_) => vec![],
@@ -174,28 +182,27 @@ pub(crate) enum Extent {
     /// Integers less than a value. Each thread visits all of these.
     Range(ValueId),
 
-    /// Part of an operand of a matrix multiplication with this depth.
-    Operand(Side, Param),
+    /// Part of an operand of a matrix multiplication, whose rows and columns are these axes.
+    Operand([Axis; 2]),
 
     /// The workgroup's tile of the output matrix.
     MatrixTile,
 }
 
-/// An operand of a matrix multiplication.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum Side {
-    /// The dimensions are rows of the output and depth.
-    Left,
-
-    /// The dimensions are depth and columns of the output.
-    Right,
-}
-
-/// A dimension of the output matrix.
+/// A dimension of a matrix.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Axis {
+    /// Rows of the output.
     Row,
+
+    /// Columns of the output.
     Column,
+
+    /// The depth of [`Kernel::matmul`], which has this size.
+    Depth(Param),
+
+    /// The depth of [`Kernel::scores`], which has this size.
+    ScoreDepth(Param),
 }
 
 /// Distance between elements in a dimension.
@@ -216,25 +223,50 @@ pub enum MatrixLayout {
         thread_tile: [usize; 2],
     },
 
-    /// One subgroup computes a tile that consists of 8x8 blocks, using matrix instructions.
-    /// `blocks` is the number of rows and columns of blocks.
+    /// Subgroups compute a tile that consists of 8x8 blocks, using matrix instructions.
     ///
     /// This is only supported by Metal.
-    Blocks { blocks: [usize; 2] },
+    Blocks {
+        /// Number of rows and columns of blocks.
+        blocks: [usize; 2],
+
+        /// Number of subgroups. Each computes the whole tile for part of the depth. Using
+        /// several allows more threads to run at once if the output is small.
+        subgroups: usize,
+
+        /// Only support matrices which can be divided into whole blocks. This makes kernels
+        /// faster. Launches fail if the output is smaller than a tile, or if the depth is not a
+        /// multiple of the size of a block.
+        whole: bool,
+    },
+
+    /// Each thread computes `thread_cols` columns of one row, for part of the depth.
+    ///
+    /// This is for matrices with few rows. Each element of the right operand is used few times,
+    /// so many threads are needed to load them fast enough.
+    SplitDepth {
+        /// Number of columns that each workgroup computes.
+        cols: usize,
+        thread_cols: usize,
+
+        /// Number of threads that the depth is divided between.
+        parts: usize,
+    },
 }
 
 /// Number of rows and columns in the blocks used by [`MatrixLayout::Blocks`].
 pub(crate) const BLOCK: usize = 8;
 
 /// Number of threads in the subgroups used by [`MatrixLayout::Blocks`].
-const SUBGROUP_SIZE: usize = 32;
+pub(crate) const SUBGROUP_SIZE: usize = 32;
 
 impl MatrixLayout {
     /// Return the number of rows and columns that each workgroup computes.
     pub fn tile(self) -> [usize; 2] {
         match self {
             MatrixLayout::Threads { tile, .. } => tile,
-            MatrixLayout::Blocks { blocks } => blocks.map(|n| n * BLOCK),
+            MatrixLayout::Blocks { blocks, .. } => blocks.map(|n| n * BLOCK),
+            MatrixLayout::SplitDepth { cols, .. } => [1, cols],
         }
     }
 
@@ -245,7 +277,12 @@ impl MatrixLayout {
                 tile: [rows, cols],
                 thread_tile: [thread_rows, thread_cols],
             } => (rows / thread_rows) * (cols / thread_cols),
-            MatrixLayout::Blocks { .. } => SUBGROUP_SIZE,
+            MatrixLayout::Blocks { subgroups, .. } => subgroups * SUBGROUP_SIZE,
+            MatrixLayout::SplitDepth {
+                cols,
+                thread_cols,
+                parts,
+            } => cols / thread_cols * parts,
         }
     }
 }
@@ -261,7 +298,7 @@ pub(crate) struct Matrices {
     pub layout: MatrixLayout,
 }
 
-/// A matrix multiplication whose result is a tile of the output matrix.
+/// A matrix multiplication.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MatMul {
     pub depth: Param,
@@ -345,6 +382,10 @@ pub(crate) enum Access {
         /// Coordinates in the grid, and the stride for each.
         outer: Vec<(Coord, Size)>,
 
+        /// Sizes and strides of batch dimensions, innermost first, if the kernel computes
+        /// matrices.
+        batch: Vec<[Param; 2]>,
+
         /// Sizes and strides of the dimensions that the kernel computes positions in.
         dims: Vec<[Size; 2]>,
     },
@@ -358,8 +399,8 @@ pub(crate) enum Access {
 
     /// An operand of a matrix multiplication.
     Operand {
-        side: Side,
-        depth: Param,
+        /// The dimensions of the matrix.
+        axes: [Axis; 2],
 
         /// Index of the first element in the matrix.
         start: ValueId,
@@ -394,7 +435,7 @@ impl Access {
             Access::Grid { .. } | Access::Indexed { .. } | Access::Block { .. } => {
                 Some(Extent::Grid)
             }
-            Access::Operand { side, depth, .. } => Some(Extent::Operand(*side, *depth)),
+            Access::Operand { axes, .. } => Some(Extent::Operand(*axes)),
             Access::Matrix { .. } | Access::Vector(_) => Some(Extent::MatrixTile),
             Access::RowValue | Access::RepeatedValue { .. } => None,
         }
@@ -463,8 +504,26 @@ pub(crate) enum LoopBody {
     Reduce(ReduceOp, ValueId),
     Store(Vec<StoreValue>),
 
-    /// Compute an operand of [`Kernel::matmul`].
+    /// Compute an operand of a matrix multiplication.
     Operand(ValueId),
+
+    /// Compute the left operand of [`Kernel::matmul`] by applying a softmax to each row.
+    Softmax {
+        value: ValueId,
+
+        /// Use zeros for rows where all values are negative infinity, instead of NaNs.
+        flush_nans: bool,
+    },
+}
+
+impl LoopBody {
+    /// Return the value computed for each element of an operand.
+    pub fn operand(&self) -> ValueId {
+        match *self {
+            LoopBody::Operand(value) | LoopBody::Softmax { value, .. } => value,
+            LoopBody::Reduce(..) | LoopBody::Store(_) => unreachable!("loop is not an operand"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,7 +558,12 @@ pub struct Kernel {
 
     /// The matrices that the kernel computes, if each workgroup computes a tile of a matrix.
     pub(crate) matrices: Option<Matrices>,
+
+    /// Computes a tile of the output matrix.
     pub(crate) matmul: Option<MatMul>,
+
+    /// Computes values that the left operand of `matmul` is calculated from.
+    pub(crate) scores: Option<MatMul>,
 }
 
 /// Types of values in kernels.
@@ -535,11 +599,15 @@ impl Kernel {
                 Literal::U32(_) => ValueType::U32,
                 Literal::Bool(_) => ValueType::Bool,
             },
-            Op::Size(_) | Op::Row | Op::Matrix | Op::Position(_) | Op::RangeIndex(_) => {
-                ValueType::U32
-            }
+            Op::Size(_)
+            | Op::Row
+            | Op::Matrix
+            | Op::Position(_)
+            | Op::AxisPosition(_)
+            | Op::RangeIndex(_) => ValueType::U32,
             Op::FloatParam(_)
             | Op::Product
+            | Op::Scores
             | Op::MulAdd(..)
             | Op::Reduce(_)
             | Op::ReduceRange(_) => ValueType::F32,
@@ -607,12 +675,14 @@ impl Kernel {
                         uses[id].push(Some(index));
                     }
                 }
-                Op::Product => {
-                    let matmul = self.matmul.as_ref().expect("kernel has no matmul");
+                Op::Product | Op::Scores => {
+                    let matmul = match value.op {
+                        Op::Product => &self.matmul,
+                        _ => &self.scores,
+                    };
+                    let matmul = matmul.as_ref().expect("kernel has no matmul");
                     for index in [matmul.left, matmul.right] {
-                        if let LoopBody::Operand(id) = self.loops[index].body {
-                            uses[id].push(Some(index));
-                        }
+                        uses[self.loops[index].body.operand()].push(Some(index));
                     }
                 }
                 _ => {}
@@ -638,7 +708,10 @@ impl Kernel {
     /// If the position is outside of the input, the first element is loaded and then replaced.
     /// This is faster in loops, but slower for kernels which load many separate elements.
     pub(crate) fn is_branch_free(&self, load: &Value) -> bool {
-        (load.parent).is_some_and(|parent| matches!(self.loops[parent].extent, Extent::Range(_)))
+        load.parent.is_some_and(|parent| {
+            let extent = self.loops[parent].extent;
+            matches!(extent, Extent::Range(_) | Extent::Operand(_))
+        })
     }
 
     /// Return how elements of an input are loaded.

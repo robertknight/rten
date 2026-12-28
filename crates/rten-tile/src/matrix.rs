@@ -1,10 +1,12 @@
 //! Types for writing kernels that compute matrices.
 
+use crate::indexed::IndexedInput;
 use crate::ir::{
     Access, Axis, BLOCK, Extent, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param,
-    Side, Stride,
+    SUBGROUP_SIZE, Stride, ValueId,
 };
-use crate::record::{Chunk, Group, Input, Kind, Output, Scalar, Tile, zip_dims};
+use crate::record::{Chunk, Element, Group, Input, Kind, Output, Scalar, Tile, zip_dims};
+use crate::size::Size;
 
 impl Group {
     /// Declare that the kernel computes a batch of matrices, which are divided into tiles.
@@ -19,14 +21,25 @@ impl Group {
         layout: MatrixLayout,
     ) -> MatrixGrid<'_> {
         self.set_kind(Kind::Matrices);
-        if let MatrixLayout::Threads { tile, thread_tile } = layout {
-            let is_divisible = |[size, thread_size]: [usize; 2]| {
-                thread_size > 0 && thread_size.is_multiple_of(4) && size.is_multiple_of(thread_size)
-            };
-            assert!(
-                (0..2).all(|dim| is_divisible([tile[dim], thread_tile[dim]])),
-                "tile sizes must be multiples of thread tile sizes, which must be multiples of 4"
-            );
+        match layout {
+            MatrixLayout::Threads { tile, thread_tile } => {
+                let is_divisible = |[size, thread_size]: [usize; 2]| {
+                    thread_size > 0
+                        && thread_size.is_multiple_of(4)
+                        && size.is_multiple_of(thread_size)
+                };
+                assert!(
+                    (0..2).all(|dim| is_divisible([tile[dim], thread_tile[dim]])),
+                    "tile sizes must be multiples of thread tile sizes, which must be multiples of 4"
+                );
+            }
+            MatrixLayout::SplitDepth {
+                cols, thread_cols, ..
+            } => assert!(
+                thread_cols > 0 && cols.is_multiple_of(thread_cols),
+                "number of columns must be a multiple of the number for each thread"
+            ),
+            MatrixLayout::Blocks { .. } => {}
         }
         let is_valid_size = |size| (1..=MAX_LANES).contains(&size);
         assert!(
@@ -46,6 +59,17 @@ impl Group {
             cols,
             layout,
         }
+    }
+
+    /// Return the position of the current element in a dimension of a matrix.
+    fn axis_position(&self, chunk: Chunk, axis: Axis) -> Tile<'_, u32> {
+        let axes = match chunk.extent {
+            Extent::Operand(axes) => axes,
+            Extent::MatrixTile => [Axis::Row, Axis::Column],
+            _ => unreachable!("chunk is not part of a matrix"),
+        };
+        assert!(axes.contains(&axis), "chunk doesn't have this dimension");
+        self.tile(Op::AxisPosition(axis))
     }
 }
 
@@ -74,7 +98,8 @@ impl<'g> MatrixGrid<'g> {
         strides: [Stride; 2],
         batch_strides: [Param; N],
     ) -> Input<'g> {
-        self.operand(name, Side::Left, depth, strides, &batch_strides)
+        let axes = [Axis::Row, Axis::Depth(depth)];
+        self.operand(name, axes, strides, &batch_strides)
     }
 
     /// Declare the right operand of a matrix multiplication, which has `depth` rows.
@@ -87,36 +112,66 @@ impl<'g> MatrixGrid<'g> {
         strides: [Stride; 2],
         batch_strides: [Param; N],
     ) -> Input<'g> {
-        self.operand(name, Side::Right, depth, strides, &batch_strides)
+        let axes = [Axis::Depth(depth), Axis::Column];
+        self.operand(name, axes, strides, &batch_strides)
     }
 
     fn operand(
         self,
         name: &'static str,
-        side: Side,
-        depth: Param,
+        axes: [Axis; 2],
         strides: [Stride; 2],
         batch_strides: &[Param],
     ) -> Input<'g> {
-        let matrices = self.group.matrices.borrow();
-        let batch_shape = &matrices.as_ref().unwrap().batch_shape;
-        assert_eq!(
-            batch_shape.len(),
-            batch_strides.len(),
-            "batch shape and strides have different lengths"
-        );
-        let batch = zip_dims(batch_shape, batch_strides);
-        let start = self.group.outer_start(self.index(), &batch).id;
+        let (start, batch) = self.batch_start(batch_strides);
         self.group.add_input(
             name,
             Access::Operand {
-                side,
-                depth,
-                start,
+                axes,
+                start: start.id,
                 strides,
                 batch,
             },
         )
+    }
+
+    /// Return the index of the first element of an input that the workgroup's matrix uses, and
+    /// the sizes and strides of batch dimensions.
+    fn batch_start(self, strides: &[Param]) -> (Scalar<'g, u32>, Vec<[Param; 2]>) {
+        let matrices = self.group.matrices.borrow();
+        let batch_shape = &matrices.as_ref().unwrap().batch_shape;
+        assert_eq!(
+            batch_shape.len(),
+            strides.len(),
+            "batch shape and strides have different lengths"
+        );
+        let batch = zip_dims(batch_shape, strides);
+        (self.group.outer_start(self.index(), &batch), batch)
+    }
+
+    /// Declare an input whose elements are loaded from positions that the kernel computes, for
+    /// use in operands of matrix multiplications.
+    ///
+    /// `dims` contains the sizes and strides of the dimensions that the kernel provides
+    /// positions in.
+    pub fn indexed_input<T: Element, const N: usize, const M: usize>(
+        self,
+        name: &'static str,
+        batch_strides: [Param; N],
+        dims: [[Size; 2]; M],
+    ) -> IndexedInput<'g, T, M> {
+        let (start, batch) = self.batch_start(&batch_strides);
+        let access = Access::Indexed {
+            outer: Vec::new(),
+            batch,
+            dims: dims.map(|dim| dim.map(Size::known)).to_vec(),
+        };
+        IndexedInput {
+            input: self.group.add_input(name, access),
+            start: Some(start),
+            outer: Vec::new(),
+            dims,
+        }
     }
 
     /// Declare a contiguous input which has the same shape as the output.
@@ -147,21 +202,30 @@ impl<'g> MatrixGrid<'g> {
         Access::Matrix { start }
     }
 
-    /// Divide the depth of a matrix multiplication into steps which have a given size.
+    /// Return the column of the output that contains the current element.
+    pub fn column(self, chunk: Chunk) -> Tile<'g, u32> {
+        self.group.axis_position(chunk, Axis::Column)
+    }
+
+    /// Describe a matrix with a row for each row of the output and `cols` columns, which is
+    /// the product of matrices with the given depth.
     ///
-    /// Panics if the size is not supported by the grid's layout.
-    pub fn depth_steps(self, depth: Param, size: usize) -> DepthSteps<'g> {
-        match self.layout {
-            MatrixLayout::Threads { .. } => {
-                assert!((1..=MAX_LANES).contains(&size), "invalid depth step");
-            }
-            MatrixLayout::Blocks { .. } => {
-                assert_eq!(size, BLOCK, "depth step must be the size of a block");
-            }
+    /// The left operand of the kernel's matrix multiplication can be calculated from this. See
+    /// [`DepthStep::softmax`].
+    pub fn scores(self, cols: Param, depth: Param) -> ScoreMatrix<'g> {
+        ScoreMatrix {
+            grid: self,
+            cols,
+            depth,
         }
+    }
+
+    /// Divide the depth of a matrix multiplication into steps which have a given size.
+    pub fn depth_steps(self, depth: Param, size: usize) -> DepthSteps<'g> {
         DepthSteps {
             grid: self,
-            depth,
+            axis: Axis::Depth(depth),
+            cols: Axis::Column,
             size,
         }
     }
@@ -172,11 +236,48 @@ impl<'g> MatrixGrid<'g> {
     }
 }
 
+/// A matrix which is used to compute the left operand of a matrix multiplication.
+///
+/// See [`MatrixGrid::scores`].
+#[derive(Copy, Clone)]
+pub struct ScoreMatrix<'g> {
+    grid: MatrixGrid<'g>,
+    cols: Param,
+    depth: Param,
+}
+
+impl<'g> ScoreMatrix<'g> {
+    /// Declare the left operand. See [`MatrixGrid::left_input`].
+    pub fn left_input<const N: usize>(
+        self,
+        name: &'static str,
+        strides: [Stride; 2],
+        batch_strides: [Param; N],
+    ) -> Input<'g> {
+        let axes = [Axis::Row, Axis::ScoreDepth(self.depth)];
+        self.grid.operand(name, axes, strides, &batch_strides)
+    }
+
+    /// Declare the right operand. See [`MatrixGrid::right_input`].
+    pub fn right_input<const N: usize>(
+        self,
+        name: &'static str,
+        strides: [Stride; 2],
+        batch_strides: [Param; N],
+    ) -> Input<'g> {
+        let axes = [Axis::ScoreDepth(self.depth), Axis::Depth(self.cols)];
+        self.grid.operand(name, axes, strides, &batch_strides)
+    }
+}
+
 /// The depth dimension of a matrix multiplication, divided into steps.
 #[derive(Copy, Clone)]
 pub struct DepthSteps<'g> {
     grid: MatrixGrid<'g>,
-    depth: Param,
+    axis: Axis,
+
+    /// Columns of the right operand.
+    cols: Axis,
     size: usize,
 }
 
@@ -184,28 +285,70 @@ impl<'g> DepthSteps<'g> {
     /// Return the sum of the products that `f` returns for each step.
     ///
     /// This is a tile of the output of a matrix multiplication.
+    ///
+    /// Panics if the grid's layout doesn't support the size of the steps.
     pub fn sum(self, f: impl FnOnce(DepthStep<'g>) -> StepProduct) -> Product<'g> {
         let group = self.grid.group;
-        let StepProduct { left, right } = f(DepthStep(self));
-        for (side, index) in [(Side::Left, left.index), (Side::Right, right.index)] {
-            let extent = group.loops.borrow().get(index).map(|info| info.extent);
-            assert_eq!(
-                extent,
-                Some(Extent::Operand(side, self.depth)),
-                "operand was not created by this step"
-            );
-        }
-        let previous = group.matmul.borrow_mut().replace(MatMul {
-            depth: self.depth,
-            depth_step: self.size,
-            left: left.index,
-            right: right.index,
-        });
+        let product = f(DepthStep(self));
+        let matmul = self.matmul(product);
+        let is_softmax = {
+            let loops = group.loops.borrow();
+            matches!(loops[matmul.left].body, LoopBody::Softmax { .. })
+        };
+        assert!(
+            is_softmax || group.scores.borrow().is_none(),
+            "scores can only be used by a softmax"
+        );
+        let previous = group.matmul.borrow_mut().replace(matmul);
         assert!(
             previous.is_none(),
             "kernels can only have one matrix multiplication"
         );
         Product { group }
+    }
+
+    /// Return the matrix multiplication for a product.
+    fn matmul(self, StepProduct { left, right }: StepProduct) -> MatMul {
+        let loops = self.grid.group.loops.borrow();
+        for (index, axes) in [
+            (left.index, [Axis::Row, self.axis]),
+            (right.index, [self.axis, self.cols]),
+        ] {
+            assert_eq!(
+                loops.get(index).map(|info| info.extent),
+                Some(Extent::Operand(axes)),
+                "operand was not created by this step"
+            );
+        }
+        let is_softmax = matches!(loops[left.index].body, LoopBody::Softmax { .. });
+        let is_supported = match self.grid.layout {
+            // The scores for each step must have the same size as a tile.
+            MatrixLayout::Threads { tile, .. } if is_softmax => self.size == tile[1],
+            MatrixLayout::Threads { .. } => (1..=MAX_LANES).contains(&self.size),
+            // An equal number of threads process each row of the scores.
+            MatrixLayout::Blocks {
+                blocks: [rows, _],
+                subgroups,
+                ..
+            } if is_softmax => {
+                self.size > 0
+                    && self.size.is_multiple_of(SUBGROUP_SIZE)
+                    && SUBGROUP_SIZE.is_multiple_of(rows * BLOCK)
+                    && subgroups == 1
+            }
+            MatrixLayout::Blocks { .. } => self.size == BLOCK,
+            MatrixLayout::SplitDepth { .. } => !is_softmax && self.size == 1,
+        };
+        assert!(is_supported, "depth step is not supported by the layout");
+        let (Axis::Depth(depth) | Axis::ScoreDepth(depth)) = self.axis else {
+            unreachable!("axis is not a depth");
+        };
+        MatMul {
+            depth,
+            depth_step: self.size,
+            left: left.index,
+            right: right.index,
+        }
     }
 }
 
@@ -219,26 +362,104 @@ impl<'g> DepthStep<'g> {
     ///
     /// `f` returns the elements for each chunk. Elements outside of the matrix are zero.
     pub fn pack_left(self, f: impl FnOnce(Chunk) -> Tile<'g, f32>) -> LeftTile {
+        let axes = [Axis::Row, self.0.axis];
         LeftTile {
-            index: self.pack(Side::Left, f),
+            index: self.pack(axes, LoopBody::Operand, f),
         }
     }
 
     /// Load part of the right operand. See [`pack_left`](Self::pack_left).
+    ///
+    /// If the kernel uses [`scores`](Self::scores), their right operand has the same columns as
+    /// the scores.
     pub fn pack_right(self, f: impl FnOnce(Chunk) -> Tile<'g, f32>) -> RightTile {
+        let axes = [self.0.axis, self.0.cols];
         RightTile {
-            index: self.pack(Side::Right, f),
+            index: self.pack(axes, LoopBody::Operand, f),
         }
     }
 
-    fn pack(self, side: Side, f: impl FnOnce(Chunk) -> Tile<'g, f32>) -> usize {
-        let DepthSteps { grid, depth, .. } = self.0;
-        let group = grid.group;
-        group.record_loop(Extent::Operand(side, depth), |chunk| {
+    /// Compute the elements of `matrix` which are in the same columns as this step.
+    ///
+    /// The depth of the matrix multiplication is divided into steps with size `depth_step`. `f`
+    /// returns the product for each one.
+    pub fn scores(
+        self,
+        matrix: ScoreMatrix<'g>,
+        depth_step: usize,
+        f: impl FnOnce(DepthStep<'g>) -> StepProduct,
+    ) -> Scores<'g> {
+        let DepthSteps { grid, axis, .. } = self.0;
+        assert_eq!(
+            axis,
+            Axis::Depth(matrix.cols),
+            "scores have a different number of columns"
+        );
+        let steps = DepthSteps {
+            grid,
+            axis: Axis::ScoreDepth(matrix.depth),
+            cols: axis,
+            size: depth_step,
+        };
+        let matmul = steps.matmul(f(DepthStep(steps)));
+        let previous = grid.group.scores.borrow_mut().replace(matmul);
+        assert!(previous.is_none(), "kernels can only compute scores once");
+        Scores {
+            group: grid.group,
+            axis,
+        }
+    }
+
+    /// Compute part of the left operand by applying a softmax to the values that `f` returns.
+    ///
+    /// The softmax is applied to each whole row, not only the part in this step. If all values
+    /// in a row are negative infinity, the row of the output is zero if `flush_nans` is true, or
+    /// NaN otherwise.
+    pub fn softmax(self, flush_nans: bool, f: impl FnOnce(Chunk) -> Tile<'g, f32>) -> LeftTile {
+        let axes = [Axis::Row, self.0.axis];
+        let body = |value| LoopBody::Softmax { value, flush_nans };
+        LeftTile {
+            index: self.pack(axes, body, f),
+        }
+    }
+
+    /// Return the position in the depth dimension of the current element.
+    pub fn position(self, chunk: Chunk) -> Tile<'g, u32> {
+        self.0.grid.group.axis_position(chunk, self.0.axis)
+    }
+
+    fn pack(
+        self,
+        axes: [Axis; 2],
+        body: impl FnOnce(ValueId) -> LoopBody,
+        f: impl FnOnce(Chunk) -> Tile<'g, f32>,
+    ) -> usize {
+        let group = self.0.grid.group;
+        group.record_loop(Extent::Operand(axes), |chunk| {
             let tile = f(chunk);
             group.check_scope(tile.id);
-            LoopBody::Operand(tile.id)
+            body(tile.id)
         })
+    }
+}
+
+/// Part of a [`ScoreMatrix`].
+#[derive(Copy, Clone)]
+pub struct Scores<'g> {
+    group: &'g Group,
+    axis: Axis,
+}
+
+impl<'g> Scores<'g> {
+    /// Return the elements for a chunk of the left operand of the kernel's matrix
+    /// multiplication.
+    pub fn load(self, chunk: Chunk) -> Tile<'g, f32> {
+        assert_eq!(
+            chunk.extent,
+            Extent::Operand([Axis::Row, self.axis]),
+            "scores and chunk have different shapes"
+        );
+        self.group.tile(Op::Scores)
     }
 }
 
@@ -291,7 +512,11 @@ mod tests {
         tile: [8, 16],
         thread_tile: [4, 8],
     };
-    const BLOCKS: MatrixLayout = MatrixLayout::Blocks { blocks: [1, 2] };
+    const BLOCKS: MatrixLayout = MatrixLayout::Blocks {
+        blocks: [1, 2],
+        subgroups: 1,
+        whole: false,
+    };
 
     /// Compute `(a + 1) @ b + bias`.
     fn matmul(g: &Group, layout: MatrixLayout) {
@@ -361,6 +586,106 @@ mod tests {
             let err = run(&a, &b, LaunchGrid::Tiles([2, 3, batch])).unwrap_err();
             assert!(err.contains("doesn't match"), "{err}");
         }
+    }
+
+    #[test]
+    fn test_split_depth() {
+        // Each layout computes the same result, so only check how this one is translated.
+        let layout = MatrixLayout::SplitDepth {
+            cols: 16,
+            thread_cols: 4,
+            parts: 8,
+        };
+        let kernel = Kernel::record(|g| {
+            let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| g.param(name));
+            let grid = g.matrices([rows, cols], [], layout);
+            let a = grid.left_input("a", depth, [Stride::Param(depth), Stride::One], []);
+            let b = grid.right_input("b", depth, [Stride::Param(cols), Stride::One], []);
+            let out = grid.output("result");
+            let product = grid.depth_steps(depth, 1).sum(|step| {
+                let a = step.pack_left(|c| a.load(c));
+                a.matmul(step.pack_right(|c| b.load(c)))
+            });
+            grid.for_each(|c| out.store(c, product.load(c)));
+        });
+        assert_eq!(kernel.tile_threads(), Some(32));
+        for language in [Language::Metal, Language::Cuda] {
+            let source = kernel.write(language, "matmul", "Params").unwrap();
+            assert!(source.contains("load4(b_data"), "{source}");
+        }
+    }
+
+    /// Compute `softmax(q @ k + bias) @ v`, where `k` is loaded from computed positions.
+    fn attention(g: &Group, layout: MatrixLayout, key_step: usize, flush_nans: bool) {
+        let [rows, cols, keys, depth] = ["rows", "cols", "keys", "depth"].map(|name| g.param(name));
+        let grid = g.matrices([rows, cols], [], layout);
+        let score_matrix = grid.scores(keys, depth);
+        let strides = |cols| [Stride::Param(cols), Stride::One];
+        let q = score_matrix.left_input("q", strides(depth), []);
+        let k = grid.indexed_input(
+            "k",
+            [],
+            [[depth.into(), keys.into()], [keys.into(), 1.into()]],
+        );
+        let v = grid.right_input("v", keys, strides(cols), []);
+        let bias = grid.left_input("bias", keys, strides(keys), []);
+        let out = grid.output("result");
+        let product = grid.depth_steps(keys, key_step).sum(|step| {
+            let scores = step.scores(score_matrix, 8, |score_step| {
+                let q = score_step.pack_left(|c| q.load(c));
+                q.matmul(
+                    score_step
+                        .pack_right(|c| k.load_or([score_step.position(c), step.position(c)], 0.0)),
+                )
+            });
+            let weights = step.softmax(flush_nans, |c| scores.load(c) + bias.load(c));
+            weights.matmul(step.pack_right(|c| v.load(c)))
+        });
+        grid.for_each(|c| out.store(c, product.load(c)));
+    }
+
+    #[test]
+    fn test_softmax() {
+        const NEG_INF: f32 = f32::NEG_INFINITY;
+        let threads = MatrixLayout::Threads {
+            tile: [8, 16],
+            thread_tile: [4, 4],
+        };
+        let run = |layout, key_step, flush_nans| {
+            let kernel = Kernel::record(|g| attention(g, layout, key_step, flush_nans));
+            for language in [Language::Metal, Language::Cuda] {
+                let is_supported = language == Language::Metal || layout == threads;
+                let source = kernel.write(language, "attention", "Params");
+                assert_eq!(source.is_ok(), is_supported, "{source:?}");
+            }
+            let params = [
+                ("rows", &[2][..]),
+                ("cols", &[1]),
+                ("keys", &[3]),
+                ("depth", &[1]),
+            ];
+            let inputs = [
+                ("q", &[1., 2.][..]),
+                ("k", &[0., 1000., 1000.]),
+                ("v", &[1., 2., 4.]),
+                // The first row only uses the last two keys, and the second is masked.
+                ("bias", &[0., 0., 0., NEG_INF, NEG_INF, NEG_INF]),
+            ];
+            let mut result = [0.; 2];
+            let mut buffers = Buffers::new(inputs, ("result", &mut result));
+            (kernel.run(&params, &mut buffers, LaunchGrid::Tiles([1, 1, 1]), 4)).map(|_| result)
+        };
+
+        assert_eq!(run(threads, 16, true).unwrap(), [3., 0.]);
+        assert!(run(threads, 16, false).unwrap()[1].is_nan());
+        let blocks = |whole| MatrixLayout::Blocks {
+            blocks: [2, 1],
+            subgroups: 1,
+            whole,
+        };
+        assert_eq!(run(blocks(false), 32, true).unwrap(), [3., 0.]);
+        let err = run(blocks(true), 32, true).unwrap_err();
+        assert!(err.contains("whole blocks"), "{err}");
     }
 
     #[test]

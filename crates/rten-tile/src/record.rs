@@ -69,6 +69,7 @@ pub struct Group {
     pub(crate) splits: RefCell<Vec<Split>>,
     pub(crate) matrices: RefCell<Option<Matrices>>,
     pub(crate) matmul: RefCell<Option<MatMul>>,
+    pub(crate) scores: RefCell<Option<MatMul>>,
 
     /// What each workgroup computes.
     kind: Cell<Option<Kind>>,
@@ -104,6 +105,7 @@ impl Kernel {
             divisors: Vec::new(),
             matrices: group.matrices.into_inner(),
             matmul: group.matmul.into_inner(),
+            scores: group.scores.into_inner(),
         };
         let uses = kernel.find_uses();
         let mut divisors = Vec::new();

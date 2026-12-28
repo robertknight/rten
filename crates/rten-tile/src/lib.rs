@@ -56,6 +56,14 @@
 //!   given by the thread's [`Coord`]s, so that blocks don't overlap.
 //! - Loops within each thread, using [`Group::sum_over`] and [`Group::max_over`].
 //!
+//! Operands of matrix multiplications can also be loaded from an [`IndexedInput`]. See
+//! [`MatrixGrid::indexed_input`].
+//!
+//! # Attention
+//!
+//! The left operand of a matrix multiplication can be the result of applying a softmax to the
+//! product of two other matrices. See [`DepthStep::softmax`].
+//!
 //! # Guarantees
 //!
 //! - The result doesn't depend on the number of lanes, except for rounding.
@@ -76,7 +84,10 @@ mod source;
 pub use indexed::{BlockOutput, IndexedInput};
 pub use interpreter::{Buffers, InputData, LaunchGrid, Params};
 pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Param, Stride};
-pub use matrix::{DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, StepProduct};
+pub use matrix::{
+    DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, ScoreMatrix, Scores,
+    StepProduct,
+};
 pub use record::{
     Chunk, Chunks, Element, Grid, Group, Input, InputValue, IntoTile, Number, Output, OutputValue,
     Scalar, Tile,

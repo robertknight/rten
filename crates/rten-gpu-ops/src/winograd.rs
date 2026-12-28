@@ -145,9 +145,7 @@ pub(crate) fn conv_winograd(
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
         enc.dispatch(&WinogradInput, &[op.input], input, &params, input_grid)?;
-        // Safety: The tensors have a matrix for each of the 36 elements in a tile, whose size is
-        // at least the number of channels multiplied by `n_tiles`.
-        unsafe { matmul(enc, options, &product) }?;
+        matmul(enc, options, &product)?;
         let inputs = [products, bias, addend];
         enc.dispatch(&transform_output, &inputs, op.out, &params, output_grid)?;
     }

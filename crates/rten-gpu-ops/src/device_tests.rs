@@ -35,6 +35,12 @@ fn tile_matmuls() -> &'static [TileMatMul] {
     }
 }
 
+/// Return the default for the device, which is `None`, and the methods that use tile kernels.
+fn matmul_methods() -> impl Iterator<Item = Option<MatMulMethod>> {
+    let tiles = tile_matmuls().iter().copied().map(MatMulMethod::Tiles);
+    [None].into_iter().chain(tiles.map(Some))
+}
+
 /// Return all combinations of items from two lists.
 fn pairs<A: Clone, B: Clone>(a: &[A], b: &[B]) -> Vec<(A, B)> {
     a.iter()
@@ -1173,7 +1179,12 @@ fn test_attention() {
             keys: 32,
             ..default
         },
-        // Sizes which are too small, or not supported.
+        // Columns which don't fill a shared tile.
+        Case {
+            depth: 48,
+            ..default
+        },
+        // Sizes which are too small, or not supported by all methods.
         Case { rows: 7, ..default },
         Case { keys: 9, ..default },
         Case {
@@ -1242,24 +1253,33 @@ fn test_attention() {
             device.tensor(&data, &shape).unwrap()
         });
 
-        let result = eval(device, |enc| {
-            let scores = enc.matmul(&q, &k, scale)?;
-            let weights = enc.softmax_overwrite(&scores, bias.as_ref(), flush_nans)?;
-            enc.matmul_overwrite(&weights, &v, 0.5)
-        });
         let expected = eval(device, |enc| {
             let scores = enc.matmul(&q, &k, scale)?;
             let weights = enc.softmax(&scores, bias.as_ref(), flush_nans)?;
             enc.matmul(&weights, &v, 0.5)
         });
-        let (result, expected) = (result.unwrap(), expected.unwrap());
+        let expected = expected.unwrap();
         assert_eq!(expected.iter().any(|x| x.is_nan()), mask_row && !flush_nans);
-        assert_eq!(result.len(), expected.len());
-        for (i, (x, y)) in result.iter().zip(&expected).enumerate() {
-            assert!(
-                (x - y).abs() < 1e-4 || (x.is_nan() && y.is_nan()),
-                "{case:?} index {i}: {x} vs {y}"
-            );
+        let shared = MatMulMethod::Tiles(TileMatMul::Shared);
+        for method in matmul_methods() {
+            // Metal doesn't have enough shared memory for this.
+            if device.language() == Some(Language::Metal) && method == Some(shared) {
+                continue;
+            }
+            let result = eval(device, |enc| {
+                set_matmul_method(enc, method);
+                let scores = enc.matmul(&q, &k, scale)?;
+                let weights = enc.softmax_overwrite(&scores, bias.as_ref(), flush_nans)?;
+                enc.matmul_overwrite(&weights, &v, 0.5)
+            });
+            let result = result.unwrap();
+            assert_eq!(result.len(), expected.len());
+            for (i, (x, y)) in result.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-4 || (x.is_nan() && y.is_nan()),
+                    "{case:?} {method:?} index {i}: {x} vs {y}"
+                );
+            }
         }
 
         // Use the weights for something else after combining the first two operations.
@@ -1558,7 +1578,7 @@ fn test_empty_outputs() {
             },
         };
         // Safety: The output is empty.
-        unsafe { matmul(&mut encoder, options, &op) }.unwrap();
+        matmul(&mut encoder, options, &op).unwrap();
     }
 
     for [batch, out_channels, out_h] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
@@ -1590,7 +1610,7 @@ fn test_empty_outputs() {
             },
         };
         // Safety: The output is empty.
-        unsafe { conv(&mut encoder, options, &op) }.unwrap();
+        conv(&mut encoder, options, &op).unwrap();
     }
 
     let mut data: Vec<f32> = Vec::new();
@@ -1734,12 +1754,15 @@ fn test_conv() {
             bias_data,
             &window,
         );
-        let result = eval(device, |enc| {
-            let bias = use_bias.then_some(&bias);
-            enc.conv(&x, &weights, bias, case.groups, &window)
-        });
-        let diff = max_diff(&result.unwrap(), &expected);
-        assert!(diff < 1e-4, "{case:?} bias {use_bias}: {diff}");
+        for method in matmul_methods() {
+            let result = eval(device, |enc| {
+                set_matmul_method(enc, method);
+                let bias = use_bias.then_some(&bias);
+                enc.conv(&x, &weights, bias, case.groups, &window)
+            });
+            let diff = max_diff(&result.unwrap(), &expected);
+            assert!(diff < 1e-4, "{case:?} {method:?} bias {use_bias}: {diff}");
+        }
     });
 
     // The bias must have an element for each output channel.

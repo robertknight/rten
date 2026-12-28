@@ -5,9 +5,7 @@ use rten_gpu::{Encoder, GpuError, Grid, Tensor};
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::kernels::binary_params;
-use crate::matmul::{MatMul, MatMulBias, MatMulOptions, matmul};
-use crate::metal;
-use crate::metal::Attention;
+use crate::matmul::{Attention, MatMul, MatMulBias, MatMulOptions, attention, matmul};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tiles::{Binary, DepthwiseConv, ElementwiseParams, Softmax, SoftmaxParams};
 
@@ -265,154 +263,151 @@ impl PendingOp {
     /// Record the kernels for this operation.
     pub fn record(&self, enc: &mut Encoder, options: MatMulOptions) -> Result<(), GpuError> {
         let (out, activation) = (&self.out, self.activation);
-        // Safety: `PendingOp`s are only created with parameters that are valid for the tensors.
-        unsafe {
-            match &self.computation {
-                Computation::AttentionWeights {
-                    scores: ScoreInputs { q, k, params },
-                    bias,
-                    op,
-                    params: softmax_params,
-                    grid,
-                } => {
-                    let score_op = MatMul {
-                        a: q,
-                        b: k,
-                        out,
-                        bias: None,
-                        addend: None,
-                        activation: UnaryOp::Identity,
-                        params: *params,
-                    };
-                    matmul(enc, options, &score_op)?;
-                    // Each thread reads elements before it overwrites them, and doesn't access
-                    // elements that other threads write to.
-                    let bias = bias.as_ref().unwrap_or(out);
-                    enc.dispatch_in_place(op, &[out, bias], out, softmax_params, *grid)
-                }
-                Computation::Attention {
+        match &self.computation {
+            Computation::AttentionWeights {
+                scores: ScoreInputs { q, k, params },
+                bias,
+                op,
+                params: softmax_params,
+                grid,
+            } => {
+                let score_op = MatMul {
+                    a: q,
+                    b: k,
+                    out,
+                    bias: None,
+                    addend: None,
+                    activation: UnaryOp::Identity,
+                    params: *params,
+                };
+                matmul(enc, options, &score_op)?;
+                let bias = bias.as_ref().unwrap_or(out);
+                // Safety: Each group of threads reads elements of one row before it
+                // overwrites them.
+                unsafe { enc.dispatch_in_place(op, &[out, bias], out, softmax_params, *grid) }
+            }
+            Computation::Attention {
+                q,
+                k,
+                v,
+                bias,
+                flush_nans,
+                params,
+            } => {
+                let op = Attention {
                     q,
                     k,
                     v,
-                    bias,
-                    flush_nans,
-                    params,
-                } => {
-                    let op = Attention {
-                        q,
-                        k,
-                        v,
-                        out,
-                        bias: bias.as_ref(),
-                        flush_nans: *flush_nans,
-                        params: *params,
-                    };
-                    metal::attention(enc, &op)
-                }
-                Computation::Binary {
-                    op,
-                    a,
-                    b,
-                    params,
-                    grid,
-                } => {
-                    let params = ElementwiseParams {
-                        args: activation.args(),
-                        ..*params
-                    };
-                    let binary = Binary {
-                        op: *op,
-                        activation: UnaryFn(activation),
-                    };
-                    enc.dispatch(&binary, &[a, b], out, &params, *grid)
-                }
-                Computation::Conv {
+                    out,
+                    bias: bias.as_ref(),
+                    flush_nans: *flush_nans,
+                    params: *params,
+                };
+                attention(enc, options, &op)
+            }
+            Computation::Binary {
+                op,
+                a,
+                b,
+                params,
+                grid,
+            } => {
+                let params = ElementwiseParams {
+                    args: activation.args(),
+                    ..*params
+                };
+                let binary = Binary {
+                    op: *op,
+                    activation: UnaryFn(activation),
+                };
+                enc.dispatch(&binary, &[a, b], out, &params, *grid)
+            }
+            Computation::Conv {
+                input,
+                weights,
+                bias,
+                addend,
+                batch,
+                groups,
+                params,
+            } => {
+                let op = Conv {
                     input,
                     weights,
-                    bias,
-                    addend,
-                    batch,
-                    groups,
-                    params,
-                } => {
-                    let op = Conv {
-                        input,
-                        weights,
-                        out,
-                        bias: bias.as_ref(),
-                        addend: addend.as_ref(),
-                        activation,
-                        batch: *batch,
-                        groups: *groups,
-                        params: *params,
-                    };
-                    conv(enc, options, &op)
-                }
-                Computation::ConvDepthwise {
-                    input,
-                    weights,
-                    bias,
-                    tiled_kernel,
-                    params,
-                    grid,
-                } => {
-                    let kernel = DepthwiseConv {
-                        tiled_kernel: *tiled_kernel,
-                        has_bias: bias.is_some(),
-                        activation: UnaryFn(activation),
-                    };
-                    let params = WindowParams {
-                        args: activation.args(),
-                        ..*params
-                    };
-                    // Pass any tensor in place of the bias if there isn't one.
-                    let bias = bias.as_ref().unwrap_or(input);
-                    enc.dispatch(&kernel, &[input, weights, bias], out, &params, *grid)
-                }
-                Computation::MatMul {
+                    out,
+                    bias: bias.as_ref(),
+                    addend: addend.as_ref(),
+                    activation,
+                    batch: *batch,
+                    groups: *groups,
+                    params: *params,
+                };
+                conv(enc, options, &op)
+            }
+            Computation::ConvDepthwise {
+                input,
+                weights,
+                bias,
+                tiled_kernel,
+                params,
+                grid,
+            } => {
+                let kernel = DepthwiseConv {
+                    tiled_kernel: *tiled_kernel,
+                    has_bias: bias.is_some(),
+                    activation: UnaryFn(activation),
+                };
+                let params = WindowParams {
+                    args: activation.args(),
+                    ..*params
+                };
+                // Pass any tensor in place of the bias if there isn't one.
+                let bias = bias.as_ref().unwrap_or(input);
+                enc.dispatch(&kernel, &[input, weights, bias], out, &params, *grid)
+            }
+            Computation::MatMul {
+                a,
+                b,
+                bias,
+                addend,
+                params,
+            } => {
+                // A mask which was not combined with a softmax must be added separately.
+                let (contiguous_addend, mask) = match addend {
+                    Some(addend) if !addend.is_contiguous() => (None, Some(addend)),
+                    addend => (addend.as_ref(), None),
+                };
+                let op = MatMul {
                     a,
                     b,
-                    bias,
-                    addend,
-                    params,
-                } => {
-                    // A mask which was not combined with a softmax must be added separately.
-                    let (contiguous_addend, mask) = match addend {
-                        Some(addend) if !addend.is_contiguous() => (None, Some(addend)),
-                        addend => (addend.as_ref(), None),
-                    };
-                    let op = MatMul {
-                        a,
-                        b,
-                        out,
-                        bias: bias.as_ref().map(|bias| match bias {
-                            Bias::Rows(bias) => MatMulBias::Rows(bias),
-                            Bias::Columns(bias) => MatMulBias::Columns(bias),
-                        }),
-                        addend: contiguous_addend,
-                        activation: if mask.is_some() {
-                            UnaryOp::Identity
-                        } else {
-                            activation
-                        },
-                        params: *params,
-                    };
-                    matmul(enc, options, &op)?;
-                    let Some(mask) = mask else {
-                        return Ok(());
-                    };
-                    let (params, grid) = binary_params(&self.out, &self.out, mask)?;
-                    let params = ElementwiseParams {
-                        args: activation.args(),
-                        ..params
-                    };
-                    let add = Binary {
-                        op: BinaryOp::Add,
-                        activation: UnaryFn(activation),
-                    };
-                    // Each thread reads and then writes one element of the output.
-                    enc.dispatch_in_place(&add, &[out, mask], out, &params, grid)
-                }
+                    out,
+                    bias: bias.as_ref().map(|bias| match bias {
+                        Bias::Rows(bias) => MatMulBias::Rows(bias),
+                        Bias::Columns(bias) => MatMulBias::Columns(bias),
+                    }),
+                    addend: contiguous_addend,
+                    activation: if mask.is_some() {
+                        UnaryOp::Identity
+                    } else {
+                        activation
+                    },
+                    params: *params,
+                };
+                matmul(enc, options, &op)?;
+                let Some(mask) = mask else {
+                    return Ok(());
+                };
+                let (params, grid) = binary_params(&self.out, &self.out, mask)?;
+                let params = ElementwiseParams {
+                    args: activation.args(),
+                    ..params
+                };
+                let add = Binary {
+                    op: BinaryOp::Add,
+                    activation: UnaryFn(activation),
+                };
+                // Safety: Each thread reads and then writes one element of the output.
+                unsafe { enc.dispatch_in_place(&add, &[out, mask], out, &params, grid) }
             }
         }
     }

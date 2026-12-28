@@ -97,12 +97,6 @@ impl From<[u32; MAX_DIMS]> for Dims {
 }
 
 impl MatMulParams {
-    /// Return flags which are set if elements in each row of `a` (1) and `b` (2)
-    /// are contiguous.
-    pub fn contiguous_rows(&self) -> i32 {
-        (self.a_strides[1] == 1) as i32 | ((self.b_strides[1] == 1) as i32) << 1
-    }
-
     /// Return the total number of matrices in the batch.
     pub fn batch_size(&self) -> usize {
         self.batch_shape.iter().map(|size| *size as usize).product()

@@ -1,8 +1,9 @@
 //! Checks the arguments of kernels, and runs them on the CPU for testing.
 
 use crate::ir::{
-    Access, Axis, BinaryOp, Coord, ElementType, Extent, Kernel, Literal, Loads, LoopBody,
-    MAX_LANES, Op, Param, ReduceOp, Side, Split, StoreValue, Stride, UnaryOp, ValueId,
+    Access, Axis, BLOCK, BinaryOp, Coord, ElementType, Extent, Kernel, Literal, Loads, LoopBody,
+    MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param, ReduceOp, Split, StoreValue, Stride,
+    UnaryOp, ValueId,
 };
 use crate::size::{Size, launch_param};
 
@@ -59,8 +60,27 @@ struct Position {
     /// Position in the depth of a matrix multiplication.
     k: u32,
 
+    /// Position in the depth of the matrix multiplication that computes scores.
+    score_k: u32,
+
     /// Position in the innermost loop over a range.
     range: u32,
+}
+
+impl Position {
+    /// Return the position in a dimension of a matrix.
+    fn axis(mut self, axis: Axis) -> u32 {
+        *self.axis_mut(axis)
+    }
+
+    fn axis_mut(&mut self, axis: Axis) -> &mut u32 {
+        match axis {
+            Axis::Row => &mut self.row,
+            Axis::Column => &mut self.col,
+            Axis::Depth(_) => &mut self.k,
+            Axis::ScoreDepth(_) => &mut self.score_k,
+        }
+    }
 }
 
 /// Parameters of a kernel, and the size of the grid it is launched with.
@@ -179,12 +199,18 @@ impl Kernel {
 
         let matrices = self.matrices.iter();
         let matrix_sizes = matrices.flat_map(|matrices| [matrices.rows, matrices.cols]);
-        let depth = self.matmul.iter().map(|matmul| matmul.depth);
+        let matmuls = self.matmul.iter().chain(&self.scores);
+        let depth = matmuls.map(|matmul| matmul.depth);
         for size in matrix_sizes.chain(depth) {
             // Adding the size of a tile to an index must not overflow.
             if get_param(params, size)? > u32::MAX - MAX_LANES as u32 {
                 return Err("matrix is too large".to_string());
             }
+        }
+        if let Some(matrices) = &self.matrices
+            && let MatrixLayout::Blocks { whole: true, .. } = matrices.layout
+        {
+            self.check_whole_blocks(params, matrices)?;
         }
         for info in &self.loops {
             // Adding the number of lanes to an index must not overflow.
@@ -234,6 +260,26 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// Check that matrices can be divided into whole blocks.
+    fn check_whole_blocks(&self, params: &dyn Params, matrices: &Matrices) -> Result<(), String> {
+        let size = self.matrix_size(params)?;
+        let mut is_whole =
+            (size.iter().zip(matrices.layout.tile())).all(|(size, tile)| *size as usize >= tile);
+        for matmul in self.matmul.iter().chain(&self.scores) {
+            let depth = get_param(params, matmul.depth)? as usize;
+            // The last step of a softmax can overlap the previous one.
+            is_whole &= match self.loops[matmul.left].body {
+                LoopBody::Softmax { .. } => depth >= matmul.depth_step,
+                _ => depth.is_multiple_of(BLOCK),
+            };
+        }
+        if is_whole {
+            Ok(())
+        } else {
+            Err("matrix can't be divided into whole blocks".to_string())
+        }
     }
 
     /// Return parameters which include the size of the launch.
@@ -310,8 +356,12 @@ impl Kernel {
                     Ok((u64::from(size?), u64::from(stride?)))
                 })
                 .collect(),
-            Access::Indexed { outer, dims } => {
+            Access::Indexed { outer, batch, dims } => {
                 let mut result = outer_dims(outer)?;
+                for dim in batch {
+                    let [size, stride] = dim.map(|x| get_param(params, x));
+                    result.push((u64::from(size?), u64::from(stride?)));
+                }
                 for dim in dims {
                     let [size, stride] = dim.map(|x| get_size(params, x));
                     result.push((u64::from(size?), u64::from(stride?)));
@@ -406,27 +456,20 @@ impl Kernel {
                     .checked_mul(cols)
                     .and_then(|len| len.checked_mul(u64::from(n_rows))))
             }
-            Access::Vector(axis) => {
-                let [rows, cols] = self.matrix_size(params)?;
-                let len = match axis {
-                    Axis::Row => rows,
-                    Axis::Column => cols,
-                };
-                Ok(Some(u64::from(len)))
-            }
-            Access::Operand { depth, .. } if get_param(params, *depth)? == 0 => Ok(Some(0)),
+            Access::Vector(axis) => Ok(Some(u64::from(get_param(params, self.axis_size(*axis))?))),
             Access::Operand {
-                side,
-                depth,
+                axes,
                 strides,
                 batch,
                 ..
             } => {
-                let matrices = self.matrices.as_ref().expect("kernel has no matrices");
-                let sizes = match side {
-                    Side::Left => [matrices.rows, *depth],
-                    Side::Right => [*depth, matrices.cols],
-                };
+                let sizes = axes.map(|axis| self.axis_size(axis));
+                for size in sizes {
+                    // Nothing is loaded if the depth is zero.
+                    if get_param(params, size)? == 0 {
+                        return Ok(Some(0));
+                    }
+                }
                 let mut dims = to_dims(&mut batch.iter().map(|[size, stride]| (*size, *stride)))?;
                 for (size, stride) in sizes.into_iter().zip(strides) {
                     let size = get_param(params, size)?;
@@ -452,6 +495,16 @@ impl Kernel {
             Access::Grid { .. } | Access::Indexed { .. } | Access::Block { .. } => {
                 strided_len(&self.strided_dims(params, access)?)
             }
+        }
+    }
+
+    /// Return the size of a dimension of a matrix.
+    pub(crate) fn axis_size(&self, axis: Axis) -> Param {
+        let matrices = self.matrices.as_ref().expect("kernel has no matrices");
+        match axis {
+            Axis::Row => matrices.rows,
+            Axis::Column => matrices.cols,
+            Axis::Depth(size) | Axis::ScoreDepth(size) => size,
         }
     }
 
@@ -533,8 +586,14 @@ struct Interpreter<'a> {
     /// Number of rows and columns in each output matrix, or zero if there are none.
     matrix_size: [u32; 2],
 
-    /// Number of columns in the left operand of the matrix multiplication, if there is one.
+    /// Number of columns in the left operands of [`Kernel::matmul`] and [`Kernel::scores`], or
+    /// zero if the kernel doesn't compute them.
     depth: u32,
+    score_depth: u32,
+
+    /// Results of [`Kernel::matmul`] and [`Kernel::scores`] for the current matrix.
+    product: Vec<f32>,
+    scores: Vec<f32>,
 
     /// Number of iterations of each loop, except for those which depend on other values.
     loop_lens: Vec<u32>,
@@ -566,9 +625,9 @@ impl<'a> Interpreter<'a> {
             Some(_) => kernel.matrix_size(params)?,
             None => [0; 2],
         };
-        let depth = match &kernel.matmul {
-            Some(matmul) => get_param(params, matmul.depth)?,
-            None => 0,
+        let get_depth = |matmul: &Option<MatMul>| match matmul {
+            Some(matmul) => get_param(params, matmul.depth),
+            None => Ok(0),
         };
         let loop_lens = (kernel.loops.iter())
             .map(|info| match info.extent {
@@ -606,7 +665,10 @@ impl<'a> Interpreter<'a> {
             lanes,
             grid,
             matrix_size,
-            depth,
+            depth: get_depth(&kernel.matmul)?,
+            score_depth: get_depth(&kernel.scores)?,
+            product: Vec::new(),
+            scores: Vec::new(),
             loop_lens,
             loop_values,
             row_values,
@@ -624,6 +686,13 @@ impl<'a> Interpreter<'a> {
                 Op::Reduce(index) => Literal::F32(self.run_loop(index, output)),
                 _ => self.eval(id, Position::default()),
             });
+        }
+        let [rows, cols] = self.matrix_size;
+        if let Some(scores) = &self.kernel.scores {
+            self.scores = self.multiply(scores, [rows, self.score_depth, self.depth]);
+        }
+        if let Some(matmul) = &self.kernel.matmul {
+            self.product = self.multiply(matmul, [rows, self.depth, cols]);
         }
         // Reductions were computed above, so only loops which store tiles remain.
         for (index, info) in self.kernel.loops.iter().enumerate() {
@@ -680,7 +749,9 @@ impl<'a> Interpreter<'a> {
                         output[index] = f32_value(values, *value);
                     }
                 }
-                LoopBody::Operand(_) => unreachable!("operands are computed when they are used"),
+                LoopBody::Operand(_) | LoopBody::Softmax { .. } => {
+                    unreachable!("operands are computed when they are used")
+                }
             }
         }
         match info.body {
@@ -723,59 +794,51 @@ impl<'a> Interpreter<'a> {
         element / self.grid[..dim].iter().product::<u32>() % self.grid[dim]
     }
 
-    /// Return the elements of an operand of the matrix multiplication that are used at a position,
-    /// and the stride between them.
-    ///
-    /// Returns `None` if the operand is not loaded from an input without changing it.
-    fn loaded_operand(&self, index: usize, position: Position) -> Option<(&'a [f32], usize)> {
-        let &[id] = &self.loop_values[index][..] else {
-            return None;
-        };
-        let Op::Load(input) = self.kernel.values[id].op else {
-            return None;
-        };
-        let access = &self.kernel.inputs[input].access;
-        let (Access::Operand { side, .. }, InputData::F32(data)) = (access, self.inputs[input])
-        else {
-            return None;
-        };
-        let strides = &self.strides[input];
-        let start = self.element_index(access, strides, Position { k: 0, ..position });
-        let stride = match side {
-            Side::Left => strides[1],
-            Side::Right => strides[0],
-        };
-        // The input can be empty if the depth is zero.
-        Some((data.get(start..).unwrap_or_default(), stride as usize))
+    /// Compute a matrix multiplication. `sizes` contains the number of rows, depth and number of
+    /// columns.
+    fn multiply(&mut self, matmul: &MatMul, [rows, depth, cols]: [u32; 3]) -> Vec<f32> {
+        let mut left = self.eval_operand(matmul.left, [rows, depth]);
+        let right = self.eval_operand(matmul.right, [depth, cols]);
+        let [depth, cols] = [depth, cols].map(|size| size as usize);
+        let mut result = vec![0.; rows as usize * cols];
+        if depth == 0 || cols == 0 {
+            return result;
+        }
+        if let LoopBody::Softmax { flush_nans, .. } = self.kernel.loops[matmul.left].body {
+            for row in left.chunks_exact_mut(depth) {
+                softmax(row, flush_nans);
+            }
+        }
+        for (out_row, left_row) in result.chunks_exact_mut(cols).zip(left.chunks_exact(depth)) {
+            for (x, right_row) in left_row.iter().zip(right.chunks_exact(cols)) {
+                for (out, y) in out_row.iter_mut().zip(right_row) {
+                    *out += x * y;
+                }
+            }
+        }
+        result
     }
 
-    /// Compute an element of the result of the matrix multiplication.
-    fn eval_product(&mut self, position: Position) -> f32 {
-        let matmul = self.kernel.matmul.as_ref().expect("kernel has no matmul");
-        let mut sum = 0.;
-
-        // Avoid evaluating each value separately in the most common case, as this loop is where
-        // tests spend most of their time.
-        let operands =
-            [matmul.left, matmul.right].map(|index| self.loaded_operand(index, position));
-        if let [Some((a, a_stride)), Some((b, b_stride))] = operands {
-            for k in 0..self.depth as usize {
-                sum += a[k * a_stride] * b[k * b_stride];
-            }
-            return sum;
-        }
-
-        for k in 0..self.depth {
-            let [left, right] = [matmul.left, matmul.right].map(|index| {
-                self.eval_loop(index, Position { k, ..position });
-                match self.kernel.loops[index].body {
-                    LoopBody::Operand(id) => f32_value(&self.values, id),
-                    _ => unreachable!("loop is not an operand"),
+    /// Compute the elements of an operand of a matrix multiplication. `size` contains the number
+    /// of rows and columns.
+    fn eval_operand(&mut self, index: usize, [rows, cols]: [u32; 2]) -> Vec<f32> {
+        let info = &self.kernel.loops[index];
+        let Extent::Operand(axes) = info.extent else {
+            unreachable!("loop is not an operand");
+        };
+        let value = info.body.operand();
+        let mut elements = Vec::with_capacity(rows as usize * cols as usize);
+        for i in 0..rows {
+            for j in 0..cols {
+                let mut position = Position::default();
+                for (axis, index) in axes.into_iter().zip([i, j]) {
+                    *position.axis_mut(axis) = index;
                 }
-            });
-            sum += left * right;
+                self.eval_loop(index, position);
+                elements.push(f32_value(&self.values, value));
+            }
         }
-        sum
+        elements
     }
 
     /// Compute a value for one element of a row, grid or matrix.
@@ -785,7 +848,12 @@ impl<'a> Interpreter<'a> {
         match *op {
             Op::Position(dim) => return Literal::U32(self.grid_position(dim, position.index)),
             Op::ReduceRange(index) => return Literal::F32(self.eval_range(index, position)),
-            Op::Product => return Literal::F32(self.eval_product(position)),
+            Op::AxisPosition(axis) => return Literal::U32(position.axis(axis)),
+            Op::Product => return Literal::F32(self.product[position.index as usize]),
+            Op::Scores => {
+                let index = position.row * self.depth + position.k;
+                return Literal::F32(self.scores[index as usize]);
+            }
             _ => {}
         }
         let values = &self.values;
@@ -793,7 +861,11 @@ impl<'a> Interpreter<'a> {
             Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) => {
                 unreachable!("constants are evaluated in advance")
             }
-            Op::Position(_) | Op::ReduceRange(_) | Op::Product => unreachable!("handled above"),
+            Op::Position(_)
+            | Op::AxisPosition(_)
+            | Op::ReduceRange(_)
+            | Op::Product
+            | Op::Scores => unreachable!("handled above"),
             Op::RangeIndex(_) => Literal::U32(position.range),
             Op::LoadAt {
                 otherwise: Some((condition, value)),
@@ -887,13 +959,7 @@ impl<'a> Interpreter<'a> {
     /// `strides` are the buffer's entry in [`strides`](Self::strides).
     fn element_index(&self, access: &Access, strides: &[u32], position: Position) -> usize {
         let values = &self.values;
-        let Position {
-            index: element,
-            row,
-            col,
-            k,
-            ..
-        } = position;
+        let element = position.index;
         let index = match access {
             Access::Rows { start, .. } => u32_value(values, *start) + element,
             Access::StridedRows { start, .. } => u32_value(values, *start) + element * strides[0],
@@ -906,17 +972,13 @@ impl<'a> Interpreter<'a> {
                 }
                 index
             }
-            Access::Operand { side, start, .. } => {
-                let positions = match side {
-                    Side::Left => [row, k],
-                    Side::Right => [k, col],
-                };
-                let offsets = positions.into_iter().zip(strides);
-                u32_value(values, *start) + offsets.map(|(pos, stride)| pos * stride).sum::<u32>()
+            Access::Operand { axes, start, .. } => {
+                let offsets =
+                    (axes.iter().zip(strides)).map(|(axis, stride)| position.axis(*axis) * stride);
+                u32_value(values, *start) + offsets.sum::<u32>()
             }
             Access::Matrix { start } => u32_value(values, *start) + element,
-            Access::Vector(Axis::Row) => row,
-            Access::Vector(Axis::Column) => col,
+            Access::Vector(axis) => position.axis(*axis),
             Access::SharedRow { .. } => element,
             Access::RepeatedValue { index, .. } => u32_value(values, *index),
             Access::RowValue => unreachable!("access is only used for outputs"),
@@ -925,6 +987,25 @@ impl<'a> Interpreter<'a> {
             }
         };
         index as usize
+    }
+}
+
+/// Apply a softmax to a row of a matrix.
+///
+/// If all elements are negative infinity, the result is zero if `flush_nans` is true, or NaN
+/// otherwise.
+fn softmax(row: &mut [f32], flush_nans: bool) {
+    let max = row.iter().copied().fold(f32::MIN, f32::max);
+    for x in &mut *row {
+        *x = (*x - max).exp();
+    }
+    let sum: f32 = row.iter().sum();
+    for x in row {
+        *x = if flush_nans && sum == 0. {
+            0.
+        } else {
+            *x / sum
+        };
     }
 }
 

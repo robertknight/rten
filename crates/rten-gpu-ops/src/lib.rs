@@ -1,8 +1,7 @@
 //! Machine learning operations for GPUs.
 //!
 //! [`OpEncoder`] has a method for each operation. These use kernels which are run by
-//! [`rten_gpu`], and work with any type of GPU that it supports. Some operations also have
-//! kernels for a specific type of GPU.
+//! [`rten_gpu`], and work with any type of GPU that it supports.
 //!
 //! To run operations:
 //!
@@ -18,7 +17,6 @@ mod device_tests;
 mod elementwise;
 mod kernels;
 mod matmul;
-mod metal;
 mod op_encoder;
 mod params;
 mod pending;

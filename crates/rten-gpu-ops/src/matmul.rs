@@ -1,21 +1,21 @@
 //! Matrix multiplication.
 
 use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, Tensor};
-use rten_tile::Language;
+use rten_tile::{Language, MatrixLayout};
 
 use crate::elementwise::{UnaryFn, UnaryOp};
-use crate::metal;
 use crate::params::{AttentionParams, MatMulParams};
 use crate::tiles::{
-    BiasType, MatMulOutput, MatMulOutputParams, TileMatMul, TileMatMulParams, TiledMatMul,
+    BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileMatMul, TileMatMulParams, TileSize,
+    TiledAttention, TiledMatMul,
 };
+
+/// Minimum number of rows and columns for which matrices should have contiguous rows or columns.
+const MIN_CONTIGUOUS_SIZE: usize = 8;
 
 /// How to compute matrix multiplications, and operations which use them.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum MatMulMethod {
-    /// Use the kernels in [`crate::metal`].
-    Metal,
-
     /// Use the backend's BLAS library.
     Blas,
 
@@ -28,15 +28,24 @@ impl MatMulMethod {
     /// strides.
     pub fn supports_matrix(self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
         match self {
-            Self::Metal | Self::Tiles(_) => metal::supports_matrix(rows, cols, strides),
+            // Any strides work, but loading elements which are not contiguous is slow.
+            Self::Tiles(_) => rows.min(cols) < MIN_CONTIGUOUS_SIZE || strides.contains(&1),
             Self::Blas => blas_layout(rows, cols, strides).is_some(),
         }
     }
 
-    /// Return true if attention with the given parameters should be computed by
-    /// [`metal::attention`], instead of separate operations.
+    /// Return true if attention with the given parameters should be computed by [`attention`],
+    /// instead of separate operations.
     pub fn use_attention(self, params: &AttentionParams) -> bool {
-        self == Self::Metal && metal::use_attention(params)
+        self.attention_tiles().attention_tile_size(params).is_some()
+    }
+
+    /// Return the type of tiles to use for attention.
+    fn attention_tiles(self) -> TileMatMul {
+        match self {
+            Self::Tiles(implementation) => implementation,
+            Self::Blas => TileMatMul::Shared,
+        }
     }
 }
 
@@ -53,7 +62,7 @@ impl MatMulOptions {
     pub fn for_language(language: Option<Language>) -> MatMulOptions {
         MatMulOptions {
             method: match language {
-                Some(Language::Metal) => MatMulMethod::Metal,
+                Some(Language::Metal) => MatMulMethod::Tiles(TileMatMul::Blocks),
                 Some(Language::Cuda) => MatMulMethod::Blas,
                 None => MatMulMethod::Tiles(TileMatMul::Shared),
             },
@@ -97,19 +106,14 @@ pub(crate) struct MatMul<'a> {
 
 /// Multiply matrices. This does nothing if the output is empty.
 ///
-/// Fails if [`MatMulMethod::supports_matrix`] returns false for an input.
-///
-/// # Safety
-///
-/// The matrices, bias and addend must be inside the tensors.
-pub(crate) unsafe fn matmul(
+/// Fails if the matrices, bias or addend are not inside the tensors, or
+/// [`MatMulMethod::supports_matrix`] returns false for an input.
+pub(crate) fn matmul(
     enc: &mut Encoder,
     options: MatMulOptions,
     op: &MatMul,
 ) -> Result<(), GpuError> {
     match options.method {
-        // Safety: This has the same requirements.
-        MatMulMethod::Metal => unsafe { metal::matmul(enc, op) },
         MatMulMethod::Blas => {
             matmul_with_blas(enc, op, options.tf32)?;
             finish_matmul(enc, op)
@@ -244,30 +248,93 @@ fn matmul_with_tiles(
     implementation: TileMatMul,
 ) -> Result<(), GpuError> {
     let (bias_type, bias) = bias_tensor(op.bias, op.a);
-    let [rows, cols] = [op.params.rows, op.params.cols].map(|size| size as usize);
-    let tile = implementation.tile_size(rows, cols);
+    let tile = implementation.tile_size(&op.params);
     let kernel = TiledMatMul {
         tile,
         a_contiguous: op.params.a_strides.map(|stride| stride == 1),
         b_contiguous: op.params.b_strides.map(|stride| stride == 1),
-        bias: bias_type,
-        has_addend: op.addend.is_some(),
-        activation: UnaryFn(op.activation),
+        output: OutputOps {
+            bias: bias_type,
+            has_addend: op.addend.is_some(),
+            activation: UnaryFn(op.activation),
+        },
     };
     let params = TileMatMulParams {
         matmul: op.params,
         args: op.activation.args(),
     };
-    let layout = tile.layout();
-    let [tile_rows, tile_cols] = layout.tile();
-    let grid = Grid::Tiles {
-        count: [
-            cols.div_ceil(tile_cols),
-            rows.div_ceil(tile_rows),
-            op.params.batch_size(),
-        ],
-        threads: layout.threads(),
-    };
     let inputs = [op.a, op.b, bias, op.addend.unwrap_or(op.a)];
-    enc.dispatch(&kernel, &inputs, op.out, &params, grid)
+    enc.dispatch(
+        &kernel,
+        &inputs,
+        op.out,
+        &params,
+        matmul_grid(tile, &op.params),
+    )
+}
+
+/// Return the grid for a matrix multiplication which uses tiles with a given size.
+pub(crate) fn matmul_grid(tile: TileSize, params: &MatMulParams) -> Grid {
+    let size = [params.rows, params.cols];
+    tile_grid(tile.layout(), size, params.batch_size())
+}
+
+/// Return the grid for a batch of matrices with `[rows, cols]` elements.
+fn tile_grid(layout: MatrixLayout, size: [u32; 2], batch: usize) -> Grid {
+    let [rows, cols] = [0, 1].map(|dim| (size[dim] as usize).div_ceil(layout.tile()[dim]));
+    Grid::Tiles {
+        count: [cols, rows, batch],
+        threads: layout.threads(),
+    }
+}
+
+/// A batch of attention operations, which compute
+/// `out = softmax(q @ k * scale + bias) @ v * out_scale`.
+///
+/// The output is written contiguously.
+#[derive(Copy, Clone)]
+pub(crate) struct Attention<'a> {
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub out: &'a Tensor,
+
+    /// Values to add to the scores, which can be negative infinity.
+    pub bias: Option<&'a Tensor>,
+
+    /// If true, the output is zero for rows where all scores are negative infinity.
+    /// Otherwise it is NaN.
+    pub flush_nans: bool,
+    pub params: AttentionParams,
+}
+
+/// Compute attention.
+///
+/// Fails if [`MatMulMethod::use_attention`] returns false.
+pub(crate) fn attention(
+    enc: &mut Encoder,
+    options: MatMulOptions,
+    op: &Attention,
+) -> Result<(), GpuError> {
+    let params = &op.params;
+    let tile = (options.method.attention_tiles())
+        .attention_tile_size(params)
+        .ok_or(GpuError::Unsupported("attention with these shapes"))?;
+    let is_contiguous = |strides: [u32; 2]| strides.map(|stride| stride == 1);
+    let kernel = TiledAttention {
+        tile,
+        q_contiguous: is_contiguous(params.q_strides),
+        k_contiguous: is_contiguous(params.k_strides),
+        v_contiguous: is_contiguous(params.v_strides),
+        has_bias: op.bias.is_some(),
+        flush_nans: op.flush_nans,
+    };
+    let grid = tile_grid(
+        tile.layout(),
+        [params.rows, params.depth],
+        params.batch_size(),
+    );
+    // Pass any tensor in place of the bias if there isn't one.
+    let inputs = [op.q, op.k, op.v, op.bias.unwrap_or(op.q)];
+    enc.dispatch(&kernel, &inputs, op.out, params, grid)
 }

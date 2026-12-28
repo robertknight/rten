@@ -8,8 +8,8 @@ use std::fmt::Write;
 mod matrix;
 
 use crate::ir::{
-    Access, Axis, BinaryOp, ElementType, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp,
-    Side, Stride, UnaryOp, ValueId, ValueType,
+    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp,
+    Stride, UnaryOp, ValueId, ValueType,
 };
 use crate::size::Size;
 
@@ -62,9 +62,7 @@ impl Kernel {
             source += &reduce_function(op, language);
         }
 
-        if self.uses_shared_operands() {
-            source += &matrix::shared_arrays(self, language);
-        }
+        source += &matrix::declarations(self, language);
 
         // Names of buffers and the types that pass them to the kernel.
         let mut buffers: Vec<_> = (self.inputs.iter())
@@ -73,10 +71,10 @@ impl Kernel {
                     ElementType::F32 => "Floats",
                     ElementType::I32 => "Ints",
                 };
-                (input.name, ty)
+                (buffer_name(input), ty)
             })
             .collect();
-        buffers.push((self.output.name, "OutFloats"));
+        buffers.push((buffer_name(&self.output), "OutFloats"));
         let is_grid = self.grid.is_some();
         let layout = self.matrices.as_ref().map(|matrices| matrices.layout);
         match language {
@@ -89,7 +87,10 @@ impl Kernel {
                 source += &format!("    constant {params_type}& params [[buffer({binding})]],\n");
                 source += if layout.is_some() {
                     "    uint3 tile [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]]\n) {\n"
+    uint subgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint thread_index = subgroup * 32u + lane;\n"
                 } else if is_grid {
                     "    uint3 pos [[thread_position_in_grid]]\n) {\n"
                 } else {
@@ -230,6 +231,12 @@ fn write_param(param: Param) -> String {
     }
 }
 
+/// Return the name of the argument that contains a buffer. This is different from the names of all
+/// variables.
+fn buffer_name(buffer: &Buffer) -> String {
+    format!("{}_data", buffer.name)
+}
+
 fn write_size(size: Size) -> String {
     size.write(write_param)
 }
@@ -303,6 +310,9 @@ struct Writer<'a> {
 
     /// Expressions for values which have been written.
     expressions: HashMap<ValueId, String>,
+
+    /// Expressions for values which were computed before the loop that they belong to.
+    precomputed: HashMap<ValueId, String>,
     body: String,
     n_variables: usize,
 
@@ -320,11 +330,15 @@ impl<'a> Writer<'a> {
             | Op::Row
             | Op::Matrix
             | Op::Position(_)
+            | Op::AxisPosition(_)
             | Op::RangeIndex(_) => true,
             // Load values before anything is stored, in case an input overlaps the output.
-            Op::Load(_) | Op::LoadAt { .. } | Op::Reduce(_) | Op::ReduceRange(_) | Op::Product => {
-                false
-            }
+            Op::Load(_)
+            | Op::LoadAt { .. }
+            | Op::Reduce(_)
+            | Op::ReduceRange(_)
+            | Op::Product
+            | Op::Scores => false,
             // Avoid moving values into a loop, where they would be computed again for each
             // iteration.
             _ => uses.len() == 1 && uses[0] == value.parent,
@@ -335,6 +349,7 @@ impl<'a> Writer<'a> {
             is_inline: is_inline.collect(),
             used: uses.iter().map(|uses| !uses.is_empty()).collect(),
             expressions: HashMap::new(),
+            precomputed: HashMap::new(),
             body: String::new(),
             n_variables: 0,
             indent: 1,
@@ -355,7 +370,8 @@ impl<'a> Writer<'a> {
                     None => self.element_index(&self.kernel.output.access),
                 };
                 let value = strip_parens(&self.expressions[&store.value]);
-                let mut statement = format!("{}[{index}] = {value};", self.kernel.output.name);
+                let mut statement =
+                    format!("{}[{index}] = {value};", buffer_name(&self.kernel.output));
                 if let Some(condition) = store.condition {
                     let condition = strip_parens(&self.expressions[&condition]);
                     statement = format!("if ({condition}) {{ {statement} }}");
@@ -367,7 +383,10 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.kernel.row_value {
             let value = strip_parens(&self.expressions[&id]);
             let index = self.element_index(&self.kernel.output.access);
-            let store = format!("    {}[{index}] = {value};", self.kernel.output.name);
+            let store = format!(
+                "    {}[{index}] = {value};",
+                buffer_name(&self.kernel.output)
+            );
             self.line("if (thread_index == 0u) {");
             self.line(&store);
             self.line("}");
@@ -471,17 +490,14 @@ impl<'a> Writer<'a> {
                 }
             }
             Access::Operand {
-                side,
+                axes,
                 start,
                 strides,
                 ..
             } => {
-                let positions = match side {
-                    Side::Left => ["row", "k"],
-                    Side::Right => ["k", "col"],
-                };
                 let mut index = self.expressions[start].clone();
-                for (position, stride) in positions.into_iter().zip(strides) {
+                for (axis, stride) in axes.iter().zip(strides) {
+                    let position = matrix::axis_name(*axis);
                     index += &match stride {
                         Stride::One => format!(" + {position}"),
                         Stride::Param(param) => format!(" + {position} * {}", write_param(*param)),
@@ -494,8 +510,7 @@ impl<'a> Writer<'a> {
                 let matrices = self.kernel.matrices.as_ref().unwrap();
                 format!("{start} + row * {} + col", write_param(matrices.cols))
             }
-            Access::Vector(Axis::Row) => "row".to_string(),
-            Access::Vector(Axis::Column) => "col".to_string(),
+            Access::Vector(axis) => matrix::axis_name(*axis).to_string(),
             Access::SharedRow { .. } => "i".to_string(),
             Access::RepeatedValue { index, .. } => self.expressions[index].clone(),
             Access::RowValue => "row".to_string(),
@@ -509,7 +524,10 @@ impl<'a> Writer<'a> {
     fn write_values(&mut self, parent: Option<usize>) -> Result<(), String> {
         for id in 0..self.kernel.values.len() {
             if self.kernel.values[id].parent == parent && self.used[id] {
-                let expression = self.write_value(id)?;
+                let expression = match self.precomputed.get(&id) {
+                    Some(expression) => expression.clone(),
+                    None => self.write_value(id)?,
+                };
                 self.expressions.insert(id, expression);
             }
         }
@@ -528,7 +546,9 @@ impl<'a> Writer<'a> {
             Op::RangeIndex(index) => format!("n{index}"),
             Op::Row => "row".to_string(),
             Op::Matrix => "tile.z".to_string(),
+            Op::AxisPosition(axis) => matrix::axis_name(*axis).to_string(),
             Op::Product => self.product_element(),
+            Op::Scores => self.score_element(),
             Op::Unary(UnaryOp::ToUint, x) if self.kernel.value_type(*x) == ValueType::F32 => {
                 let x = strip_parens(operand(*x));
                 // The result of converting a value which is out of range is undefined in C++.
@@ -563,7 +583,11 @@ impl<'a> Writer<'a> {
             }
             Op::Load(index) => {
                 let input = &self.kernel.inputs[*index];
-                format!("{}[{}]", input.name, self.element_index(&input.access))
+                format!(
+                    "{}[{}]",
+                    buffer_name(input),
+                    self.element_index(&input.access)
+                )
             }
             Op::LoadAt {
                 input,
@@ -571,7 +595,7 @@ impl<'a> Writer<'a> {
                 otherwise,
             } => {
                 let input = &self.kernel.inputs[*input];
-                let element = format!("{}[{}]", input.name, strip_parens(operand(*index)));
+                let element = format!("{}[{}]", buffer_name(input), strip_parens(operand(*index)));
                 let Some((condition, value)) = otherwise else {
                     let variable = self.new_variable();
                     self.declare(&variable, &element);
@@ -584,7 +608,7 @@ impl<'a> Writer<'a> {
                     self.declare(&is_inside, &condition);
                     self.declare(
                         &element,
-                        &format!("{}[{is_inside} ? {index} : 0u]", input.name),
+                        &format!("{}[{is_inside} ? {index} : 0u]", buffer_name(input)),
                     );
                     self.declare(&result, &format!("{is_inside} ? {element} : {value}"));
                     return Ok(result);
@@ -722,14 +746,14 @@ mod tests {
                 expected: "    const auto v0 = row * params.row_len;
     float v1 = 0.0f;
     for (uint i = thread_index; i < params.row_len; i += WORKGROUP_SIZE) {
-        const auto v2 = a[v0 + i];
+        const auto v2 = a_data[v0 + i];
         v1 = v1 + v2;
     }
     v1 = group_sum(v1, subgroup, lane, n_subgroups);
     const auto v3 = 1.0f / v1;
     for (uint i = thread_index; i < params.row_len; i += WORKGROUP_SIZE) {
-        const auto v4 = a[v0 + i];
-        result[v0 + i] = (v4 + (v4 * v4)) * v3;
+        const auto v4 = a_data[v0 + i];
+        result_data[v0 + i] = (v4 + (v4 * v4)) * v3;
     }
 }
 ",
@@ -740,9 +764,9 @@ mod tests {
                 expected: "    const auto pos2 = pos.z % params.shape[2];
     const auto rest2 = pos.z / params.shape[2];
     const auto pos3 = rest2;
-    const auto v0 = a[pos.x * params.a_strides[0] + pos.y * params.a_strides[1] \
+    const auto v0 = a_data[pos.x * params.a_strides[0] + pos.y * params.a_strides[1] \
                     + pos2 * params.a_strides[2] + pos3 * params.a_strides[3]];
-    result[pos.x * params.out_strides[0] + pos.y * params.out_strides[1] \
+    result_data[pos.x * params.out_strides[0] + pos.y * params.out_strides[1] \
                     + pos2 * params.out_strides[2] + pos3 * params.out_strides[3]] \
                     = min((v0 < 0.0f) ? 0.0f : v0, params.max);
 }

@@ -39,7 +39,7 @@ params! {
 type ImageSize = [Size; 2];
 
 /// Return the parameters that contain a height and width.
-fn image_size(g: &Group, names: [&'static str; 2]) -> ImageSize {
+pub(super) fn image_size(g: &Group, names: [&'static str; 2]) -> ImageSize {
     names.map(|name| g.param(name).into())
 }
 
@@ -57,7 +57,7 @@ fn image_output<'g>(grid: Grid<'g, 3>, [height, width]: ImageSize) -> Output<'g>
 /// Return the position of an element of a window in an input image.
 ///
 /// This wraps if the position is less than zero.
-fn window_position<'g>(
+pub(super) fn window_position<'g>(
     g: &'g Group,
     out: Tile<'g, u32>,
     kernel: Tile<'g, u32>,
