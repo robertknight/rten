@@ -16,13 +16,12 @@
 //!
 //! // Divide each row by its sum.
 //! let kernel = Kernel::record(|r| {
-//!     let row_len = r.param("row_len");
-//!     let a = r.input_rows("a", row_len);
-//!     let out = r.output_rows("result", row_len);
+//!     let rows = r.rows(r.param("row_len"));
+//!     let a = rows.input("a");
+//!     let out = rows.output("result");
 //!
-//!     let chunks = r.chunks(row_len);
-//!     let sum = chunks.sum(|c| a.load(c));
-//!     chunks.for_each(|c| out.store(c, a.load(c) / sum));
+//!     let sum = rows.sum(|c| a.load(c));
+//!     rows.for_each(|c| out.store(c, a.load(c) / sum));
 //! });
 //!
 //! let params = [("row_len", &[4][..])];
@@ -36,7 +35,7 @@
 //!
 //! Kernels compute one of:
 //!
-//! - Rows, as above. Each row is computed by one workgroup, so it can use reductions.
+//! - [`Rows`], as above. Each row is computed by one workgroup, so it can use reductions.
 //! - A [`Grid`] of elements which don't depend on each other.
 //! - Matrices, using a [`MatrixGrid`]. Each workgroup computes a tile of a matrix, which can be
 //!   the result of a matrix multiplication. The kernel chooses the size of tiles and how threads
@@ -90,8 +89,8 @@ pub use matrix::{
     StepProduct,
 };
 pub use record::{
-    Chunk, Chunks, Element, Grid, Input, InputValue, IntoTile, Number, Output, OutputValue,
-    Recorder, Scalar, Tile,
+    Chunk, Element, Grid, Input, InputValue, IntoTile, Number, Output, OutputValue, Recorder, Rows,
+    Scalar, Tile,
 };
 pub use size::Size;
 pub use source::Language;

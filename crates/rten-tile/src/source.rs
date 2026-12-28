@@ -704,14 +704,13 @@ mod tests {
     use crate::{Kernel, Recorder};
 
     fn normalize(r: &Recorder) {
-        let row_len = r.param("row_len");
-        let a = r.input_rows("a", row_len);
-        let out = r.output_rows("result", row_len);
-        let chunks = r.chunks(row_len);
+        let rows = r.rows(r.param("row_len"));
+        let a = rows.input("a");
+        let out = rows.output("result");
         // This is not used, so it is not included in the output.
-        chunks.max(|c| a.load(c));
-        let scale = 1.0 / chunks.sum(|c| a.load(c));
-        chunks.for_each(|c| {
+        rows.max(|c| a.load(c));
+        let scale = 1.0 / rows.sum(|c| a.load(c));
+        rows.for_each(|c| {
             let x = a.load(c);
             out.store(c, (x + x * x) * scale);
         });
@@ -784,9 +783,9 @@ mod tests {
     #[test]
     fn test_unsupported_constant() {
         let kernel = Kernel::record(|r| {
-            let row_len = r.param("row_len");
-            let out = r.output_rows("result", row_len);
-            r.chunks(row_len).for_each(|c| out.store(c, f32::INFINITY));
+            let rows = r.rows(r.param("row_len"));
+            let out = rows.output("result");
+            rows.for_each(|c| out.store(c, f32::INFINITY));
         });
         let err = kernel.write(Language::Cuda, "fill", "Params").unwrap_err();
         assert!(err.contains("constant inf"), "{err}");

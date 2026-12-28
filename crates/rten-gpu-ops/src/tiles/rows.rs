@@ -42,22 +42,22 @@ impl TileOp for Reduce {
 
     fn record(&self, r: &Recorder) {
         let row_len = r.param("row_len");
-        let a = r.input_rows("a", row_len);
-        let out = r.output_value("result");
+        let rows = r.rows(row_len);
+        let a = rows.input("a");
+        let out = rows.output_value("result");
 
-        let chunks = r.chunks(row_len);
-        let sum = || chunks.sum(|c| a.load(c));
+        let sum = || rows.sum(|c| a.load(c));
         out.store(match self.op {
             ReduceOp::Sum => sum(),
             ReduceOp::Mean => sum() / r.size_value(row_len).to_f32(),
             ReduceOp::L2 => {
-                let sum = chunks.sum(|c| {
+                let sum = rows.sum(|c| {
                     let x = a.load(c);
                     x * x
                 });
                 sum.sqrt()
             }
-            ReduceOp::Max => chunks.max(|c| a.load(c)),
+            ReduceOp::Max => rows.max(|c| a.load(c)),
         });
     }
 }
@@ -112,31 +112,31 @@ impl TileOp for LayerNorm {
 
     fn record(&self, r: &Recorder) {
         let row_len = r.param("row_len");
-        let a = r.input_rows("a", row_len);
+        let rows = r.rows(row_len);
+        let a = rows.input("a");
 
         let [scale, bias] = ["scale", "bias"].map(|name| {
             if self.is_instance_norm {
-                Weights::Channels(r.repeated_input_values(name, r.param("channels")))
+                Weights::Channels(rows.repeated_input_values(name, r.param("channels")))
             } else {
-                Weights::Elements(r.shared_input_row(name, row_len))
+                Weights::Elements(rows.shared_input(name))
             }
         });
-        let out = r.output_rows("result", row_len);
+        let out = rows.output("result");
 
-        let chunks = r.chunks(row_len);
         let float_len = r.size_value(row_len).to_f32();
-        let mean = (!self.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
+        let mean = (!self.rms).then(|| rows.sum(|c| a.load(c)) / float_len);
         let centered = |c: Chunk| {
             let x = a.load(c);
             mean.map_or(x, |mean| x - mean)
         };
-        let sum_squares = chunks.sum(|c| {
+        let sum_squares = rows.sum(|c| {
             let x = centered(c);
             x * x
         });
         let variance = sum_squares / float_len;
         let multiplier = 1.0 / (variance + r.float_param(r.param("epsilon"))).sqrt();
-        chunks.for_each(|c| {
+        rows.for_each(|c| {
             let mut x = centered(c) * multiplier;
             if self.has_scale {
                 x = x * scale.load(c);
@@ -180,37 +180,35 @@ impl TileOp for Softmax {
     type Params = SoftmaxParams;
 
     fn record(&self, r: &Recorder) {
-        let row_len = r.param("row_len");
-        let a = r.input_rows("a", row_len);
-        let bias = r.strided_input_rows::<{ MAX_DIMS - 1 }>(
+        let rows = r.rows(r.param("row_len"));
+        let a = rows.input("a");
+        let bias = rows.strided_input::<{ MAX_DIMS - 1 }>(
             "bias",
-            row_len,
             r.param_array("outer_shape"),
             r.param_array("bias_outer_strides"),
             r.param("bias_stride"),
         );
-        let out = r.output_rows("result", row_len);
+        let out = rows.output("result");
 
         let load = |c: Chunk| {
             let x = a.load(c);
             if self.has_bias { x + bias.load(c) } else { x }
         };
-        let chunks = r.chunks(row_len);
 
         // This is finite even if all elements are negative infinity.
-        let highest = chunks.max(load);
-        let sum = chunks.sum(|c| (load(c) - highest).exp());
+        let highest = rows.max(load);
+        let sum = rows.sum(|c| (load(c) - highest).exp());
 
         if self.log {
             let log_sum = sum.ln();
-            chunks.for_each(|c| out.store(c, load(c) - highest - log_sum));
+            rows.for_each(|c| out.store(c, load(c) - highest - log_sum));
         } else {
             let mut scale = 1.0 / sum;
             if self.flush_nans {
                 // The sum is zero if all elements are negative infinity.
                 scale = sum.gt(0.0).select(scale, 0.0);
             }
-            chunks.for_each(|c| out.store(c, (load(c) - highest).exp() * scale));
+            rows.for_each(|c| out.store(c, (load(c) - highest).exp() * scale));
         }
     }
 }

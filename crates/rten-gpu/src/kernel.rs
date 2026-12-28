@@ -280,10 +280,10 @@ mod tests {
         type Params = Sizes;
 
         fn record(&self, r: &Recorder) {
-            let row_len = r.param("cols");
-            let a = r.input_rows("a", row_len);
-            let out = r.output_value("result");
-            out.store(r.chunks(row_len).sum(|c| a.load(c) * f32::from(self.scale)));
+            let rows = r.rows(r.param("cols"));
+            let a = rows.input("a");
+            let out = rows.output_value("result");
+            out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)));
         }
     }
 

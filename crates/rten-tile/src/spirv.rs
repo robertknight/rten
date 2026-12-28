@@ -593,12 +593,11 @@ mod tests {
     use crate::{Kernel, MatrixLayout, Param, Recorder, Stride};
 
     fn scale_rows(r: &Recorder) {
-        let row_len = r.param("row_len");
+        let rows = r.rows(r.param("row_len"));
         let scale = r.float_param(r.param("scale"));
-        let a = r.input_rows("a", row_len);
-        let out = r.output_rows("result", row_len);
-        r.chunks(row_len)
-            .for_each(|c| out.store(c, a.load(c) * scale));
+        let a = rows.input("a");
+        let out = rows.output("result");
+        rows.for_each(|c| out.store(c, a.load(c) * scale));
     }
 
     fn matmul(r: &Recorder, layout: MatrixLayout) {

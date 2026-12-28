@@ -100,10 +100,10 @@ impl TileOp for Sum {
     type Params = SumParams;
 
     fn record(&self, r: &Recorder) {
-        let row_len = r.param("row_len");
-        let a = r.input_rows("a", row_len);
-        let out = r.output_value("result");
-        out.store(r.chunks(row_len).sum(|c| a.load(c)));
+        let rows = r.rows(r.param("row_len"));
+        let a = rows.input("a");
+        let out = rows.output_value("result");
+        out.store(rows.sum(|c| a.load(c)));
     }
 }
 

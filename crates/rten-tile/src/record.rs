@@ -61,7 +61,7 @@ pub struct Recorder {
     loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
 
-    /// What the kernel computes. This is set by the first declaration which depends on it.
+    /// What the kernel computes. This is set by `rows`, `grid` or `matrices`.
     kind: RefCell<Option<Kind>>,
 
     /// Index in `loops` of the innermost loop which is being recorded, or `None` outside of loops.
@@ -87,7 +87,7 @@ impl Kernel {
             output.access != Access::RowValue || row_value.is_some(),
             "kernel doesn't store anything"
         );
-        // Methods which declare outputs set this.
+        // Outputs are declared using types that are returned by methods which set this.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let mut kernel = Kernel {
             kind,
@@ -123,12 +123,14 @@ impl Kernel {
 impl Recorder {
     /// Record what the kernel computes.
     ///
-    /// Panics if it already computes something else, or another grid or batch of matrices.
+    /// Panics if this has already been set.
     pub(crate) fn set_kind(&self, kind: Kind) {
         let mut current = self.kind.borrow_mut();
         match (&*current, &kind) {
             (None, _) => *current = Some(kind),
-            (Some(Kind::Rows), Kind::Rows) => {}
+            (Some(Kind::Rows), Kind::Rows) => {
+                panic!("kernels can only have one length of row")
+            }
             (Some(Kind::Grid { .. }), Kind::Grid { .. }) => {
                 panic!("kernels can only have one grid")
             }
@@ -327,12 +329,6 @@ impl Recorder {
         self.scalar(Op::Literal(value.literal()))
     }
 
-    /// Return the row that this workgroup computes.
-    pub fn row(&self) -> Scalar<'_, u32> {
-        self.set_kind(Kind::Rows);
-        self.scalar(Op::Row)
-    }
-
     /// Return the offset for a position in outer dimensions, given their sizes and strides.
     pub(crate) fn outer_start<'r>(
         &'r self,
@@ -384,60 +380,13 @@ impl Recorder {
         assert!(previous.is_none(), "kernels can only have one output");
     }
 
-    /// Declare a contiguous input which has the same number of rows as the output.
-    pub fn input_rows(&self, name: &'static str, row_len: Param) -> Input<'_> {
-        let start = (self.row() * self.size_value(row_len)).id;
-        self.add_input(name, Access::Rows { row_len, start })
-    }
-
-    /// Declare an input that can be broadcast or have gaps between elements.
-    ///
-    /// `outer_shape` and `outer_strides` describe the dimensions before the last one, innermost
-    /// first. `stride` is the distance between elements in a row.
-    pub fn strided_input_rows<const N: usize>(
-        &self,
-        name: &'static str,
-        row_len: Param,
-        outer_shape: [Param; N],
-        outer_strides: [Param; N],
-        stride: Param,
-    ) -> Input<'_> {
-        let outer = zip_dims(&outer_shape, &outer_strides);
-        let access = Access::StridedRows {
+    /// Declare that the kernel computes rows of a given length. Each workgroup computes one row.
+    pub fn rows(&self, row_len: Param) -> Rows<'_> {
+        self.set_kind(Kind::Rows);
+        Rows {
+            recorder: self,
             row_len,
-            start: self.outer_start(self.row(), &outer).id,
-            stride,
-            outer,
-        };
-        self.add_input(name, access)
-    }
-
-    /// Declare a contiguous input that contains one row, which every workgroup uses.
-    pub fn shared_input_row(&self, name: &'static str, row_len: Param) -> Input<'_> {
-        self.add_input(name, Access::SharedRow { row_len })
-    }
-
-    /// Declare an input that contains one element for each row.
-    ///
-    /// The input has `count` elements. If there are more rows than this, elements are repeated.
-    pub fn repeated_input_values(&self, name: &'static str, count: Param) -> InputValue<'_> {
-        let index = (self.row() % self.size_value(count)).id;
-        let input = self.add_input(name, Access::RepeatedValue { count, index });
-        InputValue(input)
-    }
-
-    /// Declare the output, which is contiguous. Each workgroup writes one row.
-    pub fn output_rows(&self, name: &'static str, row_len: Param) -> Output<'_> {
-        let start = (self.row() * self.size_value(row_len)).id;
-        self.set_output(name, Access::Rows { row_len, start });
-        Output { recorder: self }
-    }
-
-    /// Declare an output that contains one element for each row.
-    pub fn output_value(&self, name: &'static str) -> OutputValue<'_> {
-        self.row();
-        self.set_output(name, Access::RowValue);
-        OutputValue { recorder: self }
+        }
     }
 
     /// Declare that the kernel computes each element of a grid independently.
@@ -458,14 +407,6 @@ impl Recorder {
         });
         Grid { recorder: self }
     }
-
-    /// Divide rows of a given length into chunks which are the size of a tile.
-    pub fn chunks(&self, row_len: Param) -> Chunks<'_> {
-        Chunks {
-            recorder: self,
-            row_len,
-        }
-    }
 }
 
 /// Return pairs of the size and stride of each dimension.
@@ -475,9 +416,9 @@ pub(crate) fn zip_dims(shape: &[Param], strides: &[Param]) -> Vec<[Param; 2]> {
         .collect()
 }
 
-/// Chunks of a row.
+/// Rows of elements, where each workgroup computes one row.
 #[derive(Copy, Clone)]
-pub struct Chunks<'r> {
+pub struct Rows<'r> {
     recorder: &'r Recorder,
     row_len: Param,
 }
@@ -501,10 +442,6 @@ impl Recorder {
             self.current_loop.get().is_none(),
             "loops and reductions can't be used inside loops"
         );
-        if let Extent::Row(_) = extent {
-            // Check that this kernel processes rows.
-            self.row();
-        }
         self.record_nested(extent, |_| body(Chunk { extent }))
     }
 
@@ -550,7 +487,78 @@ impl Recorder {
     }
 }
 
-impl<'r> Chunks<'r> {
+impl<'r> Rows<'r> {
+    /// Return the index of the row that the workgroup computes.
+    fn index(self) -> Scalar<'r, u32> {
+        self.recorder.scalar(Op::Row)
+    }
+
+    /// Return how to access rows which don't have gaps between them.
+    fn contiguous_access(self) -> Access {
+        let start = self.index() * self.recorder.size_value(self.row_len);
+        Access::Rows {
+            row_len: self.row_len,
+            start: start.id,
+        }
+    }
+
+    /// Declare a contiguous input which has the same number of rows as the output.
+    pub fn input(self, name: &'static str) -> Input<'r> {
+        self.recorder.add_input(name, self.contiguous_access())
+    }
+
+    /// Declare an input that can be broadcast or have gaps between elements.
+    ///
+    /// `outer_shape` and `outer_strides` describe the dimensions before the last one, innermost
+    /// first. `stride` is the distance between elements in a row.
+    pub fn strided_input<const N: usize>(
+        self,
+        name: &'static str,
+        outer_shape: [Param; N],
+        outer_strides: [Param; N],
+        stride: Param,
+    ) -> Input<'r> {
+        let outer = zip_dims(&outer_shape, &outer_strides);
+        let access = Access::StridedRows {
+            row_len: self.row_len,
+            start: self.recorder.outer_start(self.index(), &outer).id,
+            stride,
+            outer,
+        };
+        self.recorder.add_input(name, access)
+    }
+
+    /// Declare a contiguous input that contains one row, which every workgroup uses.
+    pub fn shared_input(self, name: &'static str) -> Input<'r> {
+        let row_len = self.row_len;
+        self.recorder.add_input(name, Access::SharedRow { row_len })
+    }
+
+    /// Declare an input that contains one element for each row.
+    ///
+    /// The input has `count` elements. If there are more rows than this, elements are repeated.
+    pub fn repeated_input_values(self, name: &'static str, count: Param) -> InputValue<'r> {
+        let index = (self.index() % self.recorder.size_value(count)).id;
+        let access = Access::RepeatedValue { count, index };
+        InputValue(self.recorder.add_input(name, access))
+    }
+
+    /// Declare the output, which is contiguous.
+    pub fn output(self, name: &'static str) -> Output<'r> {
+        self.recorder.set_output(name, self.contiguous_access());
+        Output {
+            recorder: self.recorder,
+        }
+    }
+
+    /// Declare an output that contains one element for each row.
+    pub fn output_value(self, name: &'static str) -> OutputValue<'r> {
+        self.recorder.set_output(name, Access::RowValue);
+        OutputValue {
+            recorder: self.recorder,
+        }
+    }
+
     fn reduce(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Tile<'r, f32>) -> Scalar<'r, f32> {
         let index = self
             .recorder
@@ -575,7 +583,7 @@ impl<'r> Chunks<'r> {
         self.reduce(ReduceOp::Max, f)
     }
 
-    /// Call `f` to process each chunk. This must store a tile in the output.
+    /// Call `f` to process each chunk of the row. This must store a tile in the output.
     pub fn for_each(self, f: impl FnOnce(Chunk)) {
         self.recorder.record_store(Extent::Row(self.row_len), f);
     }
@@ -1010,7 +1018,7 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::Recorder;
-    use crate::Kernel;
+    use crate::{Kernel, MatrixLayout, Stride};
 
     #[test]
     fn test_invalid_kernels() {
@@ -1026,32 +1034,39 @@ mod tests {
             // Threads could reach the barriers in the inner reduction a different number of times.
             Case {
                 kernel: |r| {
-                    let row_len = r.param("row_len");
-                    let a = r.input_rows("a", row_len);
-                    let chunks = r.chunks(row_len);
-                    chunks.sum(|c| a.load(c) / chunks.sum(|c| a.load(c)));
+                    let rows = r.rows(r.param("row_len"));
+                    let a = rows.input("a");
+                    rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c)));
                 },
                 expected: "can't be used inside loops",
             },
             // The tile would only contain part of the row.
             Case {
                 kernel: |r| {
-                    let row_len = r.param("row_len");
-                    let a = r.input_rows("a", row_len);
-                    let chunks = r.chunks(row_len);
+                    let rows = r.rows(r.param("row_len"));
+                    let a = rows.input("a");
                     let leaked = Cell::new(None);
-                    chunks.sum(|c| {
+                    rows.sum(|c| {
                         leaked.set(Some(a.load(c)));
                         a.load(c)
                     });
-                    chunks.sum(|_| leaked.get().unwrap().exp());
+                    rows.sum(|_| leaked.get().unwrap().exp());
                 },
                 expected: "outside of the loop",
             },
             Case {
                 kernel: |r| {
-                    let a = r.input_rows("a", r.param("a_len"));
-                    r.chunks(r.param("b_len")).sum(|c| a.load(c));
+                    let layout = MatrixLayout::Threads {
+                        tile: [4, 4],
+                        thread_tile: [4, 4],
+                    };
+                    let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
+                    let grid = r.matrices([rows, cols], [], layout);
+                    let strides =
+                        ["row_stride", "col_stride"].map(|name| Stride::Param(r.param(name)));
+                    let a = grid.left_input("a", depth, strides, []);
+                    let out = grid.output("result");
+                    grid.for_each(|c| out.store(c, a.load(c)));
                 },
                 expected: "different shapes",
             },
@@ -1059,13 +1074,20 @@ mod tests {
                 kernel: |r| {
                     let grid = r.grid(r.param_array::<3>("shape"));
                     grid.output("result", r.param_array("strides"));
-                    r.row();
+                    r.rows(r.param("row_len"));
                 },
                 expected: "both Grid and Rows",
             },
             Case {
                 kernel: |r| {
-                    r.output_value("result");
+                    r.rows(r.param("a_len"));
+                    r.rows(r.param("b_len"));
+                },
+                expected: "one length of row",
+            },
+            Case {
+                kernel: |r| {
+                    r.rows(r.param("row_len")).output_value("result");
                 },
                 expected: "doesn't store anything",
             },
