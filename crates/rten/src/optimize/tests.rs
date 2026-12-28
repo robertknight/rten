@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use rten_base::byte_cast::cast_slice;
 use rten_shape_inference::{SymExpr, Symbol};
-use rten_tensor::{NdTensor, Tensor};
+use rten_tensor::prelude::*;
+use rten_tensor::{NdTensor, Tensor, TensorView};
 use rten_testing::TestCases;
 
 use super::{GraphOptimizer, OptimizeError, OptimizeOptions};
@@ -2160,4 +2161,45 @@ fn test_shape_inference_constants_shared_by_values_with_different_types() {
         .find_map(|id| graph.get_node(*id).and_then(|node| node.as_constant()))
         .expect("expected a constant operand");
     assert_eq!(scale.as_vector(), Some([2f32, 3.].as_slice()));
+}
+
+#[test]
+fn test_optimize_is_deterministic() {
+    // Create a graph where shape inference replaces many values with constants.
+    let optimize = || {
+        let sizes: Vec<Dimension> = (1..=5).map(Dimension::Fixed).collect();
+        let mut inputs: Vec<Expr> = (0..5)
+            .map(|i| {
+                let mut shape = sizes.clone();
+                shape.rotate_left(i);
+                Expr::value_with_info(
+                    &format!("input_{i}"),
+                    ValueType::Tensor(DataType::Float),
+                    &shape,
+                )
+            })
+            .collect();
+        let y = Expr::value("y");
+        let outputs: Vec<Expr> = inputs.iter().map(|x| x.shape() + y.clone()).collect();
+        inputs.push(y);
+        let graph = Expr::make_graph(inputs, outputs);
+        let graph = optimize_graph_infer_shapes(graph).unwrap();
+
+        let mut constants: Vec<(NodeId, Vec<i32>)> = graph
+            .iter()
+            .filter_map(|(id, node)| match node {
+                Node::Constant(constant) => {
+                    let value: TensorView<i32> = constant.as_view().try_into().unwrap();
+                    Some((id, value.to_vec()))
+                }
+                _ => None,
+            })
+            .collect();
+        constants.sort();
+        constants
+    };
+
+    let constants = optimize();
+    assert_eq!(constants.len(), 5);
+    assert_eq!(optimize(), constants);
 }
