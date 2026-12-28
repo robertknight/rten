@@ -117,7 +117,6 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    #[cfg(feature = "testing")]
     pub(crate) const ALL: [BinaryOp; 7] = [
         Self::Add,
         Self::Sub,

@@ -5,13 +5,14 @@ pub(crate) const MAX_LANES: usize = 1024;
 
 pub(crate) type ValueId = usize;
 
-/// A `u32` that is passed to the kernel when it is launched.
+/// A 32-bit value that is passed to the kernel when it is launched.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Param {
-    pub(crate) name: &'static str,
+    /// Path of the field in the kernel's parameters, such as `shape` or `shape.dims`.
+    pub name: &'static str,
 
     /// Position in the parameter, if it is an array.
-    pub(crate) index: Option<usize>,
+    pub index: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -24,9 +25,19 @@ pub(crate) enum Literal {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum UnaryOp {
     Neg,
+    Abs,
+    Ceil,
     Exp,
+    Floor,
     Log,
+
+    /// Round to the nearest integer. Ties are rounded to an even one.
+    Round,
     Sqrt,
+    Tanh,
+
+    /// Convert an integer to a float.
+    ToFloat,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -36,7 +47,13 @@ pub(crate) enum BinaryOp {
     Mul,
     Div,
     Rem,
+    Min,
+    Max,
+    Pow,
     Greater,
+    Less,
+    Equal,
+    And,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -49,11 +66,15 @@ pub(crate) enum ReduceOp {
 pub(crate) enum Op {
     Literal(Literal),
     Param(Param),
+    FloatParam(Param),
 
     /// The row that the workgroup processes.
     Row,
     Unary(UnaryOp, ValueId),
     Binary(BinaryOp, ValueId, ValueId),
+
+    /// Compute `x * y + z` with a single rounding.
+    MulAdd(ValueId, ValueId, ValueId),
     Select {
         condition: ValueId,
         if_true: ValueId,
@@ -70,9 +91,15 @@ pub(crate) enum Op {
 impl Op {
     pub fn operands(&self) -> Vec<ValueId> {
         match *self {
-            Op::Literal(_) | Op::Param(_) | Op::Row | Op::Load(_) | Op::Reduce(_) => vec![],
+            Op::Literal(_)
+            | Op::Param(_)
+            | Op::FloatParam(_)
+            | Op::Row
+            | Op::Load(_)
+            | Op::Reduce(_) => vec![],
             Op::Unary(_, x) => vec![x],
             Op::Binary(_, x, y) => vec![x, y],
+            Op::MulAdd(x, y, z) => vec![x, y, z],
             Op::Select {
                 condition,
                 if_true,
@@ -90,34 +117,71 @@ pub(crate) struct Value {
     pub parent: Option<usize>,
 }
 
-/// Dimensions of an input which is broadcast or has gaps between elements.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Strides {
-    /// Sizes and strides of the dimensions before the last one, innermost first.
-    pub outer: Vec<[Param; 2]>,
+/// The elements that a loop visits.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Extent {
+    /// Part of the workgroup's row, which has this length.
+    Row(Param),
 
-    /// Distance between elements in a row.
-    pub stride: Param,
+    /// Part of [`Kernel::grid`].
+    Grid,
 }
 
-/// An input that is divided into rows.
+/// How the elements of a buffer are accessed.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Input {
-    pub name: &'static str,
-    pub row_len: Param,
+pub(crate) enum Access {
+    /// Rows without gaps between elements.
+    Rows {
+        row_len: Param,
 
-    /// `None` if the input is contiguous.
-    pub strides: Option<Strides>,
+        /// Index of the first element in the workgroup's row.
+        start: ValueId,
+    },
 
-    /// Index of the first element in the workgroup's row.
-    pub start: ValueId,
+    /// Rows which are broadcast or have gaps between elements.
+    StridedRows {
+        row_len: Param,
+        start: ValueId,
+
+        /// Distance between elements in a row.
+        stride: Param,
+
+        /// Sizes and strides of the dimensions before the last one, innermost first.
+        outer: Vec<[Param; 2]>,
+    },
+
+    /// Elements of [`Kernel::grid`], with the stride of each dimension.
+    Grid { strides: Vec<Param> },
+
+    /// One element for each row.
+    RowValue,
+}
+
+impl Access {
+    /// Return the elements that this can be used to access in a loop.
+    pub fn extent(&self) -> Option<Extent> {
+        match self {
+            Access::Rows { row_len, .. } | Access::StridedRows { row_len, .. } => {
+                Some(Extent::Row(*row_len))
+            }
+            Access::Grid { .. } => Some(Extent::Grid),
+            Access::RowValue => None,
+        }
+    }
+
+    /// Return the index of the first element that the workgroup uses, if it depends on the row.
+    pub fn row_start(&self) -> Option<ValueId> {
+        match self {
+            Access::Rows { start, .. } | Access::StridedRows { start, .. } => Some(*start),
+            Access::Grid { .. } | Access::RowValue => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Output {
+pub(crate) struct Buffer {
     pub name: &'static str,
-    pub row_len: Param,
-    pub start: ValueId,
+    pub access: Access,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -126,10 +190,9 @@ pub(crate) enum LoopBody {
     Store(ValueId),
 }
 
-/// Visits all elements in a row.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Loop {
-    pub row_len: Param,
+    pub extent: Extent,
     pub body: LoopBody,
 }
 
@@ -140,7 +203,14 @@ pub(crate) struct Loop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kernel {
     pub(crate) values: Vec<Value>,
-    pub(crate) inputs: Vec<Input>,
-    pub(crate) output: Output,
+    pub(crate) inputs: Vec<Buffer>,
+    pub(crate) output: Buffer,
     pub(crate) loops: Vec<Loop>,
+
+    /// The value that is stored for each row, if the output's access is `RowValue`.
+    pub(crate) row_value: Option<ValueId>,
+
+    /// Shape of the grid of elements that the kernel computes, innermost first. This is
+    /// `None` if each workgroup computes a row.
+    pub(crate) grid: Option<Vec<Param>>,
 }

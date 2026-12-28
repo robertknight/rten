@@ -2,20 +2,8 @@
 //
 // The `#include` lines are replaced in `device.rs`.
 
+#include "prelude.metal"
 #include <metal_simdgroup_matrix>
-#include <metal_stdlib>
-using namespace metal;
-
-#define FUNCTION static
-typedef device const float* Floats;
-typedef device const int* Ints;
-typedef device float* OutFloats;
-
-// Version of the kernel, and number of threads in each threadgroup.
-constant int VARIANT [[function_constant(0)]];
-constant uint WORKGROUP_SIZE [[function_constant(1)]];
-
-#include "params.h"
 #include "wgsl_kernels.metal"
 
 constant bool A_ROWS_CONTIGUOUS = VARIANT & 1;

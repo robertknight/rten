@@ -1557,6 +1557,7 @@ name = "rten-gpu"
 version = "0.28.0"
 dependencies = [
  "libc",
+ "rten-tile",
  "smallvec",
 ]
 
@@ -1729,7 +1730,6 @@ version = "0.28.0"
 dependencies = [
  "naga",
  "rten-gpu",
- "rten-tile",
 ]
 
 [[package]]

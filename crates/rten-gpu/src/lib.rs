@@ -27,6 +27,7 @@ mod rows;
 mod tensor;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod tiles;
 pub mod util;
 pub mod winograd;
 
@@ -43,7 +44,11 @@ pub use interface::{
 pub use interface::{wgsl_header, wgsl_sources};
 pub use kernels::{Direction, MAX_DIMS, PoolOp, ResizeAxis, Window};
 pub use rows::ReduceOp;
+pub use rten_tile::Language;
 pub use tensor::{DataType, Element, Tensor};
+#[cfg(feature = "testing")]
+pub use tiles::tile_kernel_variants;
+pub use tiles::{TileKernel, tile_kernel};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

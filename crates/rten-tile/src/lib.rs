@@ -7,12 +7,12 @@
 //! Kernels are Rust functions which are called once to record the operations they use. Values
 //! which are known when recording, such as whether an optional input is present, can be used with
 //! ordinary Rust control flow to create variants of a kernel. The recorded [`Kernel`] can be
-//! translated to WGSL, or run on the CPU for testing.
+//! translated to the languages that backends use, or run on the CPU for testing.
 //!
 //! # Example
 //!
 //! ```
-//! use rten_tile::{Buffers, Kernel, Params};
+//! use rten_tile::{Buffers, Kernel, LaunchGrid};
 //!
 //! // Divide each row by its sum.
 //! let kernel = Kernel::record(|g| {
@@ -25,35 +25,39 @@
 //!     chunks.for_each(|c| out.store(c, a.load(c) / sum));
 //! });
 //!
-//! let params = Params::new([("row_len", &[4][..])]);
+//! let params = [("row_len", &[4][..])];
 //! let mut out = [0.; 8];
 //! let mut buffers = Buffers::new([("a", &[1., 2., 3., 4., 1., 1., 1., 1.][..])], ("result", &mut out));
-//! kernel.run(&params, &mut buffers, 2 /* rows */, 32 /* lanes */).unwrap();
+//! kernel.run(&params, &mut buffers, LaunchGrid::Rows(2), 32 /* lanes */).unwrap();
 //! assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
 //! ```
 //!
 //! # Values
 //!
+//! Kernels either compute rows, as above, or a [`Grid`] of elements which don't depend on each
+//! other. Each row is computed by one workgroup, so it can use reductions.
+//!
 //! A [`Scalar`] has the same value in every thread of a workgroup. A [`Tile`] has a different
-//! value in each lane, and only exists while processing a [`Chunk`] of a row. Lanes after the end
-//! of the row are inactive: they don't load, store or contribute to reductions.
+//! value in each lane, and only exists while processing a [`Chunk`] of a row or grid. Lanes after
+//! the end are inactive: they don't load, store or contribute to reductions.
 //!
 //! # Guarantees
 //!
 //! - The result doesn't depend on the number of lanes, except for rounding.
 //! - All threads reach the same barriers, because reductions are the only operations which use
 //!   them and can't be used inside loops.
-//! - Workgroups only write to their own row of the output, so there are no data races between
-//!   them.
-//! - Accesses are in bounds if [`Kernel::check_launch`] succeeds.
+//! - If [`Kernel::check_launch`] succeeds, accesses are in bounds and each element of the output
+//!   is written once. There are no data races, unless the output overlaps an input whose elements
+//!   are in different positions. The caller must check for this.
 
 mod interpreter;
 mod ir;
 mod record;
-pub mod softmax;
-mod wgsl;
+mod source;
 
-pub use interpreter::{Buffers, Params};
+pub use interpreter::{Buffers, LaunchGrid, Params};
 pub use ir::{Kernel, Param};
-pub use record::{Chunk, Chunks, Element, Group, InputRows, IntoTile, OutputRows, Scalar, Tile};
-pub use wgsl::write_wgsl;
+pub use record::{
+    Chunk, Chunks, Element, Grid, Group, Input, IntoTile, Number, Output, OutputValue, Scalar, Tile,
+};
+pub use source::Language;

@@ -13,6 +13,7 @@ include = ["/src"]
 testing = []
 
 [dependencies]
+rten-tile = { path = "../rten-tile", version = "0.28.0" }
 smallvec = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

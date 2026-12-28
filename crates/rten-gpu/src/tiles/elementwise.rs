@@ -1,0 +1,227 @@
+//! Operations that compute each element independently.
+
+// Coefficients are written as they are in their sources.
+#![allow(clippy::excessive_precision)]
+
+use rten_tile::{Group, Scalar, Tile};
+
+use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
+use crate::kernels::MAX_DIMS;
+
+type Floats<'g> = Tile<'g, f32>;
+
+/// Apply an operation to each element.
+pub fn unary(g: &Group, op: UnaryOp) {
+    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+    let a = grid.input("a", g.param_array("a_strides.dims"));
+    let out = grid.output("result", g.param_array("out_strides.dims"));
+    let args = op_args(g);
+    grid.for_each(|c| out.store(c, apply_unary(op, a.load(c), args)));
+}
+
+/// Apply an operation to pairs of elements, followed by a unary operation.
+pub fn binary(g: &Group, op: BinaryOp, activation: UnaryOp) {
+    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+    let a = grid.input("a", g.param_array("a_strides.dims"));
+    let b = grid.input("b", g.param_array("b_strides.dims"));
+    let out = grid.output("result", g.param_array("out_strides.dims"));
+    let args = op_args(g);
+    grid.for_each(|c| {
+        let value = apply_binary(op, a.load(c), b.load(c));
+        out.store(c, apply_unary(activation, value, args));
+    });
+}
+
+/// Return the arguments of a unary operation. These are not part of the variant, so kernels
+/// don't need to be compiled for each value.
+fn op_args(g: &Group) -> [Scalar<'_, f32>; N_ARGS] {
+    g.param_array("args").map(|arg| g.float_param(arg))
+}
+
+fn apply_binary<'g>(op: BinaryOp, x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
+    match op {
+        BinaryOp::Add => x + y,
+        BinaryOp::Sub => x - y,
+        BinaryOp::Mul => x * y,
+        BinaryOp::Div => x / y,
+        BinaryOp::Pow => power(x, y),
+        BinaryOp::Min => x.min(y),
+        BinaryOp::Max => x.max(y),
+    }
+}
+
+fn apply_unary<'g>(
+    op: UnaryOp,
+    x: Floats<'g>,
+    [arg0, arg1]: [Scalar<'g, f32>; N_ARGS],
+) -> Floats<'g> {
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+
+    let sigmoid = |x: Floats<'g>| 1.0 / (1.0 + (-x).exp());
+    match op {
+        UnaryOp::Identity => x,
+        UnaryOp::Erf => erf(x),
+        UnaryOp::Exp => x.exp(),
+        UnaryOp::Gelu => x * 0.5 * (1.0 + erf(x * FRAC_1_SQRT_2)),
+        UnaryOp::ApproxGelu => {
+            let y = FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * (x + 0.044715 * x * x * x);
+            0.5 * x * (1.0 + tanh(y))
+        }
+        UnaryOp::Neg => -x,
+        UnaryOp::Relu => x.max(0.0),
+        UnaryOp::Sigmoid => sigmoid(x),
+        UnaryOp::Silu => x / (1.0 + (-x).exp()),
+        UnaryOp::Sqrt => x.sqrt(),
+        UnaryOp::Tanh => tanh(x),
+        UnaryOp::Abs => x.abs(),
+        UnaryOp::Cos => sin_cos(x, 1.0),
+        UnaryOp::Sin => sin_cos(x, 0.0),
+        UnaryOp::Log => x.ln(),
+        UnaryOp::Reciprocal => 1.0 / x,
+        UnaryOp::Ceil => x.ceil(),
+        UnaryOp::Floor => x.floor(),
+        // This avoids overflow for large inputs.
+        UnaryOp::Softplus => x.max(0.0) + (1.0 + (-x.abs()).exp()).ln(),
+        UnaryOp::HardSwish => x * (x / 6.0 + 0.5).max(0.0).min(1.0),
+        UnaryOp::LeakyRelu { .. } => x.lt(0.0).select(x * arg0, x),
+        UnaryOp::Clip { .. } => x.max(arg0).min(arg1),
+        UnaryOp::HardSigmoid { .. } => (x * arg0 + arg1).max(0.0).min(1.0),
+        UnaryOp::Elu { .. } => x.lt(0.0).select(arg0 * (x.exp() - 1.0), x),
+        UnaryOp::Swish { .. } => x / (1.0 + (-arg0 * x).exp()),
+    }
+}
+
+/// Compute `tanh(x)`. Some GPUs return NaN for large inputs to the built-in function.
+fn tanh(x: Floats) -> Floats {
+    x.max(-20.0).min(20.0).tanh()
+}
+
+/// Compute `x` to the power `y`. The built-in function doesn't support negative bases.
+fn power<'g>(x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
+    // If `y` is not an integer, there is no result for negative bases.
+    let is_integer = y.floor().eq(y);
+    let half = y * 0.5;
+    let is_even = half.floor().eq(half);
+    let value = is_integer.select(x.abs(), x).pow(y);
+    let value = (x.lt(0.0) & is_integer).select(is_even.select(value, -value), value);
+    // Use exact results for common exponents.
+    let value = y.eq(2.0).select(x * x, value);
+    y.eq(0.0).select(1.0, value)
+}
+
+/// Evaluate a polynomial, given its coefficients from the highest power to the lowest.
+fn polynomial<'g>(x: Floats<'g>, first: Floats<'g>, rest: &[f32]) -> Floats<'g> {
+    rest.iter().fold(first, |sum, coeff| sum.mul_add(x, *coeff))
+}
+
+/// Compute the error function.
+///
+/// Based on <https://stackoverflow.com/a/35148199>. Error is less than 1 ULP.
+fn erf(x: Floats) -> Floats {
+    let x_abs = x.abs();
+    let square = x * x;
+
+    let high = x_abs.mul_add(-1.72853470e-5, 3.83197126e-4);
+    let low = x_abs.mul_add(-3.88396438e-3, 2.42546219e-2);
+    let y = high.mul_add(square, low);
+    let y = polynomial(x_abs, y, &[-1.06777877e-1, -6.34846687e-1, -1.28717512e-1]);
+    let y = 1.0 - y.mul_add(x_abs, -x_abs).exp();
+    let large = x.lt(0.0).select(-y, y);
+
+    let y = square.mul_add(-5.96761703e-4, 4.99119423e-3);
+    let coeffs = [-2.67681349e-2, 1.12819925e-1, -3.76125336e-1, 1.28379166e-1];
+    let small = polynomial(square, y, &coeffs).mul_add(x, x);
+
+    x_abs.gt(0.927734375).select(large, small)
+}
+
+/// Compute `sin(x + quadrant * pi / 2)`.
+///
+/// This is used instead of built-in functions because the error that Vulkan allows for those is
+/// too large for rotary position embeddings.
+fn sin_cos(x: Floats, quadrant: f32) -> Floats {
+    // Subtract a multiple of `pi / 2`. This is split into parts with few enough bits that the
+    // larger products are exact for `|x| < 8192`, even if `mul_add` rounds the product.
+    let n = (x * std::f32::consts::FRAC_2_PI).round();
+    let r = n.mul_add(-1.5703125, x);
+    let r = n.mul_add(-4.837512969970703125e-4, r);
+    let r = n.mul_add(-7.54978995489188216e-8, r);
+    let square = r * r;
+
+    let sin = square.mul_add(2.86567956e-6, -1.98559923e-4);
+    let sin = polynomial(square, sin, &[8.33338592e-3, -1.66666672e-1]);
+    let sin = sin.mul_add(square * r, r);
+
+    let cos = square.mul_add(2.44677067e-5, -1.38877297e-3);
+    let cos = polynomial(square, cos, &[4.16666567e-2, -0.5, 1.0]);
+
+    let sum = n + quadrant;
+    let quadrant = sum - 4.0 * (sum * 0.25).floor();
+    let is_even = (quadrant * 0.5).floor().eq(quadrant * 0.5);
+    let value = is_even.select(sin, cos);
+    quadrant.lt(2.0).select(value, -value)
+}
+
+#[cfg(test)]
+mod tests {
+    use rten_tile::{Buffers, Kernel, LaunchGrid};
+
+    use super::binary;
+    use crate::elementwise::{BinaryOp, UnaryOp};
+
+    #[test]
+    fn test_binary_strides() {
+        // `a` is transposed and `b` is broadcast.
+        let a = [1., 2., 3., 4., 5., 6.];
+        let b = [10., 20.];
+        let params = [
+            ("shape.dims", &[3, 2, 1, 1, 1][..]),
+            ("a_strides.dims", &[2, 1, 0, 0, 0]),
+            ("b_strides.dims", &[0, 1, 0, 0, 0]),
+            ("out_strides.dims", &[1, 3, 0, 0, 0]),
+            ("args", &[0; 2]),
+        ];
+        let kernel = Kernel::record(|g| binary(g, BinaryOp::Sub, UnaryOp::Neg));
+        let mut result = [0.; 6];
+        let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
+        kernel
+            .run(&params, &mut buffers, LaunchGrid::Elements([3, 2, 1]), 4)
+            .unwrap();
+        assert_eq!(result, [9., 7., 5., 18., 16., 14.]);
+    }
+
+    #[test]
+    fn test_pow() {
+        let nan = f32::NAN;
+        let cases = [
+            (3., 2., 9.),
+            (-3., 2., 9.),
+            (-2., 3., -8.),
+            (-2., 4., 16.),
+            (-2., -1., -0.5),
+            (-2., 0.5, nan),
+            (4., 0.5, 2.),
+            (0., 0., 1.),
+        ];
+        let a = cases.map(|(x, _, _)| x);
+        let b = cases.map(|(_, y, _)| y);
+        let strides = &[1, 0, 0, 0, 0][..];
+        let params = [
+            ("shape.dims", &[8, 1, 1, 1, 1][..]),
+            ("a_strides.dims", strides),
+            ("b_strides.dims", strides),
+            ("out_strides.dims", strides),
+            ("args", &[0; 2]),
+        ];
+        let kernel = Kernel::record(|g| binary(g, BinaryOp::Pow, UnaryOp::Identity));
+        let mut result = [0.; 8];
+        let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
+        kernel
+            .run(&params, &mut buffers, LaunchGrid::Elements([8, 1, 1]), 4)
+            .unwrap();
+        for ((x, y, expected), actual) in cases.into_iter().zip(result) {
+            let is_equal = (actual - expected).abs() < 1e-5 || expected.is_nan() && actual.is_nan();
+            assert!(is_equal, "{x} ** {y} = {actual}");
+        }
+    }
+}

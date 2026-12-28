@@ -11,7 +11,6 @@ pub enum ReduceOp {
 }
 
 impl ReduceOp {
-    #[cfg(feature = "testing")]
     pub(crate) const ALL: [ReduceOp; 4] = [Self::Mean, Self::Sum, Self::L2, Self::Max];
 
     /// Return the value that identifies this operation in kernels.
@@ -68,13 +67,18 @@ pub(crate) struct SoftmaxOp {
 }
 
 impl SoftmaxOp {
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn all() -> [SoftmaxOp; 8] {
-        std::array::from_fn(|code| SoftmaxOp {
+        std::array::from_fn(|code| Self::from_code(code as i32))
+    }
+
+    /// Return the variant that is identified by a value returned by [`code`](Self::code).
+    pub fn from_code(code: i32) -> SoftmaxOp {
+        SoftmaxOp {
             has_bias: code & 1 != 0,
             flush_nans: code & 2 != 0,
             log: code & 4 != 0,
-        })
+        }
     }
 
     /// Return the value that identifies this variant in kernels.

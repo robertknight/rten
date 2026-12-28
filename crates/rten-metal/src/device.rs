@@ -18,8 +18,8 @@ use objc2_metal::{
 use rten_gpu::winograd::{conv_with_matmul, use_winograd};
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
-    Grid, Kernel, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, UnaryOp, WindowParams, params,
-    params_source,
+    Grid, Kernel, Language, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, TileKernel, UnaryOp,
+    WindowParams, params, params_source, tile_kernel,
 };
 
 /// Number of threads in a SIMD group.
@@ -134,6 +134,11 @@ pub struct MetalDevice {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
+
+    /// Libraries for kernels that are written using rten-tile, which are compiled when they
+    /// are first used.
+    tile_libraries: Mutex<HashMap<Kernel, Retained<ProtocolObject<dyn MTLLibrary>>>>,
+
     /// Pipelines for each kernel and number of threads in each threadgroup.
     pipelines: Mutex<HashMap<(Kernel, u32), Pipeline>>,
 }
@@ -144,6 +149,26 @@ impl fmt::Debug for MetalDevice {
             .field("name", &self.name())
             .finish_non_exhaustive()
     }
+}
+
+/// Return the definitions used by all kernels.
+fn prelude() -> String {
+    let params = params_source() + &MatMulKernelParams::source();
+    include_str!("prelude.metal").replace("\n#include \"params.h\"", &format!("\n{params}"))
+}
+
+fn compile_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    source: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, GpuError> {
+    // Fast math is disabled because it assumes that there are no infinities, which are commonly
+    // used in attention masks.
+    let options = MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    device
+        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+        .map_err(framework_error)
 }
 
 impl MetalDevice {
@@ -160,29 +185,36 @@ impl MetalDevice {
             .newCommandQueue()
             .ok_or_else(|| error("failed to create queue"))?;
 
-        // Fast math is disabled because it assumes that there are no infinities,
-        // which are commonly used in attention masks.
-        let options = MTLCompileOptions::new();
-        #[allow(deprecated)]
-        options.setFastMathEnabled(false);
-        let params = params_source() + &MatMulKernelParams::source();
-        let source = include_str!("kernels.metal")
-            .replace("#include \"params.h\"", &params)
-            .replace(
-                "#include \"wgsl_kernels.metal\"",
-                include_str!("wgsl_kernels.metal"),
-            );
-        let source = NSString::from_str(&source);
-        let library = device
-            .newLibraryWithSource_options_error(&source, Some(&options))
-            .map_err(framework_error)?;
+        let kernels = include_str!("kernels.metal").replace(
+            "#include \"wgsl_kernels.metal\"",
+            include_str!("wgsl_kernels.metal"),
+        );
+        let source = kernels.replace("#include \"prelude.metal\"", &prelude());
+        let library = compile_library(&device, &source)?;
 
         Ok(MetalDevice {
             device,
             queue,
             library,
+            tile_libraries: Mutex::new(HashMap::new()),
             pipelines: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Return a library that contains one variant of a kernel.
+    fn tile_library(
+        &self,
+        kernel: Kernel,
+        tile_kernel: &TileKernel,
+    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, GpuError> {
+        let mut libraries = self.tile_libraries.lock().unwrap();
+        if let Some(library) = libraries.get(&kernel) {
+            return Ok(library.clone());
+        }
+        let source = prelude() + &tile_kernel.source(Language::Metal)?;
+        let library = compile_library(&self.device, &source)?;
+        libraries.insert(kernel, library.clone());
+        Ok(library)
     }
 
     /// Return a compiled kernel.
@@ -210,8 +242,11 @@ impl MetalDevice {
                 1,
             );
         }
-        let function = self
-            .library
+        let library = match tile_kernel(kernel) {
+            Some(tile_kernel) => self.tile_library(kernel, &tile_kernel)?,
+            None => self.library.clone(),
+        };
+        let function = library
             .newFunctionWithName_constantValues_error(&NSString::from_str(kernel.name), &values)
             .map_err(framework_error)?;
         let pipeline = self

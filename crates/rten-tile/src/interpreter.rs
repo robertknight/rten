@@ -1,30 +1,41 @@
-//! Runs kernels on the CPU, for testing.
+//! Checks the arguments of kernels, and runs them on the CPU for testing.
 
 use crate::ir::{
-    BinaryOp, Input, Kernel, Literal, LoopBody, MAX_LANES, Op, Param, ReduceOp, UnaryOp, ValueId,
+    Access, BinaryOp, Extent, Kernel, Literal, LoopBody, MAX_LANES, Op, Param, ReduceOp, UnaryOp,
+    ValueId,
 };
 
 /// Values of a kernel's parameters.
-pub struct Params {
-    values: Vec<(&'static str, Vec<u32>)>,
+pub trait Params {
+    /// Return the bits of a parameter, or `None` if it doesn't exist.
+    fn get(&self, param: Param) -> Option<u32>;
 }
 
-impl Params {
-    pub fn new<'a>(values: impl IntoIterator<Item = (&'static str, &'a [u32])>) -> Params {
-        let values = values.into_iter();
-        Params {
-            values: values.map(|(name, value)| (name, value.to_vec())).collect(),
-        }
-    }
-
-    fn get(&self, param: Param) -> Result<u32, String> {
-        self.values
-            .iter()
+/// Pairs of names and values.
+impl<const N: usize> Params for [(&str, &[u32]); N] {
+    fn get(&self, param: Param) -> Option<u32> {
+        self.iter()
             .find(|(name, _)| *name == param.name)
             .and_then(|(_, values)| values.get(param.index.unwrap_or(0)))
             .copied()
-            .ok_or_else(|| format!("missing parameter {param:?}"))
     }
+}
+
+/// How the work done by a kernel is divided when it is launched.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LaunchGrid {
+    /// Number of rows. Each is computed by one workgroup.
+    Rows(usize),
+
+    /// Width, height and depth of a grid where each thread computes one element. The depth is
+    /// the product of all dimensions after the first two.
+    Elements([usize; 3]),
+}
+
+fn get_param(params: &dyn Params, param: Param) -> Result<u32, String> {
+    params
+        .get(param)
+        .ok_or_else(|| format!("missing parameter {param:?}"))
 }
 
 /// Inputs and outputs of a kernel.
@@ -51,15 +62,6 @@ impl<'a> Buffers<'a> {
             .map(|(_, data)| *data)
             .ok_or_else(|| format!("missing input {name}"))
     }
-
-    /// Return the number of elements in a buffer.
-    fn len(&self, name: &str) -> Result<usize, String> {
-        if name == self.output.0 {
-            Ok(self.output.1.len())
-        } else {
-            self.input(name).map(|data| data.len())
-        }
-    }
 }
 
 /// Values of a kernel for one row. Entries are `None` if they have not been computed.
@@ -67,91 +69,158 @@ type Values = Vec<Option<Literal>>;
 
 impl Kernel {
     /// Check that accesses to buffers are in bounds if the kernel is launched with these
-    /// arguments.
+    /// arguments, and that elements of the output are only written once.
     ///
-    /// `buffer_len` returns the number of elements in the buffer with a given name.
+    /// `buffer_lens` contains the number of elements in each input, in the order they were
+    /// declared, and the output.
     pub fn check_launch(
         &self,
-        params: &Params,
-        buffer_len: impl Fn(&str) -> Result<usize, String>,
-        n_rows: usize,
+        params: &dyn Params,
+        buffer_lens: impl IntoIterator<Item = usize>,
+        grid: LaunchGrid,
     ) -> Result<(), String> {
-        u32::try_from(n_rows).map_err(|_| "too many rows")?;
-        let check = |name: &str, len: Option<u64>| {
-            // Indices are computed using `u32`.
-            let available = (buffer_len(name)? as u64).min(u64::from(u32::MAX));
-            if len.is_none_or(|len| len > available) {
-                return Err(format!("buffer {name} is too small"));
-            }
-            Ok(())
+        let n_rows = self.check_grid(params, grid)?;
+        let is_empty = match grid {
+            LaunchGrid::Rows(count) => count == 0,
+            LaunchGrid::Elements(size) => size.contains(&0),
         };
+        if is_empty {
+            return Ok(());
+        }
+
         for info in &self.loops {
             // Adding the number of lanes to an index must not overflow.
-            if params
-                .get(info.row_len)?
-                .checked_add(MAX_LANES as u32)
-                .is_none()
+            if let Extent::Row(row_len) = info.extent
+                && get_param(params, row_len)? > u32::MAX - MAX_LANES as u32
             {
                 return Err("rows are too long".to_string());
             }
         }
 
-        let contiguous_len =
-            |row_len| Ok::<_, String>(u64::from(params.get(row_len)?).checked_mul(n_rows as u64));
-        check(self.output.name, contiguous_len(self.output.row_len)?)?;
-        for input in &self.inputs {
-            if !self.is_loaded(input) {
+        if let (Access::Grid { strides }, Some(shape)) = (&self.output.access, &self.grid) {
+            check_no_overlap(params, shape, strides)?;
+        }
+        let mut buffer_lens = buffer_lens.into_iter();
+        for (index, buffer) in self.inputs.iter().chain([&self.output]).enumerate() {
+            let name = buffer.name;
+            let available = buffer_lens
+                .next()
+                .ok_or_else(|| format!("missing buffer {name}"))?;
+            if index < self.inputs.len() && !self.is_loaded(index) {
                 continue;
             }
-            let len = match &input.strides {
-                None => contiguous_len(input.row_len)?,
-                Some(_) if n_rows == 0 || params.get(input.row_len)? == 0 => Some(0),
-                Some(strides) => {
-                    let mut last = Some(0u64);
-                    let row = [input.row_len, strides.stride];
-                    for [size, stride] in strides.outer.iter().copied().chain([row]) {
-                        let max_index = params
-                            .get(size)?
-                            .checked_sub(1)
-                            .ok_or_else(|| format!("input {} has a size of zero", input.name))?;
-                        let offset = u64::from(max_index) * u64::from(params.get(stride)?);
-                        last = last.and_then(|last| last.checked_add(offset));
-                    }
-                    last.and_then(|last| last.checked_add(1))
-                }
-            };
-            check(input.name, len)?;
+            let len = self
+                .access_len(params, &buffer.access, n_rows)
+                .map_err(|err| format!("buffer {name} {err}"))?;
+            // Indices are computed using `u32`.
+            let available = (available as u64).min(u64::from(u32::MAX));
+            if len.is_none_or(|len| len > available) {
+                return Err(format!("buffer {name} is too small"));
+            }
         }
         Ok(())
     }
 
+    /// Check that a grid matches the parameters, and return the number of rows.
+    fn check_grid(&self, params: &dyn Params, grid: LaunchGrid) -> Result<u32, String> {
+        match (&self.grid, grid) {
+            (None, LaunchGrid::Rows(count)) => {
+                u32::try_from(count).map_err(|_| "too many rows".to_string())
+            }
+            (Some(shape), LaunchGrid::Elements(size)) => {
+                let mut expected = [1u64; 3];
+                for (dim, param) in shape.iter().enumerate() {
+                    let expected = &mut expected[dim.min(2)];
+                    *expected = expected
+                        .checked_mul(u64::from(get_param(params, *param)?))
+                        .ok_or("grid is too large")?;
+                }
+                if expected != size.map(|size| size as u64) {
+                    return Err(format!("grid {size:?} doesn't match shape {expected:?}"));
+                }
+                if expected[2] > u64::from(u32::MAX) {
+                    return Err("grid is too large".to_string());
+                }
+                Ok(1)
+            }
+            _ => Err("kernel has a different type of grid".to_string()),
+        }
+    }
+
+    /// Return the minimum length of a buffer that is accessed when computing `n_rows` rows, or
+    /// `None` if it is too large to represent.
+    fn access_len(
+        &self,
+        params: &dyn Params,
+        access: &Access,
+        n_rows: u32,
+    ) -> Result<Option<u64>, String> {
+        let strided_len = |dims: &mut dyn Iterator<Item = (Param, Param)>| {
+            let mut last = Some(0u64);
+            for (size, stride) in dims {
+                let max_index = get_param(params, size)?
+                    .checked_sub(1)
+                    .ok_or("has a size of zero")?;
+                let offset = u64::from(max_index) * u64::from(get_param(params, stride)?);
+                last = last.and_then(|last| last.checked_add(offset));
+            }
+            Ok(last.and_then(|last| last.checked_add(1)))
+        };
+        match access {
+            Access::Rows { row_len, .. } => {
+                Ok(u64::from(get_param(params, *row_len)?).checked_mul(u64::from(n_rows)))
+            }
+            Access::RowValue => Ok(Some(u64::from(n_rows))),
+            Access::StridedRows { row_len, .. } if get_param(params, *row_len)? == 0 => Ok(Some(0)),
+            Access::StridedRows {
+                row_len,
+                stride,
+                outer,
+                ..
+            } => {
+                let outer = outer.iter().map(|[size, stride]| (*size, *stride));
+                strided_len(&mut outer.chain([(*row_len, *stride)]))
+            }
+            Access::Grid { strides } => {
+                let shape = self.grid.iter().flatten();
+                strided_len(&mut shape.copied().zip(strides.iter().copied()))
+            }
+        }
+    }
+
     /// Return true if the kernel uses the content of an input.
-    pub(crate) fn is_loaded(&self, input: &Input) -> bool {
-        self.values.iter().any(|value| match value.op {
-            Op::Load(index) => self.inputs[index].name == input.name,
-            _ => false,
-        })
+    pub(crate) fn is_loaded(&self, index: usize) -> bool {
+        self.values.iter().any(|value| value.op == Op::Load(index))
     }
 
     /// Run the kernel on the CPU, using tiles with a given number of lanes.
     pub fn run(
         &self,
-        params: &Params,
+        params: &dyn Params,
         buffers: &mut Buffers,
-        n_rows: usize,
+        grid: LaunchGrid,
         lanes: usize,
     ) -> Result<(), String> {
         assert!((1..=MAX_LANES).contains(&lanes));
-        self.check_launch(params, |name| buffers.len(name), n_rows)?;
+        let buffer_lens = (self.inputs.iter())
+            .map(|input| buffers.input(input.name).map(|data| data.len()))
+            .chain([Ok(buffers.output.1.len())])
+            .collect::<Result<Vec<_>, _>>()?;
+        self.check_launch(params, buffer_lens, grid)?;
+        let n_rows = match grid {
+            LaunchGrid::Rows(count) => count,
+            LaunchGrid::Elements(_) => 1,
+        };
         for row in 0..n_rows {
             self.run_row(params, buffers, row as u32, lanes)?;
         }
         Ok(())
     }
 
+    /// Compute one row, or the whole grid.
     fn run_row(
         &self,
-        params: &Params,
+        params: &dyn Params,
         buffers: &mut Buffers,
         row: u32,
         lanes: usize,
@@ -173,6 +242,9 @@ impl Kernel {
                 self.run_loop(index, params, buffers, &values, lanes)?;
             }
         }
+        if let Some(id) = self.row_value {
+            buffers.output.1[row as usize] = f32_value(&values, id);
+        }
         Ok(())
     }
 
@@ -180,13 +252,21 @@ impl Kernel {
     fn run_loop(
         &self,
         index: usize,
-        params: &Params,
+        params: &dyn Params,
         buffers: &mut Buffers,
         outer_values: &Values,
         lanes: usize,
     ) -> Result<Literal, String> {
         let info = &self.loops[index];
-        let row_len = params.get(info.row_len)?;
+        let len = match info.extent {
+            Extent::Row(row_len) => get_param(params, row_len)?,
+            Extent::Grid => {
+                let shape = self.grid.iter().flatten();
+                shape
+                    .map(|size| get_param(params, *size))
+                    .product::<Result<u32, String>>()?
+            }
+        };
         let start = f32::MIN;
         let mut results = vec![
             match info.body {
@@ -195,7 +275,7 @@ impl Kernel {
             };
             lanes
         ];
-        for i in 0..row_len {
+        for i in 0..len {
             let mut values = outer_values.clone();
             for (id, value) in self.values.iter().enumerate() {
                 if value.parent == Some(index) {
@@ -207,8 +287,8 @@ impl Kernel {
                 LoopBody::Reduce(ReduceOp::Sum, id) => *result += f32_value(&values, id),
                 LoopBody::Reduce(ReduceOp::Max, id) => *result = result.max(f32_value(&values, id)),
                 LoopBody::Store(id) => {
-                    let start = u32_value(&values, self.output.start);
-                    buffers.output.1[(start + i) as usize] = f32_value(&values, id);
+                    let position = self.element_index(&self.output.access, params, &values, i)?;
+                    buffers.output.1[position] = f32_value(&values, id);
                 }
             }
         }
@@ -222,23 +302,31 @@ impl Kernel {
     fn eval(
         &self,
         id: ValueId,
-        params: &Params,
+        params: &dyn Params,
         buffers: &Buffers,
         values: &Values,
         element: u32,
     ) -> Result<Literal, String> {
         Ok(match self.values[id].op {
             Op::Literal(literal) => literal,
-            Op::Param(param) => Literal::U32(params.get(param)?),
+            Op::Param(param) => Literal::U32(get_param(params, param)?),
+            Op::FloatParam(param) => Literal::F32(f32::from_bits(get_param(params, param)?)),
             Op::Row => values[id].unwrap(),
             Op::Reduce(_) => unreachable!("reductions are not used inside loops"),
+            Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(u32_value(values, x) as f32),
             Op::Unary(op, x) => {
                 let x = f32_value(values, x);
                 Literal::F32(match op {
                     UnaryOp::Neg => -x,
+                    UnaryOp::Abs => x.abs(),
+                    UnaryOp::Ceil => x.ceil(),
                     UnaryOp::Exp => x.exp(),
+                    UnaryOp::Floor => x.floor(),
                     UnaryOp::Log => x.ln(),
+                    UnaryOp::Round => x.round_ties_even(),
                     UnaryOp::Sqrt => x.sqrt(),
+                    UnaryOp::Tanh => x.tanh(),
+                    UnaryOp::ToFloat => unreachable!(),
                 })
             }
             Op::Binary(op, x, y) => match (values[x].unwrap(), values[y].unwrap()) {
@@ -247,8 +335,13 @@ impl Kernel {
                     BinaryOp::Sub => Literal::F32(x - y),
                     BinaryOp::Mul => Literal::F32(x * y),
                     BinaryOp::Div => Literal::F32(x / y),
-                    BinaryOp::Rem => Literal::F32(x % y),
+                    BinaryOp::Min => Literal::F32(x.min(y)),
+                    BinaryOp::Max => Literal::F32(x.max(y)),
+                    BinaryOp::Pow => Literal::F32(x.powf(y)),
                     BinaryOp::Greater => Literal::Bool(x > y),
+                    BinaryOp::Less => Literal::Bool(x < y),
+                    BinaryOp::Equal => Literal::Bool(x == y),
+                    BinaryOp::Rem | BinaryOp::And => unreachable!("invalid operator {op:?}"),
                 },
                 (Literal::U32(x), Literal::U32(y)) => match op {
                     BinaryOp::Add => Literal::U32(x.wrapping_add(y)),
@@ -257,9 +350,17 @@ impl Kernel {
                     BinaryOp::Div => Literal::U32(x / y),
                     BinaryOp::Rem => Literal::U32(x % y),
                     BinaryOp::Greater => Literal::Bool(x > y),
+                    _ => unreachable!("invalid operator {op:?}"),
                 },
+                (Literal::Bool(x), Literal::Bool(y)) if op == BinaryOp::And => {
+                    Literal::Bool(x && y)
+                }
                 operands => unreachable!("invalid operands {operands:?}"),
             },
+            Op::MulAdd(x, y, z) => {
+                let [x, y, z] = [x, y, z].map(|id| f32_value(values, id));
+                Literal::F32(x.mul_add(y, z))
+            }
             Op::Select {
                 condition,
                 if_true,
@@ -270,15 +371,59 @@ impl Kernel {
             },
             Op::Load(index) => {
                 let input = &self.inputs[index];
-                let stride = match &input.strides {
-                    Some(strides) => params.get(strides.stride)?,
-                    None => 1,
-                };
-                let position = u32_value(values, input.start) + element * stride;
-                Literal::F32(buffers.input(input.name)?[position as usize])
+                let position = self.element_index(&input.access, params, values, element)?;
+                Literal::F32(buffers.input(input.name)?[position])
             }
         })
     }
+
+    /// Return the index in a buffer of an element of a row or grid.
+    fn element_index(
+        &self,
+        access: &Access,
+        params: &dyn Params,
+        values: &Values,
+        element: u32,
+    ) -> Result<usize, String> {
+        let index = match access {
+            Access::Rows { start, .. } => u32_value(values, *start) + element,
+            Access::StridedRows { start, stride, .. } => {
+                u32_value(values, *start) + element * get_param(params, *stride)?
+            }
+            Access::Grid { strides } => {
+                let (mut index, mut rest) = (0, element);
+                for (size, stride) in self.grid.iter().flatten().zip(strides) {
+                    let size = get_param(params, *size)?;
+                    index += rest % size * get_param(params, *stride)?;
+                    rest /= size;
+                }
+                index
+            }
+            Access::RowValue => unreachable!("access is only used for outputs"),
+        };
+        Ok(index as usize)
+    }
+}
+
+/// Check that elements with different positions have different indices.
+fn check_no_overlap(params: &dyn Params, shape: &[Param], strides: &[Param]) -> Result<(), String> {
+    let mut dims = Vec::with_capacity(shape.len());
+    for (size, stride) in shape.iter().zip(strides) {
+        let size = u64::from(get_param(params, *size)?);
+        if size > 1 {
+            dims.push((u64::from(get_param(params, *stride)?), size));
+        }
+    }
+    dims.sort_unstable();
+    // The largest index that can be reached using dimensions with smaller strides.
+    let mut max_index = 0u64;
+    for (stride, size) in dims {
+        if stride <= max_index {
+            return Err("elements of the output overlap".to_string());
+        }
+        max_index = max_index.saturating_add(stride.saturating_mul(size - 1));
+    }
+    Ok(())
 }
 
 fn f32_value(values: &Values, id: ValueId) -> f32 {
@@ -292,5 +437,96 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
     match values[id] {
         Some(Literal::U32(value)) => value,
         value => unreachable!("expected an integer, got {value:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LaunchGrid;
+    use crate::Kernel;
+
+    #[test]
+    fn test_check_grid_launch() {
+        struct Case {
+            shape: [u32; 4],
+            a_strides: [u32; 4],
+            out_strides: [u32; 4],
+            grid: LaunchGrid,
+            error: Option<&'static str>,
+        }
+        let valid = Case {
+            shape: [3, 2, 1, 2],
+            a_strides: [0, 1, 0, 2],
+            out_strides: [1, 3, 0, 6],
+            grid: LaunchGrid::Elements([3, 2, 2]),
+            error: None,
+        };
+        let cases = [
+            Case {
+                grid: LaunchGrid::Elements([3, 2, 3]),
+                error: Some("doesn't match shape"),
+                ..valid
+            },
+            Case {
+                grid: LaunchGrid::Rows(2),
+                error: Some("different type of grid"),
+                ..valid
+            },
+            Case {
+                a_strides: [0, 1, 0, 3],
+                error: Some("buffer a is too small"),
+                ..valid
+            },
+            // The last index is `2^32 + 2`, which is 2 as a `u32`.
+            Case {
+                a_strides: [1, 1 << 31, 0, 1 << 31],
+                error: Some("buffer a is too small"),
+                ..valid
+            },
+            Case {
+                out_strides: [1, 3, 0, 7],
+                error: Some("buffer result is too small"),
+                ..valid
+            },
+            Case {
+                out_strides: [1, 2, 0, 6],
+                error: Some("output overlap"),
+                ..valid
+            },
+            Case {
+                out_strides: [1, 3, 0, 0],
+                error: Some("output overlap"),
+                ..valid
+            },
+            // Dimensions of the output can be in any order.
+            Case {
+                out_strides: [4, 2, 0, 1],
+                ..valid
+            },
+            Case {
+                shape: [3, 0, 1, 2],
+                grid: LaunchGrid::Elements([3, 0, 2]),
+                ..valid
+            },
+            valid,
+        ];
+        let kernel = Kernel::record(|g| {
+            let grid = g.grid(g.param_array::<4>("shape"));
+            let a = grid.input("a", g.param_array("a_strides"));
+            let out = grid.output("result", g.param_array("out_strides"));
+            grid.for_each(|c| out.store(c, a.load(c)));
+        });
+        for case in cases {
+            let params = [
+                ("shape", &case.shape[..]),
+                ("a_strides", &case.a_strides),
+                ("out_strides", &case.out_strides),
+            ];
+            let err = kernel.check_launch(&params, [4, 12], case.grid).err();
+            match (&err, case.error) {
+                (Some(err), Some(expected)) => assert!(err.contains(expected), "{err}"),
+                _ => assert_eq!(err.is_some(), case.error.is_some(), "{err:?}"),
+            }
+        }
     }
 }

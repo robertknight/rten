@@ -2,10 +2,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
+use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
 use crate::ir::{
-    BinaryOp, Input, Kernel, Literal, Loop, LoopBody, Op, Output, Param, ReduceOp, Strides,
+    Access, BinaryOp, Buffer, Extent, Kernel, Literal, Loop, LoopBody, Op, Param, ReduceOp,
     UnaryOp, Value, ValueId,
 };
 
@@ -30,13 +30,21 @@ impl_element!(f32, F32);
 impl_element!(u32, U32);
 impl_element!(bool, Bool);
 
-/// A group of threads that computes one row of the output.
+/// Types that support arithmetic.
+pub trait Number: Element {}
+
+impl Number for f32 {}
+impl Number for u32 {}
+
+/// A group of threads that computes one row of the output, or part of a grid of elements.
 #[derive(Default)]
 pub struct Group {
     values: RefCell<Vec<Value>>,
-    inputs: RefCell<Vec<Input>>,
-    output: RefCell<Option<Output>>,
+    inputs: RefCell<Vec<Buffer>>,
+    output: RefCell<Option<Buffer>>,
     loops: RefCell<Vec<Loop>>,
+    row_value: Cell<Option<ValueId>>,
+    grid: RefCell<Option<Vec<Param>>>,
 
     /// The loop which is being recorded.
     current_loop: Cell<Option<usize>>,
@@ -53,11 +61,18 @@ impl Kernel {
         let group = Group::default();
         f(&group);
         let output = group.output.into_inner().expect("kernel has no output");
+        let row_value = group.row_value.get();
+        assert!(
+            output.access != Access::RowValue || row_value.is_some(),
+            "kernel doesn't store anything"
+        );
         Kernel {
             values: group.values.into_inner(),
             inputs: group.inputs.into_inner(),
             output,
             loops: group.loops.into_inner(),
+            row_value,
+            grid: group.grid.into_inner(),
         }
     }
 }
@@ -123,6 +138,11 @@ impl Group {
         self.scalar(Op::Param(param))
     }
 
+    /// Return the value of a parameter which is a float.
+    pub fn float_param(&self, param: Param) -> Scalar<'_, f32> {
+        self.scalar(Op::FloatParam(param))
+    }
+
     /// Return a value that is known when recording the kernel.
     pub fn constant<T: Element>(&self, value: T) -> Scalar<'_, T> {
         self.scalar(Op::Literal(value.literal()))
@@ -130,30 +150,39 @@ impl Group {
 
     /// Return the row that this group computes.
     pub fn row(&self) -> Scalar<'_, u32> {
+        assert!(
+            self.grid.borrow().is_none(),
+            "kernels can't use both rows and a grid"
+        );
         self.scalar(Op::Row)
     }
 
-    fn add_input(&self, input: Input) -> InputRows<'_> {
+    fn add_input(&self, name: &'static str, access: Access) -> Input<'_> {
         assert!(
             self.current_loop.get().is_none(),
             "inputs must be declared outside of loops"
         );
         let mut inputs = self.inputs.borrow_mut();
-        inputs.push(input);
-        InputRows {
+        inputs.push(Buffer { name, access });
+        Input {
             group: self,
             index: inputs.len() - 1,
         }
     }
 
+    fn set_output(&self, name: &'static str, access: Access) {
+        assert!(
+            self.current_loop.get().is_none(),
+            "outputs must be declared outside of loops"
+        );
+        let previous = self.output.borrow_mut().replace(Buffer { name, access });
+        assert!(previous.is_none(), "kernels can only have one output");
+    }
+
     /// Declare a contiguous input which has the same number of rows as the output.
-    pub fn input_rows(&self, name: &'static str, row_len: Param) -> InputRows<'_> {
-        self.add_input(Input {
-            name,
-            row_len,
-            strides: None,
-            start: (self.row() * self.param_value(row_len)).id,
-        })
+    pub fn input_rows(&self, name: &'static str, row_len: Param) -> Input<'_> {
+        let start = (self.row() * self.param_value(row_len)).id;
+        self.add_input(name, Access::Rows { row_len, start })
     }
 
     /// Declare an input that can be broadcast or have gaps between elements.
@@ -167,7 +196,7 @@ impl Group {
         outer_shape: [Param; N],
         outer_strides: [Param; N],
         stride: Param,
-    ) -> InputRows<'_> {
+    ) -> Input<'_> {
         let mut start = None;
         let mut row = self.row();
         for i in 0..N {
@@ -177,36 +206,43 @@ impl Group {
             row = row / size;
         }
         let start = start.unwrap_or_else(|| self.constant(0));
-        self.add_input(Input {
-            name,
+        let access = Access::StridedRows {
             row_len,
-            strides: Some(Strides {
-                outer: std::iter::zip(outer_shape, outer_strides)
-                    .map(|(size, stride)| [size, stride])
-                    .collect(),
-                stride,
-            }),
             start: start.id,
-        })
+            stride,
+            outer: std::iter::zip(outer_shape, outer_strides)
+                .map(|(size, stride)| [size, stride])
+                .collect(),
+        };
+        self.add_input(name, access)
     }
 
     /// Declare the output, which is contiguous. Each group writes one row.
-    pub fn output_rows(&self, name: &'static str, row_len: Param) -> OutputRows<'_> {
-        assert!(
-            self.current_loop.get().is_none(),
-            "outputs must be declared outside of loops"
-        );
+    pub fn output_rows(&self, name: &'static str, row_len: Param) -> Output<'_> {
         let start = (self.row() * self.param_value(row_len)).id;
-        let previous = self.output.borrow_mut().replace(Output {
-            name,
-            row_len,
-            start,
-        });
-        assert!(previous.is_none(), "kernels can only have one output");
-        OutputRows {
-            group: self,
-            row_len,
-        }
+        self.set_output(name, Access::Rows { row_len, start });
+        Output { group: self }
+    }
+
+    /// Declare an output that contains one element for each row.
+    pub fn output_value(&self, name: &'static str) -> OutputValue<'_> {
+        self.row();
+        self.set_output(name, Access::RowValue);
+        OutputValue { group: self }
+    }
+
+    /// Declare that the kernel computes each element of a grid independently.
+    ///
+    /// `shape` contains the size of each dimension, innermost first.
+    pub fn grid<const N: usize>(&self, shape: [Param; N]) -> Grid<'_, N> {
+        assert!(N >= 3, "grids must have at least 3 dimensions");
+        assert!(
+            !self.values.borrow().iter().any(|value| value.op == Op::Row),
+            "kernels can't use both rows and a grid"
+        );
+        let previous = self.grid.borrow_mut().replace(shape.to_vec());
+        assert!(previous.is_none(), "kernels can only have one grid");
+        Grid { group: self }
     }
 
     /// Divide rows of a given length into chunks which are the size of a tile.
@@ -225,37 +261,46 @@ pub struct Chunks<'g> {
     row_len: Param,
 }
 
-/// Part of a row which is processed by one tile. The last chunk of a row can be shorter than the
+/// Part of a row or grid which is processed by one tile. The last chunk can be shorter than the
 /// tile.
 #[derive(Copy, Clone)]
 pub struct Chunk {
-    row_len: Param,
+    extent: Extent,
 }
 
-impl<'g> Chunks<'g> {
-    fn record_loop(self, body: impl FnOnce(Chunk) -> LoopBody) -> usize {
+impl Group {
+    fn record_loop(&self, extent: Extent, body: impl FnOnce(Chunk) -> LoopBody) -> usize {
         // Threads can run different numbers of iterations, so they would not all reach a barrier
         // which is inside a loop.
-        let group = self.group;
         assert!(
-            group.current_loop.get().is_none(),
+            self.current_loop.get().is_none(),
             "loops and reductions can't be used inside loops"
         );
-        let index = group.loops.borrow().len();
-        group.current_loop.set(Some(index));
-        let body = body(Chunk {
-            row_len: self.row_len,
-        });
-        group.current_loop.set(None);
-        group.loops.borrow_mut().push(Loop {
-            row_len: self.row_len,
-            body,
-        });
+        if let Extent::Row(_) = extent {
+            // Check that this kernel processes rows.
+            self.row();
+        }
+        let index = self.loops.borrow().len();
+        self.current_loop.set(Some(index));
+        let body = body(Chunk { extent });
+        self.current_loop.set(None);
+        self.loops.borrow_mut().push(Loop { extent, body });
         index
     }
 
+    /// Record a loop which stores a tile in the output.
+    fn record_store(&self, extent: Extent, f: impl FnOnce(Chunk)) {
+        self.record_loop(extent, |chunk| {
+            f(chunk);
+            let stored = self.stored.take();
+            LoopBody::Store(stored.expect("loop doesn't store anything"))
+        });
+    }
+}
+
+impl<'g> Chunks<'g> {
     fn reduce(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Tile<'g, f32>) -> Scalar<'g, f32> {
-        let index = self.record_loop(|chunk| {
+        let index = self.group.record_loop(Extent::Row(self.row_len), |chunk| {
             let tile = f(chunk);
             self.group.check_scope(tile.id);
             LoopBody::Reduce(op, tile.id)
@@ -278,46 +323,69 @@ impl<'g> Chunks<'g> {
 
     /// Call `f` to process each chunk. This must store a tile in the output.
     pub fn for_each(self, f: impl FnOnce(Chunk)) {
-        self.record_loop(|chunk| {
-            f(chunk);
-            let stored = self.group.stored.take();
-            LoopBody::Store(stored.expect("loop doesn't store anything"))
-        });
+        self.group.record_store(Extent::Row(self.row_len), f);
     }
 }
 
-/// Rows of an input.
+/// A grid of elements that are computed independently, by any number of workgroups.
 #[derive(Copy, Clone)]
-pub struct InputRows<'g> {
+pub struct Grid<'g, const N: usize> {
+    group: &'g Group,
+}
+
+impl<'g, const N: usize> Grid<'g, N> {
+    /// Declare an input, given the stride of each dimension. Strides can be zero.
+    pub fn input(self, name: &'static str, strides: [Param; N]) -> Input<'g> {
+        let strides = strides.to_vec();
+        self.group.add_input(name, Access::Grid { strides })
+    }
+
+    /// Declare the output, given the stride of each dimension.
+    pub fn output(self, name: &'static str, strides: [Param; N]) -> Output<'g> {
+        let strides = strides.to_vec();
+        self.group.set_output(name, Access::Grid { strides });
+        Output { group: self.group }
+    }
+
+    /// Call `f` to process each chunk of the grid. This must store a tile in the output.
+    pub fn for_each(self, f: impl FnOnce(Chunk)) {
+        self.group.record_store(Extent::Grid, f);
+    }
+}
+
+/// An input whose elements can be loaded.
+#[derive(Copy, Clone)]
+pub struct Input<'g> {
     group: &'g Group,
     index: usize,
 }
 
-impl<'g> InputRows<'g> {
-    /// Load part of the group's row.
+impl<'g> Input<'g> {
+    /// Load the elements for part of the group's row or grid.
     pub fn load(&self, chunk: Chunk) -> Tile<'g, f32> {
         assert_eq!(
-            self.group.inputs.borrow()[self.index].row_len,
-            chunk.row_len,
-            "input and chunk have different row lengths"
+            self.group.inputs.borrow()[self.index].access.extent(),
+            Some(chunk.extent),
+            "input and chunk have different shapes"
         );
         self.group.tile(Op::Load(self.index))
     }
 }
 
-/// Rows of the output.
+/// An output with the same shape as the group's row or grid.
 #[derive(Copy, Clone)]
-pub struct OutputRows<'g> {
+pub struct Output<'g> {
     group: &'g Group,
-    row_len: Param,
 }
 
-impl<'g> OutputRows<'g> {
-    /// Store part of the group's row.
+impl<'g> Output<'g> {
+    /// Store the elements for part of the group's row or grid.
     pub fn store(&self, chunk: Chunk, tile: impl IntoTile<'g, f32>) {
+        let output = self.group.output.borrow();
         assert_eq!(
-            self.row_len, chunk.row_len,
-            "output and chunk have different row lengths"
+            output.as_ref().and_then(|output| output.access.extent()),
+            Some(chunk.extent),
+            "output and chunk have different shapes"
         );
         assert!(
             self.group.current_loop.get().is_some(),
@@ -327,6 +395,25 @@ impl<'g> OutputRows<'g> {
         self.group.check_scope(tile.id);
         let previous = self.group.stored.replace(Some(tile.id));
         assert!(previous.is_none(), "loops can only store one tile");
+    }
+}
+
+/// An output which contains one element for each row.
+#[derive(Copy, Clone)]
+pub struct OutputValue<'g> {
+    group: &'g Group,
+}
+
+impl<'g> OutputValue<'g> {
+    /// Store the element for the group's row.
+    pub fn store(&self, value: Scalar<'g, f32>) {
+        assert!(
+            self.group.current_loop.get().is_none(),
+            "scalars can't be stored inside loops"
+        );
+        self.group.check_scope(value.id);
+        let previous = self.group.row_value.replace(Some(value.id));
+        assert!(previous.is_none(), "kernels can only store one scalar");
     }
 }
 
@@ -401,8 +488,20 @@ macro_rules! impl_value {
         }
 
         impl $type<'_, f32> {
+            pub fn abs(self) -> Self {
+                self.unary(UnaryOp::Abs)
+            }
+
+            pub fn ceil(self) -> Self {
+                self.unary(UnaryOp::Ceil)
+            }
+
             pub fn exp(self) -> Self {
                 self.unary(UnaryOp::Exp)
+            }
+
+            pub fn floor(self) -> Self {
+                self.unary(UnaryOp::Floor)
             }
 
             /// Return the natural logarithm.
@@ -410,8 +509,17 @@ macro_rules! impl_value {
                 self.unary(UnaryOp::Log)
             }
 
+            /// Round to the nearest integer. Ties are rounded to an even one.
+            pub fn round(self) -> Self {
+                self.unary(UnaryOp::Round)
+            }
+
             pub fn sqrt(self) -> Self {
                 self.unary(UnaryOp::Sqrt)
+            }
+
+            pub fn tanh(self) -> Self {
+                self.unary(UnaryOp::Tanh)
             }
         }
     };
@@ -421,7 +529,7 @@ impl_value!(Tile, tile);
 
 macro_rules! impl_operator {
     ($trait:ident, $method:ident, $op:ident) => {
-        impl<'g, T: Element> $trait for Scalar<'g, T> {
+        impl<'g, T: Number> $trait for Scalar<'g, T> {
             type Output = Scalar<'g, T>;
 
             fn $method(self, other: Self) -> Scalar<'g, T> {
@@ -429,7 +537,7 @@ macro_rules! impl_operator {
             }
         }
 
-        impl<'g, T: Element> $trait<Tile<'g, T>> for Scalar<'g, T> {
+        impl<'g, T: Number> $trait<Tile<'g, T>> for Scalar<'g, T> {
             type Output = Tile<'g, T>;
 
             fn $method(self, other: Tile<'g, T>) -> Tile<'g, T> {
@@ -437,7 +545,7 @@ macro_rules! impl_operator {
             }
         }
 
-        impl<'g, T, U: IntoTile<'g, T>> $trait<U> for Tile<'g, T> {
+        impl<'g, T: Number, U: IntoTile<'g, T>> $trait<U> for Tile<'g, T> {
             type Output = Tile<'g, T>;
 
             fn $method(self, other: U) -> Tile<'g, T> {
@@ -466,7 +574,80 @@ impl_operator!(Add, add, Add);
 impl_operator!(Sub, sub, Sub);
 impl_operator!(Mul, mul, Mul);
 impl_operator!(Div, div, Div);
-impl_operator!(Rem, rem, Rem);
+
+// Remainders of floats are not supported, because backends define them differently.
+impl<'g> Rem for Scalar<'g, u32> {
+    type Output = Scalar<'g, u32>;
+
+    fn rem(self, other: Self) -> Scalar<'g, u32> {
+        self.binary(BinaryOp::Rem, other)
+    }
+}
+
+impl<'g> Scalar<'g, u32> {
+    /// Convert this to the nearest float.
+    pub fn to_f32(self) -> Scalar<'g, f32> {
+        self.group.scalar(Op::Unary(UnaryOp::ToFloat, self.id))
+    }
+}
+
+impl<'g> Tile<'g, f32> {
+    /// Return the smaller of two values. The result is not specified if either is NaN.
+    pub fn min(self, other: impl IntoTile<'g, f32>) -> Self {
+        self.binary(BinaryOp::Min, other.into_tile(self.group))
+    }
+
+    /// Return the larger of two values. The result is not specified if either is NaN.
+    pub fn max(self, other: impl IntoTile<'g, f32>) -> Self {
+        self.binary(BinaryOp::Max, other.into_tile(self.group))
+    }
+
+    /// Compute this to the power `exponent`. The result is not specified if this is negative.
+    pub fn pow(self, exponent: impl IntoTile<'g, f32>) -> Self {
+        self.binary(BinaryOp::Pow, exponent.into_tile(self.group))
+    }
+
+    /// Compute `self * y + z` with a single rounding.
+    pub fn mul_add(self, y: impl IntoTile<'g, f32>, z: impl IntoTile<'g, f32>) -> Self {
+        let (y, z) = (y.into_tile(self.group), z.into_tile(self.group));
+        self.group.tile(Op::MulAdd(self.id, y.id, z.id))
+    }
+
+    pub fn gt(self, other: impl IntoTile<'g, f32>) -> Tile<'g, bool> {
+        self.binary(BinaryOp::Greater, other.into_tile(self.group))
+    }
+
+    pub fn lt(self, other: impl IntoTile<'g, f32>) -> Tile<'g, bool> {
+        self.binary(BinaryOp::Less, other.into_tile(self.group))
+    }
+
+    pub fn eq(self, other: impl IntoTile<'g, f32>) -> Tile<'g, bool> {
+        self.binary(BinaryOp::Equal, other.into_tile(self.group))
+    }
+}
+
+impl<'g> Tile<'g, bool> {
+    /// Return elements of `if_true` where this is true, and `if_false` otherwise.
+    pub fn select<T>(
+        self,
+        if_true: impl IntoTile<'g, T>,
+        if_false: impl IntoTile<'g, T>,
+    ) -> Tile<'g, T> {
+        self.group.tile(Op::Select {
+            condition: self.id,
+            if_true: if_true.into_tile(self.group).id,
+            if_false: if_false.into_tile(self.group).id,
+        })
+    }
+}
+
+impl BitAnd for Tile<'_, bool> {
+    type Output = Self;
+
+    fn bitand(self, other: Self) -> Self {
+        self.binary(BinaryOp::And, other)
+    }
+}
 
 impl<'g, T: Element> Scalar<'g, T> {
     /// Return whether this is greater than `other`.
@@ -536,7 +717,21 @@ mod tests {
                     let a = g.input_rows("a", g.param("a_len"));
                     g.chunks(g.param("b_len")).sum(|c| a.load(c));
                 },
-                expected: "different row lengths",
+                expected: "different shapes",
+            },
+            Case {
+                kernel: |g| {
+                    let grid = g.grid(g.param_array::<3>("shape"));
+                    grid.output("result", g.param_array("strides"));
+                    g.row();
+                },
+                expected: "both rows and a grid",
+            },
+            Case {
+                kernel: |g| {
+                    g.output_value("result");
+                },
+                expected: "doesn't store anything",
             },
         ];
         for Case { kernel, expected } in cases {

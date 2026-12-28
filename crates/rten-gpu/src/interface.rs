@@ -1,6 +1,7 @@
 //! Declarations of kernels and their parameters, which are shared by all backends.
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Grid, Kernel};
@@ -9,6 +10,7 @@ use crate::elementwise::N_ARGS;
 use crate::elementwise::UnaryOp;
 use crate::kernels::MAX_DIMS;
 use crate::tensor::DataType;
+use crate::tiles::check_launch;
 
 /// Types which can be passed to kernels as parameters.
 ///
@@ -22,6 +24,13 @@ pub unsafe trait Params: Copy {
 
     /// Return the name of this type in WGSL.
     fn wgsl_type() -> String;
+
+    /// Return the position of a field, in units of 4 bytes, given a path such as `shape.dims`.
+    ///
+    /// The path is empty for the value itself. Returns `None` if the field doesn't exist.
+    fn field_words(path: &str) -> Option<Range<usize>> {
+        path.is_empty().then_some(0..size_of::<Self>() / 4)
+    }
 
     fn as_bytes(&self) -> &[u8] {
         // Safety: `self` is valid for this many bytes, which are initialized
@@ -95,6 +104,19 @@ macro_rules! params {
 
             fn wgsl_type() -> String {
                 stringify!($name).to_string()
+            }
+
+            fn field_words(path: &str) -> Option<std::ops::Range<usize>> {
+                if path.is_empty() {
+                    return Some(0..size_of::<Self>() / 4);
+                }
+                let (name, rest) = path.split_once('.').unwrap_or((path, ""));
+                $(if name == stringify!($field) {
+                    let start = std::mem::offset_of!(Self, $field) / 4;
+                    let words = <$type as $crate::Params>::field_words(rest)?;
+                    return Some(start + words.start..start + words.end);
+                })*
+                None
             }
         }
 
@@ -417,6 +439,9 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
 
     /// Record a command to run this kernel. This does nothing if the grid is empty.
     ///
+    /// Fails if the kernel is written using rten-tile and would access elements outside of
+    /// the buffers.
+    ///
     /// # Safety
     ///
     /// See [`Commands::dispatch`].
@@ -436,6 +461,7 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
             name: self.name,
             variant,
         };
+        check_launch(kernel, &buffers, params, grid)?;
         // Safety: The caller ensures that this is safe.
         unsafe { commands.dispatch(kernel, &buffers, params.as_bytes(), grid) }
     }

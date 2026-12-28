@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
-use rten_gpu::{Buffer, Commands, Device, GpuError, kernel_signatures, params_source};
+use rten_gpu::{
+    Buffer, Commands, Device, GpuError, Kernel, Language, kernel_signatures, params_source,
+    tile_kernel,
+};
 
 use crate::commands::{CudaCommands, Queue};
 
@@ -94,12 +97,18 @@ impl Drop for CudaBuffer {
     }
 }
 
-/// Compiled kernels.
+/// Return the definitions used by all kernels.
+fn prelude() -> String {
+    let params = params_source();
+    include_str!("prelude.cu").replace("\n#include \"params.h\"", &format!("\n{params}"))
+}
+
+/// Compiled kernels. This is not unloaded until the process exits.
 struct Module(cuda::CUmodule);
 
 impl Module {
-    /// Compile the kernels for a version of the GPU architecture.
-    fn compile((major, minor): (c_int, c_int)) -> Result<Module, GpuError> {
+    /// Compile kernels for a version of the GPU architecture.
+    fn compile(source: String, (major, minor): (c_int, c_int)) -> Result<Module, GpuError> {
         let check = |result: nvrtc::nvrtcResult| {
             if result == nvrtc::nvrtcResult::NVRTC_SUCCESS {
                 Ok(())
@@ -108,12 +117,6 @@ impl Module {
             }
         };
 
-        let source = include_str!("kernels.cu")
-            .replace("#include \"params.h\"", &params_source())
-            .replace(
-                "#include \"wgsl_kernels.cu\"",
-                include_str!("wgsl_kernels.cu"),
-            );
         let source = CString::new(source).expect("source contains null");
         let mut program = null_mut();
         // Safety: Strings are null-terminated.
@@ -180,8 +183,12 @@ pub struct CudaDevice {
     context: Context,
     name: String,
 
-    /// Functions in a module that is not unloaded until the process exits.
+    /// Version of the GPU's architecture.
+    arch: (c_int, c_int),
     kernels: HashMap<&'static str, cuda::CUfunction>,
+
+    /// Kernels that are written using rten-tile, which are compiled when they are first used.
+    tile_kernels: Mutex<HashMap<Kernel, cuda::CUfunction>>,
 
     /// Queues that are not in use.
     queues: Mutex<Vec<Queue>>,
@@ -249,7 +256,12 @@ impl CudaDevice {
         let context = Context(context);
         context.bind()?;
 
-        let module = Module::compile(version)?;
+        let kernels = include_str!("kernels.cu").replace(
+            "#include \"wgsl_kernels.cu\"",
+            include_str!("wgsl_kernels.cu"),
+        );
+        let source = kernels.replace("#include \"prelude.cu\"", &prelude());
+        let module = Module::compile(source, version)?;
         let kernels = kernel_signatures()
             .iter()
             .map(|kernel| Ok((kernel.name, module.function(kernel.name)?)))
@@ -260,14 +272,27 @@ impl CudaDevice {
         Ok(CudaDevice {
             context,
             name: name.to_string_lossy().into_owned(),
+            arch: version,
             kernels,
+            tile_kernels: Mutex::new(HashMap::new()),
             queues: Mutex::new(Vec::new()),
         })
     }
 
-    pub(crate) fn kernel(&self, name: &str) -> Result<cuda::CUfunction, GpuError> {
+    /// Return a compiled kernel. The device's context must be bound.
+    pub(crate) fn kernel(&self, kernel: Kernel) -> Result<cuda::CUfunction, GpuError> {
+        if let Some(tile_kernel) = tile_kernel(kernel) {
+            let mut kernels = self.tile_kernels.lock().unwrap();
+            if let Some(function) = kernels.get(&kernel) {
+                return Ok(*function);
+            }
+            let source = prelude() + &tile_kernel.source(Language::Cuda)?;
+            let function = Module::compile(source, self.arch)?.function(kernel.name)?;
+            kernels.insert(kernel, function);
+            return Ok(function);
+        }
         self.kernels
-            .get(name)
+            .get(kernel.name)
             .copied()
             .ok_or(GpuError::Unsupported("kernel is not available"))
     }

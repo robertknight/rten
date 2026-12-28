@@ -214,7 +214,7 @@ impl<'a> CudaCommands<'a> {
         if blocks == 0 {
             return Ok(());
         }
-        let function = self.device.kernel(kernel.name)?;
+        let function = self.device.kernel(kernel)?;
         self.begin_command()?;
 
         let addresses: Vec<cuda::CUdeviceptr> = buffers
