@@ -54,7 +54,8 @@ pub fn to_2d(sizes: &[usize]) -> Result<[usize; 2], RunOpError> {
 /// operator which is.
 ///
 /// Running these on the CPU would only move the point where data is copied to the
-/// accelerator. This excludes operators whose outputs are also needed by the CPU.
+/// accelerator. This excludes operators whose outputs are also needed by the CPU, which
+/// includes sizes and other parameters that it reads when running an operator on the accelerator.
 ///
 /// `ops` contains the operators which the accelerator supports.
 pub fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
@@ -76,11 +77,17 @@ pub fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
                 .flatten()
                 .flat_map(|id| graph.get_consumers(*id).unwrap_or_default())
                 .any(|consumer_id| {
+                    if let Some(consumer) = ops.get(consumer_id) {
+                        return consumer
+                            .cpu_inputs
+                            .iter()
+                            .any(|id| source_node.output_ids().contains(&Some(*id)));
+                    }
                     let only_uses_shape = graph
                         .get_node(*consumer_id)
                         .and_then(|node| node.as_operator())
                         .is_some_and(|op_node| op_node.operator().uses_only_shape());
-                    !only_uses_shape && !ops.contains_key(consumer_id)
+                    !only_uses_shape
                 });
             if let Some(source) = ops.get_mut(&source_id)
                 && source.support == OpSupport::Light

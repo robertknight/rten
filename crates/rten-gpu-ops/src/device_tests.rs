@@ -15,7 +15,10 @@ use crate::conv::{Conv, conv};
 use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, tile_kernel_variants};
-use crate::{BinaryOp, Direction, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
+use crate::{
+    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp,
+    Window,
+};
 
 /// Connect to the device to test.
 #[allow(unreachable_code)] // If a GPU is used
@@ -570,6 +573,19 @@ fn unary_reference(op: UnaryOp, x: f64) -> f64 {
         UnaryOp::Ceil => x.ceil(),
         UnaryOp::Floor => x.floor(),
         UnaryOp::Softplus => x.max(0.) + (-x.abs()).exp().ln_1p(),
+        UnaryOp::Acos => x.acos(),
+        UnaryOp::Acosh => x.acosh(),
+        UnaryOp::Asin => x.asin(),
+        UnaryOp::Asinh => x.asinh(),
+        UnaryOp::Atan => x.atan(),
+        UnaryOp::Atanh => x.atanh(),
+        UnaryOp::Cosh => x.cosh(),
+        UnaryOp::Round => x.round_ties_even(),
+        UnaryOp::Sign if x == 0. => 0.,
+        UnaryOp::Sign => x.signum(),
+        UnaryOp::Sinh => x.sinh(),
+        UnaryOp::Softsign => x / (1. + x.abs()),
+        UnaryOp::Tan => x.tan(),
         UnaryOp::LeakyRelu { alpha } => x.max(0.) + alpha as f64 * x.min(0.),
         UnaryOp::Clip { min, max } => x.clamp(min as f64, max as f64),
         UnaryOp::HardSwish => x * (x / 6. + 0.5).clamp(0., 1.),
@@ -590,6 +606,13 @@ fn binary_reference(op: BinaryOp, x: f64, y: f64) -> f64 {
         BinaryOp::Pow => x.powf(y),
         BinaryOp::Min => x.min(y),
         BinaryOp::Max => x.max(y),
+        BinaryOp::Mod => {
+            let rem = x % y;
+            if rem * y < 0. { rem + y } else { rem }
+        }
+        BinaryOp::Fmod => x % y,
+        BinaryOp::PRelu if x < 0. => x * y,
+        BinaryOp::PRelu => x,
     }
 }
 
@@ -630,6 +653,10 @@ fn test_elementwise() {
                 continue;
             }
             let expected = unary_reference(op, *x as f64);
+            // Errors in the input are magnified near the asymptotes of `tan`.
+            if op == UnaryOp::Tan && (x.abs() > 8192. || expected.abs() > 10.) {
+                continue;
+            }
             check(&format!("{op:?}"), [*x, 0.], actual, expected);
         }
     });
@@ -641,6 +668,10 @@ fn test_elementwise() {
         let result = eval(device, |enc| enc.binary(op, &a, &b)).unwrap();
         for (i, actual) in result.into_iter().enumerate() {
             let inputs = [x[i / y.len()], y[i % y.len()]];
+            let is_remainder = matches!(op, BinaryOp::Mod | BinaryOp::Fmod);
+            if is_remainder && (inputs[0] / inputs[1]).abs() > 1e7 {
+                continue;
+            }
             let expected = binary_reference(op, inputs[0] as f64, inputs[1] as f64);
             check(&format!("{op:?}"), inputs, actual, expected);
         }
@@ -703,6 +734,82 @@ fn test_arg_max() {
         let result = eval_with_type::<i32>(device, |enc| enc.arg_max(&a));
         assert!(result.is_err(), "{shape:?}");
     }
+}
+
+/// Test comparisons and other operations which return integers.
+#[test]
+fn test_int_outputs() {
+    let device = device();
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let x = [1., -2.7, 3.5, 0., -0.0, 1e6, inf, -inf, nan];
+    let y = [1f32, 0., 4.];
+    let x_ints = [0, 1, -1, i32::MIN, i32::MAX, 7, -8];
+    let y_ints = [0, -1, 7];
+    let tensors = [
+        device.tensor(&x, &[x.len(), 1]).unwrap(),
+        device.tensor(&y, &[y.len()]).unwrap(),
+        device.tensor(&x_ints, &[x_ints.len(), 1]).unwrap(),
+        device.tensor(&y_ints, &[y_ints.len()]).unwrap(),
+    ];
+    let [x_tensor, y_tensor, x_int_tensor, y_int_tensor] = &tensors;
+
+    fn compare<T: PartialOrd>(op: CompareOp, x: T, y: T) -> i32 {
+        i32::from(match op {
+            CompareOp::Equal => x == y,
+            CompareOp::Less => x < y,
+            CompareOp::LessOrEqual => x <= y,
+        })
+    }
+    for op in CompareOp::ALL {
+        let result =
+            eval_with_type::<i32>(device, |enc| enc.compare(op, x_tensor, y_tensor)).unwrap();
+        let expected = pairs(&x, &y).into_iter().map(|(x, y)| compare(op, x, y));
+        assert_eq!(result, expected.collect::<Vec<_>>(), "{op:?}");
+
+        let result =
+            eval_with_type::<i32>(device, |enc| enc.compare(op, x_int_tensor, y_int_tensor));
+        let expected = pairs(&x_ints, &y_ints).into_iter();
+        let expected = expected.map(|(x, y)| compare(op, x, y));
+        assert_eq!(result.unwrap(), expected.collect::<Vec<_>>(), "{op:?}");
+    }
+
+    for op in LogicalOp::ALL {
+        let result =
+            eval_with_type::<i32>(device, |enc| enc.logical(op, x_int_tensor, y_int_tensor));
+        let expected = pairs(&x_ints, &y_ints).into_iter().map(|(x, y)| {
+            let (x, y) = (x != 0, y != 0);
+            i32::from(match op {
+                LogicalOp::And => x && y,
+                LogicalOp::Or => x || y,
+                LogicalOp::Xor => x != y,
+            })
+        });
+        assert_eq!(result.unwrap(), expected.collect::<Vec<_>>(), "{op:?}");
+    }
+
+    let result: Vec<i32> = eval_with_type(device, |enc| enc.is_nan(x_tensor)).unwrap();
+    assert_eq!(result, x.map(|x| i32::from(x.is_nan())));
+    let result: Vec<i32> = eval_with_type(device, |enc| enc.is_inf(x_tensor)).unwrap();
+    assert_eq!(result, x.map(|x| i32::from(x.is_infinite())));
+
+    // Only the first elements fit in an integer.
+    let finite = x_tensor.slice(0, 0, 6).unwrap();
+    let result = eval_with_type::<i32>(device, |enc| enc.cast(&finite, DataType::Int32));
+    assert_eq!(result.unwrap(), [1, -2, 3, 0, 0, 1_000_000]);
+    let result = eval(device, |enc| enc.cast(x_int_tensor, DataType::Float32));
+    assert_eq!(result.unwrap(), x_ints.map(|x| x as f32));
+
+    // Copy a tensor which is not contiguous.
+    let matrix = device.tensor(&[1, 2, 3, 4, 5, 6], &[2, 3]).unwrap();
+    let transposed = matrix.permute(&[1, 0]).unwrap();
+    let result = eval_with_type::<i32>(device, |enc| enc.contiguous(&transposed));
+    assert_eq!(result.unwrap(), [1, 4, 2, 5, 3, 6]);
+
+    let result = eval_with_type::<i32>(device, |enc| {
+        enc.compare(CompareOp::Equal, x_tensor, x_int_tensor)
+    });
+    assert!(result.is_err());
 }
 
 enum RowOp {

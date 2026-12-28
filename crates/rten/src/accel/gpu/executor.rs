@@ -43,13 +43,12 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
         let Some(op_node) = node.as_operator() else {
             continue;
         };
-        if !uses_float_values(graph, op_node) {
-            continue;
-        }
         match convert_op(graph, op_node) {
             Ok(op) => {
                 ops.insert(op_id, op);
             }
+            // Many operators on integers compute shapes, so they run on the CPU.
+            Err(_) if !uses_float_values(graph, op_node) => {}
             Err(err) => {
                 *unsupported
                     .entry((op_node.operator().name(), err.to_string()))
@@ -282,11 +281,11 @@ impl GpuRun<'_> {
         };
         let can_overwrite = op.inputs.iter().zip(&tensors).map(can_overwrite).collect();
 
-        // Read integers which were computed by the GPU.
+        // Read inputs which were computed by the GPU, but are used by the CPU.
         let is_missing = |id: &NodeId| host_values(*id).is_none();
-        let missing: Vec<NodeId> = op.int_inputs.iter().copied().filter(is_missing).collect();
-        let ints: FxHashMap<NodeId, Value> = self.read(&missing, pool)?.into_iter().collect();
-        let host_values = &|id: NodeId| match ints.get(&id) {
+        let missing: Vec<NodeId> = op.cpu_inputs.iter().copied().filter(is_missing).collect();
+        let cpu_values: FxHashMap<NodeId, Value> = self.read(&missing, pool)?.into_iter().collect();
+        let host_values = &|id: NodeId| match cpu_values.get(&id) {
             Some(value) => Some(value.as_view()),
             None => host_values(id),
         };
@@ -852,7 +851,7 @@ mod tests {
         let scaled = value(&mut graph, "scaled", shape(64), float);
         let hidden = value(&mut graph, "hidden", shape(1024), float);
         let dims = value(&mut graph, "dims", Some(vec![Dimension::Fixed(2)]), int);
-        let rounded = value(&mut graph, "rounded", shape(1024), float);
+        let repeated = value(&mut graph, "repeated", shape(1024), float);
         let branch = value(&mut graph, "branch", shape(1024), float);
         let sum = value(&mut graph, "sum", shape(1024), float);
 
@@ -900,9 +899,13 @@ mod tests {
         };
         add_op("shape", Arc::new(shape_op), &[hidden], dims);
         // These operators run on the CPU.
-        add_op("round", Arc::new(ops::Round {}), &[hidden], rounded);
+        let repeat_op = ops::RepeatInterleave {
+            axis: 0,
+            repeats: 1,
+        };
+        add_op("repeat", Arc::new(repeat_op), &[hidden], repeated);
         add_op("if", Arc::new(if_op), &[cond], branch);
-        let add_id = add_op("add", Arc::new(ops::Add {}), &[rounded, branch], sum);
+        let add_id = add_op("add", Arc::new(ops::Add {}), &[repeated, branch], sum);
         graph.set_input_ids(&[x]);
         graph.set_output_ids(&[sum, dims]);
 

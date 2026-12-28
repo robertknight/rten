@@ -104,7 +104,7 @@ impl TileOp for Select {
         let b = grid.input("b", r.param_array("b_strides"));
         let out = grid.output::<f32>("result", r.param_array("out_strides"));
         grid.for_each(|c| {
-            let is_zero = cond.load(c).to_u32().eq(0);
+            let is_zero = cond.load(c).eq(0);
             out.store(c, is_zero.select(b.load(c), a.load(c)));
         });
     }
@@ -168,6 +168,13 @@ fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
         BinaryOp::Pow => power(x, y),
         BinaryOp::Min => x.min(y),
         BinaryOp::Max => x.max(y),
+        BinaryOp::Mod => {
+            let rem = remainder(x, y);
+            let has_other_sign = (rem * y).lt(0.0);
+            has_other_sign.select(rem + y, rem)
+        }
+        BinaryOp::Fmod => remainder(x, y),
+        BinaryOp::PRelu => x.lt(0.0).select(x * y, x),
     }
 }
 
@@ -177,7 +184,7 @@ pub(super) fn apply_unary<'r>(
     x: Floats<'r>,
     [arg0, arg1]: [Scalar<'r, f32>; N_ARGS],
 ) -> Floats<'r> {
-    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, FRAC_PI_2, LN_2, PI};
 
     match op {
         UnaryOp::Identity => x,
@@ -204,6 +211,53 @@ pub(super) fn apply_unary<'r>(
         // This avoids overflow for large inputs.
         UnaryOp::Softplus => x.max(0.0) + (1.0 + (-x.abs()).exp()).ln(),
         UnaryOp::HardSwish => x * (x / 6.0 + 0.5).max(0.0).min(1.0),
+        UnaryOp::Acos => {
+            let (value, is_near_one) = asin_reduced(x.abs());
+            // Outside this range, `value` is the angle from the closest end of the output's range.
+            let from_end = x.lt(0.0).select(PI - value, value);
+            is_near_one.select(from_end, FRAC_PI_2 - with_sign(value, x))
+        }
+        UnaryOp::Acosh => {
+            let y = x - 1.0;
+            let result = ln_1p(y + (y * (x + 1.0)).sqrt());
+            // Avoid overflow for large inputs.
+            x.gt(1e9).select(x.ln() + LN_2, result)
+        }
+        UnaryOp::Asin => {
+            let (value, is_near_one) = asin_reduced(x.abs());
+            with_sign(is_near_one.select(FRAC_PI_2 - value, value), x)
+        }
+        UnaryOp::Asinh => {
+            let y = x.abs();
+            let square = y * y;
+            let result = ln_1p(y + square / (1.0 + (1.0 + square).sqrt()));
+            // Avoid overflow for large inputs.
+            with_sign(y.gt(1e9).select(y.ln() + LN_2, result), x)
+        }
+        UnaryOp::Atan => atan(x),
+        UnaryOp::Atanh => {
+            let y = x.abs();
+            with_sign(0.5 * ln_1p(2.0 * y / (1.0 - y)), x)
+        }
+        UnaryOp::Cosh => {
+            let y = half_exp(x.abs());
+            y + 0.25 / y
+        }
+        UnaryOp::Round => x.round(),
+        UnaryOp::Sign => x.gt(0.0).select(1.0, x.lt(0.0).select(-1.0, x)),
+        UnaryOp::Sinh => {
+            let y = half_exp(x.abs());
+            let large = with_sign(y - 0.25 / y, x);
+            // Use a series for small inputs, where the exponentials cancel.
+            let square = x * x;
+            let sum = square.mul_add(2.03721912945e-4, 8.33028376239e-3);
+            let coeffs = [1.66667160211e-1];
+            let small = polynomial(square, sum, &coeffs);
+            let small = (small * square).mul_add(x, x);
+            x.abs().lt(1.0).select(small, large)
+        }
+        UnaryOp::Softsign => x / (1.0 + x.abs()),
+        UnaryOp::Tan => sin_cos(x, 0.0) / sin_cos(x, 1.0),
         UnaryOp::LeakyRelu { .. } => x.lt(0.0).select(x * arg0, x),
         UnaryOp::Clip { .. } => x.max(arg0).min(arg1),
         UnaryOp::HardSigmoid { .. } => (x * arg0 + arg1).max(0.0).min(1.0),
@@ -227,6 +281,75 @@ fn power<'r>(x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
     // Use exact results for common exponents.
     let value = y.eq(2.0).select(x * x, value);
     y.eq(0.0).select(1.0, value)
+}
+
+/// Compute the remainder of `x / y`, with the same sign as `x`.
+fn remainder<'r>(x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
+    let (x_abs, y_abs) = (x.abs(), y.abs());
+    let quotient = (x_abs / y_abs).floor();
+    let rem = (-quotient).mul_add(y_abs, x_abs);
+    // Rounding in the division can make the quotient one too large, or too small on devices where
+    // division isn't correctly rounded.
+    let rem = rem.lt(0.0).select(rem + y_abs, rem);
+    let rem = rem.lt(y_abs).select(rem, rem - y_abs);
+    with_sign(rem, x)
+}
+
+/// Negate `x` where `sign` is negative.
+fn with_sign<'r>(x: Floats<'r>, sign: Floats<'r>) -> Floats<'r> {
+    sign.lt(0.0).select(-x, x)
+}
+
+/// Compute `exp(x) / 2`. This avoids overflow if the result is finite.
+fn half_exp(x: Floats) -> Floats {
+    (x - std::f32::consts::LN_2).exp()
+}
+
+/// Compute `ln(1 + x)`, for `x >= 0`.
+fn ln_1p(x: Floats) -> Floats {
+    let sum = 1.0 + x;
+    // Correct for the rounding of the sum, which matters if `x` is small.
+    let rounded = sum - 1.0;
+    let result = rounded.eq(0.0).select(x, sum.ln() * (x / rounded));
+    // The correction is not needed for large values, and is NaN for infinity.
+    sum.eq(x).select(sum.ln(), result)
+}
+
+/// Compute `asin(x)` if `x <= 0.5`, or `acos(x)` otherwise. `x` must not be negative.
+///
+/// Also returns which was computed. This is true for `acos`. Coefficients are from the Cephes
+/// library.
+fn asin_reduced(x: Floats) -> (Floats, Tile<bool>) {
+    let is_near_one = x.gt(0.5);
+    let half_angle_square = 0.5 * (1.0 - x);
+    let square = is_near_one.select(half_angle_square, x * x);
+    let y = is_near_one.select(half_angle_square.sqrt(), x);
+    let sum = square.mul_add(4.2163199048e-2, 2.4181311049e-2);
+    let sum = polynomial(
+        square,
+        sum,
+        &[4.5470025998e-2, 7.4953002686e-2, 1.6666752422e-1],
+    );
+    let result = (sum * square).mul_add(y, y);
+    (is_near_one.select(result + result, result), is_near_one)
+}
+
+/// Compute the arctangent. Coefficients are from the Cephes library.
+fn atan(x: Floats) -> Floats {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    // Reduce the range using identities for the tangents of sums of angles.
+    let x_abs = x.abs();
+    let is_large = x_abs.gt(2.414213562373095);
+    let is_medium = x_abs.gt(0.4142135623730950);
+    let medium = (x_abs - 1.0) / (x_abs + 1.0);
+    let y = is_large.select(-1.0 / x_abs, is_medium.select(medium, x_abs));
+    let offset = is_large.select(FRAC_PI_2, is_medium.select::<f32>(FRAC_PI_4, 0.0));
+
+    let square = y * y;
+    let sum = square.mul_add(8.05374449538e-2, -1.38776856032e-1);
+    let sum = polynomial(square, sum, &[1.99777106478e-1, -3.33329491539e-1]);
+    with_sign(offset + (sum * square).mul_add(y, y), x)
 }
 
 /// Evaluate a polynomial, given its coefficients from the highest power to the lowest.

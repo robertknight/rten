@@ -1,5 +1,6 @@
 //! Kernels for each operation.
 
+mod convert;
 mod elementwise;
 mod gru;
 mod images;
@@ -9,6 +10,7 @@ mod rows;
 mod variants;
 mod winograd;
 
+pub(crate) use convert::{Compare, Convert, Logical};
 pub(crate) use elementwise::{
     Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams, Select, SelectParams, Unary,
 };

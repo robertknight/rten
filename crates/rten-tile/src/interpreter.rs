@@ -914,7 +914,10 @@ impl<'a> Interpreter<'a> {
             Op::Row | Op::Matrix | Op::Reduce(_) => {
                 unreachable!("these are computed for each row, not inside loops")
             }
-            Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(u32_value(values, x) as f32),
+            Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x] {
+                Some(Literal::I32(x)) => x as f32,
+                _ => u32_value(values, x) as f32,
+            }),
             Op::Unary(UnaryOp::ToUint, x) => Literal::U32(match values[x] {
                 Some(Literal::I32(x)) => x as u32,
                 _ => f32_value(values, x) as i32 as u32,
@@ -955,6 +958,12 @@ impl<'a> Interpreter<'a> {
                     BinaryOp::Mul => Literal::U32(x.wrapping_mul(y)),
                     BinaryOp::Div => Literal::U32(x / y),
                     BinaryOp::Rem => Literal::U32(x % y),
+                    BinaryOp::Greater => Literal::Bool(x > y),
+                    BinaryOp::Less => Literal::Bool(x < y),
+                    BinaryOp::Equal => Literal::Bool(x == y),
+                    _ => unreachable!("invalid operator {op:?}"),
+                },
+                (Literal::I32(x), Literal::I32(y)) => match op {
                     BinaryOp::Greater => Literal::Bool(x > y),
                     BinaryOp::Less => Literal::Bool(x < y),
                     BinaryOp::Equal => Literal::Bool(x == y),

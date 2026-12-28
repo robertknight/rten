@@ -23,6 +23,6 @@ mod pending;
 mod tiles;
 mod winograd;
 
-pub use elementwise::{BinaryOp, UnaryOp};
+pub use elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
 pub use kernels::{Direction, PoolOp, ReduceOp, ResizeAxis, Window};
 pub use op_encoder::OpEncoder;

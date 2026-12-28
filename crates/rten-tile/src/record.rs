@@ -48,6 +48,13 @@ pub trait Number: Element {}
 impl Number for f32 {}
 impl Number for u32 {}
 
+/// Types of values which have an order.
+pub trait Ordered: Element {}
+
+impl Ordered for f32 {}
+impl Ordered for i32 {}
+impl Ordered for u32 {}
+
 /// Records the operations that a kernel uses.
 ///
 /// This is passed to the function which describes a kernel. See [`Kernel::record`].
@@ -935,9 +942,14 @@ impl<'r> Tile<'r, i32> {
     pub fn to_u32(self) -> Tile<'r, u32> {
         self.recorder.tile(Op::Unary(UnaryOp::ToUint, self.id))
     }
+
+    /// Convert this to the nearest float.
+    pub fn to_f32(self) -> Tile<'r, f32> {
+        self.recorder.tile(Op::Unary(UnaryOp::ToFloat, self.id))
+    }
 }
 
-impl<'r, T: Number> Tile<'r, T> {
+impl<'r, T: Ordered> Tile<'r, T> {
     pub fn gt(self, other: impl IntoTile<'r, T>) -> Tile<'r, bool> {
         self.binary(BinaryOp::Greater, other.into_tile(self.recorder))
     }
@@ -985,6 +997,13 @@ impl<'r> Tile<'r, f32> {
     /// is not specified if this is NaN or doesn't fit in a signed integer.
     pub fn to_u32(self) -> Tile<'r, u32> {
         self.recorder.tile(Op::Unary(UnaryOp::ToUint, self.id))
+    }
+
+    /// Round towards zero and convert to a signed integer.
+    ///
+    /// The result is not specified if this is NaN or doesn't fit in a signed integer.
+    pub fn to_i32(self) -> Tile<'r, i32> {
+        self.to_u32().to_i32()
     }
 }
 

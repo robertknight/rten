@@ -89,8 +89,8 @@ pub use matrix::{
     StepProduct,
 };
 pub use record::{
-    Chunk, Element, Grid, Input, InputValue, IntoTile, Number, Output, OutputValue, Recorder, Rows,
-    Scalar, Tile,
+    Chunk, Element, Grid, Input, InputValue, IntoTile, Number, Ordered, Output, OutputValue,
+    Recorder, Rows, Scalar, Tile,
 };
 pub use size::Size;
 pub use source::Language;

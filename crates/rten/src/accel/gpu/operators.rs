@@ -7,8 +7,11 @@
 
 use std::borrow::Cow;
 
-use rten_gpu::{GpuError, Tensor as GpuTensor};
-use rten_gpu_ops::{BinaryOp, Direction, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
+use rten_gpu::{DataType as GpuDataType, GpuError, Tensor as GpuTensor};
+use rten_gpu_ops::{
+    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp,
+    Window,
+};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
@@ -56,8 +59,8 @@ pub struct GpuOp {
     /// Inputs which must be copied to the GPU before calling `encode`.
     pub inputs: Vec<GpuInput>,
 
-    /// Integer inputs which the CPU reads when calling `encode`.
-    pub int_inputs: Vec<NodeId>,
+    /// Inputs which the CPU reads when calling `encode`.
+    pub cpu_inputs: Vec<NodeId>,
 
     pub support: OpSupport,
 
@@ -151,7 +154,7 @@ struct OpBuilder<'a> {
     operands: Vec<Option<GpuInput>>,
     n_outputs: usize,
     inputs: Vec<GpuInput>,
-    int_inputs: Vec<NodeId>,
+    cpu_inputs: Vec<NodeId>,
     support: OpSupport,
 }
 
@@ -169,6 +172,13 @@ impl<'a> OpBuilder<'a> {
             .ok_or_else(|| RunOpError::unsupported("missing input"))
     }
 
+    fn dtype(&self, index: usize) -> Result<ValueType> {
+        self.graph
+            .get_node(self.operand(index)?.id)
+            .and_then(|node| node.dtype())
+            .ok_or_else(|| RunOpError::unsupported("unknown type"))
+    }
+
     /// Declare an input which contains floats.
     fn float(&mut self, index: usize) -> Result<TensorInput> {
         self.tensor(index, DataType::Float)
@@ -177,10 +187,9 @@ impl<'a> OpBuilder<'a> {
     /// Declare an input to copy to the GPU, which contains elements of a given type.
     fn tensor(&mut self, index: usize, dtype: DataType) -> Result<TensorInput> {
         let input = self.operand(index)?.clone();
-        match self.graph.get_node(input.id).and_then(|node| node.dtype()) {
-            Some(ValueType::Tensor(actual)) if actual == dtype => {}
-            Some(other) => return unsupported(format!("unsupported type {other}")),
-            None => return unsupported("unknown type"),
+        match self.dtype(index)? {
+            ValueType::Tensor(actual) if actual == dtype => {}
+            other => return unsupported(format!("unsupported type {other}")),
         }
         self.inputs.push(input);
         Ok(TensorInput(self.inputs.len() - 1))
@@ -202,13 +211,9 @@ impl<'a> OpBuilder<'a> {
                 None => unsupported("constant is not an integer"),
             };
         }
-        match self
-            .graph
-            .get_node(operand.id)
-            .and_then(|node| node.dtype())
-        {
-            Some(ValueType::Tensor(DataType::Int32)) => {
-                self.int_inputs.push(operand.id);
+        match self.dtype(index)? {
+            ValueType::Tensor(DataType::Int32) => {
+                self.cpu_inputs.push(operand.id);
                 Ok(IntInput::Value(operand.id))
             }
             _ => unsupported("expected integer input"),
@@ -217,6 +222,16 @@ impl<'a> OpBuilder<'a> {
 
     fn optional_int(&mut self, index: usize) -> Result<Option<IntInput>> {
         self.has_input(index).then(|| self.int(index)).transpose()
+    }
+
+    /// Declare an input which contains either floats or integers.
+    fn float_or_int(&mut self, index: usize) -> Result<TensorInput> {
+        match self.dtype(index)? {
+            ValueType::Tensor(dtype @ (DataType::Float | DataType::Int32)) => {
+                self.tensor(index, dtype)
+            }
+            other => unsupported(format!("unsupported type {other}")),
+        }
     }
 
     fn constant(&self, index: usize) -> Option<&'a Constant> {
@@ -275,7 +290,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
             .collect(),
         n_outputs: op_node.output_ids().len(),
         inputs: Vec::new(),
-        int_inputs: Vec::new(),
+        cpu_inputs: Vec::new(),
         support: OpSupport::Light,
     };
 
@@ -302,7 +317,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
     let encode = encode_fn(op, &mut node)?;
     Ok(GpuOp {
         inputs: node.inputs,
-        int_inputs: node.int_inputs,
+        cpu_inputs: node.cpu_inputs,
         support: node.support,
         encode,
     })
@@ -322,6 +337,12 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
     match_op! {
         // Unary operators
         Abs(_) => unary(UnaryOp::Abs, node),
+        Acos(_) => unary(UnaryOp::Acos, node),
+        Acosh(_) => unary(UnaryOp::Acosh, node),
+        Asin(_) => unary(UnaryOp::Asin, node),
+        Asinh(_) => unary(UnaryOp::Asinh, node),
+        Atan(_) => unary(UnaryOp::Atan, node),
+        Atanh(_) => unary(UnaryOp::Atanh, node),
         Ceil(_) => unary(UnaryOp::Ceil, node),
         Clip(_) => {
             let min = node.constant_scalar(1, f32::NEG_INFINITY)?;
@@ -329,6 +350,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
             unary(UnaryOp::Clip { min, max }, node)
         },
         Cos(_) => unary(UnaryOp::Cos, node),
+        Cosh(_) => unary(UnaryOp::Cosh, node),
         Elu(op) => unary(UnaryOp::Elu { alpha: op.alpha }, node),
         Erf(_) => unary(UnaryOp::Erf, node),
         Exp(_) => unary(UnaryOp::Exp, node),
@@ -347,22 +369,49 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         Neg(_) => unary(UnaryOp::Neg, node),
         Reciprocal(_) => unary(UnaryOp::Reciprocal, node),
         Relu(_) => unary(UnaryOp::Relu, node),
+        Round(_) => unary(UnaryOp::Round, node),
         Sigmoid(_) => unary(UnaryOp::Sigmoid, node),
+        Sign(_) => unary(UnaryOp::Sign, node),
         Silu(_) => unary(UnaryOp::Silu, node),
         Sin(_) => unary(UnaryOp::Sin, node),
+        Sinh(_) => unary(UnaryOp::Sinh, node),
         Softplus(_) => unary(UnaryOp::Softplus, node),
+        Softsign(_) => unary(UnaryOp::Softsign, node),
         Sqrt(_) => unary(UnaryOp::Sqrt, node),
         Swish(op) => unary(UnaryOp::Swish { alpha: op.alpha }, node),
+        Tan(_) => unary(UnaryOp::Tan, node),
         Tanh(_) => unary(UnaryOp::Tanh, node),
 
         // Binary operators
         Add(_) => binary(BinaryOp::Add, node),
         Div(_) => binary(BinaryOp::Div, node),
-        Max(_) => binary(BinaryOp::Max, node),
-        Min(_) => binary(BinaryOp::Min, node),
+        Max(_) => variadic(BinaryOp::Max, false, node),
+        Mean(_) => variadic(BinaryOp::Add, true, node),
+        Min(_) => variadic(BinaryOp::Min, false, node),
+        Mod(op) => binary(if op.fmod { BinaryOp::Fmod } else { BinaryOp::Mod }, node),
         Mul(_) => binary(BinaryOp::Mul, node),
         Pow(_) => binary(BinaryOp::Pow, node),
+        PRelu(_) => prelu(node),
         Sub(_) => binary(BinaryOp::Sub, node),
+        Sum(_) => variadic(BinaryOp::Add, false, node),
+
+        // Comparison and conversion
+        And(_) => logical(LogicalOp::And, node),
+        Cast(op) => cast(op.to, node),
+        CastLike(_) => match node.dtype(1)? {
+            ValueType::Tensor(to) => cast(to, node),
+            _ => unsupported("target is not a tensor"),
+        },
+        Equal(_) => compare(CompareOp::Equal, [0, 1], node),
+        Greater(_) => compare(CompareOp::Less, [1, 0], node),
+        GreaterOrEqual(_) => compare(CompareOp::LessOrEqual, [1, 0], node),
+        IsInf(_) => is_nan_or_inf(true, node),
+        IsNaN(_) => is_nan_or_inf(false, node),
+        Less(_) => compare(CompareOp::Less, [0, 1], node),
+        LessOrEqual(_) => compare(CompareOp::LessOrEqual, [0, 1], node),
+        Not(_) => not(node),
+        Or(_) => logical(LogicalOp::Or, node),
+        Xor(_) => logical(LogicalOp::Xor, node),
 
         // Matrix multiplication
         Einsum(op) => einsum(op, node),
@@ -446,13 +495,98 @@ fn unary(op: UnaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
 }
 
 fn binary(op: BinaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
-    if node.operands.len() != 2 {
-        return unsupported("operator does not have two inputs");
-    }
     let (x, y) = (node.float(0)?, node.float(1)?);
     Ok(one_output(move |inputs, encoder| {
         let can_overwrite = [x, y].map(|input| inputs.can_overwrite[input.0]);
         Ok(encoder.binary_overwrite(op, inputs.tensor(x), inputs.tensor(y), can_overwrite)?)
+    }))
+}
+
+/// Combine any number of inputs, and divide the result by this number if `mean` is true.
+fn variadic(op: BinaryOp, mean: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
+    if node.operands.len() == 2 && !mean {
+        return binary(op, node);
+    }
+    let xs = (0..node.operands.len())
+        .map(|index| node.float(index))
+        .collect::<Result<Vec<_>>>()?;
+    let [first, others @ ..] = xs.as_slice() else {
+        return unsupported("missing input");
+    };
+    let (first, others) = (*first, others.to_vec());
+    Ok(one_output(move |inputs, encoder| {
+        let mut result = inputs.tensor(first).clone();
+        for (i, x) in others.iter().enumerate() {
+            // Don't overwrite inputs, as they can be used more than once.
+            let can_overwrite = [i > 0, false];
+            result = encoder.binary_overwrite(op, &result, inputs.tensor(*x), can_overwrite)?;
+        }
+        if mean {
+            let count = encoder.tensor(&[(others.len() + 1) as f32], &[])?;
+            result = encoder.binary(BinaryOp::Div, &result, &count)?;
+        }
+        Ok(result)
+    }))
+}
+
+fn prelu(node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, slope) = (node.float(0)?, node.float(1)?);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        // The slope can't change the shape of the output.
+        let slope = inputs.tensor(slope).broadcast(x.shape())?;
+        Ok(encoder.binary(BinaryOp::PRelu, x, &slope)?)
+    }))
+}
+
+/// Compare the inputs at the given positions.
+fn compare(op: CompareOp, operands: [usize; 2], node: &mut OpBuilder) -> Result<EncodeFn> {
+    let [x, y] = operands;
+    if node.dtype(x)? != node.dtype(y)? {
+        return unsupported("inputs have different types");
+    }
+    let (x, y) = (node.float_or_int(x)?, node.float_or_int(y)?);
+    Ok(one_output(move |inputs, encoder| {
+        Ok(encoder.compare(op, inputs.tensor(x), inputs.tensor(y))?)
+    }))
+}
+
+fn logical(op: LogicalOp, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.tensor(0, DataType::Int32)?;
+    let y = node.tensor(1, DataType::Int32)?;
+    Ok(one_output(move |inputs, encoder| {
+        Ok(encoder.logical(op, inputs.tensor(x), inputs.tensor(y))?)
+    }))
+}
+
+fn not(node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.tensor(0, DataType::Int32)?;
+    Ok(one_output(move |inputs, encoder| {
+        Ok(encoder.is_zero(inputs.tensor(x))?)
+    }))
+}
+
+fn is_nan_or_inf(inf: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        Ok(if inf {
+            encoder.is_inf(x)?
+        } else {
+            encoder.is_nan(x)?
+        })
+    }))
+}
+
+fn cast(to: DataType, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let to = match to {
+        DataType::Float => GpuDataType::Float32,
+        DataType::Int32 => GpuDataType::Int32,
+        _ => return unsupported(format!("unsupported type {to}")),
+    };
+    let x = node.float_or_int(0)?;
+    Ok(one_output(move |inputs, encoder| {
+        Ok(encoder.cast(inputs.tensor(x), to)?)
     }))
 }
 

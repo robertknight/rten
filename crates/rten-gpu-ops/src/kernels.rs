@@ -1,16 +1,17 @@
 //! Methods of [`OpEncoder`] which record operations.
 
-use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, checked_len};
+use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, TileOp, checked_len};
 
-use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
+use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::matmul::Bias;
 use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
-    ArgMax, Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
-    GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Pool, Reduce, ReduceParams,
-    ResizeLinear, ResizeParams, Select, SelectParams, Softmax, SoftmaxParams, Unary,
+    ArgMax, Col2Im, Compare, Convert, ElementwiseParams, Fill, FillParams, Gather, GatherParams,
+    GridSample, GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Logical, Pool,
+    Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectParams, Softmax, SoftmaxParams,
+    Unary,
 };
 
 /// Maximum number of dimensions in elementwise operations.
@@ -400,6 +401,74 @@ impl OpEncoder<'_> {
         Ok(out)
     }
 
+    /// Convert each element of a tensor.
+    fn convert(&mut self, op: Convert, a: &Tensor) -> Result<Tensor, GpuError> {
+        let out = self.alloc_with_type(op.output_type(), a.shape())?;
+        let (params, grid) = binary_params(&out, a, a)?;
+        self.dispatch(&op, &[a], &out, &params, grid)?;
+        Ok(out)
+    }
+
+    /// Convert the elements of a tensor to a different type.
+    ///
+    /// Floats are rounded towards zero. The result is unspecified for floats which don't fit in an
+    /// integer.
+    pub fn cast(&mut self, a: &Tensor, dtype: DataType) -> Result<Tensor, GpuError> {
+        match (a.dtype(), dtype) {
+            (DataType::Float32, DataType::Int32) => self.convert(Convert::FloatToInt, a),
+            (DataType::Int32, DataType::Float32) => self.convert(Convert::IntToFloat, a),
+            (DataType::Float32, DataType::Float32) | (DataType::Int32, DataType::Int32) => {
+                Ok(a.clone())
+            }
+        }
+    }
+
+    /// Return integers which are one where an element is NaN, and zero elsewhere.
+    pub fn is_nan(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+        self.convert(Convert::IsNan, a)
+    }
+
+    /// Return integers which are one where an element is infinite, and zero elsewhere.
+    pub fn is_inf(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+        self.convert(Convert::IsInf, a)
+    }
+
+    /// Return integers which are one where an element of a tensor of integers is zero, and zero
+    /// elsewhere.
+    pub fn is_zero(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+        self.convert(Convert::IsZero, a)
+    }
+
+    /// Compare pairs of elements from two tensors, which are broadcast together.
+    ///
+    /// These must have the same type. The result contains integers, which are one where the
+    /// comparison is true and zero elsewhere.
+    pub fn compare(&mut self, op: CompareOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
+        let ints = a.dtype() == DataType::Int32;
+        self.binary_int(&Compare { op, ints }, a, b)
+    }
+
+    /// Combine pairs of integers from two tensors, which are broadcast together.
+    ///
+    /// Integers are true if they are not zero. The result contains zeros and ones.
+    pub fn logical(&mut self, op: LogicalOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
+        self.binary_int(&Logical { op }, a, b)
+    }
+
+    /// Apply an operation which returns integers to pairs of elements.
+    fn binary_int<K: TileOp<Params = ElementwiseParams>>(
+        &mut self,
+        op: &K,
+        a: &Tensor,
+        b: &Tensor,
+    ) -> Result<Tensor, GpuError> {
+        let out_shape = broadcast_shapes(a.shape(), b.shape())?;
+        let out = self.alloc_with_type(DataType::Int32, &out_shape)?;
+        let (params, grid) = binary_params(&out, a, b)?;
+        self.dispatch(op, &[a, b], &out, &params, grid)?;
+        Ok(out)
+    }
+
     /// Select elements from `a` where `cond` is non-zero, or `b` otherwise.
     ///
     /// `cond` must contain integers. The inputs are broadcast together.
@@ -473,9 +542,11 @@ impl OpEncoder<'_> {
     /// Return a tensor with contiguous elements, copying the input if necessary.
     pub fn contiguous(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
         if a.is_contiguous() {
-            Ok(a.clone())
-        } else {
-            self.unary(UnaryOp::Identity, a)
+            return Ok(a.clone());
+        }
+        match a.dtype() {
+            DataType::Float32 => self.unary(UnaryOp::Identity, a),
+            DataType::Int32 => self.convert(Convert::CopyInts, a),
         }
     }
 

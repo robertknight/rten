@@ -30,6 +30,19 @@ pub enum UnaryOp {
     Floor,
     Softplus,
     HardSwish,
+    Acos,
+    Acosh,
+    Asin,
+    Asinh,
+    Atan,
+    Atanh,
+    Cosh,
+    /// Round to the nearest integer. Ties are rounded to an even one.
+    Round,
+    Sign,
+    Sinh,
+    Softsign,
+    Tan,
     LeakyRelu {
         alpha: f32,
     },
@@ -52,7 +65,7 @@ pub enum UnaryOp {
 impl UnaryOp {
     /// All operations, with example values for arguments.
     #[cfg(test)]
-    pub(crate) const ALL: [UnaryOp; 25] = [
+    pub(crate) const ALL: [UnaryOp; 37] = [
         Self::Identity,
         Self::Erf,
         Self::Exp,
@@ -73,6 +86,18 @@ impl UnaryOp {
         Self::Floor,
         Self::Softplus,
         Self::HardSwish,
+        Self::Acos,
+        Self::Acosh,
+        Self::Asin,
+        Self::Asinh,
+        Self::Atan,
+        Self::Atanh,
+        Self::Cosh,
+        Self::Round,
+        Self::Sign,
+        Self::Sinh,
+        Self::Softsign,
+        Self::Tan,
         Self::LeakyRelu { alpha: 0.1 },
         Self::Clip { min: -0.5, max: 2. },
         Self::HardSigmoid {
@@ -125,11 +150,22 @@ pub enum BinaryOp {
     Pow,
     Min,
     Max,
+
+    /// Remainder of dividing the first input by the second, which has the sign of the second.
+    ///
+    /// This is not accurate if the quotient is too large for a float to represent each integer.
+    Mod,
+
+    /// Like [`BinaryOp::Mod`], but the result has the sign of the first input.
+    Fmod,
+
+    /// Multiply the first input by the second where it is negative.
+    PRelu,
 }
 
 impl BinaryOp {
     #[cfg(test)]
-    pub(crate) const ALL: [BinaryOp; 7] = [
+    pub(crate) const ALL: [BinaryOp; 10] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
@@ -137,7 +173,36 @@ impl BinaryOp {
         Self::Pow,
         Self::Min,
         Self::Max,
+        Self::Mod,
+        Self::Fmod,
+        Self::PRelu,
     ];
+}
+
+/// Comparisons between pairs of elements.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Equal,
+    Less,
+    LessOrEqual,
+}
+
+impl CompareOp {
+    #[cfg(test)]
+    pub(crate) const ALL: [CompareOp; 3] = [Self::Equal, Self::Less, Self::LessOrEqual];
+}
+
+/// Operations on pairs of integers which represent booleans.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LogicalOp {
+    And,
+    Or,
+    Xor,
+}
+
+impl LogicalOp {
+    #[cfg(test)]
+    pub(crate) const ALL: [LogicalOp; 3] = [Self::And, Self::Or, Self::Xor];
 }
 
 #[cfg(test)]

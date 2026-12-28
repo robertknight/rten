@@ -679,13 +679,15 @@ pub fn op_cases() -> Vec<Case> {
     add_case("Where with computed condition", &[&a], &[selected]);
 
     cases.extend(other_op_cases());
+    cases.extend(elementwise_op_cases());
     cases
 }
 
 /// Create graphs which test operators that need inputs with other shapes.
 fn other_op_cases() -> Vec<Case> {
-    let x = float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]);
-    let vector = || Expr::constant(test_tensor(&[N_COLS], 3));
+    let mut cases = CaseList::new();
+    let x = cases.x.clone();
+    let vector = || constant_floats(&[N_COLS]);
     let reshape = |shape: &[i32]| {
         let shape = Expr::constant(Tensor::from(shape.to_vec()));
         x.binary(ops::Reshape { allow_zero: false }, shape)
@@ -701,7 +703,7 @@ fn other_op_cases() -> Vec<Case> {
         noop_with_empty_axes: false,
     });
 
-    [
+    for (name, output) in [
         ("GridSample", grid_sample(false)),
         ("GridSample, align corners", grid_sample(true)),
         (
@@ -720,14 +722,116 @@ fn other_op_cases() -> Vec<Case> {
             "MatMul of vectors",
             mean_row.binary(ops::MatMul {}, vector()),
         ),
-    ]
-    .into_iter()
-    .map(|(name, output)| {
-        let mut graph = Expr::make_graph([x.clone()], [output]);
+    ] {
+        cases.add(name, &[output]);
+    }
+    cases.cases
+}
+
+/// Collects graphs which have the input `x`.
+struct CaseList {
+    x: Expr,
+    cases: Vec<Case>,
+}
+
+impl CaseList {
+    fn new() -> CaseList {
+        CaseList {
+            x: float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]),
+            cases: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, name: &'static str, outputs: &[Expr]) {
+        let mut graph = Expr::make_graph([self.x.clone()], outputs);
         add_shapes(&mut graph);
-        Case { name, graph }
-    })
-    .collect()
+        self.cases.push(Case { name, graph });
+    }
+}
+
+fn constant_floats(shape: &[usize]) -> Expr {
+    Expr::constant(test_tensor(shape, 3))
+}
+
+/// Create graphs which test operators that compute each element from the same position in the
+/// inputs.
+fn elementwise_op_cases() -> Vec<Case> {
+    let mut cases = CaseList::new();
+    let x = cases.x.clone();
+    let vector = || constant_floats(&[N_COLS]);
+
+    macro_rules! unary_cases {
+        ($x:expr, $($op:ident),*) => {
+            $(cases.add(stringify!($op), &[$x.unary(ops::$op {})]);)*
+        };
+    }
+    unary_cases!(x, Asin, Acos, Atan, Atanh, Asinh, Tan, Sinh, Cosh, Softsign);
+    // Avoid zeros, because the CPU returns one for them.
+    unary_cases!(x.clone() + Expr::constant(1e-4), Sign);
+    let scaled = x.clone() * Expr::constant(4.);
+    unary_cases!(scaled, Round);
+    unary_cases!(x.unary(ops::Exp {}) + Expr::constant(1.), Acosh);
+
+    cases.add("PRelu", &[x.binary(ops::PRelu {}, vector())]);
+    for fmod in [false, true] {
+        let op = ops::Mod { fmod };
+        cases.add("Mod", &[scaled.binary(op, Expr::constant(-0.7))]);
+    }
+
+    macro_rules! variadic_cases {
+        ($($op:ident),*) => {
+            $(
+                // Use an input twice, to check that it isn't overwritten.
+                let args = [vector(), x.clone()];
+                let output = x.apply(ops::$op {}, &args, &[OutputMeta::NoMeta]);
+                cases.add(stringify!($op), &[output]);
+            )*
+        };
+    }
+    variadic_cases!(Sum, Mean, Max, Min);
+    cases.add("Mean of one input", &[x.unary(ops::Mean {})]);
+
+    // Create a rounded vector that is equal to `scaled` in some places.
+    let scaled = scaled.unary(ops::Round {});
+    let rounded = (vector() * Expr::constant(4.)).unary(ops::Round {});
+    macro_rules! compare_cases {
+        ($($op:ident),*) => {
+            $(
+                let from_floats = scaled.binary(ops::$op {}, rounded.clone());
+                let ints = |x: &Expr| x.unary(ops::Cast { to: DataType::Int32 });
+                let from_ints = ints(&scaled).binary(ops::$op {}, ints(&rounded));
+                cases.add(stringify!($op), &[from_floats, from_ints]);
+            )*
+        };
+    }
+    compare_cases!(Equal, Less, LessOrEqual, Greater, GreaterOrEqual);
+
+    let zero = || Expr::constant(0.);
+    let is_positive = x.binary(ops::Greater {}, zero());
+    let is_small = x.binary(ops::Less {}, vector());
+    macro_rules! logical_cases {
+        ($($op:ident),*) => {
+            $(cases.add(stringify!($op), &[is_positive.binary(ops::$op {}, is_small.clone())]);)*
+        };
+    }
+    logical_cases!(And, Or, Xor);
+    cases.add("Not", &[is_positive.unary(ops::Not {})]);
+
+    // Create infinities.
+    let inf = x.clone()
+        / is_positive.unary(ops::Cast {
+            to: DataType::Float,
+        });
+    cases.add("IsInf", &[inf.unary(ops::IsInf {})]);
+    cases.add("IsNaN", &[(inf.clone() - inf).unary(ops::IsNaN {})]);
+
+    let to_int = scaled.unary(ops::Cast {
+        to: DataType::Int32,
+    });
+    let to_float = to_int.binary(ops::CastLike {}, x.clone());
+    cases.add("Cast", &[to_int, to_float]);
+
+    cases.cases
 }
 
 /// Create graphs which the CPU rejects when they are run, because an operator's inputs
