@@ -5,10 +5,10 @@ use std::marker::PhantomData;
 use crate::ir::{
     Access, BinaryOp, BlockDim, Coord, Extent, LoopBody, Op, Param, ReduceOp, Split, StoreValue,
 };
-use crate::record::{Chunk, Element, Grid, Group, Input, IntoTile, Scalar, Tile};
+use crate::record::{Chunk, Element, Grid, Input, IntoTile, Recorder, Scalar, Tile};
 use crate::size::Size;
 
-impl<'g, const N: usize> Grid<'g, N> {
+impl<'r, const N: usize> Grid<'r, N> {
     /// Return the coordinates of elements in each dimension.
     pub fn coords(self) -> [Coord; N] {
         std::array::from_fn(Coord::Grid)
@@ -27,7 +27,7 @@ impl<'g, const N: usize> Grid<'g, N> {
         shape: [Param; M],
     ) -> ([Coord; M], Coord) {
         assert!(dim < N, "grid doesn't have dimension {dim}");
-        let mut splits = self.group.splits.borrow_mut();
+        let mut splits = self.recorder.splits.borrow_mut();
         let split = splits.len();
         splits.push(Split {
             dim,
@@ -49,14 +49,14 @@ impl<'g, const N: usize> Grid<'g, N> {
         name: &'static str,
         outer: &[(Coord, Size)],
         dims: [[Size; 2]; M],
-    ) -> IndexedInput<'g, T, M> {
+    ) -> IndexedInput<'r, T, M> {
         let access = Access::Indexed {
             outer: known_strides(outer),
             batch: Vec::new(),
             dims: dims.map(|dim| dim.map(Size::known)).to_vec(),
         };
         IndexedInput {
-            input: self.group.add_input(name, access),
+            input: self.recorder.add_input(name, access),
             start: None,
             dims,
             outer: outer.to_vec(),
@@ -75,12 +75,12 @@ impl<'g, const N: usize> Grid<'g, N> {
         name: &'static str,
         outer: &[(Coord, Size)],
         block: [BlockDim; M],
-    ) -> BlockOutput<'g, M> {
+    ) -> BlockOutput<'r, M> {
         let used: Vec<_> = (outer.iter().map(|(coord, _)| *coord))
             .chain(block.iter().filter_map(|dim| dim.coord))
             .collect();
-        let grid = self.group.grid.borrow();
-        let splits = self.group.splits.borrow();
+        let grid = self.recorder.grid.borrow();
+        let splits = self.recorder.splits.borrow();
         for (dim, size) in grid.iter().flatten().enumerate() {
             let is_split = splits.iter().enumerate().any(|(index, split)| {
                 let mut parts = 0..=split.shape.len();
@@ -96,9 +96,9 @@ impl<'g, const N: usize> Grid<'g, N> {
             outer: known_strides(outer),
             block: block.to_vec(),
         };
-        self.group.set_output(name, access);
+        self.recorder.set_output(name, access);
         BlockOutput {
-            group: self.group,
+            recorder: self.recorder,
             outer: outer.to_vec(),
             block,
         }
@@ -143,24 +143,24 @@ impl BlockDim {
 
 impl Coord {
     /// Return the position of the current element.
-    pub fn position(self, g: &Group) -> Tile<'_, u32> {
+    pub fn position(self, r: &Recorder) -> Tile<'_, u32> {
         match self {
             Coord::Grid(dim) => {
                 assert_eq!(
-                    g.current_extent(),
+                    r.current_extent(),
                     Some(Extent::Grid),
                     "coordinates can only be used inside loops over a grid"
                 );
-                g.tile(Op::Position(dim))
+                r.tile(Op::Position(dim))
             }
             Coord::Part { split, part } => {
-                let Split { dim, first, shape } = g.splits.borrow()[split].clone();
-                let mut index = Coord::Grid(dim).position(g) + g.size_value(first);
+                let Split { dim, first, shape } = r.splits.borrow()[split].clone();
+                let mut index = Coord::Grid(dim).position(r) + r.size_value(first);
                 for size in &shape[..part] {
-                    index = index / g.size_value(*size);
+                    index = index / r.size_value(*size);
                 }
                 match shape.get(part) {
-                    Some(size) => index % g.size_value(*size),
+                    Some(size) => index % r.size_value(*size),
                     None => index,
                 }
             }
@@ -169,22 +169,22 @@ impl Coord {
 }
 
 /// Return the index of an element, given positions and strides.
-fn element_index<'g>(
-    g: &'g Group,
+fn element_index<'r>(
+    r: &'r Recorder,
     outer: &[(Coord, Size)],
-    dims: impl IntoIterator<Item = (Tile<'g, u32>, Size)>,
-) -> Tile<'g, u32> {
+    dims: impl IntoIterator<Item = (Tile<'r, u32>, Size)>,
+) -> Tile<'r, u32> {
     let outer = outer
         .iter()
-        .map(|(coord, stride)| (coord.position(g), *stride));
+        .map(|(coord, stride)| (coord.position(r), *stride));
     outer
         .chain(dims)
         .map(|(position, stride)| match stride.as_constant() {
             Some(1) => position,
-            _ => position * g.size_value(stride),
+            _ => position * r.size_value(stride),
         })
         .reduce(|sum, offset| sum + offset)
-        .unwrap_or_else(|| g.constant(0).to_tile())
+        .unwrap_or_else(|| r.constant(0).to_tile())
 }
 
 /// An input whose elements are loaded from positions that the kernel computes.
@@ -192,22 +192,22 @@ fn element_index<'g>(
 /// Positions can have any value, so each method specifies what happens if one is outside of
 /// the input.
 #[derive(Clone)]
-pub struct IndexedInput<'g, T, const M: usize> {
-    pub(crate) input: Input<'g, T>,
+pub struct IndexedInput<'r, T, const M: usize> {
+    pub(crate) input: Input<'r, T>,
 
     /// Index of the first element that the workgroup's matrix uses, if the kernel computes
     /// matrices.
-    pub(crate) start: Option<Scalar<'g, u32>>,
+    pub(crate) start: Option<Scalar<'r, u32>>,
     pub(crate) outer: Vec<(Coord, Size)>,
     pub(crate) dims: [[Size; 2]; M],
 }
 
-impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
+impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
     fn element_index(
         &self,
-        dims: impl IntoIterator<Item = (Tile<'g, u32>, Size)>,
-    ) -> Tile<'g, u32> {
-        let index = element_index(self.input.group, &self.outer, dims);
+        dims: impl IntoIterator<Item = (Tile<'r, u32>, Size)>,
+    ) -> Tile<'r, u32> {
+        let index = element_index(self.input.recorder, &self.outer, dims);
         match self.start {
             Some(start) => start + index,
             None => index,
@@ -218,20 +218,20 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
     /// is used.
     ///
     /// Launches fail if the input is empty.
-    pub fn load_clamped(&self, positions: [Tile<'g, u32>; M]) -> Tile<'g, T> {
-        let g = self.input.group;
+    pub fn load_clamped(&self, positions: [Tile<'r, u32>; M]) -> Tile<'r, T> {
+        let r = self.input.recorder;
         let dims = std::iter::zip(positions, self.dims).map(|(position, [size, stride])| {
             let is_inside = (size.as_constant().zip(position.as_constant()))
                 .is_some_and(|(size, position)| position < size);
             let position = if is_inside {
                 position
             } else {
-                position.min(g.size_value(size) - g.constant(1))
+                position.min(r.size_value(size) - r.constant(1))
             };
             (position, stride)
         });
         let index = self.element_index(dims).id;
-        g.tile(Op::LoadAt {
+        r.tile(Op::LoadAt {
             input: self.input.index,
             index,
             otherwise: None,
@@ -241,17 +241,17 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
     /// Load an element, or return `default` if a position is outside of the input.
     ///
     /// Launches fail if the input is empty and this is used in a loop over a range, such as
-    /// [`Group::sum_over`], or to compute an operand of a matrix multiplication.
-    pub fn load_or(&self, positions: [Tile<'g, u32>; M], default: T) -> Tile<'g, T> {
-        let g = self.input.group;
+    /// [`Recorder::sum_over`], or to compute an operand of a matrix multiplication.
+    pub fn load_or(&self, positions: [Tile<'r, u32>; M], default: T) -> Tile<'r, T> {
+        let r = self.input.recorder;
         let is_inside = std::iter::zip(positions, self.dims)
-            .map(|(position, [size, _])| position.lt(g.size_value(size)))
+            .map(|(position, [size, _])| position.lt(r.size_value(size)))
             .reduce(|x, y| x & y);
         let strides = self.dims.map(|[_, stride]| stride);
         let dims = std::iter::zip(positions, strides);
         let index = self.element_index(dims).id;
-        let default = g.constant(default).id;
-        g.tile(Op::LoadAt {
+        let default = r.constant(default).id;
+        r.tile(Op::LoadAt {
             input: self.input.index,
             index,
             otherwise: is_inside.map(|is_inside| (is_inside.id, default)),
@@ -261,16 +261,16 @@ impl<'g, T: Element, const M: usize> IndexedInput<'g, T, M> {
 
 /// An output where each thread stores a block of elements.
 #[derive(Clone)]
-pub struct BlockOutput<'g, const M: usize> {
-    group: &'g Group,
+pub struct BlockOutput<'r, const M: usize> {
+    recorder: &'r Recorder,
     outer: Vec<(Coord, Size)>,
     block: [BlockDim; M],
 }
 
-impl<'g, const M: usize> BlockOutput<'g, M> {
+impl<'r, const M: usize> BlockOutput<'r, M> {
     /// Store a block. `f` returns the element for each position in the block.
-    pub fn store(&self, chunk: Chunk, mut f: impl FnMut([usize; M]) -> Tile<'g, f32>) {
-        let g = self.group;
+    pub fn store(&self, chunk: Chunk, mut f: impl FnMut([usize; M]) -> Tile<'r, f32>) {
+        let r = self.recorder;
         assert_eq!(
             chunk.extent,
             Extent::Grid,
@@ -285,22 +285,22 @@ impl<'g, const M: usize> BlockOutput<'g, M> {
                 rest /= lens[dim];
             }
             let value = f(position);
-            g.check_scope(value.id);
+            r.check_scope(value.id);
 
             let mut is_inside: Option<Tile<bool>> = None;
             let dims = std::iter::zip(position, self.block).map(|(offset, dim)| {
-                let offset = g.constant(offset as u32).to_tile();
+                let offset = r.constant(offset as u32).to_tile();
                 let Some(coord) = dim.coord else {
                     return (offset, dim.stride);
                 };
-                let position = coord.position(g) * g.constant(dim.len) + offset;
-                let is_less = position.lt(g.size_value(dim.size));
+                let position = coord.position(r) * r.constant(dim.len) + offset;
+                let is_less = position.lt(r.size_value(dim.size));
                 is_inside = Some(is_inside.map_or(is_less, |other| other & is_less));
                 (position, dim.stride)
             });
             let dims: Vec<_> = dims.collect();
-            let index = element_index(g, &self.outer, dims).id;
-            g.stored.borrow_mut().push(StoreValue {
+            let index = element_index(r, &self.outer, dims).id;
+            r.stored.borrow_mut().push(StoreValue {
                 index: Some(index),
                 condition: is_inside.map(|is_inside| is_inside.id),
                 value: value.id,
@@ -309,36 +309,36 @@ impl<'g, const M: usize> BlockOutput<'g, M> {
     }
 }
 
-impl Group {
+impl Recorder {
     /// Return the sum of the values that `f` returns for each integer less than `count`.
     ///
     /// Unlike reductions, each thread computes a separate sum. This can only be used inside
     /// loops.
-    pub fn sum_over<'g>(
-        &'g self,
-        count: impl IntoTile<'g, u32>,
-        f: impl FnOnce(Tile<'g, u32>) -> Tile<'g, f32>,
-    ) -> Tile<'g, f32> {
+    pub fn sum_over<'r>(
+        &'r self,
+        count: impl IntoTile<'r, u32>,
+        f: impl FnOnce(Tile<'r, u32>) -> Tile<'r, f32>,
+    ) -> Tile<'r, f32> {
         self.reduce_over(ReduceOp::Sum, count, f)
     }
 
     /// Return the maximum of the values that `f` returns for each integer less than `count`.
     ///
     /// The result is at least `f32::MIN`. See also [`sum_over`](Self::sum_over).
-    pub fn max_over<'g>(
-        &'g self,
-        count: impl IntoTile<'g, u32>,
-        f: impl FnOnce(Tile<'g, u32>) -> Tile<'g, f32>,
-    ) -> Tile<'g, f32> {
+    pub fn max_over<'r>(
+        &'r self,
+        count: impl IntoTile<'r, u32>,
+        f: impl FnOnce(Tile<'r, u32>) -> Tile<'r, f32>,
+    ) -> Tile<'r, f32> {
         self.reduce_over(ReduceOp::Max, count, f)
     }
 
-    fn reduce_over<'g>(
-        &'g self,
+    fn reduce_over<'r>(
+        &'r self,
         op: ReduceOp,
-        count: impl IntoTile<'g, u32>,
-        f: impl FnOnce(Tile<'g, u32>) -> Tile<'g, f32>,
-    ) -> Tile<'g, f32> {
+        count: impl IntoTile<'r, u32>,
+        f: impl FnOnce(Tile<'r, u32>) -> Tile<'r, f32>,
+    ) -> Tile<'r, f32> {
         assert!(
             self.current_loop.get().is_some(),
             "tiles can only be used inside loops"
@@ -347,7 +347,7 @@ impl Group {
         self.check_scope(count);
         let index = self.record_nested(Extent::Range(count), |index| {
             let tile = f(Tile {
-                group: self,
+                recorder: self,
                 id: self.push(Op::RangeIndex(index), Some(index)),
                 element: PhantomData,
             });
@@ -358,10 +358,10 @@ impl Group {
     }
 }
 
-impl<'g> Tile<'g, u32> {
+impl<'r> Tile<'r, u32> {
     /// Return the smaller of two values.
-    pub fn min(self, other: impl IntoTile<'g, u32>) -> Self {
-        let other = other.into_tile(self.group);
+    pub fn min(self, other: impl IntoTile<'r, u32>) -> Self {
+        let other = other.into_tile(self.recorder);
         self.binary::<bool>(BinaryOp::Less, other)
             .select(self, other)
     }
@@ -373,10 +373,10 @@ mod tests {
 
     /// Return a kernel which computes the sum of each position of a window in an image.
     fn sum_window() -> Kernel {
-        Kernel::record(|g| {
+        Kernel::record(|r| {
             let [height, width, out_h, out_w, kernel, pad] =
-                ["height", "width", "out_h", "out_w", "kernel", "pad"].map(|name| g.param(name));
-            let grid = g.grid([out_w.into(), out_h.into(), Size::LAUNCH]);
+                ["height", "width", "out_h", "out_w", "kernel", "pad"].map(|name| r.param(name));
+            let grid = r.grid([out_w.into(), out_h.into(), Size::LAUNCH]);
             let [x, y, image] = grid.coords();
             let a = grid.indexed_input(
                 "a",
@@ -385,10 +385,10 @@ mod tests {
             );
             let out = grid.output("result", [1.into(), out_w.into(), out_h * out_w]);
             grid.for_each(|c| {
-                let [x, y] = [x, y].map(|coord| coord.position(g) - g.size_value(pad));
-                let kernel = g.size_value(kernel);
-                let sum = g.sum_over(kernel, |i| {
-                    g.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
+                let [x, y] = [x, y].map(|coord| coord.position(r) - r.size_value(pad));
+                let kernel = r.size_value(kernel);
+                let sum = r.sum_over(kernel, |i| {
+                    r.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
                 });
                 out.store(c, sum);
             });
@@ -458,9 +458,9 @@ mod tests {
     #[test]
     fn test_load_clamped() {
         // Select rows using integers.
-        let kernel = Kernel::record(|g| {
-            let [rows, cols] = ["rows", "cols"].map(|name| g.param(name));
-            let grid = g.grid([cols.into(), Size::LAUNCH, 1.into()]);
+        let kernel = Kernel::record(|r| {
+            let [rows, cols] = ["rows", "cols"].map(|name| r.param(name));
+            let grid = r.grid([cols.into(), Size::LAUNCH, 1.into()]);
             let [col, _, _] = grid.coords();
             let a = grid.indexed_input(
                 "a",
@@ -488,23 +488,23 @@ mod tests {
     #[test]
     fn test_block_output() {
         // Set the elements of images to the index of the tile that contains them.
-        let kernel = Kernel::record(|g| {
+        let kernel = Kernel::record(|r| {
             let [height, width, tiles_h, tiles_w] =
-                ["height", "width", "tiles_h", "tiles_w"].map(|name| g.param(name));
-            let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+                ["height", "width", "tiles_h", "tiles_w"].map(|name| r.param(name));
+            let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [tile, _, _] = grid.coords();
-            let first = g.param("first");
+            let first = r.param("first");
             let ([x, y], image) = grid.split(0, first, [tiles_w, tiles_h]);
             let out = grid.block_output(
                 "result",
                 &[(image, height * width)],
                 [
-                    BlockDim::tiled(y, 2, height, g.param("stride")),
+                    BlockDim::tiled(y, 2, height, r.param("stride")),
                     BlockDim::tiled(x, 2, width, 1),
                 ],
             );
             grid.for_each(|c| {
-                let index = tile.position(g) + g.size_value(first);
+                let index = tile.position(r) + r.size_value(first);
                 out.store(c, |_| index.to_f32());
             });
         });
@@ -589,24 +589,24 @@ mod tests {
     #[test]
     #[should_panic(expected = "output doesn't use dimension 1 of the grid")]
     fn test_block_output_unused_dimension() {
-        Kernel::record(|g| {
-            let grid = g.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
+        Kernel::record(|r| {
+            let grid = r.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.block_output("result", &[(x, 2.into())], [BlockDim::new(2, 1)]);
-            grid.for_each(|c| out.store(c, |_| g.constant(0.).to_tile()));
+            grid.for_each(|c| out.store(c, |_| r.constant(0.).to_tile()));
         });
     }
 
     #[test]
     #[should_panic(expected = "integers can only be divided by sizes")]
     fn test_divide_by_position() {
-        Kernel::record(|g| {
-            let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+        Kernel::record(|r| {
+            let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.output("result", [1, 0, 0]);
             grid.for_each(|c| {
-                let x = x.position(g);
-                out.store(c, (g.constant(6).to_tile() / x).to_f32());
+                let x = x.position(r);
+                out.store(c, (r.constant(6).to_tile() / x).to_f32());
             });
         });
     }

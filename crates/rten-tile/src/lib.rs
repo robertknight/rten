@@ -15,12 +15,12 @@
 //! use rten_tile::{Buffers, Kernel, LaunchGrid};
 //!
 //! // Divide each row by its sum.
-//! let kernel = Kernel::record(|g| {
-//!     let row_len = g.param("row_len");
-//!     let a = g.input_rows("a", row_len);
-//!     let out = g.output_rows("result", row_len);
+//! let kernel = Kernel::record(|r| {
+//!     let row_len = r.param("row_len");
+//!     let a = r.input_rows("a", row_len);
+//!     let out = r.output_rows("result", row_len);
 //!
-//!     let chunks = g.chunks(row_len);
+//!     let chunks = r.chunks(row_len);
 //!     let sum = chunks.sum(|c| a.load(c));
 //!     chunks.for_each(|c| out.store(c, a.load(c) / sum));
 //! });
@@ -54,7 +54,7 @@
 //!   Positions outside of the input are either clamped or replaced with a default value.
 //! - [`BlockOutput`]s, where each thread stores several elements. The position of the block is
 //!   given by the thread's [`Coord`]s, so that blocks don't overlap.
-//! - Loops within each thread, using [`Group::sum_over`] and [`Group::max_over`].
+//! - Loops within each thread, using [`Recorder::sum_over`] and [`Recorder::max_over`].
 //!
 //! Operands of matrix multiplications can also be loaded from an [`IndexedInput`]. See
 //! [`MatrixGrid::indexed_input`].
@@ -90,8 +90,8 @@ pub use matrix::{
     StepProduct,
 };
 pub use record::{
-    Chunk, Chunks, Element, Grid, Group, Input, InputValue, IntoTile, Number, Output, OutputValue,
-    Scalar, Tile,
+    Chunk, Chunks, Element, Grid, Input, InputValue, IntoTile, Number, Output, OutputValue,
+    Recorder, Scalar, Tile,
 };
 pub use size::Size;
 pub use source::Language;

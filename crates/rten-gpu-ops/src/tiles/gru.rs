@@ -1,7 +1,7 @@
 //! Gated Recurrent Units.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Group, IndexedInput, Size, Tile};
+use rten_tile::{IndexedInput, Recorder, Size, Tile};
 
 use super::elementwise::sigmoid;
 
@@ -35,9 +35,9 @@ impl TileOp for GruStep {
     const NAME: &'static str = "gru_step";
     type Params = GruParams;
 
-    fn record<'g>(&self, g: &'g Group) {
-        let [size, batch, seq_len] = ["hidden_size", "batch", "seq_len"].map(|name| g.param(name));
-        let grid = g.grid([size.into(), batch.into(), Size::LAUNCH]);
+    fn record<'r>(&self, r: &'r Recorder) {
+        let [size, batch, seq_len] = ["hidden_size", "batch", "seq_len"].map(|name| r.param(name));
+        let grid = r.grid([size.into(), batch.into(), Size::LAUNCH]);
         let [unit, item, direction] = grid.coords();
 
         // Each row contains the values for all gates. The rows for the bias follow those for the
@@ -69,22 +69,22 @@ impl TileOp for GruStep {
         let out = grid.output("result", strides);
 
         grid.for_each(|c| {
-            let step = g.size_value(g.param("step")).to_tile();
+            let step = r.size_value(r.param("step")).to_tile();
             // Bit `i` is set if direction `i` is reversed. There are at most two directions.
-            let reverse_dirs = g.size_value(g.param("reverse_dirs")).to_tile();
-            let is_first = direction.position(g).eq(0);
+            let reverse_dirs = r.size_value(r.param("reverse_dirs")).to_tile();
+            let is_first = direction.position(r).eq(0);
             let is_reversed = is_first
                 .select::<u32>(reverse_dirs % 2, reverse_dirs / 2 % 2)
                 .eq(1);
-            let reversed_step = g.size_value(seq_len) - g.constant(1) - step;
+            let reversed_step = r.size_value(seq_len) - r.constant(1) - step;
             let time = is_reversed.select::<u32>(reversed_step, step);
-            let row = time * g.size_value(batch) + item.position(g);
+            let row = time * r.size_value(batch) + item.position(r);
 
-            let load = |row: Tile<'g, _>, gate: u32| {
-                from_input.load_clamped([row, g.constant(gate).to_tile()])
+            let load = |row: Tile<'r, _>, gate: u32| {
+                from_input.load_clamped([row, r.constant(gate).to_tile()])
             };
             let bias = |index: u32, gate| {
-                load(g.size_value(n_inputs) + (g.constant(index)).to_tile(), gate)
+                load(r.size_value(n_inputs) + (r.constant(index)).to_tile(), gate)
             };
             let load_input = |gate| {
                 let value = load(row, gate);
@@ -95,7 +95,7 @@ impl TileOp for GruStep {
                 }
             };
             let load_state = |gate: u32| {
-                let value = from_state.load_clamped([g.constant(gate).to_tile()]);
+                let value = from_state.load_clamped([r.constant(gate).to_tile()]);
                 if self.has_bias {
                     value + bias(1, gate)
                 } else {

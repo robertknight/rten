@@ -3,7 +3,7 @@
 //! See [`crate::winograd`].
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{BlockDim, Group, Size, Tile};
+use rten_tile::{BlockDim, Recorder, Size, Tile};
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;
@@ -42,13 +42,13 @@ const SIZE: usize = 6;
 /// Size of tiles in the output.
 const OUT_SIZE: usize = 4;
 
-type Floats<'g> = Tile<'g, f32>;
+type Floats<'r> = Tile<'r, f32>;
 
 /// Apply a transform to the columns of a matrix, and then the rows.
-fn transform_2d<'g, const N: usize, const M: usize>(
-    load: impl Fn([usize; 2]) -> Floats<'g>,
-    transform: impl Fn([Floats<'g>; N]) -> [Floats<'g>; M],
-) -> [[Floats<'g>; M]; M] {
+fn transform_2d<'r, const N: usize, const M: usize>(
+    load: impl Fn([usize; 2]) -> Floats<'r>,
+    transform: impl Fn([Floats<'r>; N]) -> [Floats<'r>; M],
+) -> [[Floats<'r>; M]; M] {
     let cols: [_; N] = std::array::from_fn(|x| transform(std::array::from_fn(|y| load([y, x]))));
     std::array::from_fn(|y| transform(std::array::from_fn(|x| cols[x][y])))
 }
@@ -96,9 +96,9 @@ impl TileOp for WinogradWeights {
     const NAME: &'static str = "winograd_weights";
     type Params = WinogradParams;
 
-    fn record(&self, g: &Group) {
-        let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| g.param(name));
-        let grid = g.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
+    fn record(&self, r: &Recorder) {
+        let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| r.param(name));
+        let grid = r.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
         let [in_channel, out_channel, _] = grid.coords();
         let weights = grid.indexed_input(
             "weights",
@@ -113,7 +113,7 @@ impl TileOp for WinogradWeights {
         );
         grid.for_each(|c| {
             let values = transform_2d(
-                |position| weights.load_clamped(position.map(|i| g.constant(i as u32).to_tile())),
+                |position| weights.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),
                 transform_weights,
             );
             out.store(c, |[y, x]| values[y][x]);
@@ -138,7 +138,7 @@ impl TileOp for WinogradInput {
     const NAME: &'static str = "winograd_input";
     type Params = WinogradParams;
 
-    fn record(&self, g: &Group) {
+    fn record(&self, r: &Recorder) {
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             "in_channels",
             "in_h",
@@ -147,10 +147,10 @@ impl TileOp for WinogradInput {
             "tiles_w",
             "n_tiles",
         ]
-        .map(|name| g.param(name));
-        let grid = g.grid([Size::from(n_tiles), channels.into(), 1.into()]);
+        .map(|name| r.param(name));
+        let grid = r.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, g.param("first_tile"), [tiles_w, tiles_h]);
+        let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
         let image_len = height * width;
         let image = grid.indexed_input(
             "image",
@@ -165,7 +165,7 @@ impl TileOp for WinogradInput {
         grid.for_each(|c| {
             let [first_y, first_x] =
                 [(tile_y, "pad_top"), (tile_x, "pad_left")].map(|(tile, pad)| {
-                    tile.position(g) * g.constant(OUT_SIZE as u32) - g.size_value(g.param(pad))
+                    tile.position(r) * r.constant(OUT_SIZE as u32) - r.size_value(r.param(pad))
                 });
             let values = transform_2d(
                 |[y, x]| image.load_or([first_y + y as u32, first_x + x as u32], 0.0),
@@ -188,7 +188,7 @@ impl TileOp for WinogradOutput {
     const NAME: &'static str = "winograd_output";
     type Params = WinogradParams;
 
-    fn record(&self, g: &Group) {
+    fn record(&self, r: &Recorder) {
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             "out_channels",
             "out_h",
@@ -197,10 +197,10 @@ impl TileOp for WinogradOutput {
             "tiles_w",
             "n_tiles",
         ]
-        .map(|name| g.param(name));
-        let grid = g.grid([Size::from(n_tiles), channels.into(), 1.into()]);
+        .map(|name| r.param(name));
+        let grid = r.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, g.param("first_tile"), [tiles_w, tiles_h]);
+        let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
         let matrix_len = channels * n_tiles;
         let products = grid.indexed_input(
             "products",
@@ -223,13 +223,13 @@ impl TileOp for WinogradOutput {
             ],
         );
 
-        let args = op_args(g);
+        let args = op_args(r);
         grid.for_each(|c| {
             let values = transform_2d(
-                |position| products.load_clamped(position.map(|i| g.constant(i as u32).to_tile())),
+                |position| products.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),
                 transform_output,
             );
-            let first = [tile_y, tile_x].map(|tile| tile.position(g) * g.constant(tile_size));
+            let first = [tile_y, tile_x].map(|tile| tile.position(r) * r.constant(tile_size));
             out.store(c, |[y, x]| {
                 let mut value = values[y][x];
                 if self.has_bias {

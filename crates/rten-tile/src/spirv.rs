@@ -592,20 +592,20 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Group, Kernel, MatrixLayout, Param, Stride};
+    use crate::{Kernel, MatrixLayout, Param, Recorder, Stride};
 
-    fn scale_rows(g: &Group) {
-        let row_len = g.param("row_len");
-        let scale = g.float_param(g.param("scale"));
-        let a = g.input_rows("a", row_len);
-        let out = g.output_rows("result", row_len);
-        g.chunks(row_len)
+    fn scale_rows(r: &Recorder) {
+        let row_len = r.param("row_len");
+        let scale = r.float_param(r.param("scale"));
+        let a = r.input_rows("a", row_len);
+        let out = r.output_rows("result", row_len);
+        r.chunks(row_len)
             .for_each(|c| out.store(c, a.load(c) * scale));
     }
 
-    fn matmul(g: &Group, layout: MatrixLayout) {
-        let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| g.param(name));
-        let grid = g.matrices([rows, cols], [], layout);
+    fn matmul(r: &Recorder, layout: MatrixLayout) {
+        let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
+        let grid = r.matrices([rows, cols], [], layout);
         let a = grid.left_input("a", depth, [depth, cols].map(Stride::Param), []);
         let b = grid.right_input("b", depth, [cols, depth].map(Stride::Param), []);
         let out = grid.output("result");
@@ -687,7 +687,7 @@ mod tests {
             is_supported,
         } in cases
         {
-            let kernel = Kernel::record(|g| matmul(g, layout));
+            let kernel = Kernel::record(|r| matmul(r, layout));
             let result = kernel.write_spirv(5, param_index);
             assert_eq!(result.is_ok(), is_supported, "{layout:?}: {result:?}");
         }

@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::InputData;
-use rten_tile::{ElementType, Group, Language, LaunchGrid, Param};
+use rten_tile::{ElementType, Language, LaunchGrid, Param, Recorder};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
@@ -37,7 +37,7 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     const SPLIT_ROWS: bool = false;
 
     /// Record the operations in the kernel.
-    fn record(&self, g: &Group);
+    fn record(&self, r: &Recorder);
 }
 
 /// Identifies a [`TileKernel`].
@@ -76,7 +76,7 @@ impl TileKernel {
     fn record<K: TileOp>(op: &K) -> TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let kernel = rten_tile::Kernel::record(|g| op.record(g));
+        let kernel = rten_tile::Kernel::record(|r| op.record(r));
         let inputs = kernel.input_types().map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
             ElementType::I32 => DataType::Int32,
@@ -246,7 +246,7 @@ impl rten_tile::Params for ParamFields<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Group, Param, Params as _};
+    use rten_tile::{Param, Params as _, Recorder};
 
     use super::{ParamFields, TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
@@ -275,11 +275,11 @@ mod tests {
         const NAME: &'static str = "sum";
         type Params = Sizes;
 
-        fn record(&self, g: &Group) {
-            let row_len = g.param("cols");
-            let a = g.input_rows("a", row_len);
-            let out = g.output_value("result");
-            out.store(g.chunks(row_len).sum(|c| a.load(c) * f32::from(self.scale)));
+        fn record(&self, r: &Recorder) {
+            let row_len = r.param("cols");
+            let a = r.input_rows("a", row_len);
+            let out = r.output_value("result");
+            out.store(r.chunks(row_len).sum(|c| a.load(c) * f32::from(self.scale)));
         }
     }
 
@@ -373,8 +373,8 @@ mod tests {
             const NAME: &'static str = "other_sum";
             type Params = Sizes;
 
-            fn record(&self, g: &Group) {
-                Sum { scale: self.scale }.record(g);
+            fn record(&self, r: &Recorder) {
+                Sum { scale: self.scale }.record(r);
             }
         }
 

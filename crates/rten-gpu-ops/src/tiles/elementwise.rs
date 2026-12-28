@@ -4,7 +4,7 @@
 #![allow(clippy::excessive_precision)]
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Group, IndexedInput, Input, Scalar, Size, Tile};
+use rten_tile::{IndexedInput, Input, Recorder, Scalar, Size, Tile};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
@@ -44,7 +44,7 @@ params! {
     }
 }
 
-type Floats<'g> = Tile<'g, f32>;
+type Floats<'r> = Tile<'r, f32>;
 
 /// Apply an operation to each element.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,11 +56,11 @@ impl TileOp for Unary {
     const NAME: &'static str = "unary";
     type Params = ElementwiseParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
-        let a = grid.input("a", g.param_array("a_strides"));
-        let out = grid.output("result", g.param_array("out_strides"));
-        let args = op_args(g);
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+        let a = grid.input("a", r.param_array("a_strides"));
+        let out = grid.output("result", r.param_array("out_strides"));
+        let args = op_args(r);
         grid.for_each(|c| out.store(c, apply_unary(self.op, a.load(c), args)));
     }
 }
@@ -76,12 +76,12 @@ impl TileOp for Binary {
     const NAME: &'static str = "binary";
     type Params = ElementwiseParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
-        let a = grid.input("a", g.param_array("a_strides"));
-        let b = grid.input("b", g.param_array("b_strides"));
-        let out = grid.output("result", g.param_array("out_strides"));
-        let args = op_args(g);
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+        let a = grid.input("a", r.param_array("a_strides"));
+        let b = grid.input("b", r.param_array("b_strides"));
+        let out = grid.output("result", r.param_array("out_strides"));
+        let args = op_args(r);
         grid.for_each(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
             out.store(c, apply_unary(self.activation, value, args));
@@ -97,12 +97,12 @@ impl TileOp for Select {
     const NAME: &'static str = "select";
     type Params = SelectParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
-        let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides"));
-        let a = grid.input("a", g.param_array("a_strides"));
-        let b = grid.input("b", g.param_array("b_strides"));
-        let out = grid.output("result", g.param_array("out_strides"));
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+        let cond: Input<i32> = grid.input("cond", r.param_array("cond_strides"));
+        let a = grid.input("a", r.param_array("a_strides"));
+        let b = grid.input("b", r.param_array("b_strides"));
+        let out = grid.output("result", r.param_array("out_strides"));
         grid.for_each(|c| {
             let is_zero = cond.load(c).to_u32().eq(0);
             out.store(c, is_zero.select(b.load(c), a.load(c)));
@@ -118,10 +118,10 @@ impl TileOp for Fill {
     const NAME: &'static str = "fill";
     type Params = FillParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
-        let value = g.float_param(g.param("value"));
+        let value = r.float_param(r.param("value"));
         grid.for_each(|c| out.store(c, value));
     }
 }
@@ -134,10 +134,10 @@ impl TileOp for Gather {
     const NAME: &'static str = "gather";
     type Params = GatherParams;
 
-    fn record(&self, g: &Group) {
+    fn record(&self, r: &Recorder) {
         let [entry_len, n_indices, axis_size] =
-            ["entry_len", "n_indices", "axis_size"].map(|name| g.param(name));
-        let grid = g.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
+            ["entry_len", "n_indices", "axis_size"].map(|name| r.param(name));
+        let grid = r.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
         let [element, _, outer] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
             "a",
@@ -155,11 +155,11 @@ impl TileOp for Gather {
 
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
 /// don't need to be compiled for each value.
-pub(super) fn op_args(g: &Group) -> [Scalar<'_, f32>; N_ARGS] {
-    g.param_array("args").map(|arg| g.float_param(arg))
+pub(super) fn op_args(r: &Recorder) -> [Scalar<'_, f32>; N_ARGS] {
+    r.param_array("args").map(|arg| r.float_param(arg))
 }
 
-fn apply_binary<'g>(op: BinaryOp, x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
+fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
     match op {
         BinaryOp::Add => x + y,
         BinaryOp::Sub => x - y,
@@ -172,11 +172,11 @@ fn apply_binary<'g>(op: BinaryOp, x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
 }
 
 /// Apply an operation, given its arguments from [`op_args`].
-pub(super) fn apply_unary<'g>(
+pub(super) fn apply_unary<'r>(
     UnaryFn(op): UnaryFn,
-    x: Floats<'g>,
-    [arg0, arg1]: [Scalar<'g, f32>; N_ARGS],
-) -> Floats<'g> {
+    x: Floats<'r>,
+    [arg0, arg1]: [Scalar<'r, f32>; N_ARGS],
+) -> Floats<'r> {
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
     match op {
@@ -217,7 +217,7 @@ pub(super) fn sigmoid(x: Floats) -> Floats {
 }
 
 /// Compute `x` to the power `y`. The built-in function doesn't support negative bases.
-fn power<'g>(x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
+fn power<'r>(x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
     // If `y` is not an integer, there is no result for negative bases.
     let is_integer = y.floor().eq(y);
     let half = y * 0.5;
@@ -230,7 +230,7 @@ fn power<'g>(x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
 }
 
 /// Evaluate a polynomial, given its coefficients from the highest power to the lowest.
-fn polynomial<'g>(x: Floats<'g>, first: Floats<'g>, rest: &[f32]) -> Floats<'g> {
+fn polynomial<'r>(x: Floats<'r>, first: Floats<'r>, rest: &[f32]) -> Floats<'r> {
     rest.iter().fold(first, |sum, coeff| sum.mul_add(x, *coeff))
 }
 
@@ -306,7 +306,7 @@ mod tests {
             op: BinaryOp::Sub,
             activation: UnaryFn(UnaryOp::Neg),
         };
-        let kernel = Kernel::record(|g| op.record(g));
+        let kernel = Kernel::record(|r| op.record(r));
         let mut result = [0.; 6];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel
@@ -342,7 +342,7 @@ mod tests {
             op: BinaryOp::Pow,
             activation: UnaryFn(UnaryOp::Identity),
         };
-        let kernel = Kernel::record(|g| op.record(g));
+        let kernel = Kernel::record(|r| op.record(r));
         let mut result = [0.; 8];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel

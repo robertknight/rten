@@ -1124,10 +1124,10 @@ mod tests {
             },
             valid,
         ];
-        let kernel = Kernel::record(|g| {
-            let grid = g.grid(g.param_array::<4>("shape"));
-            let a = grid.input("a", g.param_array("a_strides"));
-            let out = grid.output("result", g.param_array("out_strides"));
+        let kernel = Kernel::record(|r| {
+            let grid = r.grid(r.param_array::<4>("shape"));
+            let a = grid.input("a", r.param_array("a_strides"));
+            let out = grid.output("result", r.param_array("out_strides"));
             grid.for_each(|c| out.store(c, a.load(c)));
         });
         for case in cases {

@@ -5,7 +5,7 @@
 
 use std::mem::MaybeUninit;
 
-use rten_tile::{Group, Size};
+use rten_tile::{Recorder, Size};
 
 use crate::{
     BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, Tensor, TileOp, params,
@@ -64,11 +64,11 @@ impl TileOp for Scale {
     const NAME: &'static str = "scale";
     type Params = ScaleParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input("a", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
-        let scale = g.float_param(g.param("scale"));
+        let scale = r.float_param(r.param("scale"));
         grid.for_each(|c| out.store(c, a.load(c) * scale));
     }
 }
@@ -81,12 +81,12 @@ impl TileOp for ScaleAdd {
     const NAME: &'static str = "scale_add";
     type Params = ScaleParams;
 
-    fn record(&self, g: &Group) {
-        let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record(&self, r: &Recorder) {
+        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input("a", [1, 0, 0]);
         let b = grid.input("b", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
-        let scale = g.float_param(g.param("scale"));
+        let scale = r.float_param(r.param("scale"));
         grid.for_each(|c| out.store(c, a.load(c) * scale + b.load(c)));
     }
 }
@@ -99,11 +99,11 @@ impl TileOp for Sum {
     const NAME: &'static str = "sum_rows";
     type Params = SumParams;
 
-    fn record(&self, g: &Group) {
-        let row_len = g.param("row_len");
-        let a = g.input_rows("a", row_len);
-        let out = g.output_value("result");
-        out.store(g.chunks(row_len).sum(|c| a.load(c)));
+    fn record(&self, r: &Recorder) {
+        let row_len = r.param("row_len");
+        let a = r.input_rows("a", row_len);
+        let out = r.output_value("result");
+        out.store(r.chunks(row_len).sum(|c| a.load(c)));
     }
 }
 

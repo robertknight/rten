@@ -697,13 +697,13 @@ fn strip_parens(expression: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Language;
-    use crate::{Group, Kernel};
+    use crate::{Kernel, Recorder};
 
-    fn normalize(g: &Group) {
-        let row_len = g.param("row_len");
-        let a = g.input_rows("a", row_len);
-        let out = g.output_rows("result", row_len);
-        let chunks = g.chunks(row_len);
+    fn normalize(r: &Recorder) {
+        let row_len = r.param("row_len");
+        let a = r.input_rows("a", row_len);
+        let out = r.output_rows("result", row_len);
+        let chunks = r.chunks(row_len);
         // This is not used, so it is not included in the output.
         chunks.max(|c| a.load(c));
         let scale = 1.0 / chunks.sum(|c| a.load(c));
@@ -713,11 +713,11 @@ mod tests {
         });
     }
 
-    fn clamp_grid(g: &Group) {
-        let grid = g.grid(g.param_array::<4>("shape"));
-        let a = grid.input("a", g.param_array("a_strides"));
-        let out = grid.output("result", g.param_array("out_strides"));
-        let max = g.float_param(g.param("max"));
+    fn clamp_grid(r: &Recorder) {
+        let grid = r.grid(r.param_array::<4>("shape"));
+        let a = grid.input("a", r.param_array("a_strides"));
+        let out = grid.output("result", r.param_array("out_strides"));
+        let max = r.float_param(r.param("max"));
         grid.for_each(|c| {
             let x = a.load(c);
             out.store(c, x.lt(0.0).select(0.0, x).min(max));
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn test_write() {
         struct Case {
-            kernel: fn(&Group),
+            kernel: fn(&Recorder),
             language: Language,
             expected: &'static str,
         }
@@ -779,10 +779,10 @@ mod tests {
 
     #[test]
     fn test_unsupported_constant() {
-        let kernel = Kernel::record(|g| {
-            let row_len = g.param("row_len");
-            let out = g.output_rows("result", row_len);
-            g.chunks(row_len).for_each(|c| out.store(c, f32::INFINITY));
+        let kernel = Kernel::record(|r| {
+            let row_len = r.param("row_len");
+            let out = r.output_rows("result", row_len);
+            r.chunks(row_len).for_each(|c| out.store(c, f32::INFINITY));
         });
         let err = kernel.write(Language::Cuda, "fill", "Params").unwrap_err();
         assert!(err.contains("constant inf"), "{err}");

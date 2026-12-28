@@ -1,7 +1,7 @@
 //! Operations on rows.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Chunk, Group, Input, InputValue, Tile};
+use rten_tile::{Chunk, Input, InputValue, Recorder, Tile};
 
 #[cfg(test)]
 use super::all_flags;
@@ -40,16 +40,16 @@ impl TileOp for Reduce {
     const NAME: &'static str = "reduce";
     type Params = ReduceParams;
 
-    fn record(&self, g: &Group) {
-        let row_len = g.param("row_len");
-        let a = g.input_rows("a", row_len);
-        let out = g.output_value("result");
+    fn record(&self, r: &Recorder) {
+        let row_len = r.param("row_len");
+        let a = r.input_rows("a", row_len);
+        let out = r.output_value("result");
 
-        let chunks = g.chunks(row_len);
+        let chunks = r.chunks(row_len);
         let sum = || chunks.sum(|c| a.load(c));
         out.store(match self.op {
             ReduceOp::Sum => sum(),
-            ReduceOp::Mean => sum() / g.size_value(row_len).to_f32(),
+            ReduceOp::Mean => sum() / r.size_value(row_len).to_f32(),
             ReduceOp::L2 => {
                 let sum = chunks.sum(|c| {
                     let x = a.load(c);
@@ -63,16 +63,16 @@ impl TileOp for Reduce {
 }
 
 /// The scale or bias for a normalization.
-enum Weights<'g> {
+enum Weights<'r> {
     /// Contains an element for each position in a row.
-    Elements(Input<'g>),
+    Elements(Input<'r>),
 
     /// Contains an element for each channel. Each row is one channel.
-    Channels(InputValue<'g>),
+    Channels(InputValue<'r>),
 }
 
-impl<'g> Weights<'g> {
-    fn load(&self, chunk: Chunk) -> Tile<'g, f32> {
+impl<'r> Weights<'r> {
+    fn load(&self, chunk: Chunk) -> Tile<'r, f32> {
         match self {
             Weights::Elements(input) => input.load(chunk),
             Weights::Channels(input) => input.load().to_tile(),
@@ -110,21 +110,21 @@ impl TileOp for LayerNorm {
     const NAME: &'static str = "layer_norm";
     type Params = LayerNormParams;
 
-    fn record(&self, g: &Group) {
-        let row_len = g.param("row_len");
-        let a = g.input_rows("a", row_len);
+    fn record(&self, r: &Recorder) {
+        let row_len = r.param("row_len");
+        let a = r.input_rows("a", row_len);
 
         let [scale, bias] = ["scale", "bias"].map(|name| {
             if self.is_instance_norm {
-                Weights::Channels(g.repeated_input_values(name, g.param("channels")))
+                Weights::Channels(r.repeated_input_values(name, r.param("channels")))
             } else {
-                Weights::Elements(g.shared_input_row(name, row_len))
+                Weights::Elements(r.shared_input_row(name, row_len))
             }
         });
-        let out = g.output_rows("result", row_len);
+        let out = r.output_rows("result", row_len);
 
-        let chunks = g.chunks(row_len);
-        let float_len = g.size_value(row_len).to_f32();
+        let chunks = r.chunks(row_len);
+        let float_len = r.size_value(row_len).to_f32();
         let mean = (!self.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
         let centered = |c: Chunk| {
             let x = a.load(c);
@@ -135,7 +135,7 @@ impl TileOp for LayerNorm {
             x * x
         });
         let variance = sum_squares / float_len;
-        let multiplier = 1.0 / (variance + g.float_param(g.param("epsilon"))).sqrt();
+        let multiplier = 1.0 / (variance + r.float_param(r.param("epsilon"))).sqrt();
         chunks.for_each(|c| {
             let mut x = centered(c) * multiplier;
             if self.has_scale {
@@ -179,23 +179,23 @@ impl TileOp for Softmax {
 
     type Params = SoftmaxParams;
 
-    fn record(&self, g: &Group) {
-        let row_len = g.param("row_len");
-        let a = g.input_rows("a", row_len);
-        let bias = g.strided_input_rows::<{ MAX_DIMS - 1 }>(
+    fn record(&self, r: &Recorder) {
+        let row_len = r.param("row_len");
+        let a = r.input_rows("a", row_len);
+        let bias = r.strided_input_rows::<{ MAX_DIMS - 1 }>(
             "bias",
             row_len,
-            g.param_array("outer_shape"),
-            g.param_array("bias_outer_strides"),
-            g.param("bias_stride"),
+            r.param_array("outer_shape"),
+            r.param_array("bias_outer_strides"),
+            r.param("bias_stride"),
         );
-        let out = g.output_rows("result", row_len);
+        let out = r.output_rows("result", row_len);
 
         let load = |c: Chunk| {
             let x = a.load(c);
             if self.has_bias { x + bias.load(c) } else { x }
         };
-        let chunks = g.chunks(row_len);
+        let chunks = r.chunks(row_len);
 
         // This is finite even if all elements are negative infinity.
         let highest = chunks.max(load);
@@ -272,7 +272,7 @@ mod tests {
             ("bias_outer_strides", &[0, row_len as u32, 0, 0]),
         ];
         for op in Softmax::all() {
-            let kernel = Kernel::record(|g| op.record(g));
+            let kernel = Kernel::record(|r| op.record(r));
             let expected = reference(&op, &a, &expanded_bias, row_len);
             for lanes in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
@@ -301,7 +301,7 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record(|g| Reduce { op }.record(g));
+            let kernel = Kernel::record(|r| Reduce { op }.record(r));
             let mut result = [0.; 2];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut result));
             let params = [("row_len", &[4][..])];
@@ -344,7 +344,7 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record(|g| op.record(g));
+            let kernel = Kernel::record(|r| op.record(r));
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -430,7 +430,7 @@ mod tests {
             flush_nans: false,
             log: false,
         };
-        let kernel = Kernel::record(|g| op.record(g));
+        let kernel = Kernel::record(|r| op.record(r));
         for case in cases {
             let params = [
                 ("row_len", &[case.row_len][..]),
