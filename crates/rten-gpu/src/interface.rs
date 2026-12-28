@@ -178,6 +178,9 @@ params! {
 
     pub(crate) struct GatherParams {
         pub row_len: u32,
+
+        /// Number of rows in the input.
+        pub rows: u32,
     }
 
     /// Parameters for kernels which apply a sliding window to an image.

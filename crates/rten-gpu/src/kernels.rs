@@ -28,7 +28,7 @@ pub enum PoolOp {
 }
 
 impl PoolOp {
-    #[cfg(feature = "testing")]
+    /// All operations, in the order of the values that identify them in kernels.
     pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
 }
 
@@ -529,6 +529,7 @@ impl Encoder<'_> {
         let out = self.alloc(&[index_shape, entry_shape].concat())?;
         let params = GatherParams {
             row_len: to_u32(row_len)?,
+            rows: to_u32(size)?,
         };
         let grid = Grid::Elements([row_len, indices.len(), 1]);
         self.dispatch(&GATHER, 0, [&a, &indices, &out], &params, grid)?;

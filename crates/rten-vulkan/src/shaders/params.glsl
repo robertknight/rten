@@ -22,6 +22,7 @@ struct FillParams {
 };
 struct GatherParams {
     uint row_len;
+    uint rows;
 };
 struct WindowParams {
     uint in_channels;

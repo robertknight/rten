@@ -3,7 +3,7 @@
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_tile::{Group, Scalar, Tile};
+use rten_tile::{Group, IndexedInput, Input, Scalar, Size, Tile};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::kernels::MAX_DIMS;
@@ -32,6 +32,42 @@ pub fn binary(g: &Group, op: BinaryOp, activation: UnaryOp) {
     });
 }
 
+/// Copy elements from `a` where `cond` is not zero, and `b` otherwise.
+pub fn select(g: &Group) {
+    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+    let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides.dims"));
+    let a = grid.input("a", g.param_array("a_strides.dims"));
+    let b = grid.input("b", g.param_array("b_strides.dims"));
+    let out = grid.output("result", g.param_array("out_strides.dims"));
+    grid.for_each(|c| {
+        let is_zero = cond.load(c).to_u32().eq(0);
+        out.store(c, is_zero.select(b.load(c), a.load(c)));
+    });
+}
+
+/// Set each element to the same value.
+pub fn fill(g: &Group) {
+    let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    let out = grid.output("result", [1, 0, 0]);
+    let value = g.float_param(g.param("value"));
+    grid.for_each(|c| out.store(c, value));
+}
+
+/// Select rows of a matrix.
+pub fn gather(g: &Group) {
+    let row_len = g.param("row_len");
+    let grid = g.grid([row_len.into(), Size::LAUNCH, 1.into()]);
+    let [col, _, _] = grid.coords();
+    let a: IndexedInput<f32, 1> = grid.indexed_input(
+        "a",
+        &[(col, 1.into())],
+        [[g.param("rows").into(), row_len.into()]],
+    );
+    let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
+    let out = grid.output("result", [Size::from(1), row_len.into(), 0.into()]);
+    grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
+}
+
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
 /// don't need to be compiled for each value.
 pub(super) fn op_args(g: &Group) -> [Scalar<'_, f32>; N_ARGS] {
@@ -58,7 +94,6 @@ pub(super) fn apply_unary<'g>(
 ) -> Floats<'g> {
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
-    let sigmoid = |x: Floats<'g>| 1.0 / (1.0 + (-x).exp());
     match op {
         UnaryOp::Identity => x,
         UnaryOp::Erf => erf(x),
@@ -92,8 +127,12 @@ pub(super) fn apply_unary<'g>(
     }
 }
 
+pub(super) fn sigmoid(x: Floats) -> Floats {
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// Compute `tanh(x)`. Some GPUs return NaN for large inputs to the built-in function.
-fn tanh(x: Floats) -> Floats {
+pub(super) fn tanh(x: Floats) -> Floats {
     x.max(-20.0).min(20.0).tanh()
 }
 

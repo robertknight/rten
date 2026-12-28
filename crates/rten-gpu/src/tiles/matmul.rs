@@ -1,6 +1,6 @@
 //! Matrix multiplication.
 
-use rten_tile::{Group, MatrixLayout, Stride};
+use rten_tile::{Group, MatrixLayout, Size, Stride};
 
 use super::elementwise::{apply_unary, op_args};
 use crate::elementwise::UnaryOp;
@@ -206,6 +206,33 @@ pub fn matmul(g: &Group, op: MatMulOp) {
             x = x + addend.load(c);
         }
         out.store(c, apply_unary(op.activation, x, args));
+    });
+}
+
+/// Compute `activation(products + bias + addend)`, where `products` is the result of a matrix
+/// multiplication.
+pub fn matmul_output(g: &Group, bias_type: BiasType, has_addend: bool, activation: UnaryOp) {
+    let [rows, cols] = ["rows", "cols"].map(|name| g.param(name));
+    let grid = g.grid([cols.into(), rows.into(), Size::LAUNCH]);
+    let strides = [1.into(), cols.into(), rows * cols];
+    let products = grid.input("products", strides);
+    let bias_strides = match bias_type {
+        BiasType::Rows => [0, 1, 0],
+        BiasType::None | BiasType::Columns => [1, 0, 0],
+    };
+    let bias = grid.input("bias", bias_strides);
+    let addend = grid.input("addend", strides);
+    let out = grid.output("result", strides);
+    let args = op_args(g);
+    grid.for_each(|c| {
+        let mut x = products.load(c);
+        if bias_type != BiasType::None {
+            x = x + bias.load(c);
+        }
+        if has_addend {
+            x = x + addend.load(c);
+        }
+        out.store(c, apply_unary(activation, x, args));
     });
 }
 
