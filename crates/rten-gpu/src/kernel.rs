@@ -7,9 +7,12 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[cfg(any(test, feature = "testing"))]
+use rten_tile::InputData;
 use rten_tile::{ElementType, Group, Language, LaunchGrid, Param};
 
 use crate::GpuError;
@@ -55,6 +58,9 @@ pub struct TileKernel {
     params_source: String,
     split_rows: bool,
 
+    /// Returns the position of a parameter. See [`Params::field_words`].
+    field_words: fn(&str) -> Option<Range<usize>>,
+
     /// Types of elements in each input and the output.
     dtypes: Vec<DataType>,
     kernel: rten_tile::Kernel,
@@ -85,6 +91,7 @@ impl TileKernel {
             params_type: K::Params::NAME,
             params_source: definitions.concat(),
             split_rows: K::SPLIT_ROWS,
+            field_words: K::Params::field_words,
             dtypes,
             kernel,
         }
@@ -123,17 +130,12 @@ impl TileKernel {
     /// Check that the kernel only accesses elements which are inside its buffers.
     ///
     /// This fails if the caller calculated the parameters incorrectly.
-    pub(crate) fn check_launch<P: Params>(
+    pub(crate) fn check_launch(
         &self,
         buffers: &[BufferSlice],
-        params: &P,
+        params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let launch_grid = match grid {
-            Grid::Elements(size) => LaunchGrid::Elements(size),
-            Grid::Rows { count, .. } => LaunchGrid::Rows(count),
-            Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
-        };
         if let Grid::Tiles { threads, .. } = grid
             && self.kernel.tile_threads() != Some(threads)
         {
@@ -143,8 +145,53 @@ impl TileKernel {
         }
         let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
         self.kernel
-            .check_launch(&ParamFields(params), buffer_lens, launch_grid)
-            .map_err(|err| GpuError::Framework(format!("invalid launch of {self:?}: {err}")))
+            .check_launch(&self.param_fields(params), buffer_lens, launch_grid(grid))
+            .map_err(|err| self.launch_error(err))
+    }
+
+    /// Run the kernel on the CPU.
+    ///
+    /// The data for each input must have the type returned by [`dtypes`](Self::dtypes).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn run(
+        &self,
+        inputs: &[InputData],
+        output: &mut [f32],
+        params: &[u8],
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        /// Number of threads that compute each row on GPUs.
+        const LANES: usize = 32;
+
+        let inputs = self.kernel.input_names().zip(inputs.iter().copied());
+        let mut buffers = rten_tile::Buffers::with_types(inputs, ("result", output));
+        self.kernel
+            .run(
+                &self.param_fields(params),
+                &mut buffers,
+                launch_grid(grid),
+                LANES,
+            )
+            .map_err(|err| self.launch_error(err))
+    }
+
+    fn param_fields<'a>(&self, params: &'a [u8]) -> ParamFields<'a> {
+        ParamFields {
+            field_words: self.field_words,
+            bytes: params,
+        }
+    }
+
+    fn launch_error(&self, details: String) -> GpuError {
+        GpuError::Framework(format!("invalid launch of {self:?}: {details}"))
+    }
+}
+
+fn launch_grid(grid: Grid) -> LaunchGrid {
+    match grid {
+        Grid::Elements(size) => LaunchGrid::Elements(size),
+        Grid::Rows { count, .. } => LaunchGrid::Rows(count),
+        Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
     }
 }
 
@@ -169,24 +216,28 @@ pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
 }
 
 /// Looks up fields of a kernel's parameters.
-struct ParamFields<'a, P>(&'a P);
+struct ParamFields<'a> {
+    field_words: fn(&str) -> Option<Range<usize>>,
+    bytes: &'a [u8],
+}
 
-impl<P: Params> rten_tile::Params for ParamFields<'_, P> {
+impl rten_tile::Params for ParamFields<'_> {
     fn get(&self, param: Param) -> Option<u32> {
-        let mut words = P::field_words(param.name)?;
+        let mut words = (self.field_words)(param.name)?;
         let word = words.nth(param.index.unwrap_or(0))?;
-        let bytes = self.0.as_bytes().get(word * 4..)?.first_chunk()?;
+        let bytes = self.bytes.get(word * 4..)?.first_chunk()?;
         Some(u32::from_ne_bytes(*bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Group, MatrixLayout, Param, Params};
+    use rten_tile::{Group, MatrixLayout, Param, Params as _};
 
     use super::{ParamFields, TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
     use crate::params;
+    use crate::params::Params;
 
     params! {
         struct Sizes {
@@ -241,7 +292,10 @@ mod tests {
             sizes: Sizes { rows: 3, cols: 4 },
             scale: [0.5, 1.5],
         };
-        let fields = ParamFields(&params);
+        let fields = ParamFields {
+            field_words: TestParams::field_words,
+            bytes: params.as_bytes(),
+        };
         let get = |name, index| fields.get(Param { name, index });
         assert_eq!(get("sizes.cols", None), Some(4));
         assert_eq!(get("scale", Some(1)), Some(1.5f32.to_bits()));
@@ -289,7 +343,7 @@ mod tests {
                 rows: 2,
                 cols: row_len,
             };
-            let result = kernel.check_launch(&[slice(byte_len), slice(8)], &params, grid);
+            let result = kernel.check_launch(&[slice(byte_len), slice(8)], params.as_bytes(), grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }
@@ -323,7 +377,7 @@ mod tests {
                 count: [1, 1, 1],
                 threads,
             };
-            let result = kernel.check_launch(&[slice(40), slice(40)], &params, grid);
+            let result = kernel.check_launch(&[slice(40), slice(40)], params.as_bytes(), grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }

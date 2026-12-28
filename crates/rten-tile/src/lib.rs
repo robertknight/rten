@@ -74,7 +74,7 @@ mod size;
 mod source;
 
 pub use indexed::{BlockOutput, IndexedInput};
-pub use interpreter::{Buffers, LaunchGrid, Params};
+pub use interpreter::{Buffers, InputData, LaunchGrid, Params};
 pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Param, Stride};
 pub use matrix::{DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, StepProduct};
 pub use record::{

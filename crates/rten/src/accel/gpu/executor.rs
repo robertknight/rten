@@ -644,8 +644,8 @@ mod tests {
             "FullDevice".to_string()
         }
 
-        fn language(&self) -> Language {
-            Language::Metal
+        fn language(&self) -> Option<Language> {
+            Some(Language::Metal)
         }
 
         fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {

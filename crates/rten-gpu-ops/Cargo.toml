@@ -9,12 +9,15 @@ repository = "https://github.com/robertknight/rten"
 include = ["/src"]
 
 [features]
-# Enable tests which need a GPU. These use Metal on macOS and CUDA on other platforms.
+# Run tests on a GPU instead of the CPU, using Metal on macOS and CUDA on other platforms.
 test-gpu = []
 
 [dependencies]
 rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
 rten-tile = { path = "../rten-tile", version = "0.28.0" }
+
+[dev-dependencies]
+rten-gpu = { path = "../rten-gpu", features = ["testing"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rten-metal = { path = "../rten-metal" }

@@ -13,7 +13,7 @@
 //!    results.
 
 mod conv;
-#[cfg(all(test, feature = "test-gpu"))]
+#[cfg(test)]
 mod device_tests;
 mod elementwise;
 mod kernels;

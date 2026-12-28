@@ -27,7 +27,7 @@ mod encoder;
 mod kernel;
 mod params;
 mod tensor;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod util;
 

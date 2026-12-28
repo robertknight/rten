@@ -157,7 +157,7 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    #[cfg(all(test, feature = "test-gpu"))]
+    #[cfg(test)]
     pub(crate) const ALL: [BinaryOp; 7] = [
         Self::Add,
         Self::Sub,

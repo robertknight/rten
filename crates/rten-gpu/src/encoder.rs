@@ -250,7 +250,7 @@ impl<'a> Encoder<'a> {
         let kernel = tile_kernel(op);
         assert_eq!(inputs.len() + 1, kernel.dtypes().len());
         let buffers = self.use_tensors(inputs, output, kernel.dtypes().iter().copied())?;
-        kernel.check_launch(&buffers, params, grid)?;
+        kernel.check_launch(&buffers, params.as_bytes(), grid)?;
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.
         unsafe { (self.commands).dispatch(&kernel, &buffers, params.as_bytes(), grid) }

@@ -293,8 +293,8 @@ unsafe impl Device for CudaDevice {
         self.name.clone()
     }
 
-    fn language(&self) -> Language {
-        Language::Cuda
+    fn language(&self) -> Option<Language> {
+        Some(Language::Cuda)
     }
 
     fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {

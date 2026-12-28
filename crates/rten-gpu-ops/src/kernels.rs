@@ -26,7 +26,7 @@ pub enum PoolOp {
 }
 
 impl PoolOp {
-    #[cfg(all(test, feature = "test-gpu"))]
+    #[cfg(test)]
     pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
 }
 
@@ -41,7 +41,7 @@ pub enum ReduceOp {
 }
 
 impl ReduceOp {
-    #[cfg(all(test, feature = "test-gpu"))]
+    #[cfg(test)]
     pub(crate) const ALL: [ReduceOp; 4] = [Self::Mean, Self::Sum, Self::L2, Self::Max];
 }
 

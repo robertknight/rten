@@ -63,8 +63,9 @@ pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
-    /// Return the language of the kernels that the device runs.
-    fn language(&self) -> Language;
+    /// Return the language of the kernels that the device runs, or `None` if it doesn't
+    /// translate them.
+    fn language(&self) -> Option<Language>;
 
     /// Compile a kernel, if it has not been used before. This is done when it is first used
     /// otherwise.

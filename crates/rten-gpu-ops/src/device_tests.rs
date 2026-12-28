@@ -1,4 +1,6 @@
-//! Tests and benchmarks of operations, which need a GPU.
+//! Tests and benchmarks of operations.
+//!
+//! These run on the CPU by default, or on a GPU if the `test-gpu` feature is enabled.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -11,21 +13,25 @@ use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul};
 use crate::{BinaryOp, Direction, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
 
 fn device() -> &'static dyn Device {
-    #[cfg(target_os = "macos")]
-    use rten_metal::MetalDevice as TestDevice;
+    #[cfg(not(feature = "test-gpu"))]
+    static DEVICE: LazyLock<rten_gpu::testing::CpuDevice> = LazyLock::new(Default::default);
 
-    #[cfg(not(target_os = "macos"))]
-    use rten_cuda::CudaDevice as TestDevice;
+    #[cfg(all(feature = "test-gpu", target_os = "macos"))]
+    static DEVICE: LazyLock<rten_metal::MetalDevice> =
+        LazyLock::new(|| rten_metal::MetalDevice::new().unwrap());
 
-    static DEVICE: LazyLock<TestDevice> = LazyLock::new(|| TestDevice::new().unwrap());
+    #[cfg(all(feature = "test-gpu", not(target_os = "macos")))]
+    static DEVICE: LazyLock<rten_cuda::CudaDevice> =
+        LazyLock::new(|| rten_cuda::CudaDevice::new().unwrap());
+
     &*DEVICE
 }
 
 /// Return the tile matmuls that the device supports.
 fn tile_matmuls() -> &'static [TileMatMul] {
     match device().language() {
-        Language::Metal => &[TileMatMul::Blocks, TileMatMul::Shared],
-        Language::Cuda => &[TileMatMul::Shared],
+        Some(Language::Metal) | None => &[TileMatMul::Blocks, TileMatMul::Shared],
+        Some(Language::Cuda) => &[TileMatMul::Shared],
     }
 }
 
@@ -125,12 +131,20 @@ fn eval_tensor(
     out
 }
 
+/// Return the largest difference between two lists of values, or NaN if any difference is NaN.
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()
         .zip(b)
         .map(|(a, b)| (a - b).abs())
-        .fold(0., f32::max)
+        // `f32::max` ignores NaNs.
+        .fold(0., |max, diff| {
+            if diff.is_nan() || diff > max {
+                diff
+            } else {
+                max
+            }
+        })
 }
 
 /// Compute a convolution. The number of groups is determined by the shapes.
@@ -1397,7 +1411,7 @@ fn test_gru() {
 
 /// Test that matrix multiplication is only less accurate when TF32 is enabled.
 #[test]
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "test-gpu", not(target_os = "macos")))]
 fn test_tf32() {
     let device = device();
     let n = 64;
@@ -1434,7 +1448,7 @@ fn test_tf32() {
 fn test_timings() {
     let device = device();
     let x = device
-        .tensor(&vec![1.; 1 << 20], &[1 << 10, 1 << 10])
+        .tensor(&vec![1.; 1 << 14], &[1 << 7, 1 << 7])
         .unwrap();
     let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
 
@@ -2676,7 +2690,7 @@ fn bench_conv_transpose() {
 ///
 /// This is only run for Metal, because it supports all of the variants.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "test-gpu", target_os = "macos"))]
 fn test_compile_kernels() {
     use crate::tiles::tile_kernel_variants;
 

@@ -254,8 +254,8 @@ unsafe impl Device for MetalDevice {
         self.device.name().to_string()
     }
 
-    fn language(&self) -> Language {
-        Language::Metal
+    fn language(&self) -> Option<Language> {
+        Some(Language::Metal)
     }
 
     fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {

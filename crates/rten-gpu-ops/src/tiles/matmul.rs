@@ -29,10 +29,10 @@ params! {
 
 /// Implementations of matrix multiplication for different types of GPU.
 #[derive(Copy, Clone, Debug, PartialEq)]
-// These are not the default for any GPU yet.
-#[cfg_attr(not(all(test, feature = "test-gpu")), expect(dead_code))]
 pub enum TileMatMul {
     /// Uses matrix instructions which multiply 8x8 blocks. This is only supported by Metal.
+    // This is not the default for Metal yet.
+    #[cfg_attr(not(test), expect(dead_code))]
     Blocks,
 
     /// Copies tiles of the inputs to memory which is shared by a group of threads.

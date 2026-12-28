@@ -20,7 +20,6 @@ pub(crate) enum MatMulMethod {
     Blas,
 
     /// Use a kernel which is written using rten-tile.
-    #[cfg_attr(not(all(test, feature = "test-gpu")), expect(dead_code))]
     Tiles(TileMatMul),
 }
 
@@ -51,11 +50,12 @@ pub(crate) struct MatMulOptions {
 
 impl MatMulOptions {
     /// Return options with the method which is expected to be fastest.
-    pub fn for_language(language: Language) -> MatMulOptions {
+    pub fn for_language(language: Option<Language>) -> MatMulOptions {
         MatMulOptions {
             method: match language {
-                Language::Metal => MatMulMethod::Metal,
-                Language::Cuda => MatMulMethod::Blas,
+                Some(Language::Metal) => MatMulMethod::Metal,
+                Some(Language::Cuda) => MatMulMethod::Blas,
+                None => MatMulMethod::Tiles(TileMatMul::Shared),
             },
             tf32: false,
         }

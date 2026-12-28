@@ -1,6 +1,6 @@
-//! Tests which each backend should pass.
+//! Tests which each backend should pass, and a [`CpuDevice`] for testing without a GPU.
 //!
-//! These test the parts of [`Device`] and [`Commands`](crate::Commands) which run kernels that
+//! The tests are for the parts of [`Device`] and [`Commands`](crate::Commands) which run kernels that
 //! are written using rten-tile. The results of operations are tested by rten-gpu-ops.
 
 use std::mem::MaybeUninit;
@@ -41,6 +41,9 @@ macro_rules! device_tests {
         )*
     };
 }
+
+mod cpu;
+pub use cpu::CpuDevice;
 
 params! {
     struct ScaleParams {
@@ -406,7 +409,7 @@ pub fn test_concurrent_encoders(device: &dyn Device) {
 pub fn test_timings(device: &dyn Device) {
     let mut encoder = encoder(device);
     // Use the output of each kernel in the next one, so that they don't run at the same time.
-    let mut x = device.tensor(&values(1 << 20), &[1 << 20]).unwrap();
+    let mut x = device.tensor(&values(1 << 14), &[1 << 14]).unwrap();
     // Record more kernels than fit in one command buffer.
     for _ in 0..100 {
         x = scale(&mut encoder, &x, 1.).unwrap();

@@ -54,3 +54,8 @@ serde_derive = { version = "1" }
 serde_json = { version = "1" }
 smallvec = "2.0.0"
 typeid = "1.0.3"
+
+# Tests of GPU operations use this crate to run kernels on the CPU, which is slow without
+# optimizations.
+[profile.dev.package.rten-tile]
+opt-level = 2

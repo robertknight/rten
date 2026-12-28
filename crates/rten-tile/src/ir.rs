@@ -512,6 +512,11 @@ pub(crate) enum ValueType {
 }
 
 impl Kernel {
+    /// Return the names of the inputs, in the order they were declared.
+    pub fn input_names(&self) -> impl Iterator<Item = &str> {
+        self.inputs.iter().map(|input| input.name)
+    }
+
     /// Return the number of threads in each workgroup, if each one computes a tile of a matrix.
     pub fn tile_threads(&self) -> Option<usize> {
         (self.matrices.as_ref()).map(|matrices| matrices.layout.threads())
