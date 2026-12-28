@@ -60,11 +60,15 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "metal", or "auto" to use the first type of GPU that is available.
+    /// run supported parts of the model on a GPU using "cuda" or "metal", or "auto" to use the first type of GPU that is available.
     ///
     /// Each backend requires the crate feature with the same name.
     #[argh(option)]
     backend: Option<String>,
+
+    /// use the TF32 format for matrix multiplications and convolutions, if the backend supports it. This is faster but less accurate.
+    #[argh(switch)]
+    tf32: bool,
 
     /// number of times to evaluate model. If zero, the model will be loaded and optimized, but not run.
     #[argh(option, short = 'n', default = "1")]
@@ -468,30 +472,35 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
 }
 
 /// Run supported parts of the model on a GPU, using the backend with a given name.
-#[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-fn enable_backend(model_opts: &mut ModelOptions, backend: &str) -> Result<(), String> {
-    #[cfg(feature = "metal")]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
+fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     use rten::{Backend, BackendOptions};
-    #[cfg(feature = "metal")]
-    let options = BackendOptions::new();
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    let options = BackendOptions::new().tf32(tf32);
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
-        #[cfg(feature = "metal")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         "auto" => model_opts.backend(options),
+        #[cfg(feature = "cuda")]
+        "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
         #[cfg(feature = "metal")]
         "metal" => model_opts.backend(options.backend(Backend::Metal)),
         "auto" => {
-            return Err("`--backend auto` requires the \"metal\" crate feature".to_string());
+            return Err(
+                "`--backend auto` requires the \"cuda\" or \"metal\" crate feature".to_string(),
+            );
         }
-        "metal" => {
+        "cuda" | "metal" => {
             return Err(format!(
                 "`--backend {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --backend argument. Valid options are \"auto\" or \"metal\"".to_string(),
+                "Invalid --backend argument. Valid options are \"auto\", \"cuda\" or \"metal\""
+                    .to_string(),
             );
         }
     };
@@ -570,7 +579,7 @@ fn main() {
     model_opts.prepack_weights(args.prepack);
 
     if let Some(backend) = &args.backend
-        && let Err(err) = enable_backend(&mut model_opts, backend)
+        && let Err(err) = enable_backend(&mut model_opts, backend, args.tf32)
     {
         eprintln!("{err}");
         std::process::exit(1);

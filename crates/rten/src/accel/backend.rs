@@ -10,6 +10,10 @@ use crate::graph::Graph;
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Backend {
+    /// Use NVIDIA GPUs. The CUDA toolkit must be installed.
+    #[cfg(feature = "cuda")]
+    Cuda,
+
     /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
@@ -21,6 +25,7 @@ pub enum Backend {
 #[derive(Clone, Debug, Default)]
 pub struct BackendOptions {
     backend: Option<Backend>,
+    tf32: bool,
 }
 
 impl BackendOptions {
@@ -37,6 +42,18 @@ impl BackendOptions {
         self.backend = Some(backend);
         self
     }
+
+    /// Set whether matrix multiplications and convolutions can use the TF32 format.
+    ///
+    /// This is faster, but less accurate. It rounds inputs to about 3 significant
+    /// digits. The default is false.
+    ///
+    /// This only affects the CUDA backend, with GPUs based on the Ampere architecture or
+    /// later.
+    pub fn tf32(mut self, enable: bool) -> Self {
+        self.tf32 = enable;
+        self
+    }
 }
 
 /// Run operators in `graph` on an accelerator where possible.
@@ -47,5 +64,5 @@ pub fn accelerate_graph(
     graph: &mut Graph,
     options: &BackendOptions,
 ) -> Result<(), AcceleratorError> {
-    gpu::accelerate_graph(graph, options.backend)
+    gpu::accelerate_graph(graph, options.backend, options.tf32)
 }

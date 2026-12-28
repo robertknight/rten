@@ -30,7 +30,7 @@ pub use backend::{Backend, BackendOptions, accelerate_graph};
 mod einsum;
 #[cfg(feature = "gpu")]
 // This is unused if no backends are enabled.
-#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 mod gpu;
 #[cfg(feature = "gpu")]
 mod support;

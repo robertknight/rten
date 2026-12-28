@@ -18,6 +18,8 @@ impl Backend {
     const AUTOMATIC: &[Backend] = &[
         #[cfg(feature = "metal")]
         Self::Metal,
+        #[cfg(feature = "cuda")]
+        Self::Cuda,
     ];
 
     /// Return a connection to the GPU which is shared by all models.
@@ -35,6 +37,8 @@ impl Backend {
 
     fn connect(self) -> Result<Arc<dyn Device>, GpuError> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda => Ok(Arc::new(rten_cuda::CudaDevice::new()?)),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
             #[cfg(all(feature = "metal", not(target_os = "macos")))]
@@ -60,13 +64,15 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
 
 /// Run operators in `graph` on a GPU where possible.
 ///
-/// This uses the first backend that is available if `backend` is `None`.
+/// This uses the first backend that is available if `backend` is `None`. See
+/// [`BackendOptions::tf32`](super::BackendOptions::tf32) for the meaning of `tf32`.
 ///
 /// This has no effect if no GPU is available. It fails if there is a problem after
 /// connecting to the GPU, such as not having enough memory for the weights.
 pub fn accelerate_graph(
     graph: &mut Graph,
     backend: Option<Backend>,
+    tf32: bool,
 ) -> Result<(), AcceleratorError> {
     let connect = || {
         let device = match backend {
@@ -81,13 +87,20 @@ pub fn accelerate_graph(
             })
             .ok()
     };
-    if let Some(executor) = executor::GpuExecutor::new(connect, graph)? {
+    if let Some(mut executor) = executor::GpuExecutor::new(connect, graph)? {
+        executor.set_tf32(tf32);
         graph.set_accelerator(Some(Arc::new(executor)));
     }
     Ok(())
 }
 
-#[cfg(all(test, feature = "metal", target_os = "macos"))]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", not(target_os = "macos"))
+    )
+))]
 mod tests {
     use std::sync::Arc;
 
@@ -95,10 +108,13 @@ mod tests {
 
     #[test]
     fn test_automatic_device() {
+        let expected = [
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Backend::Metal,
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            Backend::Cuda,
+        ][0];
         let device = automatic_device().unwrap();
-        assert!(Arc::ptr_eq(
-            &device,
-            &Backend::Metal.shared_device().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&device, &expected.shared_device().unwrap()));
     }
 }

@@ -18,6 +18,7 @@ memmap2 = { version = "0.9.4", optional = true }
 num_cpus = "1.16.0"
 rayon-core = { workspace = true }
 rten-base = { path = "../rten-base", version = "0.28.0" }
+rten-cuda = { path = "../rten-cuda", version = "0.28.0", optional = true }
 rten-fft = { path = "../rten-fft", version = "0.28.0", optional = true }
 rten-gemm = { path = "../rten-gemm", version = "0.28.0" }
 rten-gpu = { path = "../rten-gpu", version = "0.28.0", optional = true }
@@ -51,6 +52,8 @@ default = ["contrib", "onnx_format"]
 all-ops = ["fft", "random"]
 # Enable non-standard "contrib" operators from ONNX Runtime.
 contrib = ["onnx_format"]
+# Enable running models on NVIDIA GPUs, using CUDA.
+cuda = ["dep:rten-cuda", "gpu"]
 # Enable running models on the GPU on macOS, using Metal.
 metal = ["dep:rten-metal", "gpu"]
 # Code that is shared by GPU backends. This is enabled by the features for each
