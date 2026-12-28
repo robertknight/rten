@@ -70,8 +70,8 @@ pub enum KernelFormat {
 ///
 /// # Safety
 ///
-/// Buffers must not be used by anything else when they are allocated, and must be
-/// initialized if they are created from data.
+/// Buffers must not be used by anything else when they are allocated, and their content
+/// must be initialized.
 pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
@@ -85,7 +85,8 @@ pub unsafe trait Device: Debug + Send + Sync {
 
     /// Allocate a buffer with at least the given size, which can be zero.
     ///
-    /// The content is unspecified.
+    /// The content is initialized, so it is safe to read, but the values are unspecified. Devices
+    /// should use zeros, unless there is a reason to use something else.
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError>;
 
     /// Allocate a buffer and copy `data`, which can be empty, to the start of it.

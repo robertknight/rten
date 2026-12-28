@@ -223,8 +223,8 @@ impl Context {
         })
     }
 
-    /// Return a new buffer which commands can use.
-    pub fn alloc(self: &Arc<Self>, byte_len: usize) -> Result<VulkanBuffer, GpuError> {
+    /// Return a new buffer which commands can use. The content is not initialized.
+    pub fn alloc_uninit(self: &Arc<Self>, byte_len: usize) -> Result<VulkanBuffer, GpuError> {
         let properties = if self.unified_memory {
             UNIFIED_MEMORY
         } else {
@@ -297,8 +297,8 @@ impl VulkanBuffer {
         byte_len: usize,
         properties: vk::MemoryPropertyFlags,
     ) -> Result<VulkanBuffer, GpuError> {
-        // Buffers can't be empty.
-        let byte_len = byte_len.max(16);
+        // Buffers can't be empty, and commands which fill them write 4 bytes at a time.
+        let byte_len = byte_len.max(16).next_multiple_of(4);
         let device = &context.device;
         let info = vk::BufferCreateInfo::default().size(byte_len as u64).usage(
             vk::BufferUsageFlags::STORAGE_BUFFER

@@ -175,7 +175,7 @@ impl Drop for VulkanDevice {
     }
 }
 
-// Safety: Buffers are newly allocated, and are initialized from `data`.
+// Safety: Buffers are newly allocated, and are cleared or initialized from `data`.
 unsafe impl Device for VulkanDevice {
     fn name(&self) -> String {
         self.context.name.clone()
@@ -193,11 +193,20 @@ unsafe impl Device for VulkanDevice {
     }
 
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
-        Ok(Arc::new(self.context.alloc(byte_len)?))
+        let buffer = self.context.alloc_uninit(byte_len)?;
+        if let Some(ptr) = buffer.mapped() {
+            // Safety: The buffer has this length, and is not used by any commands yet.
+            unsafe { ptr.write_bytes(0, buffer.byte_len()) };
+        } else {
+            let mut commands = self.new_commands()?;
+            commands.clear_buffer(&buffer)?;
+            commands.finish()?;
+        }
+        Ok(Arc::new(buffer))
     }
 
     fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<dyn Buffer>, GpuError> {
-        let buffer = self.context.alloc(data.len())?;
+        let buffer = self.context.alloc_uninit(data.len())?;
         if let Some(ptr) = buffer.mapped() {
             // Safety: The buffer is at least as large as `data`, and is not used by
             // any commands yet.
@@ -239,4 +248,5 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+    rten_gpu::device_tests!(run_test: test_alloc_zeros);
 }

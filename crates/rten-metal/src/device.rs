@@ -177,7 +177,7 @@ impl MetalDevice {
     }
 }
 
-// Safety: Buffers are newly allocated, and are initialized from `data`.
+// Safety: Buffers are newly allocated, and are filled with zeros by Metal or initialized from `data`.
 unsafe impl Device for MetalDevice {
     fn name(&self) -> String {
         self.device.name().to_string()
@@ -494,4 +494,5 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+    rten_gpu::device_tests!(run_test: test_alloc_zeros);
 }

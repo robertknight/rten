@@ -273,6 +273,21 @@ impl CudaDevice {
         Ok(function)
     }
 
+    /// Allocate a buffer without initializing it. This binds the device's context.
+    fn alloc_uninit(&self, byte_len: usize) -> Result<CudaBuffer, GpuError> {
+        self.context.bind()?;
+        // Buffers can't be empty.
+        let byte_len = byte_len.max(16);
+        let mut ptr = 0;
+        // Safety: `ptr` is valid.
+        check(unsafe { cuda::cuMemAlloc_v2(&mut ptr, byte_len) })?;
+        Ok(CudaBuffer {
+            ptr,
+            byte_len,
+            context: self.context,
+        })
+    }
+
     /// Return a queue which can be used by later commands.
     pub(crate) fn release_queue(&self, queue: Queue) {
         self.queues.lock().unwrap().push(queue);
@@ -288,7 +303,7 @@ impl Drop for CudaDevice {
     }
 }
 
-// Safety: Buffers are newly allocated, and are initialized from `data`.
+// Safety: Buffers are newly allocated, and are cleared or initialized from `data`.
 unsafe impl Device for CudaDevice {
     fn name(&self) -> String {
         self.name.clone()
@@ -305,27 +320,22 @@ unsafe impl Device for CudaDevice {
     }
 
     fn alloc(&self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
-        self.context.bind()?;
-        // Buffers can't be empty.
-        let byte_len = byte_len.max(16);
-        let mut ptr = 0;
-        // Safety: `ptr` is valid.
-        check(unsafe { cuda::cuMemAlloc_v2(&mut ptr, byte_len) })?;
-        Ok(Arc::new(CudaBuffer {
-            ptr,
-            byte_len,
-            context: self.context,
-        }))
+        let buffer = self.alloc_uninit(byte_len)?;
+        // Commands which are added to any queue after this call wait for it to complete.
+        //
+        // Safety: The buffer has this length.
+        check(unsafe { cuda::cuMemsetD8_v2(buffer.address(0), 0, buffer.byte_len()) })?;
+        Ok(Arc::new(buffer))
     }
 
     fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<dyn Buffer>, GpuError> {
-        let buffer = self.alloc(data.len())?;
+        let buffer = self.alloc_uninit(data.len())?;
         if !data.is_empty() {
-            let dest = buffer.downcast::<CudaBuffer>().address(0);
+            let dest = buffer.address(0);
             // Safety: The buffer is at least as large as `data`.
             check(unsafe { cuda::cuMemcpyHtoD_v2(dest, data.as_ptr().cast(), data.len()) })?;
         }
-        Ok(buffer)
+        Ok(Arc::new(buffer))
     }
 
     fn commands(&self) -> Result<Box<dyn Commands + '_>, GpuError> {
@@ -354,6 +364,7 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+    rten_gpu::device_tests!(run_test: test_alloc_zeros);
 
     #[test]
     fn test_blas_matmul() {

@@ -156,7 +156,8 @@ impl<'a> Encoder<'a> {
 
     /// Allocate a tensor for the output of an operation, which contains floats.
     ///
-    /// The content is unspecified until an operation writes to it.
+    /// The content is unspecified until an operation writes to it. It can be zeros, or values from
+    /// an earlier use of the same memory.
     pub fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
         let len = checked_len(shape).ok_or(GpuError::Unsupported("tensor is too large"))?;
         let dtype = DataType::Float32;
@@ -339,8 +340,8 @@ impl<'a> Encoder<'a> {
         };
         map_pages(bytes);
         self.commands.read(tensor.data(), bytes)?;
-        // Safety: `read` initialized the elements, and `Element` types can have
-        // any bit pattern.
+        // Safety: `read` initialized the elements, as buffers are always initialized, and
+        // `Element` types can have any bit pattern.
         unsafe { dest.set_len(dest.len() + len) };
         Ok(())
     }

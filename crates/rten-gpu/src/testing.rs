@@ -330,6 +330,25 @@ pub fn test_read(device: &dyn Device) {
     assert_eq!(dest.map(|x| unsafe { x.assume_init() }), bytes);
 }
 
+/// Test that new buffers contain zeros. Devices can use other values, so this is not one of the
+/// tests that [`device_tests`](crate::device_tests) defines by default.
+pub fn test_alloc_zeros(device: &dyn Device) {
+    // Fill and free a buffer first, as the device may use the same memory again.
+    let byte_len = 1 << 20;
+    drop(device.alloc_with_data(&vec![0xff; byte_len]).unwrap());
+
+    let buffer = device.alloc(byte_len).unwrap();
+    let src = BufferSlice {
+        buffer: &*buffer,
+        byte_offset: 0,
+        byte_len,
+    };
+    let mut dest = vec![MaybeUninit::new(1u8); byte_len];
+    device.commands().unwrap().read(src, &mut dest).unwrap();
+    // Safety: All of the elements are initialized.
+    assert!(dest.iter().all(|x| unsafe { x.assume_init() } == 0));
+}
+
 /// Test that the outputs of kernels can't be used by other encoders before they are ready.
 pub fn test_incomplete_kernels(device: &dyn Device) {
     let x = device.tensor(&[1f32, 2.], &[2]).unwrap();

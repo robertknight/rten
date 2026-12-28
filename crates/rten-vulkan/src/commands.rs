@@ -276,7 +276,9 @@ impl<'a> VulkanCommands<'a> {
     ) -> Result<(), GpuError> {
         let commands = self.command_buffer()?;
         let barrier = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY)
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
+            )
             .src_access_mask(
                 vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
             )
@@ -296,7 +298,7 @@ impl<'a> VulkanCommands<'a> {
     /// Prepare to record a command, and return the command buffer to use.
     fn begin_command(&mut self) -> Result<vk::CommandBuffer, GpuError> {
         self.barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
             vk::AccessFlags2::SHADER_STORAGE_READ
                 | vk::AccessFlags2::SHADER_STORAGE_WRITE
                 | vk::AccessFlags2::TRANSFER_READ
@@ -450,6 +452,21 @@ impl<'a> VulkanCommands<'a> {
             device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &args);
             device.cmd_dispatch(commands, width, height, depth);
         }
+        self.end_command()
+    }
+
+    /// Fill a buffer with zeros.
+    pub fn clear_buffer(&mut self, buffer: &VulkanBuffer) -> Result<(), GpuError> {
+        let context = self.device.context();
+        buffer.check_context(context);
+        let commands = self.begin_command()?;
+        // Safety: The size of the buffer is a multiple of 4. The caller keeps it alive until the
+        // command has completed.
+        unsafe {
+            context
+                .device
+                .cmd_fill_buffer(commands, buffer.buffer, 0, vk::WHOLE_SIZE, 0)
+        };
         self.end_command()
     }
 
