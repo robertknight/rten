@@ -507,7 +507,7 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rten_gpu::{Buffer, Commands, Device, GpuError};
+    use rten_gpu::{Buffer, Commands, Device, GpuError, Language};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;
@@ -641,6 +641,10 @@ mod tests {
     unsafe impl Device for FullDevice {
         fn name(&self) -> String {
             "FullDevice".to_string()
+        }
+
+        fn language(&self) -> Language {
+            Language::Metal
         }
 
         fn alloc(&self, _byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {

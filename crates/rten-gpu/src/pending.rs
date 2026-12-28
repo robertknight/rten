@@ -1,10 +1,14 @@
 //! Operations which can be combined with the one that follows them.
 
 use crate::GpuError;
-use crate::device::{Attention, Commands, Conv, Grid, MatMul, MatMulBias};
+use crate::conv::{Conv, conv};
+use crate::device::Grid;
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
-use crate::encoder::BufferPool;
+use crate::encoder::Recorder;
 use crate::kernels::binary_params;
+use crate::matmul::{MatMul, MatMulBias, matmul};
+use crate::metal;
+use crate::metal::Attention;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tensor::Tensor;
 use crate::tiles::{Binary, DepthwiseConv, ElementwiseParams, Softmax, SoftmaxParams};
@@ -94,8 +98,8 @@ pub(crate) enum Computation {
 
 /// An operation which has not been passed to the backend.
 ///
-/// The tensors must be valid for the parameters, as described by the methods of
-/// [`Commands`].
+/// The tensors must be valid for the parameters, as described by the functions which record
+/// each operation.
 pub(crate) struct PendingOp {
     pub computation: Computation,
 
@@ -264,13 +268,10 @@ impl PendingOp {
     ///
     /// # Safety
     ///
-    /// The requirements for buffers are the same as for [`Commands::dispatch`]. `pool` must
-    /// not be dropped until the command has completed.
-    pub unsafe fn record(
-        &self,
-        commands: &mut dyn Commands,
-        pool: &mut BufferPool,
-    ) -> Result<(), GpuError> {
+    /// The requirements for buffers are the same as for
+    /// [`Commands::dispatch`](crate::Commands::dispatch). The recorder's pool must not be
+    /// dropped until the commands have completed.
+    pub unsafe fn record(&self, rec: &mut Recorder) -> Result<(), GpuError> {
         let (out, activation) = (self.out.data(), self.activation);
         // Safety: The caller ensures that the buffers can be used. `PendingOp`s are only
         // created with valid parameters.
@@ -283,7 +284,7 @@ impl PendingOp {
                     params: softmax_params,
                     grid,
                 } => {
-                    let matmul = MatMul {
+                    let score_op = MatMul {
                         a: q.data(),
                         b: k.data(),
                         out,
@@ -292,12 +293,13 @@ impl PendingOp {
                         activation: UnaryOp::Identity,
                         params: *params,
                     };
-                    commands.matmul(&matmul, pool)?;
+                    matmul(rec, &score_op)?;
                     // Each thread reads elements before it overwrites them, and doesn't access
                     // elements that other threads write to.
                     let bias = bias.as_ref().map_or(out, |bias| bias.data());
                     let buffers = [out, bias, out];
-                    commands.dispatch_op(op, &buffers, softmax_params, *grid)
+                    rec.commands
+                        .dispatch_op(op, &buffers, softmax_params, *grid)
                 }
                 Computation::Attention {
                     q,
@@ -316,7 +318,7 @@ impl PendingOp {
                         flush_nans: *flush_nans,
                         params: *params,
                     };
-                    commands.attention(&op)
+                    metal::attention(rec, &op)
                 }
                 Computation::Binary {
                     op,
@@ -333,7 +335,8 @@ impl PendingOp {
                         op: *op,
                         activation: UnaryFn(activation),
                     };
-                    commands.dispatch_op(&binary, &[a.data(), b.data(), out], &params, *grid)
+                    rec.commands
+                        .dispatch_op(&binary, &[a.data(), b.data(), out], &params, *grid)
                 }
                 Computation::Conv {
                     input,
@@ -355,7 +358,7 @@ impl PendingOp {
                         groups: *groups,
                         params: *params,
                     };
-                    commands.conv(&op, pool)
+                    conv(rec, &op)
                 }
                 Computation::ConvDepthwise {
                     input,
@@ -365,7 +368,7 @@ impl PendingOp {
                     params,
                     grid,
                 } => {
-                    let conv = DepthwiseConv {
+                    let kernel = DepthwiseConv {
                         tiled_kernel: *tiled_kernel,
                         has_bias: bias.is_some(),
                         activation: UnaryFn(activation),
@@ -377,7 +380,7 @@ impl PendingOp {
                     // Pass any buffer in place of the bias if there isn't one.
                     let bias = bias.as_ref().unwrap_or(input);
                     let buffers = [input.data(), weights.data(), bias.data(), out];
-                    commands.dispatch_op(&conv, &buffers, &params, *grid)
+                    rec.commands.dispatch_op(&kernel, &buffers, &params, *grid)
                 }
                 Computation::MatMul {
                     a,
@@ -407,7 +410,7 @@ impl PendingOp {
                         },
                         params: *params,
                     };
-                    commands.matmul(&op, pool)?;
+                    matmul(rec, &op)?;
                     let Some(mask) = mask else {
                         return Ok(());
                     };
@@ -421,7 +424,8 @@ impl PendingOp {
                         activation: UnaryFn(activation),
                     };
                     // Each thread reads and then writes one element of the output.
-                    commands.dispatch_op(&add, &[out, mask.data(), out], &params, grid)
+                    rec.commands
+                        .dispatch_op(&add, &[out, mask.data(), out], &params, grid)
                 }
             }
         }

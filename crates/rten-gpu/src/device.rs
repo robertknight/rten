@@ -5,10 +5,10 @@ use std::fmt::Debug;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use rten_tile::Language;
+
 use crate::GpuError;
-use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
-use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
 use crate::tiles::TileKernel;
 
@@ -42,6 +42,14 @@ pub struct BufferSlice<'a> {
 }
 
 impl<'a> BufferSlice<'a> {
+    /// Return the part of this slice after the first `byte_len` bytes.
+    pub(crate) fn offset(self, byte_len: usize) -> BufferSlice<'a> {
+        BufferSlice {
+            byte_offset: self.byte_offset + byte_len,
+            ..self
+        }
+    }
+
     /// Return the buffer as the type used by a backend.
     ///
     /// Panics if the buffer was created by a different backend.
@@ -59,6 +67,9 @@ impl<'a> BufferSlice<'a> {
 pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
+
+    /// Return the language of the kernels that the device runs.
+    fn language(&self) -> Language;
 
     /// Allocate a buffer with at least the given size, which can be zero.
     ///
@@ -104,85 +115,67 @@ pub enum Grid {
     Tiles { count: [usize; 3], threads: usize },
 }
 
-/// Contiguous values to add to the output of a matrix multiplication. These are the
-/// same for every matrix in the batch.
-#[derive(Copy, Clone)]
-pub enum MatMulBias<'a> {
-    /// Contains an element to add to each row.
-    Rows(BufferSlice<'a>),
-
-    /// Contains an element to add to each column.
-    Columns(BufferSlice<'a>),
+/// Source of kernels which are written in the language of a type of GPU, instead of using
+/// rten-tile.
+///
+/// The source can use the definitions that [`Language`] lists. In Metal, the function constant
+/// with index 1 is an `int` which is set to [`NativeKernel::variant`].
+#[derive(Debug)]
+pub struct NativeLibrary {
+    /// Return the source. This is only called when compiling it.
+    pub source: fn() -> String,
 }
 
-/// A batch of matrix multiplications which compute
-/// `out = activation(a @ b * alpha + bias + addend)`.
-///
-/// The output is written contiguously. If the depth is zero, `a @ b` is filled with
-/// zeros.
-#[derive(Copy, Clone)]
-pub struct MatMul<'a> {
-    pub a: BufferSlice<'a>,
-    pub b: BufferSlice<'a>,
-    pub out: BufferSlice<'a>,
+/// Identifies a kernel in a [`NativeLibrary`].
+#[derive(Copy, Clone, Debug)]
+pub struct NativeKernel {
+    pub library: &'static NativeLibrary,
 
-    pub bias: Option<MatMulBias<'a>>,
+    /// Name of the function.
+    pub name: &'static str,
 
-    /// Contiguous tensor with the same shape as the output, which is added to it before
-    /// applying the activation.
-    pub addend: Option<BufferSlice<'a>>,
-
-    /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
-    pub activation: UnaryOp,
-    pub params: MatMulParams,
+    /// Selects between versions of the kernel. The meaning is specific to each kernel.
+    pub variant: i32,
 }
 
-/// A 2D convolution.
-///
-/// The input and weights must be contiguous, and the output is written
-/// contiguously. The number of weights must fit in a `u32`.
-#[derive(Copy, Clone)]
-pub struct Conv<'a> {
-    pub input: BufferSlice<'a>,
-    pub weights: BufferSlice<'a>,
-    pub out: BufferSlice<'a>,
+/// Describes how a matrix is stored, in the way that BLAS libraries use.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BlasLayout {
+    /// If true, the elements of each column are contiguous. Otherwise those of each row are.
+    pub transposed: bool,
 
-    /// Contiguous values to add to each output channel. This must be `None` if there
-    /// are several groups.
-    pub bias: Option<BufferSlice<'a>>,
-
-    /// Contiguous tensor with the same shape as the output, which is added to it before
-    /// applying the activation.
-    pub addend: Option<BufferSlice<'a>>,
-
-    /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
-    pub activation: UnaryOp,
-    pub batch: u32,
-
-    /// Number of groups. This must not be zero, and must divide the number of input
-    /// and output channels.
-    pub groups: u32,
-    pub params: WindowParams,
+    /// Offset between rows, or columns if `transposed` is true. This is at least the
+    /// number of elements in each, and is not zero.
+    pub leading_dim: usize,
 }
 
-/// A batch of attention operations, which compute
-/// `out = softmax(q @ k * scale + bias) @ v * out_scale`.
-///
-/// The output is written contiguously. No dimensions are empty.
+/// An input of a [`BlasMatMul`].
 #[derive(Copy, Clone)]
-pub struct Attention<'a> {
-    pub q: BufferSlice<'a>,
-    pub k: BufferSlice<'a>,
-    pub v: BufferSlice<'a>,
+pub struct BlasMatrix<'a> {
+    pub data: BufferSlice<'a>,
+    pub layout: BlasLayout,
+
+    /// Offset between matrices in the batch, in elements.
+    pub batch_stride: usize,
+}
+
+/// A batch of matrix multiplications which compute `out = a @ b * alpha`.
+///
+/// The output is written contiguously, and is filled with zeros if the depth is zero. Other
+/// sizes are not zero.
+#[derive(Copy, Clone)]
+pub struct BlasMatMul<'a> {
+    pub a: BlasMatrix<'a>,
+    pub b: BlasMatrix<'a>,
     pub out: BufferSlice<'a>,
+    pub alpha: f32,
+    pub rows: usize,
+    pub cols: usize,
+    pub depth: usize,
+    pub batch: usize,
 
-    /// Values to add to the scores, which can be negative infinity.
-    pub bias: Option<BufferSlice<'a>>,
-
-    /// If true, the output is zero for rows where all scores are negative infinity.
-    /// Otherwise it is NaN.
-    pub flush_nans: bool,
-    pub params: AttentionParams,
+    /// Allow inputs to be rounded to the TF32 format, if this is faster.
+    pub tf32: bool,
 }
 
 /// Records commands and submits them to the GPU.
@@ -241,57 +234,34 @@ pub unsafe trait Commands {
         grid: Grid,
     ) -> Result<(), GpuError>;
 
-    /// Return true if [`matmul`](Self::matmul) supports matrices with a given
-    /// size and `[row, column]` strides.
-    fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool;
-
-    /// Multiply matrices. This does nothing if the output is empty.
+    /// Run a kernel which is written in the language returned by [`Device::language`].
     ///
-    /// Fails if [`supports_matrix`](Self::supports_matrix) returns false for an
-    /// input. Temporary buffers can be allocated from `pool`.
+    /// The arguments are the same as for [`dispatch`](Self::dispatch). Fails if the backend
+    /// doesn't support this.
     ///
     /// # Safety
     ///
-    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
-    /// The matrices and bias must be inside the buffers. `pool` must not be dropped until the
-    /// command has completed.
-    unsafe fn matmul(&mut self, op: &MatMul, pool: &mut BufferPool) -> Result<(), GpuError>;
-
-    /// Compute a convolution. This does nothing if the output is empty.
-    ///
-    /// Temporary buffers can be allocated from `pool`.
-    ///
-    /// # Safety
-    ///
-    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
-    /// The input, weights, output and bias must be inside the buffers. `pool` must not
-    /// be dropped until the command has completed.
-    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError>;
-
-    /// Return true if [`attention`](Self::attention) is supported for inputs with the given
-    /// layout, and is expected to be faster than separate operations.
-    fn use_attention(&self, _params: &AttentionParams) -> bool {
-        false
+    /// The requirements are the same as for [`dispatch`](Self::dispatch), and the kernel must
+    /// only write to the last buffer.
+    unsafe fn dispatch_native(
+        &mut self,
+        _kernel: &NativeKernel,
+        _buffers: &[BufferSlice],
+        _params: &[u8],
+        _grid: Grid,
+    ) -> Result<(), GpuError> {
+        Err(GpuError::Unsupported("native kernels"))
     }
 
-    /// Compute attention.
-    ///
-    /// Fails if [`use_attention`](Self::use_attention) returns false.
+    /// Multiply matrices using a BLAS library. Fails if there isn't one.
     ///
     /// # Safety
     ///
-    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch).
-    /// The inputs, output and bias must be inside the buffers.
-    unsafe fn attention(&mut self, _op: &Attention) -> Result<(), GpuError> {
-        Err(GpuError::Unsupported("attention"))
+    /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch). The
+    /// matrices must be inside the buffers.
+    unsafe fn blas_matmul(&mut self, _op: &BlasMatMul) -> Result<(), GpuError> {
+        Err(GpuError::Unsupported("BLAS"))
     }
-
-    /// Set whether [`matmul`](Self::matmul) can round its inputs to the TF32 format,
-    /// if this is faster.
-    ///
-    /// This is disabled by default, and has no effect if the backend doesn't
-    /// support it.
-    fn set_tf32(&mut self, _enabled: bool) {}
 
     /// Set the label for commands recorded after this call.
     fn set_label(&mut self, label: Option<u32>);

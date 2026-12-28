@@ -347,11 +347,11 @@ impl Encoder<'_> {
         can_overwrite: [bool; 2],
     ) -> Result<Tensor, GpuError> {
         if op == BinaryOp::Add {
-            let commands = self.commands.as_ref();
+            let method = self.matmul_method;
             let use_attention = |scores: &ScoreInputs, mask: &Tensor| {
                 let ScoreInputs { q, k, params } = scores;
                 attention_params(q, k, params, mask.shape(), Some(mask), None)
-                    .is_ok_and(|params| commands.use_attention(&params))
+                    .is_ok_and(|params| method.use_attention(&params))
             };
             // If both inputs have been deferred, combine this with the later one.
             let combined = self
@@ -583,7 +583,6 @@ impl Encoder<'_> {
         bias: Option<&Tensor>,
         flush_nans_to_zero: bool,
     ) -> Result<Tensor, GpuError> {
-        let commands = self.commands.as_ref();
         let can_combine = |op: &PendingOp| match &op.computation {
             Computation::MatMul {
                 a: q,
@@ -594,7 +593,7 @@ impl Encoder<'_> {
             } if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none()) => {
                 // Assume that `v` has the usual layout.
                 attention_params(q, k, params, a.shape(), bias.or(addend.as_ref()), None)
-                    .is_ok_and(|params| commands.use_attention(&params))
+                    .is_ok_and(|params| self.matmul_method.use_attention(&params))
             }
             _ => false,
         };
@@ -859,7 +858,7 @@ impl Encoder<'_> {
                 out_scale: alpha,
                 ..params
             };
-            if !self.commands.use_attention(&params) {
+            if !self.matmul_method.use_attention(&params) {
                 return None;
             }
             let computation = Computation::Attention {
@@ -931,7 +930,7 @@ impl Encoder<'_> {
             unreachable!("inputs have at least two dims");
         };
         if self
-            .commands
+            .matmul_method
             .supports_matrix(rows, cols, [row_stride, col_stride])
         {
             Ok(x.clone())

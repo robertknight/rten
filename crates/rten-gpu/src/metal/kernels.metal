@@ -1,8 +1,8 @@
 // Kernels which use Metal features that rten-tile doesn't support.
 //
-// The `#include` lines are replaced in `device.rs`.
+// The backend adds the definitions in its `prelude.metal` before this. The `#include` lines for
+// other files are replaced in `metal.rs`.
 
-#include "prelude.metal"
 #include <metal_simdgroup_matrix>
 #include "params.h"
 #include "unary_ops.metal"

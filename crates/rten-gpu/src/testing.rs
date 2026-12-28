@@ -4,10 +4,14 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
 
+use crate::conv::{Conv, conv};
+use crate::encoder::Recorder;
+use crate::matmul::{MatMul, MatMulMethod, matmul};
+use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{Fill, FillParams, LayerNorm, Reduce, ReduceParams, Softmax};
 use crate::{
-    BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Direction, Encoder, GpuError, Grid,
-    MatMul, MatMulParams, PoolOp, ReduceOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
+    BinaryOp, BufferPool, BufferSlice, DataType, Device, Direction, Encoder, GpuError, Grid,
+    PoolOp, ReduceOp, ResizeAxis, Tensor, TileMatMul, UnaryOp, Window,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -226,6 +230,22 @@ fn conv_reference(
 
 /// Test matmuls with various sizes, strides and batches.
 pub fn test_matmul(device: &dyn Device) {
+    check_matmul(device, None);
+}
+
+/// Test matmuls using a kernel which is written using rten-tile.
+pub fn test_tile_matmul(device: &dyn Device, implementation: TileMatMul) {
+    let method = Some(MatMulMethod::Tiles(implementation));
+    check_matmul(device, method);
+    check_matmul_bias(device, method);
+}
+
+/// Use an implementation of matmuls instead of the default for the device, if it is set.
+fn set_matmul_method(encoder: &mut Encoder, method: Option<MatMulMethod>) {
+    encoder.matmul_method = method.unwrap_or(encoder.matmul_method);
+}
+
+fn check_matmul(device: &dyn Device, method: Option<MatMulMethod>) {
     struct Case {
         batch: usize,
         rows: usize,
@@ -303,7 +323,11 @@ pub fn test_matmul(device: &dyn Device) {
         let (a, get_a) = make(Some(batch), rows, depth, transpose_a, 1);
         let (b, get_b) = make((!single_b).then_some(batch), depth, cols, transpose_b, 2);
 
-        let result = eval(device, |enc| enc.matmul(&a, &b, 0.5)).unwrap();
+        let result = eval(device, |enc| {
+            set_matmul_method(enc, method);
+            enc.matmul(&a, &b, 0.5)
+        })
+        .unwrap();
 
         let mut expected = Vec::new();
         for i in 0..batch {
@@ -328,6 +352,10 @@ pub fn test_matmul(device: &dyn Device) {
 
 /// Test adding a bias to each column of a matmul's output.
 pub fn test_matmul_bias(device: &dyn Device) {
+    check_matmul_bias(device, None);
+}
+
+fn check_matmul_bias(device: &dyn Device, method: Option<MatMulMethod>) {
     // Cover cases that use different kernels.
     let sizes = [[1, 1, 40, 70], [2, 3, 16, 130], [2, 40, 24, 67]];
     for_each_parallel(
@@ -349,7 +377,11 @@ pub fn test_matmul_bias(device: &dyn Device) {
             } else {
                 b.clone()
             };
-            let result = eval(device, |enc| enc.matmul_add(&a, &b, 0.5, Some(&bias))).unwrap();
+            let result = eval(device, |enc| {
+                set_matmul_method(enc, method);
+                enc.matmul_add(&a, &b, 0.5, Some(&bias))
+            })
+            .unwrap();
             let expected: Vec<f32> = (0..batch * rows * cols)
                 .map(|i| {
                     let (row, col) = (i / cols, i % cols);
@@ -1522,6 +1554,13 @@ pub fn test_empty_commands(device: &dyn Device) {
     // Safety: The grid is empty.
     unsafe { (commands.as_mut()).dispatch_op(&reduce, &buffers, &params, grid) }.unwrap();
 
+    let mut recorder = Recorder {
+        device,
+        commands: commands.as_mut(),
+        pool: &mut pool,
+        matmul_method: MatMulMethod::for_language(device.language()),
+        tf32: false,
+    };
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let op = MatMul {
             a: input.data(),
@@ -1542,7 +1581,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             },
         };
         // Safety: The output is empty.
-        unsafe { commands.matmul(&op, &mut pool) }.unwrap();
+        unsafe { matmul(&mut recorder, &op) }.unwrap();
     }
 
     for [batch, out_channels, out_h] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
@@ -1574,7 +1613,7 @@ pub fn test_empty_commands(device: &dyn Device) {
             },
         };
         // Safety: The output is empty.
-        unsafe { commands.conv(&op, &mut pool) }.unwrap();
+        unsafe { conv(&mut recorder, &op) }.unwrap();
     }
 
     // Safety: The buffer is kept alive by `pool`.
@@ -2418,6 +2457,15 @@ pub fn bench_matmul_few_rows(device: &dyn Device) {
 
 /// Print the speed of matmuls from transformer models.
 pub fn bench_matmul(device: &dyn Device) {
+    measure_matmul(device, None);
+}
+
+/// Print the speed of matmuls using a kernel which is written using rten-tile.
+pub fn bench_tile_matmul(device: &dyn Device, implementation: TileMatMul) {
+    measure_matmul(device, Some(MatMulMethod::Tiles(implementation)));
+}
+
+fn measure_matmul(device: &dyn Device, method: Option<MatMulMethod>) {
     struct Case {
         a_shape: Vec<usize>,
         b_shape: Vec<usize>,
@@ -2446,7 +2494,10 @@ pub fn bench_matmul(device: &dyn Device) {
         let b = tensor(&b_shape, 2);
         let flops = 2 * a.len() * b_shape[b_shape.len() - 1];
         let n_ops = (20_000_000_000 / flops).clamp(2, 60);
-        let time = best_time(device, 5, n_ops, |enc| enc.matmul(&a, &b, 1.));
+        let time = best_time(device, 5, n_ops, |enc| {
+            set_matmul_method(enc, method);
+            enc.matmul(&a, &b, 1.)
+        });
         println!(
             "matmul {a_shape:?} x {b_shape:?}: {:.3} ms, {:.2} TFLOPS",
             time,

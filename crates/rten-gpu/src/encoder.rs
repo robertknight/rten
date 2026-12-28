@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use crate::GpuError;
 use crate::device::{Buffer, BufferSlice, Commands, Device, Grid};
 use crate::elementwise::UnaryOp;
+use crate::matmul::MatMulMethod;
 use crate::pending::{Computation, PendingOp};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 use crate::tiles::{TileOp, tile_kernel};
@@ -93,6 +94,25 @@ impl BufferPool {
     }
 }
 
+/// Records commands for operations which use temporary buffers, or have several
+/// implementations.
+pub(crate) struct Recorder<'a> {
+    pub device: &'a dyn Device,
+    pub commands: &'a mut dyn Commands,
+    pub pool: &'a mut BufferPool,
+    pub matmul_method: MatMulMethod,
+
+    /// Whether matrix multiplications can use TF32. See [`Encoder::set_tf32`].
+    pub tf32: bool,
+}
+
+impl Recorder<'_> {
+    /// Allocate a temporary buffer from the pool.
+    pub fn alloc(&mut self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
+        self.pool.alloc(self.device, byte_len)
+    }
+}
+
 /// Maximum number of operations to keep in [`Encoder::pending`].
 ///
 /// These keep the buffers for their inputs in use.
@@ -126,6 +146,9 @@ pub struct Encoder<'a> {
     /// operation that depends on them.
     pub(crate) pending: Vec<PendingOp>,
 
+    pub(crate) matmul_method: MatMulMethod,
+    tf32: bool,
+
     /// Label for operations which are recorded next.
     label: Option<u32>,
 
@@ -148,6 +171,8 @@ impl<'a> Encoder<'a> {
             pool,
             retained: Vec::new(),
             pending: Vec::new(),
+            matmul_method: MatMulMethod::for_language(device.language()),
+            tf32: false,
             label: None,
             batch: Batch::default(),
             unreported_time: 0.,
@@ -160,7 +185,19 @@ impl<'a> Encoder<'a> {
     /// This is disabled by default, and has no effect if the backend doesn't
     /// support it.
     pub fn set_tf32(&mut self, enabled: bool) {
-        self.commands.set_tf32(enabled);
+        self.tf32 = enabled;
+    }
+
+    /// Return the operations which are waiting to be recorded, and a recorder for them.
+    fn recorder(&mut self) -> (&mut Vec<PendingOp>, Recorder<'_>) {
+        let recorder = Recorder {
+            device: self.device,
+            commands: self.commands.as_mut(),
+            pool: &mut self.pool,
+            matmul_method: self.matmul_method,
+            tf32: self.tf32,
+        };
+        (&mut self.pending, recorder)
     }
 
     /// Create a tensor by copying elements from `data`.
@@ -257,7 +294,7 @@ impl<'a> Encoder<'a> {
         }
         if !op.can_combine() {
             // Safety: `use_tensor` keeps the buffers alive.
-            return unsafe { op.record(self.commands.as_mut(), &mut self.pool) };
+            return unsafe { op.record(&mut self.recorder().1) };
         }
         self.pending.push(op);
         if self.pending.len() > MAX_PENDING_OPS {
@@ -279,20 +316,19 @@ impl<'a> Encoder<'a> {
         mut should_record: impl FnMut(usize, &PendingOp) -> bool,
     ) -> Result<(), GpuError> {
         let mut index = 0;
-        let ready = self.pending.extract_if(.., |op| {
+        let (pending, mut recorder) = self.recorder();
+        let ready = pending.extract_if(.., |op| {
             index += 1;
             should_record(index - 1, op)
         });
         for op in ready {
-            self.commands.set_label(op.label);
+            recorder.commands.set_label(op.label);
             // Safety: `defer` called `use_tensor`, which keeps the buffers alive.
-            unsafe { op.record(self.commands.as_mut(), &mut self.pool) }.map_err(
-                |err| match err {
-                    // Callers would think that a later operation is unsupported.
-                    GpuError::Unsupported(details) => GpuError::Framework(details.to_string()),
-                    err => err,
-                },
-            )?;
+            unsafe { op.record(&mut recorder) }.map_err(|err| match err {
+                // Callers would think that a later operation is unsupported.
+                GpuError::Unsupported(details) => GpuError::Framework(details.to_string()),
+                err => err,
+            })?;
         }
         self.commands.set_label(self.label);
         Ok(())

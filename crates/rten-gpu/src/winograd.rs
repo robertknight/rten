@@ -7,13 +7,14 @@
 //! transforms.
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul};
+use crate::conv::Conv;
+use crate::device::{BufferSlice, Grid};
 use crate::elementwise::{UnaryFn, UnaryOp};
-use crate::encoder::BufferPool;
+use crate::encoder::Recorder;
 use crate::kernels::to_u32;
+use crate::matmul::{MatMul, matmul};
 use crate::params::MatMulParams;
 use crate::tiles::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
-use crate::util::conv_with_im2col;
 
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;
@@ -40,7 +41,7 @@ fn tile_counts(op: &Conv) -> [u32; 2] {
 
 /// Return true if [`conv_winograd`] supports a convolution and is expected to be faster
 /// than computing it directly.
-pub fn use_winograd(op: &Conv) -> bool {
+pub(crate) fn use_winograd(op: &Conv) -> bool {
     let params = &op.params;
     let is_supported = op.groups == 1
         && [params.kernel_h, params.kernel_w] == [3, 3]
@@ -65,28 +66,6 @@ pub fn use_winograd(op: &Conv) -> bool {
         > WEIGHTS_COST * n_weights + TILES_COST * n_tiles * (in_channels + out_channels)
 }
 
-/// Compute a convolution using Winograd's algorithm if this is expected to be faster, or a
-/// matrix multiplication otherwise.
-///
-/// # Safety
-///
-/// See [`Commands::conv`].
-pub unsafe fn conv_with_matmul(
-    commands: &mut dyn Commands,
-    device: &dyn Device,
-    op: &Conv,
-    pool: &mut BufferPool,
-) -> Result<(), GpuError> {
-    // Safety: These have the same requirements.
-    unsafe {
-        if use_winograd(op) {
-            conv_winograd(commands, device, op, pool)
-        } else {
-            conv_with_im2col(commands, device, op, pool)
-        }
-    }
-}
-
 /// Compute a convolution for which [`use_winograd`] returns true.
 ///
 /// The transformed weights are not stored for later use, as they are four times larger than
@@ -94,13 +73,8 @@ pub unsafe fn conv_with_matmul(
 ///
 /// # Safety
 ///
-/// See [`Commands::conv`].
-unsafe fn conv_winograd(
-    commands: &mut dyn Commands,
-    device: &dyn Device,
-    op: &Conv,
-    pool: &mut BufferPool,
-) -> Result<(), GpuError> {
+/// See [`conv`](crate::conv::conv).
+pub(crate) unsafe fn conv_winograd(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError> {
     let window = &op.params;
     let [in_channels, out_channels] =
         [window.in_channels, window.out_channels].map(|size| size as usize);
@@ -124,7 +98,7 @@ unsafe fn conv_winograd(
     ] {
         let len = matrix_len * TRANSFORMED_LEN;
         to_u32(len)?;
-        buffers.push(pool.alloc(device, len * size_of::<f32>())?);
+        buffers.push(rec.alloc(len * size_of::<f32>())?);
     }
     let [weights, input, products] = [0, 1, 2].map(|i| BufferSlice {
         buffer: buffers[i].as_ref(),
@@ -148,8 +122,11 @@ unsafe fn conv_winograd(
     };
     let grid = Grid::Elements([in_channels, out_channels, 1]);
     // Safety: `weights` has 36 elements for each position in the grid, and is kept alive by
-    // `pool`. The caller ensures that `op.weights` is valid.
-    unsafe { commands.dispatch_op(&WinogradWeights, &[op.weights, weights], &params, grid) }?;
+    // the pool. The caller ensures that `op.weights` is valid.
+    unsafe {
+        rec.commands
+            .dispatch_op(&WinogradWeights, &[op.weights, weights], &params, grid)
+    }?;
 
     let transform_output = WinogradOutput {
         has_bias: op.bias.is_some(),
@@ -163,7 +140,7 @@ unsafe fn conv_winograd(
         let n_tiles = chunk_tiles.min(total_tiles - first_tile);
         params.first_tile = first_tile as u32;
         params.n_tiles = n_tiles as u32;
-        let matmul = MatMul {
+        let product = MatMul {
             a: weights,
             b: input,
             out: products,
@@ -186,12 +163,14 @@ unsafe fn conv_winograd(
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
         let output_buffers = [products, bias, addend, op.out];
         // Safety: `input` and `products` have 36 elements for each position in the grids, and
-        // are kept alive by `pool`. Kernels only access parts of tiles which are inside the
+        // are kept alive by the pool. Kernels only access parts of tiles which are inside the
         // images. The caller ensures that the other buffers are valid.
         unsafe {
-            commands.dispatch_op(&WinogradInput, &[op.input, input], &params, input_grid)?;
-            commands.matmul(&matmul, pool)?;
-            commands.dispatch_op(&transform_output, &output_buffers, &params, output_grid)?;
+            rec.commands
+                .dispatch_op(&WinogradInput, &[op.input, input], &params, input_grid)?;
+            matmul(rec, &product)?;
+            rec.commands
+                .dispatch_op(&transform_output, &output_buffers, &params, output_grid)?;
         }
     }
     Ok(())
@@ -200,7 +179,8 @@ unsafe fn conv_winograd(
 #[cfg(test)]
 mod tests {
     use super::use_winograd;
-    use crate::device::{Buffer, BufferSlice, Conv};
+    use crate::conv::Conv;
+    use crate::device::{Buffer, BufferSlice};
     use crate::elementwise::UnaryOp;
     use crate::params::WindowParams;
 

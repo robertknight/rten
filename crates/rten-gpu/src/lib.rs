@@ -2,7 +2,7 @@
 //!
 //! This crate has no knowledge of rten's graphs or operators. Backends such as
 //! rten-metal and rten-cuda implement the [`Device`] and [`Commands`] traits,
-//! and provide the kernels that are used by [`Encoder`].
+//! which compile and run the kernels that are used by [`Encoder`].
 //!
 //! To run kernels:
 //!
@@ -17,10 +17,13 @@
 
 use std::fmt;
 
+mod conv;
 mod device;
 mod elementwise;
 mod encoder;
 mod kernels;
+mod matmul;
+mod metal;
 mod params;
 mod pending;
 mod tensor;
@@ -28,20 +31,23 @@ mod tensor;
 pub mod testing;
 mod tiles;
 pub mod util;
-pub mod winograd;
+mod winograd;
 
 pub use device::{
-    Attention, Buffer, BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias,
+    BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, NativeKernel,
+    NativeLibrary,
 };
-pub use elementwise::{BinaryOp, N_ARGS, UnaryOp, unary_op_constants};
+pub use elementwise::{BinaryOp, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
-pub use kernels::{Direction, MAX_DIMS, PoolOp, ReduceOp, ResizeAxis, Window};
-pub use params::{AttentionParams, MatMulParams, ParamStruct, Params, WindowParams};
+pub use kernels::{Direction, PoolOp, ReduceOp, ResizeAxis, Window};
+pub use params::{ParamStruct, Params};
 pub use rten_tile::Language;
 pub use tensor::{DataType, Element, Tensor};
 #[cfg(feature = "testing")]
+pub use tiles::TileMatMul;
+#[cfg(feature = "testing")]
 pub use tiles::tile_kernel_variants;
-pub use tiles::{KernelId, TileKernel, TileMatMul};
+pub use tiles::{KernelId, TileKernel};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

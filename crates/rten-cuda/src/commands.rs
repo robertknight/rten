@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul, matmul_with_tiles};
-use rten_gpu::winograd::conv_with_matmul;
+use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, MatMul, TileKernel,
+    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, TileKernel,
 };
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
@@ -129,47 +128,9 @@ pub(crate) struct CudaCommands<'a> {
     /// This is only `None` while dropping.
     queue: Option<Queue>,
     timer: Timer<cuda::CUevent>,
-
-    /// Whether matrix multiplications can use TF32.
-    tf32: bool,
 }
 
-/// Return the `transpose` and leading dimension arguments for a cuBLAS matrix,
-/// if it supports the strides.
-///
-/// cuBLAS matrices are column-major, so a row-major matrix is treated as its
-/// transpose.
-fn matrix_layout(
-    rows: usize,
-    cols: usize,
-    [row_stride, col_stride]: [usize; 2],
-) -> Option<(blas::cublasOperation_t, usize)> {
-    use blas::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
-
-    // The strides of an empty matrix don't matter.
-    if rows == 0 || cols == 0 {
-        return Some((CUBLAS_OP_N, cols.max(1)));
-    }
-
-    // The stride of a dimension with one element doesn't matter.
-    if col_stride == 1 || cols == 1 {
-        if rows == 1 {
-            return Some((CUBLAS_OP_N, cols));
-        } else if row_stride >= cols {
-            return Some((CUBLAS_OP_N, row_stride));
-        }
-    }
-    if row_stride == 1 || rows == 1 {
-        if cols == 1 {
-            return Some((CUBLAS_OP_T, rows));
-        } else if col_stride >= rows {
-            return Some((CUBLAS_OP_T, col_stride));
-        }
-    }
-    None
-}
-
-fn to_int(value: impl TryInto<c_int>) -> Result<c_int, GpuError> {
+fn to_int(value: usize) -> Result<c_int, GpuError> {
     value
         .try_into()
         .map_err(|_| GpuError::Unsupported("tensor is too large"))
@@ -182,7 +143,6 @@ impl<'a> CudaCommands<'a> {
             device,
             queue: Some(queue),
             timer: Timer::default(),
-            tf32: false,
         }
     }
 
@@ -331,39 +291,12 @@ unsafe impl Commands for CudaCommands<'_> {
         }
     }
 
-    fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
-        matrix_layout(rows, cols, strides).is_some()
-    }
+    unsafe fn blas_matmul(&mut self, op: &BlasMatMul) -> Result<(), GpuError> {
+        use blas::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
 
-    unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
-        if let Some(implementation) = self.device.tile_matmul {
-            // Safety: This has the same requirements.
-            return unsafe { matmul_with_tiles(self, op, implementation) };
-        }
-        const ERROR: GpuError = GpuError::Unsupported("matrix strides");
-        let params = &op.params;
-        // cuBLAS reports an error if the leading dimension of the output is zero.
-        if params.rows == 0 || params.cols == 0 || params.batch_size() == 0 {
-            return Ok(());
-        }
-        let layout = |rows: u32, cols: u32, strides: [u32; 2]| {
-            let strides = strides.map(|stride| stride as usize);
-            let (trans, stride) =
-                matrix_layout(rows as usize, cols as usize, strides).ok_or(ERROR)?;
-            Ok((trans, to_int(stride)?))
-        };
-        let (a_trans, a_ld) = layout(params.rows, params.depth, params.a_strides)?;
-        let (b_trans, b_ld) = layout(params.depth, params.cols, params.b_strides)?;
-        let (rows, cols, depth) = (
-            to_int(params.rows)?,
-            to_int(params.cols)?,
-            to_int(params.depth)?,
-        );
-        let [inner_batch, outer_shape @ ..] = params.batch_shape;
-        let inner_batch_size = to_int(inner_batch)?;
-        let out_size = params.rows as usize * params.cols as usize;
-
-        let math_mode = if self.tf32 {
+        let (rows, cols) = (to_int(op.rows)?, to_int(op.cols)?);
+        let (depth, batch) = (to_int(op.depth)?, to_int(op.batch)?);
+        let math_mode = if op.tf32 {
             blas::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH
         } else {
             blas::cublasMath_t::CUBLAS_DEFAULT_MATH
@@ -371,67 +304,42 @@ unsafe impl Commands for CudaCommands<'_> {
         // Safety: The handle is valid.
         check_blas(unsafe { blas::cublasSetMathMode(self.queue().blas, math_mode) })?;
 
+        let address = |slice: BufferSlice| {
+            let buffer = slice.downcast::<CudaBuffer>();
+            buffer.address(slice.byte_offset) as *mut f32
+        };
+        let transpose = |matrix: &BlasMatrix| match matrix.layout.transposed {
+            true => CUBLAS_OP_T,
+            false => CUBLAS_OP_N,
+        };
         self.begin_command()?;
-        for outer in 0..outer_shape.iter().product() {
-            let indices = [0, outer % outer_shape[0], outer / outer_shape[0]];
-            let address = |slice: &BufferSlice, strides: [u32; 3]| {
-                let offset: usize = indices
-                    .iter()
-                    .zip(strides)
-                    .map(|(index, stride)| *index as usize * stride as usize)
-                    .sum();
-                slice
-                    .downcast::<CudaBuffer>()
-                    .address(slice.byte_offset + offset * size_of::<f32>())
-            };
-            let a = address(&op.a, params.a_batch_strides) as *const f32;
-            let b = address(&op.b, params.b_batch_strides) as *const f32;
-            let out_offset = outer as usize * inner_batch as usize * out_size * size_of::<f32>();
-            let out = op
-                .out
-                .downcast::<CudaBuffer>()
-                .address(op.out.byte_offset + out_offset) as *mut f32;
-
-            // The matrices are treated as their transposes, so compute
-            // `out^T = b^T @ a^T`.
-            //
-            // Safety: Matrices are inside their buffers, which the caller keeps
-            // alive until the command has completed.
-            check_blas(unsafe {
-                blas::cublasSgemmStridedBatched(
-                    self.queue().blas,
-                    b_trans,
-                    a_trans,
-                    cols,
-                    rows,
-                    depth,
-                    &params.alpha,
-                    b,
-                    b_ld,
-                    params.b_batch_strides[0] as c_longlong,
-                    a,
-                    a_ld,
-                    params.a_batch_strides[0] as c_longlong,
-                    &0.,
-                    out,
-                    cols,
-                    out_size as c_longlong,
-                    inner_batch_size,
-                )
-            })?;
-        }
-        // Safety: The caller ensures that this is safe.
-        unsafe { finish_matmul(self, op) }
-    }
-
-    unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
-        let device = self.device;
-        // Safety: The caller ensures that this is safe.
-        unsafe { conv_with_matmul(self, device, op, pool) }
-    }
-
-    fn set_tf32(&mut self, enabled: bool) {
-        self.tf32 = enabled;
+        // cuBLAS matrices are column-major, so a row-major matrix is treated as its transpose.
+        // Compute `out^T = b^T @ a^T`.
+        //
+        // Safety: Matrices are inside their buffers, which the caller keeps alive until the
+        // command has completed.
+        check_blas(unsafe {
+            blas::cublasSgemmStridedBatched(
+                self.queue().blas,
+                transpose(&op.b),
+                transpose(&op.a),
+                cols,
+                rows,
+                depth,
+                &op.alpha,
+                address(op.b.data),
+                to_int(op.b.layout.leading_dim)?,
+                op.b.batch_stride as c_longlong,
+                address(op.a.data),
+                to_int(op.a.layout.leading_dim)?,
+                op.a.batch_stride as c_longlong,
+                &0.,
+                address(op.out),
+                cols,
+                (op.rows * op.cols) as c_longlong,
+                batch,
+            )
+        })
     }
 
     fn set_label(&mut self, label: Option<u32>) {
