@@ -8,7 +8,9 @@
 //! outputs of the graph.
 //!
 //! The environment variable `RTEN_ACCEL_DEBUG` enables printing information
-//! about which operators are accelerated.
+//! about which operators are accelerated. Setting `RTEN_ACCEL_VERIFY` runs each
+//! operator that is accelerated by a GPU on the CPU as well, and prints the
+//! largest difference between the results.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -19,6 +21,21 @@ use crate::env::env_flag;
 use crate::graph::{NodeId, OperatorNode};
 use crate::operator::OpError;
 use crate::value::{DataType, Value, ValueView};
+
+#[cfg(feature = "gpu")]
+mod backend;
+#[cfg(feature = "gpu")]
+pub use backend::{Backend, BackendOptions, accelerate_graph};
+#[cfg(feature = "gpu")]
+mod einsum;
+#[cfg(feature = "gpu")]
+// This is unused if no backends are enabled.
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+mod gpu;
+#[cfg(feature = "gpu")]
+mod support;
+#[cfg(all(test, feature = "gpu"))]
+mod test_ops;
 
 /// Return true if debug info should be printed.
 #[allow(unused)] // Unused if no accelerators are enabled

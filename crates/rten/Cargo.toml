@@ -20,6 +20,7 @@ rayon-core = { workspace = true }
 rten-base = { path = "../rten-base", version = "0.28.0" }
 rten-fft = { path = "../rten-fft", version = "0.28.0", optional = true }
 rten-gemm = { path = "../rten-gemm", version = "0.28.0" }
+rten-gpu = { path = "../rten-gpu", version = "0.28.0", optional = true }
 rten-model-file = { path = "../rten-model-file", version = "0.28.0", optional = true }
 rten-onnx = { path = "../rten-onnx", version = "0.28.0", optional = true }
 rten-parallel = { path = "../rten-parallel", version = "0.28.0" }
@@ -30,6 +31,9 @@ rten-vecmath = { path = "../rten-vecmath", version = "0.28.0" }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
 typeid = { workspace = true}
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rten-metal = { path = "../rten-metal", version = "0.28.0", optional = true }
 
 [dev-dependencies]
 libm = { workspace = true }
@@ -47,6 +51,11 @@ default = ["contrib", "onnx_format"]
 all-ops = ["fft", "random"]
 # Enable non-standard "contrib" operators from ONNX Runtime.
 contrib = ["onnx_format"]
+# Enable running models on the GPU on macOS, using Metal.
+metal = ["dep:rten-metal", "gpu"]
+# Code that is shared by GPU backends. This is enabled by the features for each
+# backend and has no effect by itself.
+gpu = ["dep:rten-gpu"]
 # Enables FFT operators (DFT, STFT etc.)
 fft = ["dep:rten-fft"]
 # Enable loading models using memory mapping

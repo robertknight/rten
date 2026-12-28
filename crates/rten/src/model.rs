@@ -9,6 +9,8 @@ use std::fs::File;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
+#[cfg(feature = "gpu")]
+use crate::accel::BackendOptions;
 use crate::constant_storage::ConstantStorage;
 use crate::env::str_as_bool;
 use crate::graph::{Dimension, Graph, Node, NodeId, RunError, RunErrorImpl, RunOptions};
@@ -678,6 +680,8 @@ pub struct ModelOptions {
     prepack_weights: bool,
     external_data: HashMap<String, Arc<ConstantStorage>>,
     infer_shapes: ShapeInferenceMode,
+    #[cfg(feature = "gpu")]
+    backend: Option<BackendOptions>,
 }
 
 impl ModelOptions {
@@ -697,6 +701,8 @@ impl ModelOptions {
             prepack_weights: false,
             external_data: HashMap::new(),
             infer_shapes: ShapeInferenceMode::On,
+            #[cfg(feature = "gpu")]
+            backend: None,
         }
     }
 
@@ -740,6 +746,30 @@ impl ModelOptions {
     pub fn prepack_weights(&mut self, prepack: bool) -> &mut Self {
         self.prepack_weights = prepack;
         self
+    }
+
+    /// Run supported parts of the model on a GPU.
+    ///
+    /// This requires the `metal` crate feature. Turning off [optimization](Self::enable_optimization) or
+    /// [shape inference](Self::shape_inference) can prevent the GPU from being used.
+    ///
+    /// The rest of the model runs on the CPU, as does the whole model if the backend is
+    /// not available. Loading fails if there is not enough GPU memory for the weights.
+    #[cfg(feature = "gpu")]
+    pub fn backend(&mut self, options: BackendOptions) -> &mut Self {
+        self.backend = Some(options);
+        self
+    }
+
+    /// Enable accelerators for an optimized graph.
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    fn accelerate_graph(&self, mut graph: Graph) -> Result<Graph, LoadError> {
+        #[cfg(feature = "gpu")]
+        if let Some(options) = &self.backend {
+            crate::accel::accelerate_graph(&mut graph, options)
+                .map_err(LoadErrorImpl::AcceleratorError)?;
+        }
+        Ok(graph)
     }
 
     /// Provide the content of an external data file as a buffer.

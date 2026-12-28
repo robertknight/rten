@@ -78,6 +78,23 @@ fn input_coord(
     }
 }
 
+/// Return the `(scale, offset)` for which [`input_coord`] returns
+/// `dest_coord * scale + offset`, ignoring rounding errors.
+#[cfg_attr(not(feature = "gpu"), allow(unused))]
+pub(crate) fn input_coord_transform(
+    inv_scale: f32,
+    mode: CoordTransformMode,
+    in_size: usize,
+    out_size: usize,
+) -> (f32, f32) {
+    let coord = |dest_coord| input_coord(dest_coord, inv_scale, mode, in_size, out_size);
+    let scale = match mode {
+        CoordTransformMode::AlignCorners => coord(1),
+        _ => inv_scale,
+    };
+    (scale, coord(0))
+}
+
 /// Specifies how resizing with `ResizeMode::Nearest` should map a fractional
 /// input coordinate to an image coordinate.
 #[derive(Copy, Clone, Debug, Default)]
