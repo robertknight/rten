@@ -12,11 +12,17 @@ use rten_tile::{Language, LaunchGrid, Param};
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid, Kernel};
 use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::interface::{ElementwiseParams, LayerNormParams, Params, ReduceParams, SoftmaxParams};
+use crate::interface::{
+    ElementwiseParams, LayerNormParams, Params, ReduceParams, SoftmaxParams, TileMatMulParams,
+};
 use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 
 mod elementwise;
+mod matmul;
 mod rows;
+
+pub use matmul::TileMatMul;
+pub(crate) use matmul::{BiasType, MatMulOp};
 
 /// A recorded variant of a kernel.
 pub struct TileKernel {
@@ -47,7 +53,15 @@ impl TileKernel {
 pub fn tile_kernel(kernel: Kernel) -> Option<Arc<TileKernel>> {
     static CACHE: LazyLock<Mutex<HashMap<Kernel, Arc<TileKernel>>>> = LazyLock::new(Mutex::default);
 
-    if !["unary", "binary", "reduce", "layer_norm", "softmax"].contains(&kernel.name) {
+    const NAMES: [&str; 6] = [
+        "unary",
+        "binary",
+        "reduce",
+        "layer_norm",
+        "softmax",
+        "matmul_tiles",
+    ];
+    if !NAMES.contains(&kernel.name) {
         return None;
     }
     let mut cache = CACHE.lock().unwrap();
@@ -77,6 +91,10 @@ pub fn tile_kernel(kernel: Kernel) -> Option<Arc<TileKernel>> {
                 let op = SoftmaxOp::from_code(variant);
                 TileKernel::new::<SoftmaxParams>(name, |g| rows::softmax(g, op))
             }
+            "matmul_tiles" => {
+                let op = MatMulOp::from_code(variant);
+                TileKernel::new::<TileMatMulParams>(name, |g| matmul::matmul(g, op))
+            }
             _ => unreachable!("unknown kernel"),
         })
     });
@@ -93,12 +111,14 @@ pub fn tile_kernel_variants() -> Vec<Kernel> {
     let reduce = ReduceOp::ALL.map(|op| ("reduce", op.code()));
     let layer_norm = (0..16).map(|code| ("layer_norm", code));
     let softmax = SoftmaxOp::all().map(|op| ("softmax", op.code()));
+    let matmul = MatMulOp::all().map(|op| ("matmul_tiles", op.code()));
     (unary
         .into_iter()
         .chain(binary)
         .chain(reduce)
         .chain(layer_norm)
-        .chain(softmax))
+        .chain(softmax)
+        .chain(matmul))
     .map(|(name, variant)| Kernel { name, variant })
     .collect()
 }
@@ -131,6 +151,7 @@ pub(crate) fn check_launch<P: Params>(
     let launch_grid = match grid {
         Grid::Elements(size) => LaunchGrid::Elements(size),
         Grid::Rows { count, .. } => LaunchGrid::Rows(count),
+        Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
     };
     let buffer_lens = buffers.iter().map(|slice| {
         let byte_len = slice.buffer.byte_len();

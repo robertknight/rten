@@ -326,6 +326,14 @@ params! {
         pub args: [f32; N_ARGS],
     }
 
+    /// Parameters for matrix multiplications which are written using rten-tile.
+    pub(crate) struct TileMatMulParams {
+        pub matmul: MatMulParams,
+
+        /// Additional parameters used by some activations. See [`UnaryOp::args`].
+        pub args: [f32; N_ARGS],
+    }
+
     /// Parameters for the operations after a matrix multiplication.
     pub(crate) struct MatMulOutputParams {
         pub rows: u32,
@@ -415,6 +423,7 @@ impl BufferType {
 pub(crate) enum GridType {
     Elements,
     Rows,
+    Tiles,
 }
 
 /// Declares a kernel which has `N` buffers and parameters of type `P`.
@@ -453,10 +462,12 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
         params: &P,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        assert_eq!(
-            matches!(grid, Grid::Rows { .. }),
-            self.grid == GridType::Rows
-        );
+        let grid_type = match grid {
+            Grid::Elements(_) => GridType::Elements,
+            Grid::Rows { .. } => GridType::Rows,
+            Grid::Tiles { .. } => GridType::Tiles,
+        };
+        assert_eq!(grid_type, self.grid);
         let kernel = Kernel {
             name: self.name,
             variant,
@@ -481,8 +492,14 @@ impl<P: Params, const N: usize> KernelDef<P, N> {
 }
 
 use BufferType::{Floats, Ints, OutFloats};
-use GridType::{Elements, Rows};
+use GridType::{Elements, Rows, Tiles};
 
+/// This is not in [`kernel_signatures`], because it doesn't have a handwritten version.
+pub(crate) const MATMUL_TILES: KernelDef<TileMatMulParams, 5> = KernelDef::new(
+    "matmul_tiles",
+    Tiles,
+    [Floats, Floats, Floats, Floats, OutFloats],
+);
 pub(crate) const UNARY: KernelDef<ElementwiseParams, 2> =
     KernelDef::new("unary", Elements, [Floats, OutFloats]);
 pub(crate) const BINARY: KernelDef<ElementwiseParams, 3> =
@@ -750,7 +767,7 @@ const DEPTHWISE_MAX_TILED_KERNEL: u32 = {DEPTHWISE_MAX_TILED_KERNEL};
 
 /// Return the definitions of parameter structs in the languages used by backends,
 /// and in WGSL.
-fn param_sources() -> [(String, String); 16] {
+fn param_sources() -> [(String, String); 17] {
     macro_rules! sources {
         ($($name:ident),* $(,)?) => {
             [$(($name::source(), $name::wgsl_source())),*]
@@ -766,6 +783,7 @@ fn param_sources() -> [(String, String); 16] {
         ResizeParams,
         GridSampleParams,
         MatMulParams,
+        TileMatMulParams,
         AttentionParams,
         ReduceParams,
         SoftmaxParams,

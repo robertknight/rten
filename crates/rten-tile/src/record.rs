@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
 use crate::ir::{
-    Access, BinaryOp, Buffer, Extent, Kernel, Literal, Loop, LoopBody, Op, Param, ReduceOp,
-    UnaryOp, Value, ValueId,
+    Access, BinaryOp, Buffer, Extent, Kernel, Literal, Loop, LoopBody, MatMul, Matrices, Op, Param,
+    ReduceOp, UnaryOp, Value, ValueId,
 };
 
 /// Types of elements in tiles.
@@ -36,15 +36,29 @@ pub trait Number: Element {}
 impl Number for f32 {}
 impl Number for u32 {}
 
-/// A group of threads that computes one row of the output, or part of a grid of elements.
+/// What a kernel computes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Kind {
+    Rows,
+    Grid,
+    Matrices,
+}
+
+/// A group of threads that computes one row of the output, or part of a grid of elements
+/// or a matrix.
 #[derive(Default)]
 pub struct Group {
     values: RefCell<Vec<Value>>,
     inputs: RefCell<Vec<Buffer>>,
     output: RefCell<Option<Buffer>>,
-    loops: RefCell<Vec<Loop>>,
+    pub(crate) loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
     grid: RefCell<Option<Vec<Param>>>,
+    pub(crate) matrices: RefCell<Option<Matrices>>,
+    pub(crate) matmul: RefCell<Option<MatMul>>,
+
+    /// What each workgroup computes.
+    kind: Cell<Option<Kind>>,
 
     /// The loop which is being recorded.
     current_loop: Cell<Option<usize>>,
@@ -73,13 +87,24 @@ impl Kernel {
             loops: group.loops.into_inner(),
             row_value,
             grid: group.grid.into_inner(),
+            matrices: group.matrices.into_inner(),
+            matmul: group.matmul.into_inner(),
         }
     }
 }
 
 impl Group {
+    /// Record what the kernel computes. Panics if it already computes something else.
+    pub(crate) fn set_kind(&self, kind: Kind) {
+        let previous = self.kind.replace(Some(kind)).unwrap_or(kind);
+        assert!(
+            previous == kind,
+            "kernels can't compute both {previous:?} and {kind:?}"
+        );
+    }
+
     /// Check that a value can be used by the code which is being recorded.
-    fn check_scope(&self, id: ValueId) {
+    pub(crate) fn check_scope(&self, id: ValueId) {
         let parent = self.values.borrow()[id].parent;
         assert!(
             parent.is_none() || parent == self.current_loop.get(),
@@ -101,7 +126,7 @@ impl Group {
         values.len() - 1
     }
 
-    fn scalar<T>(&self, op: Op) -> Scalar<'_, T> {
+    pub(crate) fn scalar<T>(&self, op: Op) -> Scalar<'_, T> {
         // Scalars that are created in a loop don't depend on tiles, but are only visible there.
         Scalar {
             group: self,
@@ -110,7 +135,7 @@ impl Group {
         }
     }
 
-    fn tile<T>(&self, op: Op) -> Tile<'_, T> {
+    pub(crate) fn tile<T>(&self, op: Op) -> Tile<'_, T> {
         let parent = self.current_loop.get();
         assert!(parent.is_some(), "tiles can only be used inside loops");
         Tile {
@@ -150,14 +175,27 @@ impl Group {
 
     /// Return the row that this group computes.
     pub fn row(&self) -> Scalar<'_, u32> {
-        assert!(
-            self.grid.borrow().is_none(),
-            "kernels can't use both rows and a grid"
-        );
+        self.set_kind(Kind::Rows);
         self.scalar(Op::Row)
     }
 
-    fn add_input(&self, name: &'static str, access: Access) -> Input<'_> {
+    /// Return the offset for a position in outer dimensions, given their sizes and strides.
+    pub(crate) fn outer_start<'g>(
+        &'g self,
+        mut index: Scalar<'g, u32>,
+        dims: &[[Param; 2]],
+    ) -> Scalar<'g, u32> {
+        let mut start = None;
+        for [size, stride] in dims {
+            let size = self.param_value(*size);
+            let offset = index % size * self.param_value(*stride);
+            start = Some(start.map_or(offset, |start| start + offset));
+            index = index / size;
+        }
+        start.unwrap_or_else(|| self.constant(0))
+    }
+
+    pub(crate) fn add_input(&self, name: &'static str, access: Access) -> Input<'_> {
         assert!(
             self.current_loop.get().is_none(),
             "inputs must be declared outside of loops"
@@ -170,7 +208,7 @@ impl Group {
         }
     }
 
-    fn set_output(&self, name: &'static str, access: Access) {
+    pub(crate) fn set_output(&self, name: &'static str, access: Access) {
         assert!(
             self.current_loop.get().is_none(),
             "outputs must be declared outside of loops"
@@ -197,22 +235,12 @@ impl Group {
         outer_strides: [Param; N],
         stride: Param,
     ) -> Input<'_> {
-        let mut start = None;
-        let mut row = self.row();
-        for i in 0..N {
-            let size = self.param_value(outer_shape[i]);
-            let offset = row % size * self.param_value(outer_strides[i]);
-            start = Some(start.map_or(offset, |start| start + offset));
-            row = row / size;
-        }
-        let start = start.unwrap_or_else(|| self.constant(0));
+        let outer = zip_dims(&outer_shape, &outer_strides);
         let access = Access::StridedRows {
             row_len,
-            start: start.id,
+            start: self.outer_start(self.row(), &outer).id,
             stride,
-            outer: std::iter::zip(outer_shape, outer_strides)
-                .map(|(size, stride)| [size, stride])
-                .collect(),
+            outer,
         };
         self.add_input(name, access)
     }
@@ -250,10 +278,7 @@ impl Group {
     /// `shape` contains the size of each dimension, innermost first.
     pub fn grid<const N: usize>(&self, shape: [Param; N]) -> Grid<'_, N> {
         assert!(N >= 3, "grids must have at least 3 dimensions");
-        assert!(
-            !self.values.borrow().iter().any(|value| value.op == Op::Row),
-            "kernels can't use both rows and a grid"
-        );
+        self.set_kind(Kind::Grid);
         let previous = self.grid.borrow_mut().replace(shape.to_vec());
         assert!(previous.is_none(), "kernels can only have one grid");
         Grid { group: self }
@@ -268,6 +293,13 @@ impl Group {
     }
 }
 
+/// Return pairs of the size and stride of each dimension.
+pub(crate) fn zip_dims(shape: &[Param], strides: &[Param]) -> Vec<[Param; 2]> {
+    std::iter::zip(shape, strides)
+        .map(|(size, stride)| [*size, *stride])
+        .collect()
+}
+
 /// Chunks of a row.
 #[derive(Copy, Clone)]
 pub struct Chunks<'g> {
@@ -275,15 +307,19 @@ pub struct Chunks<'g> {
     row_len: Param,
 }
 
-/// Part of a row or grid which is processed by one tile. The last chunk can be shorter than the
-/// tile.
+/// Part of a row, grid or matrix which is processed by one tile. The last chunk can be shorter
+/// than the tile.
 #[derive(Copy, Clone)]
 pub struct Chunk {
-    extent: Extent,
+    pub(crate) extent: Extent,
 }
 
 impl Group {
-    fn record_loop(&self, extent: Extent, body: impl FnOnce(Chunk) -> LoopBody) -> usize {
+    pub(crate) fn record_loop(
+        &self,
+        extent: Extent,
+        body: impl FnOnce(Chunk) -> LoopBody,
+    ) -> usize {
         // Threads can run different numbers of iterations, so they would not all reach a barrier
         // which is inside a loop.
         assert!(
@@ -303,7 +339,7 @@ impl Group {
     }
 
     /// Record a loop which stores a tile in the output.
-    fn record_store(&self, extent: Extent, f: impl FnOnce(Chunk)) {
+    pub(crate) fn record_store(&self, extent: Extent, f: impl FnOnce(Chunk)) {
         self.record_loop(extent, |chunk| {
             f(chunk);
             let stored = self.stored.take();
@@ -406,7 +442,7 @@ impl<'g> InputValue<'g> {
 /// An output with the same shape as the group's row or grid.
 #[derive(Copy, Clone)]
 pub struct Output<'g> {
-    group: &'g Group,
+    pub(crate) group: &'g Group,
 }
 
 impl<'g> Output<'g> {
@@ -451,14 +487,14 @@ impl<'g> OutputValue<'g> {
 /// A value which is the same for all threads in a group.
 pub struct Scalar<'g, T> {
     group: &'g Group,
-    id: ValueId,
+    pub(crate) id: ValueId,
     element: PhantomData<T>,
 }
 
 /// A value which is different for each lane.
 pub struct Tile<'g, T> {
     group: &'g Group,
-    id: ValueId,
+    pub(crate) id: ValueId,
     element: PhantomData<T>,
 }
 
@@ -763,7 +799,7 @@ mod tests {
                     grid.output("result", g.param_array("strides"));
                     g.row();
                 },
-                expected: "both rows and a grid",
+                expected: "both Grid and Rows",
             },
             Case {
                 kernel: |g| {

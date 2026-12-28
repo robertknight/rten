@@ -1,8 +1,8 @@
 //! Checks the arguments of kernels, and runs them on the CPU for testing.
 
 use crate::ir::{
-    Access, BinaryOp, Extent, Kernel, Literal, LoopBody, MAX_LANES, Op, Param, ReduceOp, UnaryOp,
-    ValueId,
+    Access, Axis, BinaryOp, Extent, Kernel, Literal, LoopBody, MAX_LANES, Op, Param, ReduceOp,
+    Side, Stride, UnaryOp, ValueId,
 };
 
 /// Values of a kernel's parameters.
@@ -30,6 +30,31 @@ pub enum LaunchGrid {
     /// Width, height and depth of a grid where each thread computes one element. The depth is
     /// the product of all dimensions after the first two.
     Elements([usize; 3]),
+
+    /// Number of tiles in the columns and rows of each output matrix, and number of matrices.
+    /// Each tile is computed by one workgroup.
+    Tiles([usize; 3]),
+}
+
+/// The element that is being computed.
+#[derive(Copy, Clone, Default)]
+struct Position {
+    /// Position in a row, or in the elements of a grid or matrix.
+    index: u32,
+
+    /// Position in the output matrix.
+    row: u32,
+    col: u32,
+
+    /// Position in the depth of a matrix multiplication.
+    k: u32,
+}
+
+fn get_stride(params: &dyn Params, stride: Stride) -> Result<u32, String> {
+    match stride {
+        Stride::One => Ok(1),
+        Stride::Param(param) => get_param(params, param),
+    }
 }
 
 fn get_param(params: &dyn Params, param: Param) -> Result<u32, String> {
@@ -82,12 +107,21 @@ impl Kernel {
         let n_rows = self.check_grid(params, grid)?;
         let is_empty = match grid {
             LaunchGrid::Rows(count) => count == 0,
-            LaunchGrid::Elements(size) => size.contains(&0),
+            LaunchGrid::Elements(size) | LaunchGrid::Tiles(size) => size.contains(&0),
         };
         if is_empty {
             return Ok(());
         }
 
+        let matrices = self.matrices.iter();
+        let matrix_sizes = matrices.flat_map(|matrices| [matrices.rows, matrices.cols]);
+        let depth = self.matmul.iter().map(|matmul| matmul.depth);
+        for size in matrix_sizes.chain(depth) {
+            // Adding the size of a tile to an index must not overflow.
+            if get_param(params, size)? > u32::MAX - MAX_LANES as u32 {
+                return Err("matrix is too large".to_string());
+            }
+        }
         for info in &self.loops {
             // Adding the number of lanes to an index must not overflow.
             if let Extent::Row(row_len) = info.extent
@@ -121,10 +155,10 @@ impl Kernel {
         Ok(())
     }
 
-    /// Check that a grid matches the parameters, and return the number of rows.
+    /// Check that a grid matches the parameters, and return the number of rows or matrices.
     fn check_grid(&self, params: &dyn Params, grid: LaunchGrid) -> Result<u32, String> {
         match (&self.grid, grid) {
-            (None, LaunchGrid::Rows(count)) => {
+            (None, LaunchGrid::Rows(count)) if self.matrices.is_none() => {
                 u32::try_from(count).map_err(|_| "too many rows".to_string())
             }
             (Some(shape), LaunchGrid::Elements(size)) => {
@@ -142,6 +176,24 @@ impl Kernel {
                     return Err("grid is too large".to_string());
                 }
                 Ok(1)
+            }
+            (None, LaunchGrid::Tiles(size)) if let Some(matrices) = &self.matrices => {
+                let [tile_rows, tile_cols] = matrices.layout.tile();
+                let mut count = 1u32;
+                for size in &matrices.batch_shape {
+                    count = count
+                        .checked_mul(get_param(params, *size)?)
+                        .ok_or("batch is too large")?;
+                }
+                let expected = [
+                    (get_param(params, matrices.cols)? as usize).div_ceil(tile_cols),
+                    (get_param(params, matrices.rows)? as usize).div_ceil(tile_rows),
+                    count as usize,
+                ];
+                if expected != size {
+                    return Err(format!("grid {size:?} doesn't match tiles {expected:?}"));
+                }
+                Ok(count)
             }
             _ => Err("kernel has a different type of grid".to_string()),
         }
@@ -171,6 +223,42 @@ impl Kernel {
                 Ok(u64::from(get_param(params, *row_len)?).checked_mul(u64::from(n_rows)))
             }
             Access::RowValue => Ok(Some(u64::from(n_rows))),
+            Access::Matrix { .. } => {
+                let [rows, cols] = self.matrix_size(params)?.map(u64::from);
+                Ok(rows
+                    .checked_mul(cols)
+                    .and_then(|len| len.checked_mul(u64::from(n_rows))))
+            }
+            Access::Vector(axis) => {
+                let [rows, cols] = self.matrix_size(params)?;
+                let len = match axis {
+                    Axis::Row => rows,
+                    Axis::Column => cols,
+                };
+                Ok(Some(u64::from(len)))
+            }
+            Access::Operand { depth, .. } if get_param(params, *depth)? == 0 => Ok(Some(0)),
+            Access::Operand {
+                side,
+                depth,
+                strides,
+                batch,
+                ..
+            } => {
+                let matrices = self.matrices.as_ref().expect("kernel has no matrices");
+                let sizes = match side {
+                    Side::Left => [matrices.rows, *depth],
+                    Side::Right => [*depth, matrices.cols],
+                };
+                let mut last =
+                    strided_len(&mut batch.iter().map(|[size, stride]| (*size, *stride)))?;
+                for (size, stride) in sizes.into_iter().zip(strides) {
+                    let max_index = u64::from(get_param(params, size)? - 1);
+                    let offset = max_index * u64::from(get_stride(params, *stride)?);
+                    last = last.and_then(|last| last.checked_add(offset));
+                }
+                Ok(last)
+            }
             Access::SharedRow { row_len } => Ok(Some(u64::from(get_param(params, *row_len)?))),
             Access::RepeatedValue { count, .. } => match get_param(params, *count)? {
                 0 => Err("has a size of zero".to_string()),
@@ -191,6 +279,15 @@ impl Kernel {
                 strided_len(&mut shape.copied().zip(strides.iter().copied()))
             }
         }
+    }
+
+    /// Return the number of rows and columns in each output matrix.
+    fn matrix_size(&self, params: &dyn Params) -> Result<[u32; 2], String> {
+        let matrices = self.matrices.as_ref().expect("kernel has no matrices");
+        Ok([
+            get_param(params, matrices.rows)?,
+            get_param(params, matrices.cols)?,
+        ])
     }
 
     /// Return true if the kernel uses the content of an input.
@@ -215,6 +312,7 @@ impl Kernel {
         let n_rows = match grid {
             LaunchGrid::Rows(count) => count,
             LaunchGrid::Elements(_) => 1,
+            LaunchGrid::Tiles([.., matrices]) => matrices,
         };
         for row in 0..n_rows {
             self.run_row(params, buffers, row as u32, lanes)?;
@@ -222,7 +320,7 @@ impl Kernel {
         Ok(())
     }
 
-    /// Compute one row, or the whole grid.
+    /// Compute one row or matrix, or the whole grid.
     fn run_row(
         &self,
         params: &dyn Params,
@@ -236,9 +334,9 @@ impl Kernel {
                 continue;
             }
             values[id] = Some(match value.op {
-                Op::Row => Literal::U32(row),
+                Op::Row | Op::Matrix => Literal::U32(row),
                 Op::Reduce(index) => self.run_loop(index, params, buffers, &values, lanes)?,
-                _ => self.eval(id, params, buffers, &values, 0)?,
+                _ => self.eval(id, params, buffers, &values, Position::default())?,
             });
         }
         // Reductions were computed above, so only loops which store tiles remain.
@@ -271,6 +369,8 @@ impl Kernel {
                     .map(|size| get_param(params, *size))
                     .product::<Result<u32, String>>()?
             }
+            Extent::MatrixTile => self.matrix_size(params)?.into_iter().product(),
+            Extent::Operand(..) => unreachable!("operands are computed when they are used"),
         };
         let start = f32::MIN;
         let mut results = vec![
@@ -281,20 +381,25 @@ impl Kernel {
             lanes
         ];
         for i in 0..len {
-            let mut values = outer_values.clone();
-            for (id, value) in self.values.iter().enumerate() {
-                if value.parent == Some(index) {
-                    values[id] = Some(self.eval(id, params, buffers, &values, i)?);
-                }
+            let mut position = Position {
+                index: i,
+                ..Default::default()
+            };
+            if info.extent == Extent::MatrixTile {
+                let [_, cols] = self.matrix_size(params)?;
+                (position.row, position.col) = (i / cols, i % cols);
             }
+            let values = self.eval_loop(index, params, buffers, outer_values, position)?;
             let result = &mut results[i as usize % lanes];
             match info.body {
                 LoopBody::Reduce(ReduceOp::Sum, id) => *result += f32_value(&values, id),
                 LoopBody::Reduce(ReduceOp::Max, id) => *result = result.max(f32_value(&values, id)),
                 LoopBody::Store(id) => {
-                    let position = self.element_index(&self.output.access, params, &values, i)?;
+                    let position =
+                        { self.element_index(&self.output.access, params, &values, position)? };
                     buffers.output.1[position] = f32_value(&values, id);
                 }
+                LoopBody::Operand(_) => unreachable!("operands are computed when they are used"),
             }
         }
         Ok(Literal::F32(match info.body {
@@ -303,20 +408,63 @@ impl Kernel {
         }))
     }
 
-    /// Compute a value for one element of a row.
+    /// Compute the values of a loop for one element.
+    fn eval_loop(
+        &self,
+        index: usize,
+        params: &dyn Params,
+        buffers: &Buffers,
+        outer_values: &Values,
+        position: Position,
+    ) -> Result<Values, String> {
+        let mut values = outer_values.clone();
+        for (id, value) in self.values.iter().enumerate() {
+            if value.parent == Some(index) {
+                values[id] = Some(self.eval(id, params, buffers, &values, position)?);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Compute an element of the result of the matrix multiplication.
+    fn eval_product(
+        &self,
+        params: &dyn Params,
+        buffers: &Buffers,
+        values: &Values,
+        position: Position,
+    ) -> Result<f32, String> {
+        let matmul = self.matmul.as_ref().expect("kernel has no matmul");
+        let mut sum = 0.;
+        for k in 0..get_param(params, matmul.depth)? {
+            let position = Position { k, ..position };
+            let operand = |index: usize| {
+                let values = self.eval_loop(index, params, buffers, values, position)?;
+                match self.loops[index].body {
+                    LoopBody::Operand(id) => Ok::<_, String>(f32_value(&values, id)),
+                    _ => unreachable!("loop is not an operand"),
+                }
+            };
+            sum += operand(matmul.left)? * operand(matmul.right)?;
+        }
+        Ok(sum)
+    }
+
+    /// Compute a value for one element of a row, grid or matrix.
     fn eval(
         &self,
         id: ValueId,
         params: &dyn Params,
         buffers: &Buffers,
         values: &Values,
-        element: u32,
+        position: Position,
     ) -> Result<Literal, String> {
         Ok(match self.values[id].op {
             Op::Literal(literal) => literal,
             Op::Param(param) => Literal::U32(get_param(params, param)?),
             Op::FloatParam(param) => Literal::F32(f32::from_bits(get_param(params, param)?)),
-            Op::Row => values[id].unwrap(),
+            Op::Row | Op::Matrix => values[id].unwrap(),
+            Op::Product => Literal::F32(self.eval_product(params, buffers, values, position)?),
             Op::Reduce(_) => unreachable!("reductions are not used inside loops"),
             Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(u32_value(values, x) as f32),
             Op::Unary(op, x) => {
@@ -376,20 +524,26 @@ impl Kernel {
             },
             Op::Load(index) => {
                 let input = &self.inputs[index];
-                let position = self.element_index(&input.access, params, values, element)?;
+                let position = self.element_index(&input.access, params, values, position)?;
                 Literal::F32(buffers.input(input.name)?[position])
             }
         })
     }
 
-    /// Return the index in a buffer of an element of a row or grid.
+    /// Return the index in a buffer of an element of a row, grid or matrix.
     fn element_index(
         &self,
         access: &Access,
         params: &dyn Params,
         values: &Values,
-        element: u32,
+        position: Position,
     ) -> Result<usize, String> {
+        let Position {
+            index: element,
+            row,
+            col,
+            k,
+        } = position;
         let index = match access {
             Access::Rows { start, .. } => u32_value(values, *start) + element,
             Access::StridedRows { start, stride, .. } => {
@@ -404,6 +558,25 @@ impl Kernel {
                 }
                 index
             }
+            Access::Operand {
+                side,
+                start,
+                strides,
+                ..
+            } => {
+                let positions = match side {
+                    Side::Left => [row, k],
+                    Side::Right => [k, col],
+                };
+                let mut index = u32_value(values, *start);
+                for (position, stride) in positions.into_iter().zip(strides) {
+                    index += position * get_stride(params, *stride)?;
+                }
+                index
+            }
+            Access::Matrix { start } => u32_value(values, *start) + element,
+            Access::Vector(Axis::Row) => row,
+            Access::Vector(Axis::Column) => col,
             Access::SharedRow { .. } => element,
             Access::RepeatedValue { index, .. } => u32_value(values, *index),
             Access::RowValue => unreachable!("access is only used for outputs"),

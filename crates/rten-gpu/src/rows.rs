@@ -35,7 +35,7 @@ pub(crate) struct LayerNormOp {
 
 impl LayerNormOp {
     /// Return all variants except those for instance normalization.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(feature = "testing")]
     pub fn all() -> [LayerNormOp; 8] {
         std::array::from_fn(|code| Self::from_code(code as i32))
     }

@@ -8,8 +8,8 @@ use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
 use rten_gpu::{
-    Buffer, Commands, Device, GpuError, Kernel, Language, kernel_signatures, params_source,
-    tile_kernel,
+    Buffer, Commands, Device, GpuError, Kernel, Language, TileMatMul, kernel_signatures,
+    params_source, tile_kernel,
 };
 
 use crate::commands::{CudaCommands, Queue};
@@ -192,6 +192,10 @@ pub struct CudaDevice {
 
     /// Queues that are not in use.
     queues: Mutex<Vec<Queue>>,
+
+    /// Implementation of matrix multiplication to use instead of cuBLAS. This is only set by
+    /// tests.
+    pub(crate) tile_matmul: Option<TileMatMul>,
 }
 
 // Safety: Functions can be launched from any thread.
@@ -276,6 +280,7 @@ impl CudaDevice {
             kernels,
             tile_kernels: Mutex::new(HashMap::new()),
             queues: Mutex::new(Vec::new()),
+            tile_matmul: None,
         })
     }
 
@@ -357,7 +362,7 @@ unsafe impl Device for CudaDevice {
 mod tests {
     use std::sync::LazyLock;
 
-    use rten_gpu::{Device, testing};
+    use rten_gpu::{Device, TileMatMul, testing};
 
     use super::CudaDevice;
 
@@ -368,6 +373,24 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+
+    static TILE_DEVICE: LazyLock<CudaDevice> = LazyLock::new(|| {
+        let mut device = CudaDevice::new().unwrap();
+        device.tile_matmul = Some(TileMatMul::Shared);
+        device
+    });
+
+    #[test]
+    fn test_tile_matmul() {
+        testing::test_matmul(&*TILE_DEVICE);
+        testing::test_matmul_bias(&*TILE_DEVICE);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_tile_matmul() {
+        testing::bench_matmul(&*TILE_DEVICE);
+    }
 
     #[test]
     fn test_concurrent_encoders() {

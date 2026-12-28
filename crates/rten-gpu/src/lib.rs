@@ -48,7 +48,7 @@ pub use rten_tile::Language;
 pub use tensor::{DataType, Element, Tensor};
 #[cfg(feature = "testing")]
 pub use tiles::tile_kernel_variants;
-pub use tiles::{TileKernel, tile_kernel};
+pub use tiles::{TileKernel, TileMatMul, tile_kernel};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

@@ -34,7 +34,7 @@ pub fn binary(g: &Group, op: BinaryOp, activation: UnaryOp) {
 
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
 /// don't need to be compiled for each value.
-fn op_args(g: &Group) -> [Scalar<'_, f32>; N_ARGS] {
+pub(super) fn op_args(g: &Group) -> [Scalar<'_, f32>; N_ARGS] {
     g.param_array("args").map(|arg| g.float_param(arg))
 }
 
@@ -50,7 +50,8 @@ fn apply_binary<'g>(op: BinaryOp, x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
     }
 }
 
-fn apply_unary<'g>(
+/// Apply an operation, given its arguments from [`op_args`].
+pub(super) fn apply_unary<'g>(
     op: UnaryOp,
     x: Floats<'g>,
     [arg0, arg1]: [Scalar<'g, f32>; N_ARGS],

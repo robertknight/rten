@@ -15,11 +15,12 @@ use objc2_metal::{
     MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
+use rten_gpu::util::matmul_with_tiles;
 use rten_gpu::winograd::{conv_with_matmul, use_winograd};
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
-    Grid, Kernel, Language, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, TileKernel, UnaryOp,
-    WindowParams, params, params_source, tile_kernel,
+    Grid, Kernel, Language, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, TileKernel,
+    TileMatMul, UnaryOp, WindowParams, params, params_source, tile_kernel,
 };
 
 /// Number of threads in a SIMD group.
@@ -141,6 +142,10 @@ pub struct MetalDevice {
 
     /// Pipelines for each kernel and number of threads in each threadgroup.
     pipelines: Mutex<HashMap<(Kernel, u32), Pipeline>>,
+
+    /// Implementation of matrix multiplication to use instead of the `matmul` kernel. This is
+    /// only set by tests.
+    tile_matmul: Option<TileMatMul>,
 }
 
 impl fmt::Debug for MetalDevice {
@@ -198,6 +203,7 @@ impl MetalDevice {
             library,
             tile_libraries: Mutex::new(HashMap::new()),
             pipelines: Mutex::new(HashMap::new()),
+            tile_matmul: None,
         })
     }
 
@@ -620,6 +626,7 @@ unsafe impl Commands for MetalCommands<'_> {
                 let n_simd_groups = (row_len / 256).clamp(1, max_simd_groups(kernel.name));
                 ThreadGrid::Groups([count, 1, 1], n_simd_groups * SIMD_WIDTH)
             }
+            Grid::Tiles { count, threads } => ThreadGrid::Groups(count, threads),
         };
         self.dispatch_threads(kernel, buffers, params, grid)
     }
@@ -629,6 +636,13 @@ unsafe impl Commands for MetalCommands<'_> {
     }
 
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
+        if let Some(implementation) = self.device.tile_matmul
+            && !use_few_rows_kernel(&op.params)
+        {
+            // Safety: This has the same requirements.
+            return unsafe { matmul_with_tiles(self, op, implementation) };
+        }
+
         let params = MatMulKernelParams {
             matmul: op.params,
             window: WindowParams::default(),
@@ -796,7 +810,7 @@ impl Drop for MetalCommands<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu::{Device, testing};
+    use rten_gpu::{Device, TileMatMul, testing};
 
     use super::MetalDevice;
 
@@ -809,6 +823,27 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+
+    fn tile_device(implementation: TileMatMul) -> MetalDevice {
+        let mut device = device();
+        device.tile_matmul = Some(implementation);
+        device
+    }
+
+    #[test]
+    fn test_tile_matmul() {
+        for implementation in [TileMatMul::Blocks, TileMatMul::Shared] {
+            let device = tile_device(implementation);
+            testing::test_matmul(&device);
+            testing::test_matmul_bias(&device);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_tile_matmul() {
+        testing::bench_matmul(&tile_device(TileMatMul::Blocks));
+    }
 
     #[test]
     fn test_concurrent_encoders() {

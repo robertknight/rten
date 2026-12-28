@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul};
+use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul, matmul_with_tiles};
 use rten_gpu::winograd::conv_with_matmul;
 use rten_gpu::{Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul};
 
@@ -318,6 +318,15 @@ unsafe impl Commands for CudaCommands<'_> {
                 let grid = [blocks, 1, 1];
                 self.launch(kernel, buffers, params, grid, blocks, block_size)
             }
+            Grid::Tiles { count, threads } => {
+                let blocks = count
+                    .iter()
+                    .try_fold(1usize, |len, size| len.checked_mul(*size))
+                    .and_then(|len| c_int::try_from(len).ok())
+                    .ok_or(ERROR)?;
+                let grid = count.map(|size| size as u32);
+                self.launch(kernel, buffers, params, grid, blocks as u32, threads)
+            }
         }
     }
 
@@ -326,6 +335,10 @@ unsafe impl Commands for CudaCommands<'_> {
     }
 
     unsafe fn matmul(&mut self, op: &MatMul, _pool: &mut BufferPool) -> Result<(), GpuError> {
+        if let Some(implementation) = self.device.tile_matmul {
+            // Safety: This has the same requirements.
+            return unsafe { matmul_with_tiles(self, op, implementation) };
+        }
         const ERROR: GpuError = GpuError::Unsupported("matrix strides");
         let params = &op.params;
         // cuBLAS reports an error if the leading dimension of the output is zero.

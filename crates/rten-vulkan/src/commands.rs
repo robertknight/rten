@@ -546,6 +546,7 @@ unsafe impl Commands for VulkanCommands<'_> {
                     workgroup_size as u32,
                 )
             }
+            Grid::Tiles { .. } => Err(GpuError::Unsupported("kernel")),
         }
     }
 

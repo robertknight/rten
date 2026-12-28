@@ -94,7 +94,7 @@ pub struct Kernel {
 
 /// Describes how the work done by a kernel is divided.
 ///
-/// A grid is empty if `count` or any of the sizes in `Elements` is zero. Kernels
+/// A grid is empty if any of its sizes are zero, except for `row_len`. Kernels
 /// don't run if the grid is empty, so it must cover everything that they write.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Grid {
@@ -105,6 +105,12 @@ pub enum Grid {
     /// A group of threads works together on each row. Rows can have a length of
     /// zero.
     Rows { count: usize, row_len: usize },
+
+    /// A group of `threads` threads computes each tile in a batch of matrices.
+    ///
+    /// `count` is the number of tiles in the columns and rows of each matrix, and the number
+    /// of matrices.
+    Tiles { count: [usize; 3], threads: usize },
 }
 
 /// Contiguous values to add to the output of a matrix multiplication. These are the

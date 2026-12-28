@@ -276,6 +276,7 @@ impl Launcher<'_> {
         let is_empty = match grid {
             Grid::Elements(size) => size.contains(&0),
             Grid::Rows { count, .. } => count == 0,
+            Grid::Tiles { count, .. } => count.contains(&0),
         };
         if is_empty {
             return Ok(());

@@ -2,6 +2,6 @@ e8224da5252f339b attention.comp
 5595bfdd1f32fa65 build.sh
 2a5e54a0f195fbda common.glsl
 0d3b00409c26aa93 matmul.comp
-c4c4a5f80914f43d params.glsl
+5c2d9c316ff0caaa params.glsl
 5737777e2edf4d85 unary_ops.glsl
 c5dbbee1e8f18092 wgsl_kernels.comp

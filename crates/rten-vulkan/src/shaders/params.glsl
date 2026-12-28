@@ -71,6 +71,10 @@ struct MatMulParams {
     uint a_batch_strides[3];
     uint b_batch_strides[3];
 };
+struct TileMatMulParams {
+    MatMulParams matmul;
+    float args[2];
+};
 struct AttentionParams {
     float scale;
     float out_scale;

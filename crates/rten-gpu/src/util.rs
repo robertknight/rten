@@ -4,8 +4,11 @@ use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias};
 use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
-use crate::interface::{IM2COL, MATMUL_OUTPUT, MatMulOutputParams, MatMulParams};
+use crate::interface::{
+    IM2COL, MATMUL_OUTPUT, MATMUL_TILES, MatMulOutputParams, MatMulParams, TileMatMulParams,
+};
 use crate::kernels::to_u32;
+use crate::tiles::{BiasType, MatMulOp, TileMatMul};
 
 /// Flag for the `matmul_output` kernel, indicating that there is a bias for each row.
 pub(crate) const MATMUL_HAS_ROW_BIAS: i32 = 1;
@@ -221,6 +224,53 @@ pub unsafe fn finish_matmul(commands: &mut dyn Commands, op: &MatMul) -> Result<
     // Safety: The grid covers the elements of the output. Each thread reads and then writes
     // one of them. The caller ensures that the buffers are valid.
     unsafe { MATMUL_OUTPUT.dispatch(commands, variant, buffers, &params, grid) }
+}
+
+/// Compute a matrix multiplication using a kernel which is written using rten-tile.
+///
+/// This does nothing if the output is empty.
+///
+/// # Safety
+///
+/// See [`Commands::matmul`].
+pub unsafe fn matmul_with_tiles(
+    commands: &mut dyn Commands,
+    op: &MatMul,
+    implementation: TileMatMul,
+) -> Result<(), GpuError> {
+    // Pass any buffer in place of the bias and addend if they are not used.
+    let (bias_type, bias) = match op.bias {
+        Some(MatMulBias::Rows(bias)) => (BiasType::Rows, bias),
+        Some(MatMulBias::Columns(bias)) => (BiasType::Columns, bias),
+        None => (BiasType::None, op.a),
+    };
+    let [rows, cols] = [op.params.rows, op.params.cols].map(|size| size as usize);
+    let tile = implementation.tile_size(rows, cols);
+    let variant = MatMulOp {
+        tile,
+        a_contiguous: op.params.a_strides.map(|stride| stride == 1),
+        b_contiguous: op.params.b_strides.map(|stride| stride == 1),
+        bias: bias_type,
+        has_addend: op.addend.is_some(),
+        activation: op.activation,
+    };
+    let params = TileMatMulParams {
+        matmul: op.params,
+        args: op.activation.args(),
+    };
+    let layout = tile.layout();
+    let [tile_rows, tile_cols] = layout.tile();
+    let grid = Grid::Tiles {
+        count: [
+            cols.div_ceil(tile_cols),
+            rows.div_ceil(tile_rows),
+            op.params.batch_size(),
+        ],
+        threads: layout.threads(),
+    };
+    let buffers = [op.a, op.b, bias, op.addend.unwrap_or(op.a), op.out];
+    // Safety: The caller ensures that the buffers are valid. Accesses are checked by `dispatch`.
+    unsafe { MATMUL_TILES.dispatch(commands, variant.code(), buffers, &params, grid) }
 }
 
 /// Compute a convolution using a matrix multiplication.

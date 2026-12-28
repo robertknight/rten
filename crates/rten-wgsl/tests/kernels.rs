@@ -113,11 +113,19 @@ fn test_tile_kernels() {
     let header = wgsl_header();
     let signatures = kernel_signatures();
     for kernel in tile_kernel_variants() {
-        let source = tile_kernel(kernel).unwrap().source(TileLanguage::Wgsl);
-        let parsed = Kernel::parse(&(header.clone() + &source.unwrap()))
+        let source = match tile_kernel(kernel).unwrap().source(TileLanguage::Wgsl) {
+            Ok(source) => source,
+            // Matrix instructions are only supported by Metal.
+            Err(_) if kernel.name == "matmul_tiles" => continue,
+            Err(err) => panic!("{kernel:?}: {err}"),
+        };
+        let parsed = Kernel::parse(&(header.clone() + &source))
             .unwrap_or_else(|err| panic!("{kernel:?}: {err}"));
+        // Some kernels don't have a handwritten version, so they have no signature.
         let mut signatures = signatures.iter();
-        let signature = signatures.find(|sig| sig.name == kernel.name).unwrap();
+        let Some(signature) = signatures.find(|sig| sig.name == kernel.name) else {
+            continue;
+        };
         let buffers: Vec<_> = signature.buffers.iter().map(|ty| ty.name()).collect();
         assert_eq!(parsed.buffer_types().unwrap(), buffers);
         assert_eq!(parsed.params_type().unwrap(), signature.params);

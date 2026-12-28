@@ -5,8 +5,11 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod matrix;
+
 use crate::ir::{
-    Access, BinaryOp, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp, UnaryOp, ValueId,
+    Access, Axis, BinaryOp, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp, Side, Stride,
+    UnaryOp, ValueId,
 };
 
 /// Languages that kernels can be translated to.
@@ -61,9 +64,14 @@ impl Kernel {
             source += &reduce_function(op, language);
         }
 
+        if self.uses_shared_operands() {
+            source += &matrix::shared_arrays(self, language);
+        }
+
         let buffers = || self.inputs.iter().chain([&self.output]).map(|b| b.name);
         let n_inputs = self.inputs.len();
         let is_grid = self.grid.is_some();
+        let layout = self.matrices.as_ref().map(|matrices| matrices.layout);
         match language {
             Language::Wgsl => {
                 source += "\n";
@@ -73,12 +81,18 @@ impl Kernel {
                         "@group(0) @binding({i}) var<storage, {access}> {buffer}: array<f32>;\n"
                     );
                 }
+                let workgroup_size = layout.map_or("WORKGROUP_SIZE".to_string(), |layout| {
+                    layout.threads().to_string()
+                });
                 source += &format!(
                     "@group(1) @binding(0) var<storage, read> params: {params_type};\n
-@compute @workgroup_size(WORKGROUP_SIZE)
+@compute @workgroup_size({workgroup_size})
 fn {name}(\n"
                 );
-                source += if is_grid {
+                source += if layout.is_some() {
+                    "    @builtin(workgroup_id) tile: vec3<u32>,
+    @builtin(local_invocation_index) thread_index: u32,\n) {\n"
+                } else if is_grid {
                     "    @builtin(global_invocation_id) pos: vec3<u32>,\n) {\n"
                 } else {
                     "    @builtin(workgroup_id) workgroup: vec3<u32>,
@@ -98,7 +112,10 @@ fn {name}(\n"
                 }
                 let binding = n_inputs + 1;
                 source += &format!("    constant {params_type}& params [[buffer({binding})]],\n");
-                source += if is_grid {
+                source += if layout.is_some() {
+                    "    uint3 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]\n) {\n"
+                } else if is_grid {
                     "    uint3 pos [[thread_position_in_grid]]\n) {\n"
                 } else {
                     "    uint3 workgroup [[threadgroup_position_in_grid]],
@@ -119,7 +136,14 @@ fn {name}(\n"
                 }
                 source +=
                     &format!("    const {params_type} params,\n    int,\n    Grid grid\n) {{\n");
-                source += if is_grid {
+                source += if layout.is_some() {
+                    "    const uint thread_index = threadIdx.x;
+    const Grid tile = {
+        blockIdx.x % grid.x,
+        blockIdx.x / grid.x % grid.y,
+        blockIdx.x / grid.x / grid.y
+    };\n"
+                } else if is_grid {
                     "    Grid pos;
     if (!grid_position(grid, pos)) {
         return;
@@ -340,7 +364,7 @@ impl<'a> Writer<'a> {
         for (index, info) in kernel.loops.iter().enumerate() {
             if let LoopBody::Store(id) = info.body {
                 uses[id].push(Some(index));
-                if let Some(start) = kernel.output.access.row_start() {
+                if let Some(start) = kernel.output.access.start() {
                     uses[start].push(Some(index));
                 }
             }
@@ -358,7 +382,7 @@ impl<'a> Writer<'a> {
             }
             match value.op {
                 Op::Load(index) => {
-                    if let Some(start) = kernel.inputs[index].access.row_start() {
+                    if let Some(start) = kernel.inputs[index].access.start() {
                         uses[start].push(value.parent);
                     }
                 }
@@ -367,14 +391,22 @@ impl<'a> Writer<'a> {
                         uses[id].push(Some(index));
                     }
                 }
+                Op::Product => {
+                    let matmul = kernel.matmul.as_ref().expect("kernel has no matmul");
+                    for index in [matmul.left, matmul.right] {
+                        if let LoopBody::Operand(id) = kernel.loops[index].body {
+                            uses[id].push(Some(index));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
         let is_inline = std::iter::zip(&kernel.values, &uses).map(|(value, uses)| match value.op {
-            Op::Literal(_) | Op::Param(_) | Op::FloatParam(_) | Op::Row => true,
+            Op::Literal(_) | Op::Param(_) | Op::FloatParam(_) | Op::Row | Op::Matrix => true,
             // Load values before anything is stored, in case an input overlaps the output.
-            Op::Load(_) | Op::Reduce(_) => false,
+            Op::Load(_) | Op::Reduce(_) | Op::Product => false,
             // Avoid moving values into a loop, where they would be computed again for each
             // iteration.
             _ => uses.len() == 1 && uses[0] == value.parent,
@@ -393,6 +425,7 @@ impl<'a> Writer<'a> {
 
     fn write(mut self) -> Result<String, String> {
         self.write_values(None)?;
+        self.write_matmul()?;
         for (index, info) in self.kernel.loops.iter().enumerate() {
             let LoopBody::Store(id) = info.body else {
                 continue;
@@ -444,6 +477,8 @@ impl<'a> Writer<'a> {
                 ));
                 self.indent += 1;
             }
+            Extent::MatrixTile => self.start_tile_loop(),
+            Extent::Operand(..) => unreachable!("operands are written by `write_matmul`"),
             Extent::Grid => {
                 // The grid's depth is the product of all dimensions after the first two.
                 let shape = self.kernel.grid.as_ref().unwrap();
@@ -464,13 +499,27 @@ impl<'a> Writer<'a> {
     }
 
     fn end_loop(&mut self, extent: Extent) {
-        if let Extent::Row(_) = extent {
+        match extent {
+            Extent::Row(_) => self.close_blocks(1),
+            Extent::MatrixTile => self.end_tile_loop(),
+            Extent::Grid | Extent::Operand(..) => {}
+        }
+    }
+
+    /// Write the start of a block, such as a loop.
+    fn open_block(&mut self, statement: &str) {
+        self.line(&format!("{statement} {{"));
+        self.indent += 1;
+    }
+
+    fn close_blocks(&mut self, count: usize) {
+        for _ in 0..count {
             self.indent -= 1;
             self.line("}");
         }
     }
 
-    /// Return the index in a buffer of the current element of a row or grid.
+    /// Return the index in a buffer of the current element of a row, grid or matrix.
     fn element_index(&self, access: &Access) -> String {
         match access {
             Access::Rows { start, .. } => format!("{} + i", self.expressions[start]),
@@ -490,6 +539,32 @@ impl<'a> Writer<'a> {
                     .collect();
                 terms.join(" + ")
             }
+            Access::Operand {
+                side,
+                start,
+                strides,
+                ..
+            } => {
+                let positions = match side {
+                    Side::Left => ["row", "k"],
+                    Side::Right => ["k", "col"],
+                };
+                let mut index = self.expressions[start].clone();
+                for (position, stride) in positions.into_iter().zip(strides) {
+                    index += &match stride {
+                        Stride::One => format!(" + {position}"),
+                        Stride::Param(param) => format!(" + {position} * {}", write_param(*param)),
+                    };
+                }
+                index
+            }
+            Access::Matrix { start } => {
+                let start = &self.expressions[start];
+                let matrices = self.kernel.matrices.as_ref().unwrap();
+                format!("{start} + row * {} + col", write_param(matrices.cols))
+            }
+            Access::Vector(Axis::Row) => "row".to_string(),
+            Access::Vector(Axis::Column) => "col".to_string(),
             Access::SharedRow { .. } => "i".to_string(),
             Access::RepeatedValue { index, .. } => self.expressions[index].clone(),
             Access::RowValue => "row".to_string(),
@@ -515,6 +590,8 @@ impl<'a> Writer<'a> {
             Op::Literal(literal) => write_literal(*literal)?,
             Op::Param(param) | Op::FloatParam(param) => write_param(*param),
             Op::Row => "row".to_string(),
+            Op::Matrix => "tile.z".to_string(),
+            Op::Product => self.product_element(),
             Op::Unary(op, x) => write_unary(*op, operand(*x), language),
             Op::Binary(op, x, y) => write_binary(*op, operand(*x), operand(*y), language),
             Op::MulAdd(x, y, z) => {
