@@ -5,7 +5,7 @@
 
 use super::{Language, Writer, buffer_name, write_param, write_unary};
 use crate::ir::{
-    Access, Axis, BLOCK, Extent, Kernel, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
+    Access, Axis, BLOCK, Kernel, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
     UnaryOp, Value, ValueType,
 };
 
@@ -17,29 +17,6 @@ pub(super) fn axis_name(axis: Axis) -> &'static str {
         Axis::Depth(_) => "k",
         Axis::ScoreDepth(_) => "score_k",
     }
-}
-
-impl Kernel {
-    /// Return the matrix multiplication if the kernel uses its result.
-    fn used_matmul(&self) -> Option<&MatMul> {
-        let is_used = self.values.iter().any(|value| value.op == Op::Product);
-        self.matmul.as_ref().filter(|_| is_used)
-    }
-
-    /// Return true if the left operand of a matrix multiplication is computed by a softmax.
-    fn is_softmax(&self, matmul: &MatMul) -> bool {
-        matches!(self.loops[matmul.left].body, LoopBody::Softmax { .. })
-    }
-}
-
-/// Return the size of the arrays that the workgroup uses to share vectors of the left and right
-/// operands, if each thread computes a tile.
-fn operand_vecs(kernel: &Kernel) -> [usize; 2] {
-    let [rows, cols] = kernel.matrices.as_ref().unwrap().layout.tile();
-    // Scores have the same number of columns as the tile.
-    let matmuls = kernel.matmul.iter().chain(&kernel.scores);
-    let depth = matmuls.map(|matmul| matmul.depth_step).max().unwrap();
-    [rows * depth / 4, cols * depth / 4]
 }
 
 /// Return the number of threads which compute part of each row, if each thread computes a tile.
@@ -67,7 +44,7 @@ static float4 mul_add(float x, float4 y, float4 z) {
 "
         .to_string(),
         (MatrixLayout::Threads { .. }, Language::Cuda) => {
-            let [left_len, right_len] = operand_vecs(kernel);
+            let [left_len, right_len] = kernel.operand_vecs();
             let mut source = format!(
                 "
 static __shared__ float4 left_vecs[{left_len}];
@@ -162,14 +139,6 @@ impl Writer<'_> {
     /// Return the parameters that contain the size of the output.
     fn matrix_size(&self) -> [String; 2] {
         [Axis::Row, Axis::Column].map(|axis| self.axis_size(axis))
-    }
-
-    /// Return the dimensions of the operand that a loop computes.
-    fn operand_axes(&self, loop_index: usize) -> [Axis; 2] {
-        match self.kernel.loops[loop_index].extent {
-            Extent::Operand(axes) => axes,
-            _ => unreachable!("loop is not an operand"),
-        }
     }
 
     /// Write the start of a loop whose variable is an integer, starting from `start`.
@@ -291,21 +260,6 @@ impl Writer<'_> {
         }
     }
 
-    /// Return the stride that is contiguous in the first buffer that an operand loads from.
-    fn contiguous_dim(&self, loop_index: usize) -> Option<usize> {
-        self.kernel.values.iter().find_map(|value| match value.op {
-            Op::Load(index) if value.parent == Some(loop_index) => {
-                match &self.kernel.inputs[index].access {
-                    Access::Operand { strides, .. } => {
-                        strides.iter().position(|stride| stride.is_contiguous())
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-    }
-
     /// Write the element of an operand at the position given by the variables for its
     /// dimensions, to the variable `value`. Elements outside of the matrix are `default`.
     ///
@@ -323,7 +277,7 @@ impl Writer<'_> {
             self.declare("value", &value);
             return Ok(());
         }
-        let is_inside = (self.operand_axes(loop_index))
+        let is_inside = (self.kernel.operand_axes(loop_index))
             .map(|axis| format!("{} < {}", axis_name(axis), self.axis_size(axis)));
         let condition = is_inside.join(" && ");
         let uses_position = |value: &Value| {
@@ -357,7 +311,7 @@ impl Writer<'_> {
     ) -> Result<(), String> {
         let [tile_rows, _] = self.layout().tile();
         let is_softmax = self.kernel.is_softmax(matmul);
-        let [left_len, right_len] = operand_vecs(self.kernel);
+        let [left_len, right_len] = self.kernel.operand_vecs();
         if self.language == Language::Metal {
             self.line(&format!("threadgroup float4 left_vecs[{left_len}];"));
             self.line(&format!("threadgroup float4 right_vecs[{right_len}];"));
@@ -423,7 +377,7 @@ impl Writer<'_> {
         step: usize,
     ) -> Result<(), String> {
         let [tile_rows, tile_cols] = self.layout().tile();
-        let names = self.operand_axes(loop_index).map(axis_name);
+        let names = self.kernel.operand_axes(loop_index).map(axis_name);
         let sizes = match depth_dim {
             0 => [step, tile_cols],
             _ => [tile_rows, step],
@@ -431,7 +385,7 @@ impl Writer<'_> {
         let len = format!("{}u", sizes[0] * sizes[1]);
         self.open_for("i", "thread_index", &len, self.layout().threads());
         // Threads which are next to each other load contiguous elements if possible.
-        let inner = self.contiguous_dim(loop_index).unwrap_or(1);
+        let inner = self.kernel.contiguous_dim(loop_index).unwrap_or(1);
         for (dim, op) in [(1 - inner, "/"), (inner, "%")] {
             let name = names[dim];
             self.declare(
@@ -691,7 +645,7 @@ impl Writer<'_> {
         n_blocks: usize,
     ) -> Result<(), String> {
         let kernel = self.kernel;
-        let axes = self.operand_axes(loop_index);
+        let axes = self.kernel.operand_axes(loop_index);
         let in_loop = |id: usize| kernel.values[id].parent == Some(loop_index) && self.used[id];
         let mut uses_depth = vec![false; kernel.values.len()];
         for id in 0..kernel.values.len() {
@@ -764,7 +718,7 @@ impl Writer<'_> {
             n_blocks,
             direct,
         } = load;
-        let names = self.operand_axes(loop_index).map(axis_name);
+        let names = self.kernel.operand_axes(loop_index).map(axis_name);
         self.line(&format!("simdgroup_float8x8 {name}[{n_blocks}];"));
 
         if let Some(DirectLoad {
@@ -818,7 +772,7 @@ impl Writer<'_> {
     /// Write an expression for whether an operand's blocks are inside the matrix, in a
     /// dimension which contains several.
     fn is_full(&self, loop_index: usize, dim: usize, start: &str, n_blocks: usize) -> String {
-        let size = self.axis_size(self.operand_axes(loop_index)[dim]);
+        let size = self.axis_size(self.kernel.operand_axes(loop_index)[dim]);
         format!("{start} + {}u <= {size}", n_blocks * BLOCK)
     }
 
@@ -834,7 +788,7 @@ impl Writer<'_> {
         cols: &str,
         [start, end]: [&str; 2],
     ) -> Result<(), String> {
-        let depth_name = axis_name(self.operand_axes(matmul.left)[1]);
+        let depth_name = axis_name(self.kernel.operand_axes(matmul.left)[1]);
         let first_depth = &format!("first_{depth_name}");
         let loads = [matmul.left, matmul.right].map(|index| self.direct_load(index));
 
@@ -1151,6 +1105,7 @@ impl Writer<'_> {
     /// dimension `axis`, if it is an input whose elements are contiguous in that dimension.
     fn vector_load(&self, loop_index: usize, axis: Axis) -> Option<String> {
         let contiguous_dim = self
+            .kernel
             .operand_axes(loop_index)
             .iter()
             .position(|x| *x == axis)?;
@@ -1231,7 +1186,7 @@ impl Writer<'_> {
         const DEPTH_VEC: usize = 4;
 
         let [_, tile_cols] = self.layout().tile();
-        let columns_contiguous = self.contiguous_dim(matmul.right) == Some(0);
+        let columns_contiguous = self.kernel.contiguous_dim(matmul.right) == Some(0);
         self.write_split_threads(columns_contiguous, thread_cols);
         self.line(&format!("float product[{thread_cols}];"));
         self.open_unrolled("c", thread_cols);

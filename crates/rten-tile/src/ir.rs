@@ -616,6 +616,54 @@ impl Kernel {
         self.inputs.iter().map(|input| input.element)
     }
 
+    /// Return the matrix multiplication that computes the output if the kernel uses its result.
+    pub(crate) fn used_matmul(&self) -> Option<&MatMul> {
+        let is_used = self.values.iter().any(|value| value.op == Op::Product);
+        self.matmul.as_ref().filter(|_| is_used)
+    }
+
+    /// Return true if the left operand of a matrix multiplication is computed by a softmax.
+    pub(crate) fn is_softmax(&self, matmul: &MatMul) -> bool {
+        matches!(self.loops[matmul.left].body, LoopBody::Softmax { .. })
+    }
+
+    /// Return the size of the arrays that a workgroup uses to share vectors of the left and right
+    /// operands, if each thread computes a tile.
+    ///
+    /// Panics if the kernel has no matrix multiplication.
+    pub(crate) fn operand_vecs(&self) -> [usize; 2] {
+        let [rows, cols] = self.matrices.as_ref().unwrap().layout.tile();
+        // Scores have the same number of columns as the tile.
+        let matmuls = self.matmul.iter().chain(&self.scores);
+        let depth = matmuls.map(|matmul| matmul.depth_step).max().unwrap();
+        [rows * depth / 4, cols * depth / 4]
+    }
+
+    /// Return the dimensions of the matrix multiplication operand that a loop computes.
+    ///
+    /// Panics if it computes something else.
+    pub(crate) fn operand_axes(&self, loop_index: usize) -> [Axis; 2] {
+        match self.loops[loop_index].extent {
+            Extent::Operand(axes) => axes,
+            _ => panic!("loop is not an operand"),
+        }
+    }
+
+    /// Return the dimension that is contiguous in the first buffer that an operand loads from.
+    pub(crate) fn contiguous_dim(&self, loop_index: usize) -> Option<usize> {
+        self.values.iter().find_map(|value| match value.op {
+            Op::Load(index) if value.parent == Some(loop_index) => {
+                match &self.inputs[index].access {
+                    Access::Operand { strides, .. } => {
+                        strides.iter().position(|stride| stride.is_contiguous())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn value_type(&self, id: ValueId) -> ValueType {
         match &self.values[id].op {
             Op::Literal(literal) => match literal {

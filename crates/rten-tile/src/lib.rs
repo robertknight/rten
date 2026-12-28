@@ -7,7 +7,7 @@
 //! Kernels are Rust functions which are called once to record the operations they use. Values
 //! which are known when recording, such as whether an optional input is present, can be used with
 //! ordinary Rust control flow to create variants of a kernel. The recorded [`Kernel`] can be
-//! translated to the languages that backends use, or run on the CPU for testing.
+//! translated to source code or SPIR-V for each backend, or run on the CPU for testing.
 //!
 //! # Example
 //!
@@ -80,6 +80,7 @@ mod matrix;
 mod record;
 mod size;
 mod source;
+mod spirv;
 
 pub use indexed::{BlockOutput, IndexedInput};
 pub use interpreter::{Buffers, InputData, LaunchGrid, Params};

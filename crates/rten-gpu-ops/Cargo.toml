@@ -9,21 +9,22 @@ repository = "https://github.com/robertknight/rten"
 include = ["/src"]
 
 [features]
-# Run tests on a GPU instead of the CPU, using Metal on macOS and CUDA on other platforms.
-test-gpu = []
+# Run tests on a GPU instead of the CPU, using one of the backends.
+test-cuda = []
+test-metal = []
+test-vulkan = []
 
 [dependencies]
 rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
 rten-tile = { path = "../rten-tile", version = "0.28.0" }
 
 [dev-dependencies]
+rten-cuda = { path = "../rten-cuda" }
 rten-gpu = { path = "../rten-gpu", features = ["testing"] }
+rten-vulkan = { path = "../rten-vulkan" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rten-metal = { path = "../rten-metal" }
-
-[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
-rten-cuda = { path = "../rten-cuda" }
 
 [lints.clippy]
 uninlined_format_args = "allow"

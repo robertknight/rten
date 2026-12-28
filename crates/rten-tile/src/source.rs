@@ -1,4 +1,4 @@
-//! Translates kernels to the languages used by backends.
+//! Translates kernels to source code in the languages used by some backends.
 //!
 //! Each thread computes one lane of a tile.
 

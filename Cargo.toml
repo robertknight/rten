@@ -25,6 +25,7 @@ members = [
   "crates/rten-tensor",
   "crates/rten-text",
   "crates/rten-tile",
+  "crates/rten-vulkan",
   "crates/rten-vecmath",
 
   # Example crates. These are not published.

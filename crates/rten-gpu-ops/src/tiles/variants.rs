@@ -7,8 +7,9 @@ use rten_gpu::{TileKernel, TileOp, tile_kernel};
 use super::matmul::AttentionTile;
 use super::{
     BiasType, Binary, Col2Im, DepthwiseConv, Fill, Gather, GridSample, GruStep, Im2Col, LayerNorm,
-    MatMulOutput, OutputOps, Pool, Reduce, ResizeLinear, Select, Softmax, TileSize, TiledAttention,
-    TiledConv, TiledMatMul, Unary, WinogradInput, WinogradOutput, WinogradWeights, all_flags,
+    MatMulOutput, OutputOps, Pool, Reduce, ResizeLinear, Select, Softmax, TileMatMul, TileSize,
+    TiledAttention, TiledConv, TiledMatMul, Unary, WinogradInput, WinogradOutput, WinogradWeights,
+    all_flags,
 };
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -19,7 +20,13 @@ const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Col
 ///
 /// For kernels which support an activation and other options, this has a variant for each
 /// activation and for each combination of the other options, but not all combinations of both.
-pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
+///
+/// `matmuls` and `attention` are the implementations to use for matrix multiplication and
+/// attention.
+pub(crate) fn tile_kernel_variants(
+    matmuls: &[TileMatMul],
+    attention: TileMatMul,
+) -> Vec<Arc<TileKernel>> {
     let activations = UnaryOp::ALL.map(UnaryFn);
     let identity = UnaryFn(UnaryOp::Identity);
 
@@ -89,7 +96,7 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
         activation: identity,
     };
     let matmul = TiledMatMul {
-        tile: TileSize::Shared { rows: 64 },
+        tile: TileSize::all(matmuls[0])[0],
         a_contiguous: [false; 2],
         b_contiguous: [false; 2],
         output: output_ops.clone(),
@@ -103,7 +110,7 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
             },
         });
         add(&mut kernels, outputs);
-        for tile in TileSize::all() {
+        for tile in matmuls.iter().flat_map(|matmul| TileSize::all(*matmul)) {
             let matmuls =
                 all_flags().map(|[a_cols, a_rows, b_cols, b_rows, has_addend]| TiledMatMul {
                     tile,
@@ -145,7 +152,7 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
     };
     add(&mut kernels, activations.map(with_activation));
 
-    for tile in AttentionTile::BLOCKS {
+    for tile in AttentionTile::all(attention) {
         let attention = all_flags().map(|[q_rows, k_rows, v_rows, has_bias, flush_nans]| {
             let contiguous = |rows: bool| [!rows, rows];
             TiledAttention {

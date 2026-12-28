@@ -16,8 +16,8 @@ use objc2_metal::{
 };
 
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelId, Language,
-    TileKernel,
+    Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelFormat, KernelId,
+    Language, TileKernel,
 };
 
 /// Number of threads in a SIMD group.
@@ -183,8 +183,8 @@ unsafe impl Device for MetalDevice {
         self.device.name().to_string()
     }
 
-    fn language(&self) -> Option<Language> {
-        Some(Language::Metal)
+    fn kernel_format(&self) -> KernelFormat {
+        KernelFormat::Source(Language::Metal)
     }
 
     fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {
@@ -359,7 +359,10 @@ unsafe impl Commands for MetalCommands<'_> {
                 };
                 ([count, 1, 1], Some(simd_groups * SIMD_WIDTH))
             }
-            Grid::Tiles(count) => (count, Some(kernel.tile_threads())),
+            Grid::Tiles(count) => {
+                let threads = kernel.tile_threads().expect("kernel should compute tiles");
+                (count, Some(threads))
+            }
         };
         if size.contains(&0) {
             return Ok(());

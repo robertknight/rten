@@ -1,6 +1,6 @@
 //! Matrix multiplication.
 
-use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, Tensor};
+use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelFormat, Tensor};
 use rten_tile::{Language, MatrixLayout};
 
 use crate::elementwise::{UnaryFn, UnaryOp};
@@ -41,7 +41,7 @@ impl MatMulMethod {
     }
 
     /// Return the type of tiles to use for attention.
-    fn attention_tiles(self) -> TileMatMul {
+    pub fn attention_tiles(self) -> TileMatMul {
         match self {
             Self::Tiles(implementation) => implementation,
             Self::Blas => TileMatMul::Shared,
@@ -59,12 +59,13 @@ pub(crate) struct MatMulOptions {
 
 impl MatMulOptions {
     /// Return options with the method which is expected to be fastest.
-    pub fn for_language(language: Option<Language>) -> MatMulOptions {
+    pub fn for_format(format: KernelFormat) -> MatMulOptions {
         MatMulOptions {
-            method: match language {
-                Some(Language::Metal) => MatMulMethod::Tiles(TileMatMul::Blocks),
-                Some(Language::Cuda) => MatMulMethod::Blas,
-                None => MatMulMethod::Tiles(TileMatMul::Shared),
+            method: match format {
+                KernelFormat::Source(Language::Metal) => MatMulMethod::Tiles(TileMatMul::Blocks),
+                KernelFormat::Source(Language::Cuda) => MatMulMethod::Blas,
+                KernelFormat::SpirV => MatMulMethod::Tiles(TileMatMul::SmallShared),
+                KernelFormat::Recorded => MatMulMethod::Tiles(TileMatMul::Shared),
             },
             tf32: false,
         }

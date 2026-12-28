@@ -60,7 +60,7 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "cuda" or "metal", or "auto" to use the first type of GPU that is available.
+    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the first type of GPU that is available.
     ///
     /// Each backend requires the crate feature with the same name.
     #[argh(option)]
@@ -472,34 +472,40 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
 }
 
 /// Run supported parts of the model on a GPU, using the backend with a given name.
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
+    allow(unused_variables)
+)]
 fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     use rten::{Backend, BackendOptions};
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     let options = BackendOptions::new().tf32(tf32);
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         "auto" => model_opts.backend(options),
         #[cfg(feature = "cuda")]
         "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
         #[cfg(feature = "metal")]
         "metal" => model_opts.backend(options.backend(Backend::Metal)),
+        #[cfg(feature = "vulkan")]
+        "vulkan" => model_opts.backend(options.backend(Backend::Vulkan)),
         "auto" => {
             return Err(
-                "`--backend auto` requires the \"cuda\" or \"metal\" crate feature".to_string(),
+                "`--backend auto` requires the \"cuda\", \"metal\" or \"vulkan\" crate feature"
+                    .to_string(),
             );
         }
-        "cuda" | "metal" => {
+        "cuda" | "metal" | "vulkan" => {
             return Err(format!(
                 "`--backend {backend}` requires the \"{backend}\" crate feature"
             ));
         }
         _ => {
             return Err(
-                "Invalid --backend argument. Valid options are \"auto\", \"cuda\" or \"metal\""
+                "Invalid --backend argument. Valid options are \"auto\", \"cuda\", \"metal\" or \"vulkan\""
                     .to_string(),
             );
         }

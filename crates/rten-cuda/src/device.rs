@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
-use rten_gpu::{Buffer, Commands, Device, GpuError, KernelId, Language, TileKernel};
+use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, KernelId, Language, TileKernel};
 
 use crate::commands::{CudaCommands, Queue};
 
@@ -294,8 +294,8 @@ unsafe impl Device for CudaDevice {
         self.name.clone()
     }
 
-    fn language(&self) -> Option<Language> {
-        Some(Language::Cuda)
+    fn kernel_format(&self) -> KernelFormat {
+        KernelFormat::Source(Language::Cuda)
     }
 
     fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {

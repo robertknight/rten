@@ -22,6 +22,7 @@ macro_rules! device_tests {
             $run:
             test_dispatch
             test_dispatch_in_place
+            test_many_rows
             test_empty_grids
             test_invalid_launches
             test_layout
@@ -161,6 +162,18 @@ pub fn test_dispatch(device: &dyn Device) {
     assert_eq!(read(&mut encoder, &sums), expected);
     let expected: Vec<f32> = data[cols..2 * cols].iter().map(|x| -x).collect();
     assert_eq!(read(&mut encoder, &part), expected);
+}
+
+/// Test a kernel which processes more rows than the number of workgroups that some devices support
+/// in each dimension.
+pub fn test_many_rows(device: &dyn Device) {
+    let rows = 70_000;
+    let data = values(rows);
+    let mut encoder = encoder(device);
+    let x = device.tensor(&data, &[rows, 1]).unwrap();
+    let sums = encoder.alloc(&[rows]).unwrap();
+    sum_rows(&mut encoder, &x, &sums).unwrap();
+    assert!(read(&mut encoder, &sums) == data);
 }
 
 /// Test a kernel which overwrites its input.

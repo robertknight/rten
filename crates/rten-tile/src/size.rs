@@ -15,15 +15,15 @@ const MAX_FACTORS: usize = 6;
 
 /// The product of a constant and some parameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
-struct Term {
-    constant: u32,
+pub(crate) struct Term {
+    pub constant: u32,
 
     /// Parameters, followed by `None` for unused entries.
     params: [Option<Param>; MAX_FACTORS],
 }
 
 impl Term {
-    fn params(&self) -> impl Iterator<Item = Param> + '_ {
+    pub fn params(&self) -> impl Iterator<Item = Param> + '_ {
         self.params.iter().flatten().copied()
     }
 }
@@ -68,7 +68,8 @@ impl Size {
         }
     }
 
-    fn terms(&self) -> impl Iterator<Item = Term> + '_ {
+    /// Return the products whose sum is this size.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = Term> + '_ {
         std::iter::once(self.first).chain(self.rest.iter().flatten().copied())
     }
 

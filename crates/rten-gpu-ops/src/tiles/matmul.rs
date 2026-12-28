@@ -39,7 +39,7 @@ params! {
 
 /// Implementations of matrix multiplication for different types of GPU.
 ///
-/// If there are few rows, both use [`TileSize::SplitDepth`] instead.
+/// If there are few rows, all of them use [`TileSize::SplitDepth`] instead.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum TileMatMul {
     /// Uses matrix instructions which multiply 8x8 blocks. This is only supported by Metal.
@@ -47,10 +47,11 @@ pub enum TileMatMul {
 
     /// Copies tiles of the inputs to memory which is shared by a group of threads.
     Shared,
-}
 
-/// Number of threads in the SIMD groups that compute [`MatrixLayout::Blocks`].
-const SIMD_WIDTH: usize = 32;
+    /// Like [`Shared`](Self::Shared), but using at most 256 threads and 32 KB of shared memory, so
+    /// that most GPUs support it.
+    SmallShared,
+}
 
 /// Number of rows, columns, or part of the depth, in the blocks of [`MatrixLayout::Blocks`].
 const BLOCK: usize = 8;
@@ -73,12 +74,32 @@ impl TileMatMul {
                         cols.next_power_of_two().clamp(4, 128)
                     },
                     is_transposed,
+                    threads: self.split_depth_threads(),
                 }
             }
             Self::Blocks => Self::block_tile_size(params),
-            Self::Shared => TileSize::Shared {
-                rows: if rows <= 64 { 64 } else { 128 },
+            Self::Shared => {
+                // These sizes were chosen by measuring the speed on an NVIDIA GPU. Both use 256
+                // threads. Using fewer is slower even if some threads have no rows to compute,
+                // because each thread loads more elements, one after another.
+                let rows = if rows <= 64 { 64 } else { 128 };
+                TileSize::Shared {
+                    rows,
+                    thread_rows: rows / 16,
+                }
+            }
+            Self::SmallShared => TileSize::Shared {
+                rows: 64,
+                thread_rows: 8,
             },
+        }
+    }
+
+    /// Return the number of threads for [`TileSize::SplitDepth`].
+    fn split_depth_threads(self) -> usize {
+        match self {
+            Self::Blocks | Self::Shared => 512,
+            Self::SmallShared => 256,
         }
     }
 
@@ -140,8 +161,10 @@ impl TileMatMul {
                     && params.has_contiguous_inputs();
                 is_supported.then_some(tile)
             }
-            Self::Shared => {
-                let tile = AttentionTile::Shared;
+            Self::Shared | Self::SmallShared => {
+                // Metal doesn't have enough shared memory for 64 rows.
+                let rows = if self == Self::Shared { 64 } else { 32 };
+                let tile = AttentionTile::Shared { rows };
                 // The scores would be computed several times if there were several columns of tiles.
                 (depth <= tile.layout().tile()[1]).then_some(tile)
             }
@@ -187,8 +210,12 @@ pub(crate) enum TileSize {
         whole: bool,
     },
 
-    /// Number of rows, which is 64 or 128.
-    Shared { rows: usize },
+    Shared {
+        rows: usize,
+
+        /// Number of rows that each thread computes.
+        thread_rows: usize,
+    },
 
     /// One row, where the depth is divided between threads.
     SplitDepth {
@@ -196,14 +223,37 @@ pub(crate) enum TileSize {
 
         /// Whether the columns of the right operand are contiguous, instead of the rows.
         is_transposed: bool,
+        threads: usize,
     },
 }
 
 impl TileSize {
-    /// Return all sizes which are used by some matrix multiplications.
-    #[cfg(all(test, feature = "test-gpu", target_os = "macos"))]
-    pub fn all() -> Vec<TileSize> {
-        let mut sizes = vec![Self::Shared { rows: 64 }, Self::Shared { rows: 128 }];
+    /// Return all sizes which an implementation uses for some matrix multiplications.
+    #[cfg(test)]
+    pub fn all(implementation: TileMatMul) -> Vec<TileSize> {
+        let shared = |rows, thread_rows| Self::Shared { rows, thread_rows };
+        let mut sizes = match implementation {
+            TileMatMul::Blocks => Self::all_blocks(),
+            TileMatMul::Shared => vec![shared(64, 4), shared(128, 8)],
+            TileMatMul::SmallShared => vec![shared(64, 8)],
+        };
+        let threads = implementation.split_depth_threads();
+        sizes.extend([4, 8, 16, 32, 64, 128].map(|cols| Self::SplitDepth {
+            cols,
+            is_transposed: false,
+            threads,
+        }));
+        sizes.push(Self::SplitDepth {
+            cols: 16,
+            is_transposed: true,
+            threads,
+        });
+        sizes
+    }
+
+    #[cfg(test)]
+    fn all_blocks() -> Vec<TileSize> {
+        let mut sizes = Vec::new();
         for blocks in [1, 2, 4]
             .map(|rows| [1, 2, 4].map(|cols| [rows, cols]))
             .concat()
@@ -215,14 +265,6 @@ impl TileSize {
             };
             sizes.extend([size(1, true), size(2, false), size(4, true)]);
         }
-        sizes.extend([4, 8, 16, 32, 64, 128].map(|cols| Self::SplitDepth {
-            cols,
-            is_transposed: false,
-        }));
-        sizes.push(Self::SplitDepth {
-            cols: 16,
-            is_transposed: true,
-        });
         sizes
     }
 
@@ -246,23 +288,20 @@ impl TileSize {
                 subgroups,
                 whole,
             },
-            // These sizes were chosen by measuring the speed on an NVIDIA GPU. Both use 256
-            // threads. Using fewer is slower even if some threads have no rows to compute,
-            // because each thread loads more elements, one after another.
-            Self::Shared { rows } => MatrixLayout::Threads {
+            Self::Shared { rows, thread_rows } => MatrixLayout::Threads {
                 tile: [rows, 64],
-                thread_tile: [rows / 16, 4],
+                thread_tile: [thread_rows, 4],
             },
             Self::SplitDepth {
                 cols,
                 is_transposed,
+                threads,
             } => {
-                const THREADS: usize = 16 * SIMD_WIDTH;
                 let thread_cols = if is_transposed { 1 } else { 4 };
                 MatrixLayout::SplitDepth {
                     cols,
                     thread_cols,
-                    parts: THREADS / (cols / thread_cols),
+                    parts: threads / (cols / thread_cols),
                 }
             }
         }
@@ -275,21 +314,24 @@ pub(crate) enum AttentionTile {
     /// Uses blocks, like [`TileMatMul::Blocks`]. `cols` is the number of columns of blocks.
     Blocks { cols: usize },
 
-    /// Uses shared memory, like [`TileMatMul::Shared`]. This is not supported by Metal.
-    Shared,
+    /// Uses shared memory, like [`TileMatMul::Shared`].
+    Shared { rows: usize },
 }
 
 impl AttentionTile {
     const MAX_BLOCK_COLS: usize = 8;
 
-    #[cfg(all(test, feature = "test-gpu", target_os = "macos"))]
-    pub const BLOCKS: [AttentionTile; 3] = [
-        Self::Blocks { cols: 1 },
-        Self::Blocks { cols: 6 },
-        Self::Blocks {
-            cols: Self::MAX_BLOCK_COLS,
-        },
-    ];
+    /// Return sizes which an implementation uses for attention.
+    #[cfg(test)]
+    pub fn all(implementation: TileMatMul) -> Vec<AttentionTile> {
+        match implementation {
+            TileMatMul::Blocks => [1, 6, Self::MAX_BLOCK_COLS]
+                .map(|cols| Self::Blocks { cols })
+                .to_vec(),
+            TileMatMul::Shared => vec![Self::Shared { rows: 64 }],
+            TileMatMul::SmallShared => vec![Self::Shared { rows: 32 }],
+        }
+    }
 
     pub fn layout(self) -> MatrixLayout {
         match self {
@@ -298,9 +340,9 @@ impl AttentionTile {
                 subgroups: 1,
                 whole: true,
             },
-            // This needs 36 KB of shared memory, which is more than Metal supports.
-            Self::Shared => MatrixLayout::Threads {
-                tile: [64, 64],
+            // This needs 36 KB of shared memory if there are 64 rows, or 26 KB for 32.
+            Self::Shared { rows } => MatrixLayout::Threads {
+                tile: [rows, 64],
                 thread_tile: [4, 4],
             },
         }
@@ -310,7 +352,7 @@ impl AttentionTile {
     fn key_step(self) -> usize {
         match self {
             Self::Blocks { .. } => 32,
-            Self::Shared => 64,
+            Self::Shared { .. } => 64,
         }
     }
 
@@ -318,7 +360,7 @@ impl AttentionTile {
     fn depth_step(self) -> usize {
         match self {
             Self::Blocks { .. } => BLOCK,
-            Self::Shared => 32,
+            Self::Shared { .. } => 32,
         }
     }
 }

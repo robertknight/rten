@@ -36,7 +36,7 @@ impl<'a> OpEncoder<'a> {
     pub fn new(device: &'a dyn Device, pool: BufferPool) -> Result<OpEncoder<'a>, GpuError> {
         Ok(OpEncoder {
             encoder: Encoder::new(device, pool)?,
-            matmul_options: MatMulOptions::for_language(device.language()),
+            matmul_options: MatMulOptions::for_format(device.kernel_format()),
             pending: Vec::new(),
             label: None,
         })

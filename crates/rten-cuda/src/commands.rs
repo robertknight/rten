@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::Timer;
+use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::{
     BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, TileKernel,
     checked_len,
@@ -50,52 +50,14 @@ impl Drop for HostBuffer {
     }
 }
 
-/// Holds data that is being copied to the GPU.
-#[derive(Default)]
-struct Staging {
-    buffers: Vec<HostBuffer>,
-
-    /// Number of bytes used in the last entry of `buffers`.
-    used: usize,
-}
-
-impl Staging {
-    const MIN_BUFFER_SIZE: usize = 1 << 20;
-
-    /// Copy data to host memory and return its address, which is valid until
-    /// [`reset`](Self::reset) is called.
-    fn push(&mut self, data: &[u8]) -> Result<*const u8, GpuError> {
-        let has_space = self
-            .buffers
-            .last()
-            .is_some_and(|buffer| buffer.byte_len - self.used >= data.len());
-        if !has_space {
-            // Only the largest buffer is kept by `reset`. Increase the size each
-            // time, so that similar runs later will fit in one buffer.
-            let prev_size = self.buffers.last().map_or(0, |buffer| buffer.byte_len);
-            let min_size = Self::MIN_BUFFER_SIZE.max(prev_size * 2);
-            self.buffers
-                .push(HostBuffer::new(data.len().max(min_size))?);
-            self.used = 0;
-        }
-        let buffer = self.buffers.last().unwrap();
-        // Safety: There is enough unused space after `used`.
-        let dest = unsafe {
-            let dest = buffer.ptr.add(self.used);
-            dest.copy_from_nonoverlapping(data.as_ptr(), data.len());
-            dest
-        };
-        self.used += data.len();
-        Ok(dest)
+// Safety: The memory is allocated until this is dropped.
+unsafe impl HostMemory for HostBuffer {
+    fn ptr(&self) -> *mut u8 {
+        self.ptr
     }
 
-    /// Allow the memory to be reused. The caller must wait for copies from it to
-    /// complete first.
-    fn reset(&mut self) {
-        // Keep the largest buffer.
-        self.buffers.sort_by_key(|buffer| buffer.byte_len);
-        self.buffers.drain(..self.buffers.len().saturating_sub(1));
-        self.used = 0;
+    fn byte_len(&self) -> usize {
+        self.byte_len
     }
 }
 
@@ -103,7 +65,7 @@ impl Staging {
 pub(crate) struct Queue {
     stream: cuda::CUstream,
     blas: blas::cublasHandle_t,
-    staging: Staging,
+    staging: Staging<HostBuffer>,
 
     /// Events that are not in use.
     events: Vec<cuda::CUevent>,
@@ -283,7 +245,9 @@ unsafe impl Commands for CudaCommands<'_> {
         self.begin_command()?;
         let dest = buffer.downcast::<CudaBuffer>().address(0);
         let queue = self.queue();
-        let src = queue.staging.push(data)?;
+        let (src, src_offset) = queue.staging.push(data, HostBuffer::new)?;
+        // Safety: The offset is inside the buffer.
+        let src = unsafe { src.ptr().add(src_offset) };
         // Safety: `src` is valid until the stream is synchronized, and the buffer
         // is at least as large as `data`.
         check(unsafe { cuda::cuMemcpyHtoDAsync_v2(dest, src.cast(), data.len(), queue.stream) })?;
@@ -318,7 +282,8 @@ unsafe impl Commands for CudaCommands<'_> {
             Grid::Tiles(count) => {
                 let blocks = to_int(checked_len(&count).ok_or(TOO_LARGE)?)? as u32;
                 let grid = count.map(|size| size as u32);
-                self.launch(kernel, buffers, params, grid, blocks, kernel.tile_threads())
+                let block_size = kernel.tile_threads().expect("kernel should compute tiles");
+                self.launch(kernel, buffers, params, grid, blocks, block_size)
             }
         }
     }

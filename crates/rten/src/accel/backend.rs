@@ -13,6 +13,10 @@ pub enum Backend {
     /// Use the GPU in Apple Silicon Macs.
     #[cfg(feature = "metal")]
     Metal,
+
+    /// Use GPUs that support Vulkan 1.3. This is not available on macOS.
+    #[cfg(feature = "vulkan")]
+    Vulkan,
 }
 
 /// Options for running models on a GPU or other accelerator.

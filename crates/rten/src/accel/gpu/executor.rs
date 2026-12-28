@@ -519,7 +519,7 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rten_gpu::{Buffer, Commands, Device, GpuError, Language, TileKernel};
+    use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, TileKernel};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;
@@ -542,6 +542,8 @@ mod tests {
             crate::accel::Backend::Metal.shared_device().unwrap(),
             #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             crate::accel::Backend::Cuda.shared_device().unwrap(),
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            crate::accel::Backend::Vulkan.shared_device().unwrap(),
         ]
     }
 
@@ -655,8 +657,8 @@ mod tests {
             "FullDevice".to_string()
         }
 
-        fn language(&self) -> Option<Language> {
-            Some(Language::Metal)
+        fn kernel_format(&self) -> KernelFormat {
+            KernelFormat::Recorded
         }
 
         fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {

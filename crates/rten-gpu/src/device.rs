@@ -53,6 +53,19 @@ impl<'a> BufferSlice<'a> {
     }
 }
 
+/// The format that a device needs kernels to have.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum KernelFormat {
+    /// The device runs recorded kernels without translating them.
+    Recorded,
+
+    /// Source code, from [`TileKernel::source`].
+    Source(Language),
+
+    /// SPIR-V, from [`TileKernel::spirv`].
+    SpirV,
+}
+
 /// A connection to a GPU.
 ///
 /// # Safety
@@ -63,9 +76,8 @@ pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
-    /// Return the language of the kernels that the device runs, or `None` if it doesn't
-    /// translate them.
-    fn language(&self) -> Option<Language>;
+    /// Return the format of the kernels that the device runs.
+    fn kernel_format(&self) -> KernelFormat;
 
     /// Compile a kernel, if it has not been used before. This is done when it is first used
     /// otherwise.

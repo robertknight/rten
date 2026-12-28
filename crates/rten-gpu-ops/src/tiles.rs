@@ -5,7 +5,7 @@ mod gru;
 mod images;
 mod matmul;
 mod rows;
-#[cfg(all(test, feature = "test-gpu", target_os = "macos"))]
+#[cfg(test)]
 mod variants;
 mod winograd;
 
@@ -22,7 +22,7 @@ pub(crate) use matmul::{
     TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
 };
 pub(crate) use rows::{LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
-#[cfg(all(test, feature = "test-gpu", target_os = "macos"))]
+#[cfg(test)]
 pub(crate) use variants::tile_kernel_variants;
 pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
 

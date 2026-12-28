@@ -1,37 +1,51 @@
 //! Tests and benchmarks of operations.
 //!
-//! These run on the CPU by default, or on a GPU if the `test-gpu` feature is enabled.
+//! These run on the CPU by default, or on a GPU if the feature for a backend is enabled,
+//! such as `test-cuda`.
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 
-use rten_gpu::{BufferPool, DataType, Device, Encoder, GpuError, Grid, Language, Tensor};
+use rten_gpu::{
+    BufferPool, DataType, Device, Encoder, GpuError, Grid, KernelFormat, Language, Tensor,
+};
 
 use crate::conv::{Conv, conv};
 use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul};
+use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, tile_kernel_variants};
 use crate::{BinaryOp, Direction, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window};
 
+/// Connect to the device to test.
+#[allow(unreachable_code)] // If a GPU is used
+fn connect() -> Box<dyn Device> {
+    #[cfg(feature = "test-cuda")]
+    return Box::new(rten_cuda::CudaDevice::new().unwrap());
+    #[cfg(all(feature = "test-metal", target_os = "macos"))]
+    return Box::new(rten_metal::MetalDevice::new().unwrap());
+    #[cfg(feature = "test-vulkan")]
+    return Box::new(rten_vulkan::VulkanDevice::new().unwrap());
+
+    Box::new(rten_gpu::testing::CpuDevice)
+}
+
 fn device() -> &'static dyn Device {
-    #[cfg(not(feature = "test-gpu"))]
-    static DEVICE: LazyLock<rten_gpu::testing::CpuDevice> = LazyLock::new(Default::default);
-
-    #[cfg(all(feature = "test-gpu", target_os = "macos"))]
-    static DEVICE: LazyLock<rten_metal::MetalDevice> =
-        LazyLock::new(|| rten_metal::MetalDevice::new().unwrap());
-
-    #[cfg(all(feature = "test-gpu", not(target_os = "macos")))]
-    static DEVICE: LazyLock<rten_cuda::CudaDevice> =
-        LazyLock::new(|| rten_cuda::CudaDevice::new().unwrap());
-
-    &*DEVICE
+    static DEVICE: LazyLock<Box<dyn Device>> = LazyLock::new(connect);
+    DEVICE.as_ref()
 }
 
 /// Return the tile matmuls that the device supports.
 fn tile_matmuls() -> &'static [TileMatMul] {
-    match device().language() {
-        Some(Language::Metal) | None => &[TileMatMul::Blocks, TileMatMul::Shared],
-        Some(Language::Cuda) => &[TileMatMul::Shared],
+    match device().kernel_format() {
+        KernelFormat::Recorded => &[
+            TileMatMul::Blocks,
+            TileMatMul::Shared,
+            TileMatMul::SmallShared,
+        ],
+        KernelFormat::Source(Language::Metal) => &[TileMatMul::Blocks, TileMatMul::Shared],
+        KernelFormat::Source(Language::Cuda) => &[TileMatMul::Shared],
+        KernelFormat::SpirV => &[TileMatMul::SmallShared],
     }
 }
 
@@ -1251,7 +1265,9 @@ fn test_attention() {
         let shared = MatMulMethod::Tiles(TileMatMul::Shared);
         for method in matmul_methods() {
             // Metal doesn't have enough shared memory for this.
-            if device.language() == Some(Language::Metal) && method == Some(shared) {
+            if device.kernel_format() == KernelFormat::Source(Language::Metal)
+                && method == Some(shared)
+            {
                 continue;
             }
             let result = eval(device, |enc| {
@@ -1419,7 +1435,7 @@ fn test_gru() {
 
 /// Test that matrix multiplication is only less accurate when TF32 is enabled.
 #[test]
-#[cfg(all(feature = "test-gpu", not(target_os = "macos")))]
+#[cfg(feature = "test-cuda")]
 fn test_tf32() {
     let device = device();
     let n = 64;
@@ -1538,7 +1554,7 @@ fn test_gather_and_concat() {
 fn test_empty_outputs() {
     let device = device();
     let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-    let options = MatMulOptions::for_language(device.language());
+    let options = MatMulOptions::for_format(device.kernel_format());
     let input = encoder.tensor(&[1f32; 4], &[4]).unwrap();
     let out = encoder.alloc(&[4]).unwrap();
     let grid = Grid::Elements([4, 1, 1]);
@@ -2696,15 +2712,48 @@ fn bench_conv_transpose() {
     }
 }
 
+/// Return all variants of kernels that the device supports.
+#[cfg(any(feature = "test-metal", feature = "test-vulkan"))]
+fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::TileKernel>> {
+    let options = MatMulOptions::for_format(device().kernel_format());
+    tile_kernel_variants(tile_matmuls(), options.method.attention_tiles())
+}
+
+/// Test that all variants of kernels are valid SPIR-V.
+///
+/// This doesn't need a GPU. It requires `spirv-val` from
+/// [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools).
+#[test]
+#[ignore = "requires spirv-val"]
+fn test_validate_spirv() {
+    let small = TileMatMul::SmallShared;
+    let kernels = tile_kernel_variants(&[small], small);
+    for_each_parallel(kernels, |kernel| {
+        let code = kernel.spirv().unwrap();
+        let mut validator = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut stdin = validator.stdin.take().unwrap();
+        stdin.write_all(&bytes).unwrap();
+        drop(stdin);
+        let output = validator.wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{kernel:?}: {errors}");
+    });
+}
+
 /// Test that all variants of kernels compile.
 ///
-/// This is only run for Metal, because it supports all of the variants.
+/// This is not run for CUDA because it takes too long.
 #[test]
-#[cfg(all(feature = "test-gpu", target_os = "macos"))]
+#[cfg(any(feature = "test-metal", feature = "test-vulkan"))]
 fn test_compile_kernels() {
-    use crate::tiles::tile_kernel_variants;
-
-    for_each_parallel(tile_kernel_variants(), |kernel| {
+    for_each_parallel(all_kernels(), |kernel| {
         (device().compile(&kernel)).unwrap_or_else(|err| panic!("{kernel:?}: {err}"));
     });
 }

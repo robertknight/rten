@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use rten_tile::{InputData, Language};
+use rten_tile::InputData;
+
+use crate::KernelFormat;
 
 use crate::util::Timer;
 use crate::{
@@ -52,8 +54,8 @@ unsafe impl Device for CpuDevice {
         "CPU".to_string()
     }
 
-    fn language(&self) -> Option<Language> {
-        None
+    fn kernel_format(&self) -> KernelFormat {
+        KernelFormat::Recorded
     }
 
     fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {

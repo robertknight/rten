@@ -15,7 +15,7 @@
 //! Tensors are strided views of buffers, so operations which only change the
 //! layout, such as [`Tensor::permute`], don't use the GPU.
 //!
-//! Backends such as rten-metal and rten-cuda implement the [`Device`] and [`Commands`]
+//! Backends such as rten-metal, rten-cuda and rten-vulkan implement the [`Device`] and [`Commands`]
 //! traits, which compile and run kernels. They can also support a BLAS library
 //! ([`BlasMatMul`]).
 
@@ -30,7 +30,9 @@ mod tensor;
 pub mod testing;
 pub mod util;
 
-pub use device::{BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid};
+pub use device::{
+    BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, KernelFormat,
+};
 pub use encoder::{BufferPool, Encoder};
 pub use kernel::{KernelId, TileKernel, TileOp, tile_kernel};
 pub use params::{ParamStruct, Params};

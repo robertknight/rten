@@ -22,6 +22,8 @@ impl Backend {
         Self::Metal,
         #[cfg(feature = "cuda")]
         Self::Cuda,
+        #[cfg(feature = "vulkan")]
+        Self::Vulkan,
     ];
 
     /// Return a connection to the GPU which is shared by all models.
@@ -45,6 +47,8 @@ impl Backend {
             Self::Metal => Ok(Arc::new(rten_metal::MetalDevice::new()?)),
             #[cfg(all(feature = "metal", not(target_os = "macos")))]
             Self::Metal => Err(GpuError::Unsupported("Metal is only available on macOS")),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan => Ok(Arc::new(rten_vulkan::VulkanDevice::new()?)),
         }
     }
 }
@@ -96,7 +100,8 @@ pub fn accelerate_graph(
     test,
     any(
         all(feature = "metal", target_os = "macos"),
-        all(feature = "cuda", not(target_os = "macos"))
+        all(feature = "cuda", not(target_os = "macos")),
+        all(feature = "vulkan", not(target_os = "macos"))
     )
 ))]
 mod tests {
@@ -111,6 +116,8 @@ mod tests {
             Backend::Metal,
             #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             Backend::Cuda,
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan,
         ][0];
         let device = automatic_device().unwrap();
         assert!(Arc::ptr_eq(&device, &expected.shared_device().unwrap()));

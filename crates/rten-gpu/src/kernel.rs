@@ -114,11 +114,9 @@ impl TileKernel {
     }
 
     /// Return the number of threads which compute each tile, for kernels which are launched
-    /// with [`Grid::Tiles`].
-    ///
-    /// Panics for other kernels.
-    pub fn tile_threads(&self) -> usize {
-        (self.kernel.tile_threads()).expect("kernel should compute tiles of matrices")
+    /// with [`Grid::Tiles`]. This is `None` for other kernels.
+    pub fn tile_threads(&self) -> Option<usize> {
+        self.kernel.tile_threads()
     }
 
     /// Return the source of the kernel. See [`Language`] for the definitions it needs.
@@ -128,6 +126,17 @@ impl TileKernel {
             .write(language, self.name, self.params_type)
             .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))?;
         Ok(format!("{}{kernel}", self.params_source))
+    }
+
+    /// Return the code of a SPIR-V shader which runs the kernel.
+    ///
+    /// See [`rten_tile::Kernel::write_spirv`] for how to use this. The push constants for the
+    /// parameters are the bytes of the kernel's parameter struct.
+    pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
+        let params_len = (self.field_words)("").map_or(0, |words| words.len());
+        self.kernel
+            .write_spirv(params_len, |param| param_index(self.field_words, param))
+            .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))
     }
 
     /// Return the type of elements in each input and the output.
@@ -216,6 +225,11 @@ pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
     kernel
 }
 
+/// Return the position of a parameter, in units of 4 bytes.
+fn param_index(field_words: fn(&str) -> Option<Range<usize>>, param: Param) -> Option<usize> {
+    field_words(param.name)?.nth(param.index.unwrap_or(0))
+}
+
 /// Looks up fields of a kernel's parameters.
 struct ParamFields<'a> {
     field_words: fn(&str) -> Option<Range<usize>>,
@@ -224,8 +238,7 @@ struct ParamFields<'a> {
 
 impl rten_tile::Params for ParamFields<'_> {
     fn get(&self, param: Param) -> Option<u32> {
-        let mut words = (self.field_words)(param.name)?;
-        let word = words.nth(param.index.unwrap_or(0))?;
+        let word = param_index(self.field_words, param)?;
         let bytes = self.bytes.get(word * 4..)?.first_chunk()?;
         Some(u32::from_ne_bytes(*bytes))
     }

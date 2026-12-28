@@ -13,6 +13,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | [rten-gpu-ops](rten-gpu-ops/) | Machine learning operations for GPUs |
 | [rten-metal](rten-metal/) | Runs kernels on Apple GPUs using Metal |
 | [rten-cuda](rten-cuda/) | Runs kernels on NVIDIA GPUs using CUDA |
+| [rten-vulkan](rten-vulkan/) | Runs kernels on GPUs using Vulkan |
 | [rten-fft](rten-fft/) | SIMD-vectorized Fast Fourier Transform |
 | [rten-gemm](rten-gemm/) | Matrix multiplication kernels optimized for machine learning workloads |
 | [rten-model-file](rten-model-file/) | Low-level parser for `.rten` model files |
