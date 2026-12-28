@@ -23,7 +23,7 @@ mod compute_shape;
 mod concat;
 mod control_flow;
 mod conv;
-mod conv_transpose;
+pub(crate) mod conv_transpose;
 mod convert;
 mod einsum;
 mod embedding;
@@ -31,12 +31,12 @@ mod gather;
 mod generate;
 mod grid_sample;
 mod identity;
-mod layout;
+pub(crate) mod layout;
 mod matmul;
 mod non_max_suppression;
 mod norm;
 mod pad;
-mod pooling;
+pub(crate) mod pooling;
 mod quantize;
 
 #[cfg(feature = "fft")]
@@ -46,12 +46,12 @@ mod fft;
 mod random;
 
 mod reduce;
-mod resize;
+pub(crate) mod resize;
 mod rnn;
 mod scatter;
 mod sequence;
-mod slice;
-mod split;
+pub(crate) mod slice;
+pub(crate) mod split;
 mod trilu;
 mod unary_elementwise;
 mod variadic_elementwise;
@@ -262,7 +262,7 @@ fn try_resolve_index(size: usize, index: i32) -> Result<usize, OpError> {
 /// dimension of a tensor with `ndim` dimensions.
 ///
 /// Negative axis values count backwards from the last dimension.
-fn resolve_axis(ndim: usize, axis: isize) -> Result<usize, OpError> {
+pub(crate) fn resolve_axis(ndim: usize, axis: isize) -> Result<usize, OpError> {
     resolve_index(ndim, axis).ok_or_else(|| {
         OpError::invalid_value(format!(
             "Axis {} is out of range. Must be in [{}, {})",

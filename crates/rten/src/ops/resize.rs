@@ -100,6 +100,42 @@ pub enum CoordTransformMode {
     PytorchHalfPixel,
 }
 
+/// Return the input coordinate to copy when using [`ResizeMode::Nearest`].
+///
+/// `inv_scale` is the scale factor which maps output coords to input coords.
+pub(crate) fn nearest_input_coord(
+    dest_coord: usize,
+    inv_scale: f32,
+    mode: NearestMode,
+    coord_mode: CoordTransformMode,
+    in_size: usize,
+    out_size: usize,
+) -> usize {
+    let coord = input_coord(dest_coord, inv_scale, coord_mode, in_size, out_size)
+        .clamp(0., in_size as f32 - 1.);
+    match mode {
+        NearestMode::Ceil => coord.ceil() as usize,
+        NearestMode::Floor => coord as usize,
+
+        // `f32::round` has round-away-from-zero behavior. For `RoundPreferCeil`
+        // and `RoundPreferFloor` we need to always round up or down.
+        NearestMode::RoundPreferCeil => {
+            if coord.fract() == 0.5 {
+                coord.ceil() as usize
+            } else {
+                coord.round() as usize
+            }
+        }
+        NearestMode::RoundPreferFloor => {
+            if coord.fract() == 0.5 {
+                coord.floor() as usize
+            } else {
+                coord.round() as usize
+            }
+        }
+    }
+}
+
 const CHAN_GROUP_SIZE: usize = 4;
 
 /// Interpolate between `a` and `b` according to `weight`.
@@ -122,38 +158,11 @@ fn nearest_resize(
     let [_, in_rows, in_cols] = input.shape();
     let [inv_scale_y, inv_scale_x] = inv_scale;
 
-    let round_coord = |coord: f32| match mode {
-        NearestMode::Ceil => coord.ceil() as usize,
-        NearestMode::Floor => coord as usize,
-
-        // `f32::round` has round-away-from-zero behavior. For `RoundPreferCeil`
-        // and `RoundPreferFloor` we need to always round up or down.
-        NearestMode::RoundPreferCeil => {
-            if coord.fract() == 0.5 {
-                coord.ceil() as usize
-            } else {
-                coord.round() as usize
-            }
-        }
-        NearestMode::RoundPreferFloor => {
-            if coord.fract() == 0.5 {
-                coord.floor() as usize
-            } else {
-                coord.round() as usize
-            }
-        }
-    };
-
     let mut n_init = 0;
     for y in 0..rows {
-        let in_y = round_coord(
-            input_coord(y, inv_scale_y, coord_mode, in_rows, rows).clamp(0., in_rows as f32 - 1.),
-        );
+        let in_y = nearest_input_coord(y, inv_scale_y, mode, coord_mode, in_rows, rows);
         for x in 0..cols {
-            let in_x = round_coord(
-                input_coord(x, inv_scale_x, coord_mode, in_cols, cols)
-                    .clamp(0., in_cols as f32 - 1.),
-            );
+            let in_x = nearest_input_coord(x, inv_scale_x, mode, coord_mode, in_cols, cols);
 
             for c in 0..chans {
                 output[[c, y, x]].write(input[[c, in_y, in_x]]);
@@ -262,17 +271,17 @@ pub fn resize_image(input: TensorView, size: [usize; 2]) -> Result<Tensor, OpErr
 }
 
 /// Output size and scale factor for each axis of a resize operation.
-struct ResizeGeometry {
+pub(crate) struct ResizeGeometry {
     /// Size of each axis in the output.
-    sizes: Vec<usize>,
+    pub(crate) sizes: Vec<usize>,
 
     /// `1. / scale` for each axis.
-    inv_scales: Vec<f32>,
+    pub(crate) inv_scales: Vec<f32>,
 }
 
 /// Resolve the target output size, specified as either as scale factors or
 /// fixed sizes, into a fixed size and scale factor.
-fn calc_output_size(
+pub(crate) fn calc_output_size(
     input_shape: &[usize],
     target: ResizeTarget,
 ) -> Result<ResizeGeometry, OpError> {

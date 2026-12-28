@@ -30,7 +30,11 @@ pub enum SplitSizes<'a> {
 
 impl SplitSizes<'_> {
     /// Get the range of indices for each output slice.
-    fn get_ranges(&self, input_shape: &[usize], axis: usize) -> Result<Vec<Range<usize>>, OpError> {
+    pub(crate) fn get_ranges(
+        &self,
+        input_shape: &[usize],
+        axis: usize,
+    ) -> Result<Vec<Range<usize>>, OpError> {
         let axis_size = input_shape[axis];
 
         let outputs = match self {

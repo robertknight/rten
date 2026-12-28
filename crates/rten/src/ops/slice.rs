@@ -26,7 +26,7 @@ macro_rules! check_input {
 /// a Slice operation.
 ///
 /// See https://onnx.ai/onnx/operators/onnx__Slice.html.
-fn slice_ranges(
+pub(crate) fn slice_ranges(
     input_shape: &[usize],
     starts: &NdTensorView<i32, 1>,
     ends: &NdTensorView<i32, 1>,
