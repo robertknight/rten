@@ -10,6 +10,7 @@ typedef unsigned uint;
 typedef const float* Floats;
 typedef const int* Ints;
 typedef float* OutFloats;
+typedef int* OutInts;
 
 // Get the position in the grid of the element to compute.
 //

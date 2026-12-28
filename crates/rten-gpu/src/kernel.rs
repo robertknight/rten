@@ -11,9 +11,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-#[cfg(any(test, feature = "testing"))]
-use rten_tile::InputData;
 use rten_tile::{ElementType, Language, LaunchGrid, Param, Recorder};
+#[cfg(any(test, feature = "testing"))]
+use rten_tile::{InputData, OutputData};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
@@ -81,11 +81,12 @@ impl TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
         let kernel = rten_tile::Kernel::record(|r| op.record(r));
-        let inputs = kernel.input_types().map(|ty| match ty {
+        let types = kernel.input_types().chain([kernel.output_type()]);
+        let dtypes = types.map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
             ElementType::I32 => DataType::Int32,
         });
-        let dtypes = inputs.chain([DataType::Float32]).collect();
+        let dtypes = dtypes.collect();
         let mut definitions = Vec::new();
         K::Params::add_definitions(&mut definitions);
         TileKernel {
@@ -165,12 +166,12 @@ impl TileKernel {
 
     /// Run the kernel on the CPU.
     ///
-    /// The data for each input must have the type returned by [`dtypes`](Self::dtypes).
+    /// The inputs and output must have the types returned by [`dtypes`](Self::dtypes).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn run(
         &self,
         inputs: &[InputData],
-        output: &mut [f32],
+        output: OutputData,
         params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError> {

@@ -82,7 +82,7 @@ impl<'r, const N: usize> Grid<'r, N> {
             outer: known_strides(outer),
             block: block.to_vec(),
         };
-        self.recorder.set_output(name, access);
+        self.recorder.add_output::<f32>(name, access);
         BlockOutput {
             recorder: self.recorder,
             outer: outer.to_vec(),
@@ -450,7 +450,7 @@ mod tests {
                 [[Size::from(rows), Size::from(cols)]],
             );
             let indices = grid.input::<i32>("indices", [0, 1, 0]);
-            let out = grid.output("result", [Size::from(1), cols.into(), 0.into()]);
+            let out = grid.output::<f32>("result", [Size::from(1), cols.into(), 0.into()]);
             grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
         });
         let run = |rows: u32| {

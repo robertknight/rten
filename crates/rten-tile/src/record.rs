@@ -12,10 +12,10 @@ use crate::size::Size;
 
 /// Types of elements in tiles.
 pub trait Element: Copy {
-    /// The type of inputs that contain these elements, if supported.
+    /// The type of buffers that contain these elements, if supported.
     #[doc(hidden)]
     #[allow(private_interfaces)]
-    const INPUT: Option<ElementType> = None;
+    const BUFFER: Option<ElementType> = None;
 
     #[doc(hidden)]
     #[allow(private_interfaces)]
@@ -23,11 +23,11 @@ pub trait Element: Copy {
 }
 
 macro_rules! impl_element {
-    ($type:ty, $variant:ident $(, $input:ident)?) => {
+    ($type:ty, $variant:ident $(, $buffer:ident)?) => {
         impl Element for $type {
             $(
                 #[allow(private_interfaces)]
-                const INPUT: Option<ElementType> = Some(ElementType::$input);
+                const BUFFER: Option<ElementType> = Some(ElementType::$buffer);
             )?
 
             #[allow(private_interfaces)]
@@ -351,7 +351,7 @@ impl Recorder {
             "inputs must be declared outside of loops"
         );
         let mut inputs = self.inputs.borrow_mut();
-        let element = T::INPUT.expect("inputs can't contain this type");
+        let element = T::BUFFER.expect("inputs can't contain this type");
         inputs.push(Buffer {
             name,
             element,
@@ -366,18 +366,26 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn set_output(&self, name: &'static str, access: Access) {
+    pub(crate) fn add_output<T: Element>(
+        &self,
+        name: &'static str,
+        access: Access,
+    ) -> Output<'_, T> {
         assert!(
             self.current_loop.get().is_none(),
             "outputs must be declared outside of loops"
         );
         let previous = self.output.borrow_mut().replace(Buffer {
             name,
-            element: ElementType::F32,
+            element: T::BUFFER.expect("outputs can't contain this type"),
             loads: Loads::None,
             access,
         });
         assert!(previous.is_none(), "kernels can only have one output");
+        Output {
+            recorder: self,
+            element: PhantomData,
+        }
     }
 
     /// Declare that the kernel computes rows of a given length. Each workgroup computes one row.
@@ -544,19 +552,13 @@ impl<'r> Rows<'r> {
     }
 
     /// Declare the output, which is contiguous.
-    pub fn output(self, name: &'static str) -> Output<'r> {
-        self.recorder.set_output(name, self.contiguous_access());
-        Output {
-            recorder: self.recorder,
-        }
+    pub fn output<T: Element>(self, name: &'static str) -> Output<'r, T> {
+        self.recorder.add_output(name, self.contiguous_access())
     }
 
     /// Declare an output that contains one element for each row.
-    pub fn output_value(self, name: &'static str) -> OutputValue<'r> {
-        self.recorder.set_output(name, Access::RowValue);
-        OutputValue {
-            recorder: self.recorder,
-        }
+    pub fn output_value<T: Element>(self, name: &'static str) -> OutputValue<'r, T> {
+        OutputValue(self.recorder.add_output(name, Access::RowValue))
     }
 
     fn reduce(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Tile<'r, f32>) -> Scalar<'r, f32> {
@@ -607,12 +609,13 @@ impl<'r, const N: usize> Grid<'r, N> {
     }
 
     /// Declare the output, given the stride of each dimension.
-    pub fn output(self, name: &'static str, strides: [impl Into<Size>; N]) -> Output<'r> {
+    pub fn output<T: Element>(
+        self,
+        name: &'static str,
+        strides: [impl Into<Size>; N],
+    ) -> Output<'r, T> {
         let strides = strides.map(|stride| stride.into().known()).to_vec();
-        self.recorder.set_output(name, Access::Grid { strides });
-        Output {
-            recorder: self.recorder,
-        }
+        self.recorder.add_output(name, Access::Grid { strides })
     }
 
     /// Call `f` to process each chunk of the grid. This must store a tile in the output.
@@ -668,14 +671,22 @@ impl<'r> InputValue<'r> {
 }
 
 /// An output with the same shape as the workgroup's row or grid.
-#[derive(Copy, Clone)]
-pub struct Output<'r> {
+pub struct Output<'r, T = f32> {
     pub(crate) recorder: &'r Recorder,
+    element: PhantomData<T>,
 }
 
-impl<'r> Output<'r> {
+impl<T> Copy for Output<'_, T> {}
+
+impl<T> Clone for Output<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'r, T> Output<'r, T> {
     /// Store the elements for part of the workgroup's row or grid.
-    pub fn store(&self, chunk: Chunk, tile: impl IntoTile<'r, f32>) {
+    pub fn store(&self, chunk: Chunk, tile: impl IntoTile<'r, T>) {
         let output = self.recorder.output.borrow();
         assert_eq!(
             output.as_ref().and_then(|output| output.access.extent()),
@@ -700,19 +711,18 @@ impl<'r> Output<'r> {
 
 /// An output which contains one element for each row.
 #[derive(Copy, Clone)]
-pub struct OutputValue<'r> {
-    recorder: &'r Recorder,
-}
+pub struct OutputValue<'r, T = f32>(Output<'r, T>);
 
-impl<'r> OutputValue<'r> {
+impl<'r, T> OutputValue<'r, T> {
     /// Store the element for the workgroup's row.
-    pub fn store(&self, value: Scalar<'r, f32>) {
+    pub fn store(&self, value: Scalar<'r, T>) {
+        let recorder = self.0.recorder;
         assert!(
-            self.recorder.current_loop.get().is_none(),
+            recorder.current_loop.get().is_none(),
             "scalars can't be stored inside loops"
         );
-        self.recorder.check_scope(value.id);
-        let previous = self.recorder.row_value.replace(Some(value.id));
+        recorder.check_scope(value.id);
+        let previous = recorder.row_value.replace(Some(value.id));
         assert!(previous.is_none(), "kernels can only store one scalar");
     }
 }
@@ -791,6 +801,11 @@ macro_rules! impl_value {
             /// Convert this to the nearest float.
             pub fn to_f32(self) -> $type<'r, f32> {
                 self.recorder.$create(Op::Unary(UnaryOp::ToFloat, self.id))
+            }
+
+            /// Convert this to a signed integer. Values which are too large wrap.
+            pub fn to_i32(self) -> $type<'r, i32> {
+                self.recorder.$create(Op::Unary(UnaryOp::ToInt, self.id))
             }
         }
 
@@ -1073,7 +1088,7 @@ mod tests {
             Case {
                 kernel: |r| {
                     let grid = r.grid(r.param_array::<3>("shape"));
-                    grid.output("result", r.param_array("strides"));
+                    grid.output::<f32>("result", r.param_array("strides"));
                     r.rows(r.param("row_len"));
                 },
                 expected: "both Grid and Rows",
@@ -1087,7 +1102,8 @@ mod tests {
             },
             Case {
                 kernel: |r| {
-                    r.rows(r.param("row_len")).output_value("result");
+                    let rows = r.rows(r.param("row_len"));
+                    rows.output_value::<f32>("result");
                 },
                 expected: "doesn't store anything",
             },

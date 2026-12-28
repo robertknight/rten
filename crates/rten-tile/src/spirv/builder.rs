@@ -626,6 +626,7 @@ impl Builder {
                 return self.bitcast(x, U32);
             }
             (UnaryOp::ToUint, _) => return self.bitcast(x, U32),
+            (UnaryOp::ToInt, _) => return self.bitcast(x, I32),
             (UnaryOp::Abs, I32) => glsl::S_ABS,
             (UnaryOp::Abs, _) => glsl::F_ABS,
             (UnaryOp::Ceil, _) => glsl::CEIL,

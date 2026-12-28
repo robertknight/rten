@@ -191,10 +191,7 @@ impl<'r> MatrixGrid<'r> {
 
     /// Declare the output, which is contiguous.
     pub fn output(self, name: &'static str) -> Output<'r> {
-        self.recorder.set_output(name, self.contiguous());
-        Output {
-            recorder: self.recorder,
-        }
+        self.recorder.add_output(name, self.contiguous())
     }
 
     fn contiguous(self) -> Access {

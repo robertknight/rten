@@ -156,11 +156,21 @@ impl<'a> Encoder<'a> {
 
     /// Allocate a tensor for the output of an operation, which contains floats.
     ///
+    /// See [`alloc_with_type`](Self::alloc_with_type).
+    pub fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
+        self.alloc_with_type(DataType::Float32, shape)
+    }
+
+    /// Allocate a tensor for the output of an operation.
+    ///
     /// The content is unspecified until an operation writes to it. It can be zeros, or values from
     /// an earlier use of the same memory.
-    pub fn alloc(&mut self, shape: &[usize]) -> Result<Tensor, GpuError> {
+    pub fn alloc_with_type(
+        &mut self,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<Tensor, GpuError> {
         let len = checked_len(shape).ok_or(GpuError::Unsupported("tensor is too large"))?;
-        let dtype = DataType::Float32;
         let buffer = self.pool.alloc(self.device, len * dtype.size())?;
         Ok(Tensor::from_buffer(
             buffer,

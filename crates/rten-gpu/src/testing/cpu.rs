@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use rten_tile::InputData;
+use rten_tile::{InputData, OutputData};
 
 use crate::KernelFormat;
 
@@ -110,12 +110,14 @@ unsafe impl Commands for CpuCommands {
 
         self.timer.begin_command(|| Ok(Instant::now()))?;
         let (output, inputs) = buffers.split_last().expect("kernel should have an output");
+        let (output_dtype, input_dtypes) = kernel.dtypes().split_last().unwrap();
+        let load_data = |slice: &BufferSlice, dtype: &DataType| match dtype {
+            DataType::Float32 => Data::Floats(load(slice).map(f32::from_bits).collect()),
+            DataType::Int32 => Data::Ints(load(slice).map(|x| x as i32).collect()),
+        };
         // Copy the inputs, because the output can overlap them.
-        let inputs: Vec<Data> = (inputs.iter().zip(kernel.dtypes()))
-            .map(|(input, dtype)| match dtype {
-                DataType::Float32 => Data::Floats(load(input).map(f32::from_bits).collect()),
-                DataType::Int32 => Data::Ints(load(input).map(|x| x as i32).collect()),
-            })
+        let inputs: Vec<Data> = (inputs.iter().zip(input_dtypes))
+            .map(|(input, dtype)| load_data(input, dtype))
             .collect();
         let inputs: Vec<InputData> = (inputs.iter())
             .map(|data| match data {
@@ -123,10 +125,18 @@ unsafe impl Commands for CpuCommands {
                 Data::Ints(data) => InputData::I32(data),
             })
             .collect();
-        let mut result: Vec<f32> = load(output).map(f32::from_bits).collect();
-        kernel.run(&inputs, &mut result, params, grid)?;
-        for (element, value) in elements(output).iter().zip(result) {
-            element.store(value.to_bits(), Ordering::Relaxed);
+        let mut result = load_data(output, output_dtype);
+        let result_data = match &mut result {
+            Data::Floats(data) => OutputData::F32(data),
+            Data::Ints(data) => OutputData::I32(data),
+        };
+        kernel.run(&inputs, result_data, params, grid)?;
+        let bits: Vec<u32> = match result {
+            Data::Floats(data) => data.into_iter().map(f32::to_bits).collect(),
+            Data::Ints(data) => data.into_iter().map(|x| x as u32).collect(),
+        };
+        for (element, bits) in elements(output).iter().zip(bits) {
+            element.store(bits, Ordering::Relaxed);
         }
         Ok(())
     }

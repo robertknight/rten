@@ -19,12 +19,12 @@ use crate::size::Size;
 /// and of the names listed here.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Language {
-    /// Requires the `Floats`, `Ints` and `OutFloats` types, and the `WORKGROUP_SIZE` constant.
-    /// SIMD groups must have 32 threads.
+    /// Requires the `Floats`, `Ints`, `OutFloats` and `OutInts` types, and the `WORKGROUP_SIZE`
+    /// constant. SIMD groups must have 32 threads.
     Metal,
 
-    /// Requires the `Floats`, `Ints`, `OutFloats`, `uint` and `Grid` types, and the `grid_position`,
-    /// `subgroup_add` and `subgroup_max` functions.
+    /// Requires the `Floats`, `Ints`, `OutFloats`, `OutInts`, `uint` and `Grid` types, and the
+    /// `grid_position`, `subgroup_add` and `subgroup_max` functions.
     Cuda,
 }
 
@@ -74,7 +74,11 @@ impl Kernel {
                 (buffer_name(input), ty)
             })
             .collect();
-        buffers.push((buffer_name(&self.output), "OutFloats"));
+        let output_type = match self.output.element {
+            ElementType::F32 => "OutFloats",
+            ElementType::I32 => "OutInts",
+        };
+        buffers.push((buffer_name(&self.output), output_type));
         match language {
             Language::Metal => {
                 source += &format!("\nkernel void {name}(\n");
@@ -261,6 +265,7 @@ fn write_unary(op: UnaryOp, x: &str, language: Language) -> String {
         UnaryOp::Tanh => "tanh",
         UnaryOp::ToFloat => "float",
         UnaryOp::ToUint => "uint",
+        UnaryOp::ToInt => "int",
     };
     format!("{function}({})", strip_parens(x))
 }

@@ -45,6 +45,9 @@ pub(crate) enum UnaryOp {
     /// Convert a float or signed integer to an unsigned one. Floats are rounded towards zero.
     /// Negative values wrap.
     ToUint,
+
+    /// Convert an unsigned integer to a signed one. Values which are too large wrap.
+    ToInt,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -640,6 +643,11 @@ impl Kernel {
         self.inputs.iter().map(|input| input.element)
     }
 
+    /// Return the type of elements in the output.
+    pub fn output_type(&self) -> ElementType {
+        self.output.element
+    }
+
     /// Return the shape of the grid that the kernel computes.
     ///
     /// Panics if it computes something else.
@@ -745,6 +753,7 @@ impl Kernel {
             | Op::Reduce(_)
             | Op::ReduceRange(_) => ValueType::F32,
             Op::Unary(UnaryOp::ToUint, _) => ValueType::U32,
+            Op::Unary(UnaryOp::ToInt, _) => ValueType::I32,
             Op::Unary(..) => ValueType::F32,
             Op::Binary(op, x, _) => match op {
                 BinaryOp::Greater | BinaryOp::Less | BinaryOp::Equal | BinaryOp::And => {

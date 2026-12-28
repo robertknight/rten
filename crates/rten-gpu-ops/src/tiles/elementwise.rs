@@ -102,7 +102,7 @@ impl TileOp for Select {
         let cond: Input<i32> = grid.input("cond", r.param_array("cond_strides"));
         let a = grid.input("a", r.param_array("a_strides"));
         let b = grid.input("b", r.param_array("b_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
+        let out = grid.output::<f32>("result", r.param_array("out_strides"));
         grid.for_each(|c| {
             let is_zero = cond.load(c).to_u32().eq(0);
             out.store(c, is_zero.select(b.load(c), a.load(c)));

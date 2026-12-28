@@ -135,10 +135,37 @@ impl InputData<'_> {
     }
 }
 
+/// The elements of an output.
+#[derive(Debug)]
+pub enum OutputData<'a> {
+    F32(&'a mut [f32]),
+    I32(&'a mut [i32]),
+}
+
+impl OutputData<'_> {
+    fn len(&self) -> usize {
+        match self {
+            OutputData::F32(data) => data.len(),
+            OutputData::I32(data) => data.len(),
+        }
+    }
+
+    /// Replace an element.
+    ///
+    /// Panics if `value` has the wrong type.
+    fn store(&mut self, index: usize, value: Literal) {
+        match (self, value) {
+            (OutputData::F32(data), Literal::F32(value)) => data[index] = value,
+            (OutputData::I32(data), Literal::I32(value)) => data[index] = value,
+            (_, value) => panic!("value {value:?} has a different type than the output"),
+        }
+    }
+}
+
 /// Inputs and outputs of a kernel.
 pub struct Buffers<'a> {
     inputs: Vec<(&'a str, InputData<'a>)>,
-    output: (&'a str, &'a mut [f32]),
+    output: (&'a str, OutputData<'a>),
 }
 
 impl<'a> Buffers<'a> {
@@ -149,14 +176,14 @@ impl<'a> Buffers<'a> {
         let inputs = inputs.into_iter();
         Buffers::with_types(
             inputs.map(|(name, data)| (name, InputData::F32(data))),
-            output,
+            (output.0, OutputData::F32(output.1)),
         )
     }
 
-    /// Create buffers from inputs which can have different types.
+    /// Create buffers which can have different types.
     pub fn with_types(
         inputs: impl IntoIterator<Item = (&'a str, InputData<'a>)>,
-        output: (&'a str, &'a mut [f32]),
+        output: (&'a str, OutputData<'a>),
     ) -> Buffers<'a> {
         Buffers {
             inputs: inputs.into_iter().collect(),
@@ -550,7 +577,11 @@ impl Kernel {
                 }
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let output = &mut *buffers.output.1;
+        let output = &mut buffers.output.1;
+        match (&output, self.output.element) {
+            (OutputData::F32(_), ElementType::F32) | (OutputData::I32(_), ElementType::I32) => {}
+            _ => return Err(format!("output {} has wrong type", self.output.name)),
+        }
         let buffer_lens = inputs.iter().map(|data| data.len()).chain([output.len()]);
         self.check_launch(params, buffer_lens, grid)?;
         if grid.is_empty() {
@@ -695,7 +726,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Compute one row or matrix, or the whole grid.
-    fn run_row(&mut self, output: &mut [f32], row: u32) {
+    fn run_row(&mut self, output: &mut OutputData, row: u32) {
         for index in 0..self.row_values.len() {
             let id = self.row_values[index];
             self.values[id] = Some(match self.kernel.values[id].op {
@@ -718,12 +749,12 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let Some(id) = self.kernel.row_value {
-            output[row as usize] = f32_value(&self.values, id);
+            output.store(row as usize, self.values[id].unwrap());
         }
     }
 
     /// Run a loop and return its result, which is not meaningful if it doesn't have one.
-    fn run_loop(&mut self, index: usize, output: &mut [f32]) -> f32 {
+    fn run_loop(&mut self, index: usize, output: &mut OutputData) -> f32 {
         let kernel = self.kernel;
         let info = &kernel.loops[index];
         // The result of loops which aren't reductions is not used.
@@ -763,7 +794,7 @@ impl<'a> Interpreter<'a> {
                                 self.element_index(&kernel.output.access, strides, position)
                             }
                         };
-                        output[index] = f32_value(values, *value);
+                        output.store(index, values[*value].unwrap());
                     }
                 }
                 LoopBody::Operand(_) | LoopBody::Softmax { .. } => {
@@ -887,6 +918,7 @@ impl<'a> Interpreter<'a> {
                 Some(Literal::I32(x)) => x as u32,
                 _ => f32_value(values, x) as i32 as u32,
             }),
+            Op::Unary(UnaryOp::ToInt, x) => Literal::I32(u32_value(values, x) as i32),
             Op::Unary(op, x) => {
                 let x = f32_value(values, x);
                 Literal::F32(match op {
@@ -899,7 +931,7 @@ impl<'a> Interpreter<'a> {
                     UnaryOp::Round => x.round_ties_even(),
                     UnaryOp::Sqrt => x.sqrt(),
                     UnaryOp::Tanh => x.tanh(),
-                    UnaryOp::ToFloat | UnaryOp::ToUint => unreachable!(),
+                    UnaryOp::ToFloat | UnaryOp::ToUint | UnaryOp::ToInt => unreachable!(),
                 })
             }
             Op::Binary(op, x, y) => match (values[x].unwrap(), values[y].unwrap()) {
@@ -1070,8 +1102,31 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::LaunchGrid;
-    use crate::Kernel;
+    use super::{Buffers, InputData, LaunchGrid, OutputData};
+    use crate::{Kernel, Size};
+
+    #[test]
+    fn test_int_output() {
+        let kernel = Kernel::record(|r| {
+            let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+            let a = grid.input("a", [1, 0, 0]);
+            let out = grid.output("result", [1, 0, 0]);
+            grid.for_each(|c| out.store(c, a.load(c).gt(0.0).select(1, -1)));
+        });
+        let run = |output: OutputData| {
+            let inputs = [("a", InputData::F32(&[1., -2., 3.]))];
+            let mut buffers = Buffers::with_types(inputs, ("result", output));
+            let grid = LaunchGrid::Elements([3, 1, 1]);
+            kernel.run(&[("", &[][..])], &mut buffers, grid, 2)
+        };
+
+        let mut ints = [0; 3];
+        run(OutputData::I32(&mut ints)).unwrap();
+        assert_eq!(ints, [1, -1, 1]);
+
+        let err = run(OutputData::F32(&mut [0.; 3])).unwrap_err();
+        assert!(err.contains("result has wrong type"), "{err}");
+    }
 
     #[test]
     fn test_check_grid_launch() {
@@ -1140,7 +1195,7 @@ mod tests {
         ];
         let kernel = Kernel::record(|r| {
             let grid = r.grid(r.param_array::<4>("shape"));
-            let a = grid.input("a", r.param_array("a_strides"));
+            let a = grid.input::<f32>("a", r.param_array("a_strides"));
             let out = grid.output("result", r.param_array("out_strides"));
             grid.for_each(|c| out.store(c, a.load(c)));
         });
