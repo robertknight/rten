@@ -34,6 +34,14 @@ params! {
         pub value: f32,
     }
 
+    pub(crate) struct BatchNormParams {
+        pub channels: u32,
+
+        /// Number of elements in each channel.
+        pub channel_len: u32,
+        pub epsilon: f32,
+    }
+
     pub(crate) struct GatherParams {
         /// Number of elements in each entry that is selected.
         pub entry_len: u32,
@@ -123,6 +131,31 @@ impl TileOp for Fill {
         let out = grid.output("result", [1, 0, 0]);
         let value = r.float_param(r.param("value"));
         grid.for_each(|c| out.store(c, value));
+    }
+}
+
+/// Normalize each channel of an `[N, C, ...]` tensor, given its mean and variance.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BatchNorm;
+
+impl TileOp for BatchNorm {
+    const NAME: &'static str = "batch_norm";
+    type Params = BatchNormParams;
+
+    fn record(&self, r: &Recorder) {
+        let (channels, channel_len) = (r.param("channels"), r.param("channel_len"));
+        let grid = r.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
+        let strides = [1.into(), channel_len.into(), channel_len * channels];
+        let a = grid.input("a", strides);
+        // These have one element for each channel.
+        let [scale, bias, mean, variance] =
+            ["scale", "bias", "mean", "variance"].map(|name| grid.input(name, [0, 1, 0]));
+        let out = grid.output("result", strides);
+        let epsilon = r.float_param(r.param("epsilon"));
+        grid.for_each(|c| {
+            let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
+            out.store(c, (a.load(c) - mean.load(c)) * multiplier + bias.load(c));
+        });
     }
 }
 

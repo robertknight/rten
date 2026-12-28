@@ -8,10 +8,10 @@ use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
-    ArgMax, Col2Im, Compare, Convert, ElementwiseParams, Fill, FillParams, Gather, GatherParams,
-    GridSample, GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Logical, Pool,
-    Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectParams, Softmax, SoftmaxParams,
-    Unary,
+    ArgMax, BatchNorm, BatchNormParams, Col2Im, Compare, Convert, ElementwiseParams, Fill,
+    FillParams, Gather, GatherParams, GridSample, GridSampleParams, GruParams, GruStep, LayerNorm,
+    LayerNormParams, Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams,
+    Select, SelectParams, Softmax, SoftmaxParams, Unary,
 };
 
 /// Maximum number of dimensions in elementwise operations.
@@ -40,11 +40,31 @@ pub enum ReduceOp {
     /// Square root of the sum of squares.
     L2,
     Max,
+    Min,
+    Product,
+    /// Sum of absolute values.
+    L1,
+    SumSquare,
+    /// Logarithm of the sum.
+    LogSum,
+    /// Logarithm of the sum of exponentials.
+    LogSumExp,
 }
 
 impl ReduceOp {
     #[cfg(test)]
-    pub(crate) const ALL: [ReduceOp; 4] = [Self::Mean, Self::Sum, Self::L2, Self::Max];
+    pub(crate) const ALL: [ReduceOp; 10] = [
+        Self::Mean,
+        Self::Sum,
+        Self::L2,
+        Self::Max,
+        Self::Min,
+        Self::Product,
+        Self::L1,
+        Self::SumSquare,
+        Self::LogSum,
+        Self::LogSumExp,
+    ];
 }
 
 /// How a sliding window is moved over the last two dimensions of an input.
@@ -207,6 +227,18 @@ pub(crate) fn binary_params(
         args: [0.; N_ARGS],
     };
     Ok((params, elementwise_grid(&shape)))
+}
+
+/// Return the parameters and grid for an operation on rows of length `row_len`.
+fn reduce_params(outer_shape: &[usize], row_len: usize) -> Result<(ReduceParams, Grid), GpuError> {
+    let params = ReduceParams {
+        row_len: to_u32(row_len)?,
+    };
+    let grid = Grid::Rows {
+        count: outer_shape.iter().product(),
+        row_len,
+    };
+    Ok((params, grid))
 }
 
 /// Return the parameters and grid for computing `softmax(a + bias)`.
@@ -789,6 +821,56 @@ impl OpEncoder<'_> {
         self.normalize(op, a, a.ndim() - 2, channels, params, epsilon)
     }
 
+    /// Normalize each channel of a tensor with shape `[N, C, ...]` using a known mean and variance,
+    /// then multiply by a scale and add a bias.
+    ///
+    /// `weights` contains the scale, bias, mean and variance, which have an element for each
+    /// channel.
+    pub fn batch_norm(
+        &mut self,
+        a: &Tensor,
+        weights: [&Tensor; 4],
+        epsilon: f32,
+    ) -> Result<Tensor, GpuError> {
+        let &[batch, channels, ref channel_shape @ ..] = a.shape() else {
+            return Err(GpuError::InvalidArgument("input has too few dimensions"));
+        };
+        if weights.iter().any(|x| x.shape() != [channels]) {
+            return Err(GpuError::InvalidArgument(
+                "batch norm weights have wrong shape",
+            ));
+        }
+        let [scale, bias, mean, variance] = weights;
+        let a = self.contiguous(a)?;
+        let scale = self.contiguous(scale)?;
+        let bias = self.contiguous(bias)?;
+        let mean = self.contiguous(mean)?;
+        let variance = self.contiguous(variance)?;
+        let out = self.alloc(a.shape())?;
+        let channel_len = channel_shape.iter().product();
+        let params = BatchNormParams {
+            channels: to_u32(channels)?,
+            channel_len: to_u32(channel_len)?,
+            epsilon,
+        };
+        let grid = Grid::Elements([channel_len, channels, batch]);
+        let inputs = [&a, &scale, &bias, &mean, &variance];
+        self.dispatch(&BatchNorm, &inputs, &out, &params, grid)?;
+        Ok(out)
+    }
+
+    /// Divide each vector in the last dimension by its L2 norm, or its L1 norm if `l1` is true.
+    ///
+    /// Vectors whose norm is zero are set to zero.
+    pub fn lp_norm(&mut self, a: &Tensor, l1: bool) -> Result<Tensor, GpuError> {
+        let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
+        let (params, grid) = reduce_params(outer_shape, last_dim[0])?;
+        let a = self.contiguous(a)?;
+        let out = self.alloc(a.shape())?;
+        self.dispatch(&LpNorm { l1 }, &[&a], &out, &params, grid)?;
+        Ok(out)
+    }
+
     /// Normalize the last `n_dims` dimensions.
     ///
     /// The scale and bias must be contiguous and have the size that `op` requires. `channels`
@@ -827,31 +909,27 @@ impl OpEncoder<'_> {
 
     /// Reduce the last `n_dims` dimensions to one value, and remove them.
     ///
-    /// If these dimensions are empty, the values are zero for [`ReduceOp::Sum`] and
-    /// [`ReduceOp::L2`], and unspecified for other operations.
+    /// If these dimensions are empty, the values are zero for [`ReduceOp::Sum`],
+    /// [`ReduceOp::SumSquare`] and norms, one for [`ReduceOp::Product`], and unspecified for other
+    /// operations.
     ///
     /// Fails if `n_dims` exceeds the number of dimensions.
     pub fn reduce(&mut self, op: ReduceOp, a: &Tensor, n_dims: usize) -> Result<Tensor, GpuError> {
         let a = self.contiguous(a)?;
         let (outer_shape, reduced_shape) = split_last_dims(a.shape(), n_dims)?;
         let out = self.alloc(outer_shape)?;
-        let row_len = reduced_shape.iter().product();
-        let params = ReduceParams {
-            row_len: to_u32(row_len)?,
-        };
-        let grid = Grid::Rows {
-            count: out.len(),
-            row_len,
-        };
+        let (params, grid) = reduce_params(outer_shape, reduced_shape.iter().product())?;
         self.dispatch(&Reduce { op }, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 
     /// Return the position of the first maximum in the last dimension, and remove this dimension.
     ///
+    /// If `min` is true, this returns the position of the first minimum instead.
+    ///
     /// The result contains integers. It is unspecified where the input contains NaNs. Fails if the
     /// last dimension is empty.
-    pub fn arg_max(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
+    pub fn arg_max(&mut self, a: &Tensor, min: bool) -> Result<Tensor, GpuError> {
         let a = self.contiguous(a)?;
         let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
         let row_len = last_dim[0];
@@ -862,14 +940,8 @@ impl OpEncoder<'_> {
             return Err(GpuError::Unsupported("tensor is too large"));
         }
         let out = self.alloc_with_type(DataType::Int32, outer_shape)?;
-        let params = ReduceParams {
-            row_len: to_u32(row_len)?,
-        };
-        let grid = Grid::Rows {
-            count: out.len(),
-            row_len,
-        };
-        self.dispatch(&ArgMax, &[&a], &out, &params, grid)?;
+        let (params, grid) = reduce_params(outer_shape, row_len)?;
+        self.dispatch(&ArgMax { min }, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 

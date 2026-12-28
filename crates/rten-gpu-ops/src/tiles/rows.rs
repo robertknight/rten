@@ -47,26 +47,39 @@ impl TileOp for Reduce {
         let out = rows.output_value("result");
 
         let sum = || rows.sum(|c| a.load(c));
+        let sum_squares = || {
+            rows.sum(|c| {
+                let x = a.load(c);
+                x * x
+            })
+        };
         out.store(match self.op {
             ReduceOp::Sum => sum(),
             ReduceOp::Mean => sum() / r.size_value(row_len).to_f32(),
-            ReduceOp::L2 => {
-                let sum = rows.sum(|c| {
-                    let x = a.load(c);
-                    x * x
-                });
-                sum.sqrt()
-            }
+            ReduceOp::L2 => sum_squares().sqrt(),
             ReduceOp::Max => rows.max(|c| a.load(c)),
+            ReduceOp::Min => -rows.max(|c| -a.load(c)),
+            ReduceOp::Product => rows.product(|c| a.load(c)),
+            ReduceOp::L1 => rows.sum(|c| a.load(c).abs()),
+            ReduceOp::SumSquare => sum_squares(),
+            ReduceOp::LogSum => sum().ln(),
+            ReduceOp::LogSumExp => {
+                // Subtract the highest value to avoid overflow.
+                let highest = rows.max(|c| a.load(c));
+                rows.sum(|c| (a.load(c) - highest).exp()).ln() + highest
+            }
         });
     }
 }
 
-/// Find the position of the first maximum in each row.
+/// Find the position of the first maximum or minimum in each row.
 ///
 /// The result is not specified for rows which contain NaNs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ArgMax;
+pub(crate) struct ArgMax {
+    /// Find the minimum instead of the maximum.
+    pub min: bool,
+}
 
 impl TileOp for ArgMax {
     const NAME: &'static str = "arg_max";
@@ -79,11 +92,45 @@ impl TileOp for ArgMax {
         let a = rows.input("a");
         let out = rows.output_value("result");
 
-        // The highest value is at least `f32::MIN`, so replace negative infinities in order to find
-        // it in rows which only contain these.
-        let load = |c| a.load(c).max(f32::MIN);
+        // The minimum is the maximum after negating values. The highest value is at least
+        // `f32::MIN`, so replace negative infinities in order to find it in rows which only contain
+        // these.
+        let load = |c| {
+            let x = a.load(c);
+            let x = if self.min { -x } else { x };
+            x.max(f32::MIN)
+        };
         let highest = rows.max(load);
         out.store(rows.find(|c| load(c).eq(highest)).to_i32());
+    }
+}
+
+/// Divide each row by its L1 or L2 norm. Rows whose norm is zero are set to zero.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LpNorm {
+    /// Use the L1 norm instead of the L2 norm.
+    pub l1: bool,
+}
+
+impl TileOp for LpNorm {
+    const NAME: &'static str = "lp_norm";
+    type Params = ReduceParams;
+
+    fn record(&self, r: &Recorder) {
+        let rows = r.rows(r.param("row_len"));
+        let a = rows.input("a");
+        let out = rows.output("result");
+        let norm = if self.l1 {
+            rows.sum(|c| a.load(c).abs())
+        } else {
+            let sum_squares = rows.sum(|c| {
+                let x = a.load(c);
+                x * x
+            });
+            sum_squares.sqrt()
+        };
+        let scale = norm.gt(0.0).select(1.0 / norm, 0.0);
+        rows.for_each(|c| out.store(c, a.load(c) * scale));
     }
 }
 
@@ -343,7 +390,7 @@ mod tests {
             [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
             [NEG_INF; 5],
         ];
-        let kernel = Kernel::record(|r| ArgMax.record(r));
+        let kernel = Kernel::record(|r| ArgMax { min: false }.record(r));
         for lanes in [1, 2, 32] {
             let mut result = [-1; 4];
             let mut buffers = Buffers::with_types(

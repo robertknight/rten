@@ -24,7 +24,8 @@ pub enum Language {
     Metal,
 
     /// Requires the `Floats`, `Ints`, `OutFloats`, `OutInts`, `uint` and `Grid` types, and the
-    /// `grid_position`, `subgroup_add`, `subgroup_max` and `subgroup_min` functions.
+    /// `grid_position`, `subgroup_add`, `subgroup_mul`, `subgroup_max` and `subgroup_min`
+    /// functions.
     Cuda,
 }
 
@@ -159,6 +160,7 @@ impl Kernel {
 fn reduce_name(op: ReduceOp) -> &'static str {
     match op {
         ReduceOp::Sum => "group_sum",
+        ReduceOp::Product => "group_product",
         ReduceOp::Max => "group_max",
         ReduceOp::Min => "group_min",
     }
@@ -167,7 +169,7 @@ fn reduce_name(op: ReduceOp) -> &'static str {
 /// Return the type of values in a reduction.
 fn reduce_type(op: ReduceOp) -> &'static str {
     match op {
-        ReduceOp::Sum | ReduceOp::Max => "float",
+        ReduceOp::Sum | ReduceOp::Product | ReduceOp::Max => "float",
         ReduceOp::Min => "uint",
     }
 }
@@ -175,7 +177,7 @@ fn reduce_type(op: ReduceOp) -> &'static str {
 /// Return the name of the shared array which contains a value for each subgroup.
 fn partial_name(op: ReduceOp) -> &'static str {
     match op {
-        ReduceOp::Sum | ReduceOp::Max => "partial",
+        ReduceOp::Sum | ReduceOp::Product | ReduceOp::Max => "partial",
         ReduceOp::Min => "partial_uints",
     }
 }
@@ -184,6 +186,7 @@ fn partial_name(op: ReduceOp) -> &'static str {
 fn write_combine(op: ReduceOp, x: &str, y: &str, language: Language) -> String {
     match op {
         ReduceOp::Sum => write_binary(BinaryOp::Add, x, y, language),
+        ReduceOp::Product => write_binary(BinaryOp::Mul, x, y, language),
         ReduceOp::Max => write_binary(BinaryOp::Max, x, y, language),
         // `BinaryOp::Min` is for floats.
         ReduceOp::Min => format!("min({}, {})", strip_parens(x), strip_parens(y)),
@@ -199,9 +202,11 @@ fn reduce_function(op: ReduceOp, language: Language) -> String {
     let combined = strip_parens(&combined);
     let subgroup_op = match (op, language) {
         (ReduceOp::Sum, Language::Metal) => "simd_sum",
+        (ReduceOp::Product, Language::Metal) => "simd_product",
         (ReduceOp::Max, Language::Metal) => "simd_max",
         (ReduceOp::Min, Language::Metal) => "simd_min",
         (ReduceOp::Sum, Language::Cuda) => "subgroup_add",
+        (ReduceOp::Product, Language::Cuda) => "subgroup_mul",
         (ReduceOp::Max, Language::Cuda) => "subgroup_max",
         (ReduceOp::Min, Language::Cuda) => "subgroup_min",
     };

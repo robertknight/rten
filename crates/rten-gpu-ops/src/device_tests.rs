@@ -716,7 +716,7 @@ fn test_arg_max() {
 
         let a = device.tensor(&data, &[n_rows, len]).unwrap();
         let result: Vec<i32> = eval_with_type(device, |enc| {
-            let result = enc.arg_max(&a)?;
+            let result = enc.arg_max(&a, false)?;
             assert_eq!(result.dtype(), DataType::Int32);
             assert_eq!(result.shape(), [n_rows]);
             Ok(result)
@@ -725,13 +725,18 @@ fn test_arg_max() {
         let expected = positions.into_iter().chain([len - 1, 0]);
         let expected: Vec<i32> = expected.map(|position| position as i32).collect();
         assert_eq!(result, expected, "length {len}");
+
+        let negated: Vec<f32> = data.iter().map(|x| -x).collect();
+        let a = device.tensor(&negated, &[n_rows, len]).unwrap();
+        let result: Vec<i32> = eval_with_type(device, |enc| enc.arg_max(&a, true)).unwrap();
+        assert_eq!(result, expected, "minimum, length {len}");
     }
 
     for shape in [&[2, 0][..], &[]] {
         let a = device
             .tensor(&vec![0.; shape.iter().product()], shape)
             .unwrap();
-        let result = eval_with_type::<i32>(device, |enc| enc.arg_max(&a));
+        let result = eval_with_type::<i32>(device, |enc| enc.arg_max(&a, false));
         assert!(result.is_err(), "{shape:?}");
     }
 }
@@ -812,6 +817,57 @@ fn test_int_outputs() {
     assert!(result.is_err());
 }
 
+#[test]
+fn test_batch_norm() {
+    let device = device();
+    let data = values(2 * 3 * 4, 1);
+    let a = device.tensor(&data, &[2, 3, 4]).unwrap();
+    let [scale, bias, mean, variance] = [
+        [1., 2., 3f32],
+        [0.5, -0.5, 1.],
+        [0.1, 0.2, 0.3],
+        [0.5, 1., 2.],
+    ];
+    let weights = [scale, bias, mean, variance].map(|x| device.tensor(&x, &[3]).unwrap());
+    let epsilon = 0.01;
+    let result = eval(device, |enc| {
+        enc.batch_norm(&a, weights.each_ref(), epsilon)
+    });
+    let expected: Vec<f32> = (data.iter().enumerate())
+        .map(|(i, x)| {
+            let channel = i / 4 % 3;
+            let std_dev = (variance[channel] + epsilon).sqrt();
+            (x - mean[channel]) / std_dev * scale[channel] + bias[channel]
+        })
+        .collect();
+    check_values("batch_norm", &result.unwrap(), &expected);
+}
+
+#[test]
+fn test_lp_norm() {
+    let device = device();
+    for len in [1, 70, 3000] {
+        let mut data = values(len * 3, 1);
+        data[len..len * 2].fill(0.);
+        let a = device.tensor(&data, &[3, len]).unwrap();
+        for l1 in [false, true] {
+            let result = eval(device, |enc| enc.lp_norm(&a, l1)).unwrap();
+            let expected: Vec<f32> = (data.chunks(len))
+                .flat_map(|row| {
+                    let norm: f32 = if l1 {
+                        row.iter().map(|x| x.abs()).sum()
+                    } else {
+                        row.iter().map(|x| x * x).sum::<f32>().sqrt()
+                    };
+                    row.iter()
+                        .map(move |x| if norm == 0. { 0. } else { x / norm })
+                })
+                .collect();
+            check_values("lp_norm", &result, &expected);
+        }
+    }
+}
+
 enum RowOp {
     Reduce(ReduceOp),
     LayerNorm(LayerNorm),
@@ -831,6 +887,10 @@ fn check_rows(device: &dyn Device, len: usize, op: RowOp) {
         let expected: Vec<f64> = data.chunks(len).flat_map(compute_row).collect();
         assert_eq!(actual.len(), expected.len());
         for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            // The logarithm of a negative sum is NaN.
+            if expected.is_nan() && actual.is_nan() {
+                continue;
+            }
             // Rounding errors in sums increase with the length.
             let tolerance = (1e-5 + 1e-8 * len as f64) * expected.abs().max(1.);
             assert!(
@@ -851,6 +911,12 @@ fn check_rows(device: &dyn Device, len: usize, op: RowOp) {
                     ReduceOp::Sum => row.iter().sum(),
                     ReduceOp::L2 => square(row).iter().sum::<f64>().sqrt(),
                     ReduceOp::Max => row.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    ReduceOp::Min => row.iter().copied().fold(f64::INFINITY, f64::min),
+                    ReduceOp::Product => row.iter().product(),
+                    ReduceOp::L1 => row.iter().map(|x| x.abs()).sum(),
+                    ReduceOp::SumSquare => square(row).iter().sum(),
+                    ReduceOp::LogSum => row.iter().sum::<f64>().ln(),
+                    ReduceOp::LogSumExp => row.iter().map(|x| x.exp()).sum::<f64>().ln(),
                 }]
             });
         }

@@ -270,6 +270,11 @@ pub fn op_cases() -> Vec<Case> {
         };
     }
     reduce_case!(ReduceSum);
+    reduce_case!(ReduceMin);
+    reduce_case!(ReduceL1);
+    reduce_case!(ReduceProd);
+    reduce_case!(ReduceSumSquare);
+    reduce_case!(ReduceLogSumExp);
     reduce_case!(ReduceL2);
     reduce_case!(ReduceMax);
     unary_case!(ops::ArgMax {
@@ -279,6 +284,10 @@ pub fn op_cases() -> Vec<Case> {
     unary_case!(ops::ArgMax {
         axis: 0,
         keep_dims: true
+    });
+    unary_case!(ops::ArgMin {
+        axis: 0,
+        keep_dims: false
     });
 
     add_case(
@@ -301,6 +310,10 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
+    for p in [1, 2] {
+        let op = ops::LpNormalization { axis: 1, p };
+        add_case("LpNormalization", &[&b], &[b.unary(op)]);
+    }
     add_case(
         "Gemm",
         &[&a],
@@ -527,6 +540,26 @@ pub fn op_cases() -> Vec<Case> {
         "GlobalAveragePool",
         &[&a],
         &[image.unary(ops::GlobalAveragePool {})],
+    );
+
+    add_case(
+        "GlobalMaxPool",
+        &[&a],
+        &[image.unary(ops::GlobalMaxPool {})],
+    );
+    add_case(
+        "BatchNormalization",
+        &[&a],
+        &[image.apply(
+            ops::BatchNormalization { epsilon: 1e-5 },
+            &[
+                floats(&[4]),
+                floats(&[4]),
+                floats(&[4]),
+                Expr::constant(Tensor::from(vec![0.5f32, 1., 2., 3.])),
+            ],
+            &[OutputMeta::NoMeta],
+        )],
     );
 
     add_case(

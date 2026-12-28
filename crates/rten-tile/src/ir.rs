@@ -82,6 +82,9 @@ pub(crate) enum ReduceOp {
     /// Sum of floats.
     Sum,
 
+    /// Product of floats.
+    Product,
+
     /// Maximum of floats.
     Max,
 
@@ -94,6 +97,7 @@ impl ReduceOp {
     pub fn identity(self) -> Literal {
         match self {
             Self::Sum => Literal::F32(0.),
+            Self::Product => Literal::F32(1.),
             Self::Max => Literal::F32(f32::MIN),
             Self::Min => Literal::U32(u32::MAX),
         }
@@ -105,6 +109,7 @@ impl ReduceOp {
     pub fn combine(self, a: Literal, b: Literal) -> Literal {
         match (self, a, b) {
             (Self::Sum, Literal::F32(a), Literal::F32(b)) => Literal::F32(a + b),
+            (Self::Product, Literal::F32(a), Literal::F32(b)) => Literal::F32(a * b),
             (Self::Max, Literal::F32(a), Literal::F32(b)) => Literal::F32(a.max(b)),
             (Self::Min, Literal::U32(a), Literal::U32(b)) => Literal::U32(a.min(b)),
             _ => panic!("invalid operands for {self:?}: {a:?} and {b:?}"),

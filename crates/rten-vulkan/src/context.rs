@@ -12,7 +12,7 @@ use rten_gpu::{Buffer, GpuError};
 pub const MAX_PUSH_CONSTANTS: usize = 256;
 
 /// Maximum number of buffers used by a kernel.
-pub const MAX_BUFFERS: usize = 5;
+pub const MAX_BUFFERS: usize = 6;
 
 /// Maximum number of invocations in each workgroup, and the maximum size of the memory that they
 /// share.

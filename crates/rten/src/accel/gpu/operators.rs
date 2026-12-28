@@ -333,6 +333,17 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
             )*
         };
     }
+    macro_rules! reduce_op {
+        ($op:expr, $reduce_op:expr) => {
+            reduce(
+                $reduce_op,
+                &$op.axes,
+                $op.keep_dims,
+                $op.noop_with_empty_axes,
+                node,
+            )
+        };
+    }
 
     match_op! {
         // Unary operators
@@ -431,7 +442,8 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         },
         Conv(op) => conv(op, node),
         ConvTranspose(op) => conv_transpose(op, node),
-        GlobalAveragePool(_) => global_average_pool(node),
+        GlobalAveragePool(_) => global_pool(ReduceOp::Mean, node),
+        GlobalMaxPool(_) => global_pool(ReduceOp::Max, node),
         GridSample(op) => grid_sample(op.align_corners, node),
         MaxPool(op) => {
             pool(PoolOp::Max, &op.kernel_size, &op.padding, &op.strides, op.ceil_mode, node)
@@ -442,26 +454,27 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
 
         // Normalization
         AddSoftmax(op) => softmax(-1, op.flush_nans_to_zero, true, node),
+        BatchNormalization(op) => batch_norm(op.epsilon, node),
         InstanceNormalization(op) => instance_norm(op, node),
         LayerNormalization(op) => layer_norm(op.axis, op.epsilon, false, node),
         LogSoftmax(op) => log_softmax(op.axis, node),
+        LpNormalization(op) => lp_norm(op, node),
         RMSNormalization(op) => layer_norm(op.axis, op.epsilon, true, node),
         Softmax(op) => softmax(op.axis, op.flush_nans_to_zero, false, node),
 
         // Reduction
-        ArgMax(op) => arg_max(op, node),
-        ReduceL2(op) => {
-            reduce(ReduceOp::L2, &op.axes, op.keep_dims, op.noop_with_empty_axes, node)
-        },
-        ReduceMax(op) => {
-            reduce(ReduceOp::Max, &op.axes, op.keep_dims, op.noop_with_empty_axes, node)
-        },
-        ReduceMean(op) => {
-            reduce(ReduceOp::Mean, &op.axes, op.keep_dims, op.noop_with_empty_axes, node)
-        },
-        ReduceSum(op) => {
-            reduce(ReduceOp::Sum, &op.axes, op.keep_dims, op.noop_with_empty_axes, node)
-        },
+        ArgMax(op) => arg_max(op.axis, op.keep_dims, false, node),
+        ArgMin(op) => arg_max(op.axis, op.keep_dims, true, node),
+        ReduceL1(op) => reduce_op!(op, ReduceOp::L1),
+        ReduceL2(op) => reduce_op!(op, ReduceOp::L2),
+        ReduceLogSum(op) => reduce_op!(op, ReduceOp::LogSum),
+        ReduceLogSumExp(op) => reduce_op!(op, ReduceOp::LogSumExp),
+        ReduceMax(op) => reduce_op!(op, ReduceOp::Max),
+        ReduceMean(op) => reduce_op!(op, ReduceOp::Mean),
+        ReduceMin(op) => reduce_op!(op, ReduceOp::Min),
+        ReduceProd(op) => reduce_op!(op, ReduceOp::Product),
+        ReduceSum(op) => reduce_op!(op, ReduceOp::Sum),
+        ReduceSumSquare(op) => reduce_op!(op, ReduceOp::SumSquare),
 
         // Layout and indexing
         Concat(op) => concat(op, node),
@@ -896,7 +909,8 @@ fn pool(
     }))
 }
 
-fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
+/// Reduce all dimensions except the first two.
+fn global_pool(op: ReduceOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.tensor(x);
@@ -904,7 +918,7 @@ fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
             .ndim()
             .checked_sub(2)
             .ok_or_else(|| RunOpError::unsupported("input has too few dimensions"))?;
-        let result = encoder.reduce(ReduceOp::Mean, x, n_dims)?;
+        let result = encoder.reduce(op, x, n_dims)?;
         Ok((0..n_dims).try_fold(result, |result, _| result.unsqueeze(2))?)
     }))
 }
@@ -1022,6 +1036,36 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
     }))
 }
 
+fn batch_norm(epsilon: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
+    if node.n_outputs != 1 {
+        return unsupported("training mode is not supported");
+    }
+    let x = node.float(0)?;
+    let weights = [
+        node.float(1)?,
+        node.float(2)?,
+        node.float(3)?,
+        node.float(4)?,
+    ];
+    Ok(one_output(move |inputs, encoder| {
+        let weights = weights.map(|weights| inputs.tensor(weights));
+        Ok(encoder.batch_norm(inputs.tensor(x), weights, epsilon)?)
+    }))
+}
+
+fn lp_norm(op: &ops::LpNormalization, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let l1 = match op.p {
+        1 => true,
+        2 => false,
+        _ => return unsupported("`p` is not 1 or 2"),
+    };
+    let x = node.float(0)?;
+    let axis = op.axis;
+    Ok(one_output(move |inputs, encoder| {
+        encode_with_last_axis(inputs.tensor(x), axis, |x| encoder.lp_norm(x, l1))
+    }))
+}
+
 fn reduce(
     op: ReduceOp,
     axes: &Option<Vec<i32>>,
@@ -1060,9 +1104,9 @@ fn reduce(
     }))
 }
 
-fn arg_max(op: &ops::ArgMax, node: &mut OpBuilder) -> Result<EncodeFn> {
+/// Find the position of the maximum, or the minimum if `min` is true.
+fn arg_max(axis: isize, keep_dims: bool, min: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
-    let &ops::ArgMax { axis, keep_dims } = op;
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.tensor(x);
         let axis = ops::resolve_axis(x.ndim(), axis)?;
@@ -1070,7 +1114,7 @@ fn arg_max(op: &ops::ArgMax, node: &mut OpBuilder) -> Result<EncodeFn> {
             .filter(|dim| *dim != axis)
             .chain([axis])
             .collect();
-        let result = encoder.arg_max(&x.permute(&perm)?)?;
+        let result = encoder.arg_max(&x.permute(&perm)?, min)?;
         Ok(if keep_dims {
             result.unsqueeze(axis)?
         } else {

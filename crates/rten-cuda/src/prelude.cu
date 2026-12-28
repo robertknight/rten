@@ -32,6 +32,12 @@ __device__ float subgroup_add(float value) {
     }
     return value;
 }
+__device__ float subgroup_mul(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value *= __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
 __device__ float subgroup_max(float value) {
     for (int offset = 16; offset > 0; offset /= 2) {
         value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));

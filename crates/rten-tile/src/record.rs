@@ -585,6 +585,11 @@ impl<'r> Rows<'r> {
         self.reduce(ReduceOp::Sum, f)
     }
 
+    /// Return the product of the values that `f` returns for each element in the row.
+    pub fn product(self, f: impl FnOnce(Chunk) -> Tile<'r, f32>) -> Scalar<'r, f32> {
+        self.reduce(ReduceOp::Product, f)
+    }
+
     /// Return the maximum of the values that `f` returns for each element in the row.
     ///
     /// The result is at least `f32::MIN`, even if the row is empty or all values are negative

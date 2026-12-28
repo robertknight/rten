@@ -209,7 +209,7 @@ impl<'a> Encoder<'a> {
         inputs: &[&'t Tensor],
         output: &'t Tensor,
         dtypes: impl IntoIterator<Item = DataType>,
-    ) -> Result<SmallVec<BufferSlice<'t>, 5>, GpuError> {
+    ) -> Result<SmallVec<BufferSlice<'t>, 6>, GpuError> {
         let tensors = || inputs.iter().copied().chain([output]);
         for (tensor, dtype) in tensors().zip(dtypes) {
             self.check_tensor(tensor, dtype)?;

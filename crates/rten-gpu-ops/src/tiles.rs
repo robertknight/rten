@@ -12,7 +12,8 @@ mod winograd;
 
 pub(crate) use convert::{Compare, Convert, Logical};
 pub(crate) use elementwise::{
-    Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams, Select, SelectParams, Unary,
+    BatchNorm, BatchNormParams, Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams,
+    Select, SelectParams, Unary,
 };
 pub(crate) use gru::{GruParams, GruStep};
 pub(crate) use images::{
@@ -24,7 +25,7 @@ pub(crate) use matmul::{
     TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
 };
 pub(crate) use rows::{
-    ArgMax, LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams,
+    ArgMax, LayerNorm, LayerNormParams, LpNorm, Reduce, ReduceParams, Softmax, SoftmaxParams,
 };
 #[cfg(test)]
 pub(crate) use variants::tile_kernel_variants;
