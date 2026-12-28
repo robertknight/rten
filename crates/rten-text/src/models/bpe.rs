@@ -359,7 +359,8 @@ impl Bpe {
             let ch_str = ch.encode_utf8(&mut ch_buf);
             if let Some(id) = vocab.get(ch_str).copied() {
                 byte_to_token_id[i] = id;
-            } else {
+            } else if !matches!(i, 0xc0 | 0xc1 | 0xf5..) {
+                // Allow entries to be missing for bytes which never occur in UTF-8.
                 return Err(BpeError::MissingVocabEntry(ch_str.to_string()));
             }
         }
@@ -509,9 +510,30 @@ mod tests {
     use rten_testing::TestCases;
     use rustc_hash::FxHashMap;
 
-    use super::{Bpe, BpeOptions, EncodedBytes, merge_pairs_from_lines};
+    use super::{Bpe, BpeError, BpeOptions, EncodedBytes, merge_pairs_from_lines};
     use crate::pre_tokenizers::Split;
     use crate::tokenizer::{TokenId, Tokenizer};
+
+    #[test]
+    fn test_missing_byte_in_vocab() {
+        let new_bpe = |missing: &[u8]| {
+            let chars = super::byte_to_char();
+            let vocab = (0..=255u8)
+                .filter(|byte| !missing.contains(byte))
+                .map(|byte| (chars[byte as usize].to_string(), byte as TokenId))
+                .collect();
+            Bpe::new(BpeOptions {
+                vocab: Some(vocab),
+                ..Default::default()
+            })
+        };
+        // These bytes don't occur in UTF-8.
+        assert!(new_bpe(&[0xc0, 0xc1, 0xf5, 0xff]).is_ok());
+        assert!(matches!(
+            new_bpe(&[0xc2]),
+            Err(BpeError::MissingVocabEntry(_))
+        ));
+    }
 
     // The first ~25 lines of the merge list from GPT 2.
     const MINI_GPT2: &str = "
