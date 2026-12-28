@@ -17,6 +17,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | [rten-shape-inference](rten-shape-inference/) | Shape inference for ONNX graphs |
 | [rten-simd](rten-simd/) | Portable SIMD for stable Rust |
 | [rten-tensor](rten-tensor/) | N-dimensional tensor library |
+| [rten-tile](rten-tile/) | Portable library for writing GPU kernels using tiles |
 | [rten-vecmath](rten-vecmath/) | SIMD-vectorized implementations of math functions used in ML models |
 | [rten-bench](rten-bench/) | Benchmarking utilities for RTen development |
 | [rten-testing](rten-testing/) | Testing utilities for RTen development |

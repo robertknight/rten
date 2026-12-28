@@ -20,6 +20,7 @@ members = [
   "crates/rten-simd",
   "crates/rten-tensor",
   "crates/rten-text",
+  "crates/rten-tile",
   "crates/rten-vecmath",
 
   # Example crates. These are not published.
