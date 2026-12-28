@@ -9,9 +9,9 @@ use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
     ArgMax, BatchNorm, BatchNormParams, Col2Im, Compare, Convert, ElementwiseParams, Fill,
-    FillParams, Gather, GatherParams, GridSample, GridSampleParams, GruParams, GruStep, LayerNorm,
-    LayerNormParams, Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams,
-    Select, SelectParams, Softmax, SoftmaxParams, Unary,
+    FillParams, Gather, GatherParams, GridSample, GridSampleParams, LayerNorm, LayerNormParams,
+    Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectParams,
+    Softmax, SoftmaxParams, Unary,
 };
 
 /// Maximum number of dimensions in elementwise operations.
@@ -81,14 +81,6 @@ pub struct Window {
 
     /// Size of the output.
     pub out_size: [usize; 2],
-}
-
-/// Order in which a recurrent operation processes a sequence.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum Direction {
-    Forward,
-    Reverse,
-    Bidirectional,
 }
 
 /// Height and width of the tiles that each thread computes in depthwise convolutions.
@@ -562,7 +554,7 @@ impl OpEncoder<'_> {
     }
 
     /// Create a tensor where every element is `value`.
-    fn fill(&mut self, shape: &[usize], value: f32) -> Result<Tensor, GpuError> {
+    pub(crate) fn fill(&mut self, shape: &[usize], value: f32) -> Result<Tensor, GpuError> {
         let out = self.alloc(shape)?;
         self.dispatch(
             &Fill,
@@ -1056,7 +1048,7 @@ impl OpEncoder<'_> {
     /// Set `out` to `a @ b * alpha + bias`.
     ///
     /// `out` and `bias` must be contiguous. `bias` must have the expected length.
-    fn matmul_into(
+    pub(crate) fn matmul_into(
         &mut self,
         a: &Tensor,
         b: &Tensor,
@@ -1273,114 +1265,6 @@ impl OpEncoder<'_> {
             Grid::Elements([out_w, out_h, batch * out_channels]),
         )?;
         Ok(out)
-    }
-
-    /// Apply a Gated Recurrent Unit (GRU) to an `[S, N, I]` sequence.
-    ///
-    /// Returns the hidden state for each item in the sequence, as an `[S, D, N, H]` tensor,
-    /// and the final state for each direction, as a `[D, N, H]` tensor. Fails if the sequence
-    /// is empty.
-    ///
-    /// `D` is the number of directions. `weights` is a `[D, 3H, I]` tensor and
-    /// `recurrent_weights` is a `[D, 3H, H]` tensor, which contain weights for the update,
-    /// reset and hidden gates. `bias` is a `[D, 6H]` tensor containing the input biases for
-    /// these gates, followed by the recurrent ones. `initial_hidden` is a `[D, N, H]` tensor.
-    ///
-    /// The reset gate is applied after multiplying by the recurrent weights. This is the
-    /// same as ONNX's `GRU` operator when `linear_before_reset` is true.
-    pub fn gru(
-        &mut self,
-        direction: Direction,
-        a: &Tensor,
-        weights: &Tensor,
-        recurrent_weights: &Tensor,
-        bias: Option<&Tensor>,
-        initial_hidden: Option<&Tensor>,
-    ) -> Result<[Tensor; 2], GpuError> {
-        let (&[seq_len, batch, input_size], &[n_dirs, gates_size, hidden_size]) =
-            (a.shape(), recurrent_weights.shape())
-        else {
-            return Err(GpuError::InvalidArgument("GRU inputs are not 3D"));
-        };
-        let reverse_dirs = match direction {
-            Direction::Forward => 0b0,
-            Direction::Reverse => 0b1,
-            Direction::Bidirectional => 0b10,
-        };
-        let expected_dirs = if direction == Direction::Bidirectional {
-            2
-        } else {
-            1
-        };
-        if n_dirs != expected_dirs
-            || gates_size != hidden_size * 3
-            || weights.shape() != [n_dirs, gates_size, input_size]
-            || bias.is_some_and(|bias| bias.shape() != [n_dirs, hidden_size * 6])
-            || initial_hidden.is_some_and(|hidden| hidden.shape() != [n_dirs, batch, hidden_size])
-        {
-            return Err(GpuError::InvalidArgument("GRU shapes don't match"));
-        }
-        if seq_len == 0 {
-            return Err(GpuError::Unsupported("sequence is empty"));
-        }
-
-        // Multiply the inputs for all steps by the weights.
-        let a = self.reshape(a, &[1, seq_len * batch, input_size])?;
-        let mut from_input = self.matmul(&a, &weights.permute(&[0, 2, 1])?, 1.)?;
-        if let Some(bias) = bias {
-            let bias = bias.split_dim(1, &[2, gates_size])?;
-            from_input = self.concat(&[from_input, bias], 1)?;
-        }
-
-        let gru_step = GruStep {
-            has_bias: bias.is_some(),
-        };
-
-        let recurrent_weights = self.contiguous(&recurrent_weights.permute(&[0, 2, 1])?)?;
-        let mut state = match initial_hidden {
-            Some(hidden) => self.contiguous(hidden)?,
-            None => self.fill(&[n_dirs, batch, hidden_size], 0.)?,
-        };
-        let from_state = self.alloc(&[n_dirs, batch, gates_size])?;
-
-        // States in the order that they are computed. This is the reverse of the output's
-        // order for one of the directions.
-        let states = self.alloc(&[seq_len, n_dirs, batch, hidden_size])?;
-        for step in 0..seq_len {
-            self.matmul_into(&state, &recurrent_weights, &from_state, 1., None)?;
-            let next_state = states.slice(0, step, step + 1)?.squeeze(0)?;
-            let params = GruParams {
-                seq_len: to_u32(seq_len)?,
-                batch: to_u32(batch)?,
-                hidden_size: to_u32(hidden_size)?,
-                step: to_u32(step)?,
-                reverse_dirs,
-            };
-            self.dispatch(
-                &gru_step,
-                &[&from_input, &from_state, &state],
-                &next_state,
-                &params,
-                Grid::Elements([hidden_size, batch, n_dirs]),
-            )?;
-            state = next_state;
-        }
-
-        if direction == Direction::Forward {
-            return Ok([states, state]);
-        }
-        let last = i32::try_from(seq_len - 1)
-            .map_err(|_| GpuError::Unsupported("sequence is too long"))?;
-        let reversed: Vec<i32> = (0..=last).rev().collect();
-        let backward = states.slice(1, n_dirs - 1, n_dirs)?;
-        let backward = self.gather(&backward, 0, &reversed, &[seq_len])?;
-        let hidden_seq = if direction == Direction::Bidirectional {
-            let forward = states.slice(1, 0, 1)?;
-            self.concat(&[forward, backward], 1)?
-        } else {
-            backward
-        };
-        Ok([hidden_seq, state])
     }
 
     /// Apply pooling to the last two dimensions of an `[N, C, H, W]` input.

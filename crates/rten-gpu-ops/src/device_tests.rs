@@ -16,8 +16,8 @@ use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, tile_kernel_variants};
 use crate::{
-    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp,
-    Window,
+    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, RecurrentInputs, ReduceOp,
+    ResizeAxis, UnaryOp, Window,
 };
 
 /// Connect to the device to test.
@@ -1676,7 +1676,7 @@ fn check_softmax(device: &dyn Device, len: usize) {
 
 /// Test recurrent operations.
 #[test]
-fn test_gru() {
+fn test_recurrent() {
     let device = device();
     let (seq_len, batch, input_size, hidden_size) = (6, 3, 5, 70);
     let input = values(seq_len * batch * input_size, 1);
@@ -1684,89 +1684,175 @@ fn test_gru() {
         .tensor(&input, &[seq_len, batch, input_size])
         .unwrap();
 
-    let cases = [
-        (Direction::Forward, &[false][..], false, false),
-        (Direction::Forward, &[false], true, true),
-        (Direction::Reverse, &[true], true, false),
-        (Direction::Bidirectional, &[false, true], true, true),
-    ];
-    for_each_parallel(cases, |(direction, reverse, use_bias, use_initial)| {
-        let n_dirs = reverse.len();
-        // Weights are scaled so that gates aren't saturated.
-        let param = |shape: &[usize], seed| {
-            let mut data = values(shape.iter().product(), seed);
-            data.iter_mut().for_each(|x| *x *= 0.1);
-            let tensor = device.tensor(&data, shape).unwrap();
-            (data, tensor)
-        };
-        let (w_data, w) = param(&[n_dirs, 3 * hidden_size, input_size], 2);
-        let (r_data, r) = param(&[n_dirs, 3 * hidden_size, hidden_size], 3);
-        let (b_data, b) = param(&[n_dirs, 6 * hidden_size], 4);
-        let (h_data, h) = param(&[n_dirs, batch, hidden_size], 5);
-        let result = eval(device, |enc| {
-            let bias = use_bias.then_some(&b);
-            let [hidden_seq, last_hidden] =
-                enc.gru(direction, &x, &w, &r, bias, use_initial.then_some(&h))?;
-            // Check that the last state matches the sequence.
-            let last: Vec<Tensor> = reverse
-                .iter()
-                .enumerate()
-                .map(|(dir, reverse)| {
-                    let step = if *reverse { 0 } else { seq_len - 1 };
-                    let state = hidden_seq.slice(0, step, step + 1)?.squeeze(0)?;
-                    state.slice(0, dir, dir + 1)
-                })
-                .collect::<Result<_, _>>()?;
-            let last = enc.concat(&last, 0)?;
-            let diff = enc.binary(BinaryOp::Sub, &last, &last_hidden)?;
-            let mut diffs: Vec<f32> = Vec::new();
-            enc.read(&diff, &mut diffs)?;
-            assert_eq!(diffs, vec![0.; last_hidden.len()]);
-            Ok(hidden_seq)
-        })
-        .unwrap();
+    let cases = [false, true].into_iter().flat_map(|lstm| {
+        [
+            (Direction::Forward, &[false][..], false, false),
+            (Direction::Forward, &[false], true, true),
+            (Direction::Reverse, &[true], true, false),
+            (Direction::Bidirectional, &[false, true], true, true),
+        ]
+        .map(|case| (lstm, case))
+    });
+    for_each_parallel(
+        cases,
+        |(lstm, (direction, reverse, use_bias, use_initial))| {
+            let n_gates = if lstm { 4 } else { 3 };
+            let n_dirs = reverse.len();
+            // Weights are scaled so that gates aren't saturated.
+            let param = |shape: &[usize], seed| {
+                let mut data = values(shape.iter().product(), seed);
+                data.iter_mut().for_each(|x| *x *= 0.1);
+                let tensor = device.tensor(&data, shape).unwrap();
+                (data, tensor)
+            };
+            let (w_data, w) = param(&[n_dirs, n_gates * hidden_size, input_size], 2);
+            let (r_data, r) = param(&[n_dirs, n_gates * hidden_size, hidden_size], 3);
+            let (b_data, b) = param(&[n_dirs, 2 * n_gates * hidden_size], 4);
+            let (h_data, h) = param(&[n_dirs, batch, hidden_size], 5);
+            let (c_data, c) = param(&[n_dirs, batch, hidden_size], 6);
+            let last_cell = Mutex::new(Vec::new());
+            let result = eval(device, |enc| {
+                let inputs = RecurrentInputs {
+                    direction,
+                    input: &x,
+                    weights: &w,
+                    recurrent_weights: &r,
+                    bias: use_bias.then_some(&b),
+                    initial_hidden: use_initial.then_some(&h),
+                };
+                let [hidden_seq, last_hidden] = if lstm {
+                    let [hidden_seq, last_hidden, cell] =
+                        enc.lstm(inputs, use_initial.then_some(&c))?;
+                    enc.read(&cell, &mut last_cell.lock().unwrap())?;
+                    [hidden_seq, last_hidden]
+                } else {
+                    enc.gru(inputs)?
+                };
+                // Check that the last state matches the sequence.
+                let last: Vec<Tensor> = reverse
+                    .iter()
+                    .enumerate()
+                    .map(|(dir, reverse)| {
+                        let step = if *reverse { 0 } else { seq_len - 1 };
+                        let state = hidden_seq.slice(0, step, step + 1)?.squeeze(0)?;
+                        state.slice(0, dir, dir + 1)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let last = enc.concat(&last, 0)?;
+                let diff = enc.binary(BinaryOp::Sub, &last, &last_hidden)?;
+                let mut diffs: Vec<f32> = Vec::new();
+                enc.read(&diff, &mut diffs)?;
+                assert_eq!(diffs, vec![0.; last_hidden.len()]);
+                Ok(hidden_seq)
+            })
+            .unwrap();
 
-        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
-        let sigmoid = |x: f32| 1. / (1. + (-x).exp());
-        let mut expected = vec![0.; seq_len * n_dirs * batch * hidden_size];
-        for (dir, reverse) in reverse.iter().enumerate() {
-            for item in 0..batch {
-                let mut state = vec![0.; hidden_size];
-                if use_initial {
-                    let start = (dir * batch + item) * hidden_size;
-                    state.copy_from_slice(&h_data[start..][..hidden_size]);
-                }
-                for step in 0..seq_len {
-                    let time = if *reverse { seq_len - 1 - step } else { step };
-                    let x = &input[(time * batch + item) * input_size..][..input_size];
-                    let next = (0..hidden_size).map(|i| {
-                        // Compute the terms from the input and previous state.
-                        let gate = |gate: usize| {
-                            let row = (dir * 3 + gate) * hidden_size + i;
-                            let mut from_x = dot(x, &w_data[row * input_size..]);
-                            let mut from_state = dot(&state, &r_data[row * hidden_size..]);
-                            if use_bias {
-                                let row = (dir * 6 + gate) * hidden_size + i;
-                                from_x += b_data[row];
-                                from_state += b_data[row + 3 * hidden_size];
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+            let mut expected_cell = Vec::new();
+            let mut expected = vec![0.; seq_len * n_dirs * batch * hidden_size];
+            for (dir, reverse) in reverse.iter().enumerate() {
+                for item in 0..batch {
+                    let mut state = vec![0.; hidden_size];
+                    let mut cell = vec![0.; hidden_size];
+                    if use_initial {
+                        let start = (dir * batch + item) * hidden_size;
+                        state.copy_from_slice(&h_data[start..][..hidden_size]);
+                        cell.copy_from_slice(&c_data[start..][..hidden_size]);
+                    }
+                    for step in 0..seq_len {
+                        let time = if *reverse { seq_len - 1 - step } else { step };
+                        let x = &input[(time * batch + item) * input_size..][..input_size];
+                        let next = (0..hidden_size).map(|i| {
+                            // Compute the terms from the input and previous state.
+                            let gate = |gate: usize| {
+                                let row = (dir * n_gates + gate) * hidden_size + i;
+                                let mut from_x = dot(x, &w_data[row * input_size..]);
+                                let mut from_state = dot(&state, &r_data[row * hidden_size..]);
+                                if use_bias {
+                                    let row = (dir * 2 * n_gates + gate) * hidden_size + i;
+                                    from_x += b_data[row];
+                                    from_state += b_data[row + n_gates * hidden_size];
+                                }
+                                (from_x, from_state)
+                            };
+                            if lstm {
+                                let [input, output, forget, candidate] =
+                                    [0, 1, 2, 3].map(|index| {
+                                        let (from_x, from_state) = gate(index);
+                                        from_x + from_state
+                                    });
+                                let next_cell =
+                                    sigmoid(forget) * cell[i] + sigmoid(input) * candidate.tanh();
+                                return (sigmoid(output) * next_cell.tanh(), next_cell);
                             }
-                            (from_x, from_state)
-                        };
-                        let update = gate(0);
-                        let update = sigmoid(update.0 + update.1);
-                        let reset = gate(1);
-                        let reset = sigmoid(reset.0 + reset.1);
-                        let candidate = gate(2);
-                        let candidate = (candidate.0 + reset * candidate.1).tanh();
-                        (1. - update) * candidate + update * state[i]
-                    });
-                    state = next.collect();
-                    let start = ((time * n_dirs + dir) * batch + item) * hidden_size;
-                    expected[start..][..hidden_size].copy_from_slice(&state);
+                            let update = gate(0);
+                            let update = sigmoid(update.0 + update.1);
+                            let reset = gate(1);
+                            let reset = sigmoid(reset.0 + reset.1);
+                            let candidate = gate(2);
+                            let candidate = (candidate.0 + reset * candidate.1).tanh();
+                            ((1. - update) * candidate + update * state[i], 0.)
+                        });
+                        (state, cell) = next.collect();
+                        let start = ((time * n_dirs + dir) * batch + item) * hidden_size;
+                        expected[start..][..hidden_size].copy_from_slice(&state);
+                    }
+                    expected_cell.extend(cell);
                 }
             }
+            assert!(max_diff(&result, &expected) < 1e-5);
+            if lstm {
+                assert!(max_diff(&last_cell.into_inner().unwrap(), &expected_cell) < 1e-5);
+            }
+        },
+    );
+}
+
+/// Test finding the largest or smallest elements.
+#[test]
+fn test_top_k() {
+    let device = device();
+    let sizes = [(1, 1), (2, 1), (3, 3), (8, 5), (13, 13), (100, 7)];
+    let cases = sizes
+        .into_iter()
+        .flat_map(|(size, k)| [false, true].map(|largest| (size, k, largest)));
+    for_each_parallel(cases, |(size, k, largest)| {
+        let rows = 3;
+        // Round values so that some are equal. Adding zero removes negative zeros.
+        let mut data = values(rows * size, 1);
+        data.iter_mut().for_each(|x| *x = (*x * 4.).round() + 0.);
+        // Use an input which is not contiguous.
+        let transposed: Vec<f32> = (0..rows * size)
+            .map(|i| data[(i % rows) * size + i / rows])
+            .collect();
+        let a = device.tensor(&transposed, &[size, rows]).unwrap();
+        let a = a.permute(&[1, 0]).unwrap();
+
+        let values = eval(device, |enc| Ok(enc.top_k(&a, k, largest)?[0].clone())).unwrap();
+        let indices =
+            eval_with_type::<i32>(device, |enc| Ok(enc.top_k(&a, k, largest)?[1].clone())).unwrap();
+
+        let mut expected_indices = Vec::new();
+        for row in data.chunks(size) {
+            let mut order: Vec<usize> = (0..size).collect();
+            // This is a stable sort, so equal elements are sorted by their index.
+            order.sort_by(|&i, &j| {
+                let order = row[i].total_cmp(&row[j]);
+                if largest { order.reverse() } else { order }
+            });
+            expected_indices.extend(order[..k].iter().map(|i| *i as i32));
         }
-        assert!(max_diff(&result, &expected) < 1e-5);
+        let expected: Vec<f32> = expected_indices
+            .iter()
+            .enumerate()
+            .map(|(i, index)| data[i / k * size + *index as usize])
+            .collect();
+        assert_eq!(
+            indices, expected_indices,
+            "size {size} k {k} largest {largest}"
+        );
+        assert_eq!(values, expected, "size {size} k {k} largest {largest}");
     });
 }
 

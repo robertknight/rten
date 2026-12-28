@@ -2,11 +2,12 @@
 
 mod convert;
 mod elementwise;
-mod gru;
 mod images;
 mod matmul;
 mod positions;
+mod recurrent;
 mod rows;
+mod sort;
 #[cfg(test)]
 mod variants;
 mod winograd;
@@ -16,7 +17,6 @@ pub(crate) use elementwise::{
     BatchNorm, BatchNormParams, Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams,
     Select, SelectParams, Unary,
 };
-pub(crate) use gru::{GruParams, GruStep};
 pub(crate) use images::{
     Col2Im, DepthwiseConv, DepthwiseConvParams, GridSample, GridSampleParams, Im2Col, Pool,
     ResizeLinear, ResizeParams,
@@ -29,9 +29,11 @@ pub(crate) use positions::{
     DiagonalParams, Eye, GatherElements, GatherElementsParams, OneHot, OneHotParams, Range,
     RangeParams, ReverseSequence, ReverseSequenceParams, Triangle,
 };
+pub(crate) use recurrent::{GRU_GATES, GruStep, LSTM_GATES, LstmStep, RecurrentParams};
 pub(crate) use rows::{
     ArgMax, LayerNorm, LayerNormParams, LpNorm, Reduce, ReduceParams, Softmax, SoftmaxParams,
 };
+pub(crate) use sort::{Sort, SortParams, SortStep};
 #[cfg(test)]
 pub(crate) use variants::tile_kernel_variants;
 pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};

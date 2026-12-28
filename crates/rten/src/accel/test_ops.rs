@@ -515,6 +515,20 @@ pub fn op_cases() -> Vec<Case> {
         };
         let output = b.apply(op, &params, &[OutputMeta::NoMeta, OutputMeta::NoMeta]);
         add_case("GRU", &[&b], &[output.output(0), output.output(1)]);
+
+        let mut params = vec![
+            floats(&[n_dirs, hidden_size * 4, N_COLS / 2]),
+            floats(&[n_dirs, hidden_size * 4, hidden_size]),
+        ];
+        if has_bias {
+            params.push(floats(&[n_dirs, hidden_size * 8]));
+        }
+        let op = ops::LSTM {
+            direction,
+            hidden_size,
+        };
+        let output = b.apply(op, &params, &[const { OutputMeta::NoMeta }; 3]);
+        add_case("LSTM", &[&b], &[0, 1, 2].map(|i| output.output(i)));
     }
 
     for ceil_mode in [false, true] {
@@ -988,6 +1002,23 @@ fn indexing_op_cases() -> Vec<Case> {
             "ReverseSequence",
             &[transposed.binary(op, constant_ints(lengths))],
         );
+    }
+
+    for (axis, largest, k) in [(None, true, 5), (Some(1), false, 3), (Some(-1), true, 8)] {
+        let op = ops::TopK {
+            axis,
+            largest,
+            sorted: true,
+        };
+        let output = images.apply(
+            op,
+            &[constant_ints(&[if axis == Some(1) { 2 } else { k }])],
+            &[
+                dynamic_output(DataType::Float, 4),
+                dynamic_output(DataType::Int32, 4),
+            ],
+        );
+        cases.add("TopK", &[output.output(0), output.output(1)]);
     }
 
     cases.cases

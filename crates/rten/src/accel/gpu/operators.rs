@@ -9,8 +9,8 @@ use std::borrow::Cow;
 
 use rten_gpu::{DataType as GpuDataType, Element as GpuElement, GpuError, Tensor as GpuTensor};
 use rten_gpu_ops::{
-    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp,
-    Window,
+    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, RecurrentInputs, ReduceOp,
+    ResizeAxis, UnaryOp, Window,
 };
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
@@ -490,6 +490,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
 
         // Recurrent operators
         GRU(op) => gru(op, node),
+        LSTM(op) => lstm(op, node),
 
         // Normalization
         AddSoftmax(op) => softmax(-1, op.flush_nans_to_zero, true, node),
@@ -514,6 +515,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         ReduceProd(op) => reduce_op!(op, ReduceOp::Product),
         ReduceSum(op) => reduce_op!(op, ReduceOp::Sum),
         ReduceSumSquare(op) => reduce_op!(op, ReduceOp::SumSquare),
+        TopK(op) => top_k(op, node),
 
         // Generators
         ConstantOfShape(op) => constant_of_shape(op.value, node),
@@ -973,30 +975,63 @@ fn global_pool(op: ReduceOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     }))
 }
 
+/// Inputs of a recurrent operator.
+struct RecurrentNode {
+    direction: Direction,
+    input: TensorInput,
+    weights: TensorInput,
+    recurrent_weights: TensorInput,
+    bias: Option<TensorInput>,
+    initial_hidden: Option<TensorInput>,
+}
+
+impl RecurrentNode {
+    fn new(direction: ops::Direction, node: &mut OpBuilder) -> Result<RecurrentNode> {
+        if node.has_input(4) {
+            return unsupported("sequence lengths are not supported");
+        }
+        Ok(RecurrentNode {
+            direction: match direction {
+                ops::Direction::Forward => Direction::Forward,
+                ops::Direction::Reverse => Direction::Reverse,
+                ops::Direction::Bidirectional => Direction::Bidirectional,
+            },
+            input: node.float(0)?,
+            weights: node.float(1)?,
+            recurrent_weights: node.float(2)?,
+            bias: node.optional_float(3)?,
+            initial_hidden: node.optional_float(5)?,
+        })
+    }
+
+    fn inputs<'a>(&self, inputs: &'a InputValues) -> RecurrentInputs<'a> {
+        RecurrentInputs {
+            direction: self.direction,
+            input: inputs.tensor(self.input),
+            weights: inputs.tensor(self.weights),
+            recurrent_weights: inputs.tensor(self.recurrent_weights),
+            bias: self.bias.map(|bias| inputs.tensor(bias)),
+            initial_hidden: self.initial_hidden.map(|hidden| inputs.tensor(hidden)),
+        }
+    }
+}
+
 fn gru(op: &ops::GRU, node: &mut OpBuilder) -> Result<EncodeFn> {
     if !op.linear_before_reset {
         return unsupported("`linear_before_reset=0` is not supported");
     }
-    if node.has_input(4) {
-        return unsupported("sequence lengths are not supported");
-    }
-    let (x, weights, recurrent_weights) = (node.float(0)?, node.float(1)?, node.float(2)?);
-    let (bias, initial_hidden) = (node.optional_float(3)?, node.optional_float(5)?);
-    let direction = match op.direction {
-        ops::Direction::Forward => Direction::Forward,
-        ops::Direction::Reverse => Direction::Reverse,
-        ops::Direction::Bidirectional => Direction::Bidirectional,
-    };
+    let gru = RecurrentNode::new(op.direction, node)?;
     Ok(Box::new(move |inputs, encoder| {
-        let outputs = encoder.gru(
-            direction,
-            inputs.tensor(x),
-            inputs.tensor(weights),
-            inputs.tensor(recurrent_weights),
-            bias.map(|bias| inputs.tensor(bias)),
-            initial_hidden.map(|hidden| inputs.tensor(hidden)),
-        )?;
-        Ok(outputs.into())
+        Ok(encoder.gru(gru.inputs(inputs))?.into())
+    }))
+}
+
+fn lstm(op: &ops::LSTM, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let lstm = RecurrentNode::new(op.direction, node)?;
+    let initial_cell = node.optional_float(6)?;
+    Ok(Box::new(move |inputs, encoder| {
+        let initial_cell = initial_cell.map(|cell| inputs.tensor(cell));
+        Ok(encoder.lstm(lstm.inputs(inputs), initial_cell)?.into())
     }))
 }
 
@@ -1170,6 +1205,21 @@ fn arg_max(axis: isize, keep_dims: bool, min: bool, node: &mut OpBuilder) -> Res
         } else {
             result
         })
+    }))
+}
+
+fn top_k(op: &ops::TopK, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, k) = (node.float(0)?, node.int(1)?);
+    let (axis, largest) = (op.axis.unwrap_or(-1), op.largest);
+    Ok(Box::new(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let k = usize::try_from(inputs.int_scalar(&k)?)
+            .map_err(|_| RunOpError::unsupported("`k` is negative"))?;
+        let axis = ops::resolve_axis(x.ndim(), axis)?;
+        let mut perm: Vec<usize> = (0..x.ndim()).collect();
+        perm.swap(axis, x.ndim() - 1);
+        let [values, indices] = encoder.top_k(&x.permute(&perm)?, k, largest)?;
+        Ok(vec![values.permute(&perm)?, indices.permute(&perm)?])
     }))
 }
 

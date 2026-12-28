@@ -7,10 +7,10 @@ use rten_gpu::{TileKernel, TileOp, tile_kernel};
 use super::matmul::AttentionTile;
 use super::{
     ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, Eye, Fill,
-    Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical, LpNorm, MatMulOutput,
-    OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear, ReverseSequence, Select, Softmax,
-    TileMatMul, TileSize, TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WinogradInput,
-    WinogradOutput, WinogradWeights, all_flags,
+    Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical, LpNorm, LstmStep,
+    MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear, ReverseSequence, Select,
+    Softmax, Sort, TileMatMul, TileSize, TiledAttention, TiledConv, TiledMatMul, Triangle, Unary,
+    WinogradInput, WinogradOutput, WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -65,6 +65,9 @@ pub(crate) fn tile_kernel_variants(
         &mut kernels,
         [false, true].map(|has_bias| GruStep { has_bias }),
     );
+    let lstm_steps = all_flags().map(|[has_bias, hidden]| LstmStep { has_bias, hidden });
+    add(&mut kernels, lstm_steps);
+    add(&mut kernels, Sort::all());
 
     add(&mut kernels, [Im2Col]);
     add(
