@@ -9,9 +9,12 @@ mod matrix;
 
 use crate::ir::{
     Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, Literal, LoopBody, Op, Param,
-    ReduceOp, Stride, UnaryOp, ValueId, ValueType,
+    ReduceOp, SUBGROUP_SIZE, Stride, UnaryOp, ValueId, ValueType,
 };
 use crate::size::Size;
+
+/// Maximum number of subgroups in a workgroup, for kernels which process rows.
+const MAX_SUBGROUPS: usize = 32;
 
 /// Languages that kernels can be translated to.
 ///
@@ -20,7 +23,7 @@ use crate::size::Size;
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Language {
     /// Requires the `Floats`, `Ints`, `OutFloats` and `OutInts` types, and the `WORKGROUP_SIZE`
-    /// constant. SIMD groups must have 32 threads.
+    /// constant. SIMD groups must have 32 threads for kernels which compute matrices.
     Metal,
 
     /// Requires the `Floats`, `Ints`, `OutFloats`, `OutInts`, `uint` and `Grid` types, and the
@@ -56,7 +59,11 @@ impl Kernel {
         // Shared arrays which contain a value for each subgroup.
         let mut partial_arrays: Vec<String> = Vec::new();
         for op in &reductions {
-            let array = format!("{} {}[32];", reduce_type(*op), partial_name(*op));
+            let array = format!(
+                "{} {}[{MAX_SUBGROUPS}];",
+                reduce_type(*op),
+                partial_name(*op)
+            );
             if !partial_arrays.contains(&array) {
                 partial_arrays.push(array);
             }
@@ -95,24 +102,27 @@ impl Kernel {
                 }
                 let binding = buffers.len();
                 source += &format!("    constant {params_type}& params [[buffer({binding})]],\n");
-                source += match self.kind {
-                    Kind::Matrices(_) => {
+                source += &match self.kind {
+                    // Don't use `thread_index_in_threadgroup`, as kernels rely on threads with
+                    // consecutive indices being in the same subgroup.
+                    Kind::Matrices(_) => format!(
                         "    uint3 tile [[threadgroup_position_in_grid]],
     uint subgroup [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
-) {
-    const uint thread_index = subgroup * 32u + lane;\n"
+) {{
+    const uint thread_index = subgroup * {SUBGROUP_SIZE}u + lane;\n"
+                    ),
+                    Kind::Grid { .. } => {
+                        "    uint3 pos [[thread_position_in_grid]]\n) {\n".to_string()
                     }
-                    Kind::Grid { .. } => "    uint3 pos [[thread_position_in_grid]]\n) {\n",
-                    Kind::Rows => {
-                        "    uint3 workgroup [[threadgroup_position_in_grid]],
+                    Kind::Rows => "    uint3 workgroup [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint subgroup [[simdgroup_index_in_threadgroup]],
+    uint n_subgroups [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint row = workgroup.x;
-    const uint n_subgroups = WORKGROUP_SIZE / 32u;\n"
-                    }
+    const uint row = workgroup.x;\n"
+                        .to_string(),
                 };
                 for array in &partial_arrays {
                     source += &format!("    threadgroup {array}\n");
@@ -142,10 +152,10 @@ impl Kernel {
                     Kind::Rows => {
                         "    const uint row = blockIdx.x;
     const uint thread_index = threadIdx.x;
-    const uint subgroup = threadIdx.x / 32;
-    const uint lane = threadIdx.x % 32;
+    const uint subgroup = threadIdx.x / warpSize;
+    const uint lane = threadIdx.x % warpSize;
     const uint WORKGROUP_SIZE = blockDim.x;
-    const uint n_subgroups = blockDim.x / 32;\n"
+    const uint n_subgroups = blockDim.x / warpSize;\n"
                     }
                 };
             }
