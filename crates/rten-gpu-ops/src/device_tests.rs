@@ -826,7 +826,7 @@ fn test_triangle_and_eye() {
     for k in [i32::MIN, -3, -2, -1, 0, 1, 3, 4, i32::MAX] {
         let distance = |i: usize| (i % 4) as i64 - (i / 4 % 3) as i64 - i64::from(k);
         for upper in [false, true] {
-            let result = eval(device, |enc| enc.triangle(&a, k, upper)).unwrap();
+            let result = eval(device, |enc| enc.triangle(&a, k, upper, 0.5)).unwrap();
             let keep = |i| {
                 if upper {
                     distance(i) >= 0
@@ -835,8 +835,13 @@ fn test_triangle_and_eye() {
                 }
             };
             let expected: Vec<f32> = (0..data.len())
-                .map(|i| if keep(i) { data[i] } else { 0. })
+                .map(|i| if keep(i) { data[i] } else { 0.5 })
                 .collect();
+            assert_eq!(result, expected, "k {k} upper {upper}");
+
+            let value = f32::NEG_INFINITY;
+            let result = eval(device, |enc| enc.fill_triangle([3, 4], k, upper, value)).unwrap();
+            let expected: Vec<f32> = (0..12).map(|i| if keep(i) { value } else { 0. }).collect();
             assert_eq!(result, expected, "k {k} upper {upper}");
         }
         let result = eval(device, |enc| enc.eye([3, 4], k)).unwrap();
@@ -931,6 +936,48 @@ fn test_reverse_sequence() {
     let a = device.tensor(&data, &[batch, seq_len, item_len]).unwrap();
     let result = eval(device, |enc| enc.reverse_sequence(&a, &[1, 2, 5]));
     assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+}
+
+#[test]
+fn test_rotary_embedding() {
+    let device = device();
+    let (batch, seq_len, heads, size) = (2, 3, 4, 10);
+    let data = values(batch * seq_len * heads * size, 1);
+    // The heads are before the sequence in memory.
+    let a = device
+        .tensor(&data, &[batch, heads, seq_len, size])
+        .unwrap()
+        .permute(&[0, 2, 1, 3])
+        .unwrap();
+    // Some elements are not rotated, and the angles are the same for all batches.
+    let pairs = 4;
+    let angles = [2, 3].map(|seed| values(seq_len * pairs, seed));
+    let [cos, sin] = [0, 1].map(|i| device.tensor(&angles[i], &[1, seq_len, pairs]).unwrap());
+
+    for interleaved in [false, true] {
+        let result = eval(device, |enc| {
+            enc.rotary_embedding(&a, &cos, &sin, interleaved)
+        });
+        let mut expected = Vec::new();
+        for i in 0..batch * seq_len * heads {
+            let (item, step, head) = (i / (seq_len * heads), i / heads % seq_len, i % heads);
+            let row = (item * heads + head) * seq_len + step;
+            let mut row = data[row * size..][..size].to_vec();
+            for pair in 0..pairs {
+                let [first, second] = if interleaved {
+                    [pair * 2, pair * 2 + 1]
+                } else {
+                    [pair, pair + pairs]
+                };
+                let [cos, sin] = [0, 1].map(|i| angles[i][step * pairs + pair]);
+                let [x, y] = [row[first], row[second]];
+                row[first] = x * cos - y * sin;
+                row[second] = x * sin + y * cos;
+            }
+            expected.extend(row);
+        }
+        check_values("rotary_embedding", &result.unwrap(), &expected);
+    }
 }
 
 #[test]

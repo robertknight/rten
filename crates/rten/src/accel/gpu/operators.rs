@@ -15,6 +15,9 @@ use rten_gpu_ops::{
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
+use super::attention::{attention, rotary_embedding};
+#[cfg(feature = "contrib")]
+use super::attention::{group_query_attention, multi_head_attention, rotary_embedding_microsoft};
 use crate::accel::einsum::EinsumMatMul;
 use crate::accel::support::{MIN_HEAVY_CONV_WEIGHTS, MIN_HEAVY_WEIGHTS, OpSupport, to_2d};
 use crate::accel::{AcceleratorError, HostValues, RunOpError};
@@ -31,7 +34,7 @@ use crate::ops::split::SplitSizes;
 use crate::ops::transform_inputs::TransformInputs;
 use crate::value::{DataType, Scalar, ValueType, ValueView};
 
-type Result<T> = std::result::Result<T, RunOpError>;
+pub type Result<T> = std::result::Result<T, RunOpError>;
 
 impl From<GpuError> for AcceleratorError {
     fn from(err: GpuError) -> AcceleratorError {
@@ -84,7 +87,8 @@ fn permute_dims<T: Clone>(dims: &[T], perm: &[usize]) -> Option<Vec<T>> {
     perm.iter().map(|&dim| dims.get(dim).cloned()).collect()
 }
 
-type EncodeFn = Box<dyn Fn(&InputValues, &mut OpEncoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
+pub type EncodeFn =
+    Box<dyn Fn(&InputValues, &mut OpEncoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
 
 /// Create an [`EncodeFn`] for an operator with one output.
 fn one_output(
@@ -95,12 +99,12 @@ fn one_output(
 
 /// Refers to an operator's input which is stored on the GPU.
 #[derive(Copy, Clone)]
-struct TensorInput(usize);
+pub struct TensorInput(usize);
 
 /// Refers to an operator's integer input.
 ///
 /// These are read by the CPU when the operator is recorded.
-enum IntInput {
+pub enum IntInput {
     Constant(Tensor<i32>),
     Value(NodeId),
 }
@@ -122,11 +126,11 @@ pub struct InputValues<'a, 'v> {
 }
 
 impl InputValues<'_, '_> {
-    fn tensor(&self, input: TensorInput) -> &GpuTensor {
+    pub fn tensor(&self, input: TensorInput) -> &GpuTensor {
         &self.tensors[input.0]
     }
 
-    fn int<'b>(&'b self, input: &'b IntInput) -> Result<TensorView<'b, i32>> {
+    pub fn int<'b>(&'b self, input: &'b IntInput) -> Result<TensorView<'b, i32>> {
         match input {
             IntInput::Constant(value) => Ok(value.view()),
             IntInput::Value(id) => match (self.host_values)(*id) {
@@ -137,7 +141,7 @@ impl InputValues<'_, '_> {
     }
 
     /// Get the value of an input which should be a vector.
-    fn int_vec(&self, input: &IntInput) -> Result<Vec<i32>> {
+    pub fn int_vec(&self, input: &IntInput) -> Result<Vec<i32>> {
         Ok(self.int(input)?.to_vec())
     }
 
@@ -165,7 +169,7 @@ impl InputValues<'_, '_> {
     }
 
     /// Get the value of an input which should be a vector of sizes.
-    fn sizes(&self, input: &IntInput) -> Result<Vec<usize>> {
+    pub fn sizes(&self, input: &IntInput) -> Result<Vec<usize>> {
         self.int_vec(input)?
             .into_iter()
             .map(|size| usize::try_from(size).map_err(|_| RunOpError::unsupported("invalid size")))
@@ -175,17 +179,17 @@ impl InputValues<'_, '_> {
 
 /// Provides details of an operator in a graph and collects information about how
 /// to run it.
-struct OpBuilder<'a> {
+pub struct OpBuilder<'a> {
     graph: &'a Graph,
     operands: Vec<Option<GpuInput>>,
-    n_outputs: usize,
+    pub n_outputs: usize,
     inputs: Vec<GpuInput>,
     cpu_inputs: Vec<NodeId>,
     support: OpSupport,
 }
 
 impl<'a> OpBuilder<'a> {
-    fn has_input(&self, index: usize) -> bool {
+    pub fn has_input(&self, index: usize) -> bool {
         self.operands
             .get(index)
             .is_some_and(|input| input.is_some())
@@ -198,7 +202,7 @@ impl<'a> OpBuilder<'a> {
             .ok_or_else(|| RunOpError::unsupported("missing input"))
     }
 
-    fn dtype(&self, index: usize) -> Result<ValueType> {
+    pub fn dtype(&self, index: usize) -> Result<ValueType> {
         self.graph
             .get_node(self.operand(index)?.id)
             .and_then(|node| node.dtype())
@@ -206,12 +210,12 @@ impl<'a> OpBuilder<'a> {
     }
 
     /// Declare an input which contains floats.
-    fn float(&mut self, index: usize) -> Result<TensorInput> {
+    pub fn float(&mut self, index: usize) -> Result<TensorInput> {
         self.tensor(index, DataType::Float)
     }
 
     /// Declare an input to copy to the GPU, which contains elements of a given type.
-    fn tensor(&mut self, index: usize, dtype: DataType) -> Result<TensorInput> {
+    pub fn tensor(&mut self, index: usize, dtype: DataType) -> Result<TensorInput> {
         let input = self.operand(index)?.clone();
         match self.dtype(index)? {
             ValueType::Tensor(actual) if actual == dtype => {}
@@ -221,12 +225,12 @@ impl<'a> OpBuilder<'a> {
         Ok(TensorInput(self.inputs.len() - 1))
     }
 
-    fn optional_float(&mut self, index: usize) -> Result<Option<TensorInput>> {
+    pub fn optional_float(&mut self, index: usize) -> Result<Option<TensorInput>> {
         self.has_input(index).then(|| self.float(index)).transpose()
     }
 
     /// Declare an input which contains integers that the CPU reads.
-    fn int(&mut self, index: usize) -> Result<IntInput> {
+    pub fn int(&mut self, index: usize) -> Result<IntInput> {
         let operand = self.operand(index)?.clone();
         if operand.perm.is_some() {
             return unsupported("transposed integer input");
@@ -246,7 +250,7 @@ impl<'a> OpBuilder<'a> {
         }
     }
 
-    fn optional_int(&mut self, index: usize) -> Result<Option<IntInput>> {
+    pub fn optional_int(&mut self, index: usize) -> Result<Option<IntInput>> {
         self.has_input(index).then(|| self.int(index)).transpose()
     }
 
@@ -470,6 +474,10 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         GroupedQueryAttentionMatMul(op) => grouped_matmul(op, node),
         MatMul(_) => matmul(1., node),
 
+        // Attention
+        Attention(op) => attention(op, node),
+        RotaryEmbedding(op) => rotary_embedding(op, node),
+
         // Convolution and pooling
         AveragePool(op) => {
             let pool_op = if op.count_include_pad {
@@ -543,6 +551,12 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         Trilu(op) => trilu(op.upper, node),
         Unsqueeze(_) => unsqueeze(node),
         Where(_) => where_op(node),
+    }
+    #[cfg(feature = "contrib")]
+    match_op! {
+        GroupQueryAttention(op) => group_query_attention(op, node),
+        MultiHeadAttention(op) => multi_head_attention(op, node),
+        RotaryEmbeddingMicrosoft(op) => rotary_embedding_microsoft(op, node),
     }
     unsupported("operator not supported")
 }
@@ -1706,7 +1720,7 @@ fn trilu(upper: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
             Some(k) => inputs.int_scalar(k)?,
             None => 0,
         };
-        Ok(encoder.triangle(inputs.tensor(x), k, upper)?)
+        Ok(encoder.triangle(inputs.tensor(x), k, upper, 0.)?)
     }))
 }
 

@@ -6,11 +6,12 @@ use rten_gpu::{TileKernel, TileOp, tile_kernel};
 
 use super::matmul::AttentionTile;
 use super::{
-    ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, Eye, Fill,
-    Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical, LpNorm, LstmStep,
-    MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear, ReverseSequence, Select,
-    Softmax, Sort, TileMatMul, TileSize, TiledAttention, TiledConv, TiledMatMul, Triangle, Unary,
-    WinogradInput, WinogradOutput, WinogradWeights, all_flags,
+    ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
+    Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
+    LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear,
+    ReverseSequence, RotaryEmbedding, Select, Softmax, Sort, TileMatMul, TileSize, TiledAttention,
+    TiledConv, TiledMatMul, Triangle, Unary, WinogradInput, WinogradOutput, WinogradWeights,
+    all_flags,
 };
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -50,11 +51,19 @@ pub(crate) fn tile_kernel_variants(
     add(&mut kernels, LogicalOp::ALL.map(|op| Logical { op }));
 
     add(&mut kernels, [false, true].map(|upper| Triangle { upper }));
-    add(&mut kernels, [Eye]);
+    add(
+        &mut kernels,
+        [DiagonalPart::On, DiagonalPart::Above, DiagonalPart::Below]
+            .map(|part| FillDiagonal { part }),
+    );
     add(&mut kernels, [Range]);
     add(&mut kernels, [GatherElements]);
     add(&mut kernels, [OneHot]);
     add(&mut kernels, [ReverseSequence]);
+    add(
+        &mut kernels,
+        [false, true].map(|interleaved| RotaryEmbedding { interleaved }),
+    );
 
     add(&mut kernels, ReduceOp::ALL.map(|op| Reduce { op }));
     add(&mut kernels, [false, true].map(|min| ArgMax { min }));

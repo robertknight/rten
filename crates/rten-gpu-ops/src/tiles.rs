@@ -26,8 +26,9 @@ pub(crate) use matmul::{
     TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
 };
 pub(crate) use positions::{
-    DiagonalParams, Eye, GatherElements, GatherElementsParams, OneHot, OneHotParams, Range,
-    RangeParams, ReverseSequence, ReverseSequenceParams, Triangle,
+    DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
+    OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
+    RotaryEmbeddingParams, Triangle,
 };
 pub(crate) use recurrent::{GRU_GATES, GruStep, LSTM_GATES, LstmStep, RecurrentParams};
 pub(crate) use rows::{

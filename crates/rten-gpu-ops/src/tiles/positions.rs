@@ -13,6 +13,10 @@ params! {
 
         /// Column where the diagonal crosses the first row, plus `rows`.
         pub offset: u32,
+
+        /// Value for elements which aren't copied by [`Triangle`], or for those selected by
+        /// [`FillDiagonal`].
+        pub value: f32,
     }
 
     pub(crate) struct RangeParams {
@@ -48,6 +52,19 @@ params! {
         pub time_stride: u32,
         pub batch_stride: u32,
     }
+
+    pub(crate) struct RotaryEmbeddingParams {
+        /// Size and strides of the dimensions of the input. The innermost is first.
+        pub shape: [u32; 4],
+        pub a_strides: [u32; 4],
+
+        /// Number of pairs of elements to rotate in each vector.
+        pub pairs: u32,
+
+        /// Strides of the pairs, sequence and batch dimensions.
+        pub cos_strides: [u32; 3],
+        pub sin_strides: [u32; 3],
+    }
 }
 
 /// Return the positions of an element relative to the first row of a matrix and to a diagonal.
@@ -69,7 +86,7 @@ fn resolve_index<'r>(r: &'r Recorder, index: Tile<'r, i32>, size: Param) -> Tile
     index.lt(0).select::<u32>(from_end, position)
 }
 
-/// Copy the elements of matrices on one side of a diagonal, and set the others to zero.
+/// Copy the elements of matrices on one side of a diagonal, and set the others to a constant.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Triangle {
     /// Copy the elements above the diagonal instead of below it.
@@ -87,6 +104,7 @@ impl TileOp for Triangle {
         let a = grid.input::<f32>("a", strides);
         let out = grid.output("result", strides);
         let [col, row, _] = grid.coords();
+        let value = r.float_param(r.param("value"));
         grid.for_each(|c| {
             let [position, diagonal] = diagonal_positions(r, col, row);
             let is_outside = if self.upper {
@@ -94,17 +112,33 @@ impl TileOp for Triangle {
             } else {
                 position.gt(diagonal)
             };
-            out.store(c, is_outside.select(0.0, a.load(c)));
+            out.store(c, is_outside.select(value, a.load(c)));
         });
     }
 }
 
-/// Create a matrix which is one on a diagonal and zero elsewhere.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Eye;
+/// The elements of a matrix that [`FillDiagonal`] sets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DiagonalPart {
+    /// Elements on the diagonal.
+    On,
 
-impl TileOp for Eye {
-    const NAME: &'static str = "eye";
+    /// Elements on the diagonal or above it.
+    Above,
+
+    /// Elements on the diagonal or below it.
+    Below,
+}
+
+/// Create a matrix which has the same value for elements on a diagonal, or on one side of it, and
+/// is zero elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FillDiagonal {
+    pub part: DiagonalPart,
+}
+
+impl TileOp for FillDiagonal {
+    const NAME: &'static str = "fill_diagonal";
     type Params = DiagonalParams;
 
     fn record(&self, r: &Recorder) {
@@ -112,9 +146,15 @@ impl TileOp for Eye {
         let grid = r.grid([cols.into(), rows.into(), Size::from(1)]);
         let out = grid.output("result", [Size::from(1), cols.into(), 0.into()]);
         let [col, row, _] = grid.coords();
+        let value = r.float_param(r.param("value"));
         grid.for_each(|c| {
             let [position, diagonal] = diagonal_positions(r, col, row);
-            out.store(c, position.eq(diagonal).select::<f32>(1.0, 0.0));
+            let result = match self.part {
+                DiagonalPart::On => position.eq(diagonal).select::<f32>(value, 0.0),
+                DiagonalPart::Above => position.lt(diagonal).select::<f32>(0.0, value),
+                DiagonalPart::Below => position.gt(diagonal).select::<f32>(0.0, value),
+            };
+            out.store(c, result);
         });
     }
 }
@@ -212,6 +252,70 @@ impl TileOp for ReverseSequence {
             let reversed = len - 1 - time;
             let time = time.lt(len).select::<u32>(reversed, time);
             out.store(c, a.load_clamped([time]));
+        });
+    }
+}
+
+/// Rotate pairs of elements in each vector, by angles whose cosines and sines are inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RotaryEmbedding {
+    /// Rotate pairs of adjacent elements, instead of pairing elements in the first half of the
+    /// rotated part of the vector with those in the second.
+    pub interleaved: bool,
+}
+
+impl TileOp for RotaryEmbedding {
+    const NAME: &'static str = "rotary_embedding";
+    type Params = RotaryEmbeddingParams;
+
+    fn record(&self, r: &Recorder) {
+        let shape = r.param_array::<4>("shape");
+        let grid = r.grid(shape);
+        let [element, head, step, item] = grid.coords();
+        let [stride, head_stride, step_stride, item_stride] = r.param_array("a_strides");
+        let a: IndexedInput<f32, 1> = grid.indexed_input(
+            "a",
+            &[
+                (head, head_stride.into()),
+                (step, step_stride.into()),
+                (item, item_stride.into()),
+            ],
+            [[shape[0].into(), stride.into()]],
+        );
+        let pairs = r.param("pairs");
+        let [cos, sin] = [("cos", "cos_strides"), ("sin", "sin_strides")].map(|(name, strides)| {
+            let [pair_stride, step_stride, item_stride] = r.param_array(strides);
+            let outer = [(step, step_stride.into()), (item, item_stride.into())];
+            let input: IndexedInput<f32, 1> =
+                grid.indexed_input(name, &outer, [[pairs.into(), pair_stride.into()]]);
+            input
+        });
+        let [size, heads, steps, _] = shape;
+        let out = grid.output(
+            "result",
+            [1.into(), size.into(), size * heads, size * heads * steps],
+        );
+
+        grid.for_each(|c| {
+            let position = element.position(r);
+            let pairs = r.size_value(pairs);
+            // Find the pair, and the other element in it.
+            let (pair, is_first, other) = if self.interleaved {
+                let is_first = (position % 2).eq(0);
+                let other = is_first.select::<u32>(position + 1, position - 1);
+                (position / 2, is_first, other)
+            } else {
+                let is_first = position.lt(pairs);
+                let pair = is_first.select::<u32>(position, position - pairs);
+                let other = is_first.select::<u32>(position + pairs, pair);
+                (pair, is_first, other)
+            };
+            let x = a.load_clamped([position]);
+            let y = a.load_clamped([other]);
+            let y = is_first.select::<f32>(-y, y);
+            let rotated = x * cos.load_clamped([pair]) + y * sin.load_clamped([pair]);
+            let is_rotated = position.lt(pairs + pairs);
+            out.store(c, is_rotated.select::<f32>(rotated, x));
         });
     }
 }

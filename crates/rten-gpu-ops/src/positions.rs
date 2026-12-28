@@ -5,14 +5,15 @@ use rten_gpu::{GpuError, Grid, Tensor};
 use crate::kernels::{elementwise_grid, merge_dims, split_last_dims, to_u32};
 use crate::op_encoder::OpEncoder;
 use crate::tiles::{
-    DiagonalParams, Eye, GatherElements, GatherElementsParams, OneHot, OneHotParams, Range,
-    RangeParams, ReverseSequence, ReverseSequenceParams, Triangle,
+    DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
+    OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
+    RotaryEmbeddingParams, Triangle,
 };
 
 impl DiagonalParams {
     /// Return parameters for the diagonal which starts at column `k` of the first row, or at row
     /// `-k` of the first column.
-    fn new([rows, cols]: [usize; 2], k: i32) -> Result<DiagonalParams, GpuError> {
+    fn new([rows, cols]: [usize; 2], k: i32, value: f32) -> Result<DiagonalParams, GpuError> {
         let [rows, cols] = [to_u32(rows)?, to_u32(cols)?];
         let end = rows
             .checked_add(cols)
@@ -23,19 +24,37 @@ impl DiagonalParams {
             rows,
             cols,
             offset: offset as u32,
+            value,
         })
     }
 }
 
+/// Convert the sizes or strides of `N` dimensions to kernel parameters.
+///
+/// Panics if `sizes` has fewer than `N` elements.
+fn innermost_first<const N: usize>(sizes: &[usize]) -> Result<[u32; N], GpuError> {
+    let mut result = [0; N];
+    for (i, value) in result.iter_mut().enumerate() {
+        *value = to_u32(sizes[N - 1 - i])?;
+    }
+    Ok(result)
+}
+
 impl OpEncoder<'_> {
     /// Copy the elements of matrices in the last two dimensions that are on or below a diagonal,
-    /// or on or above it if `upper` is true. Other elements are set to zero.
+    /// or on or above it if `upper` is true. Other elements are set to `fill`.
     ///
     /// `k` is the offset of the diagonal from the main one. Positive offsets are above it.
-    pub fn triangle(&mut self, a: &Tensor, k: i32, upper: bool) -> Result<Tensor, GpuError> {
+    pub fn triangle(
+        &mut self,
+        a: &Tensor,
+        k: i32,
+        upper: bool,
+        fill: f32,
+    ) -> Result<Tensor, GpuError> {
         let (outer_shape, matrix_shape) = split_last_dims(a.shape(), 2)?;
         let [rows, cols] = [matrix_shape[0], matrix_shape[1]];
-        let params = DiagonalParams::new([rows, cols], k)?;
+        let params = DiagonalParams::new([rows, cols], k, fill)?;
         let grid = Grid::Elements([cols, rows, outer_shape.iter().product()]);
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
@@ -47,10 +66,40 @@ impl OpEncoder<'_> {
     ///
     /// `k` is described by [`triangle`](Self::triangle).
     pub fn eye(&mut self, shape: [usize; 2], k: i32) -> Result<Tensor, GpuError> {
-        let params = DiagonalParams::new(shape, k)?;
+        self.fill_diagonal(DiagonalPart::On, shape, k, 1.)
+    }
+
+    /// Create a matrix which is `value` on or below a diagonal, or on or above it if `upper` is
+    /// true, and zero elsewhere.
+    ///
+    /// `k` is described by [`triangle`](Self::triangle).
+    pub fn fill_triangle(
+        &mut self,
+        shape: [usize; 2],
+        k: i32,
+        upper: bool,
+        value: f32,
+    ) -> Result<Tensor, GpuError> {
+        let part = if upper {
+            DiagonalPart::Above
+        } else {
+            DiagonalPart::Below
+        };
+        self.fill_diagonal(part, shape, k, value)
+    }
+
+    fn fill_diagonal(
+        &mut self,
+        part: DiagonalPart,
+        shape: [usize; 2],
+        k: i32,
+        value: f32,
+    ) -> Result<Tensor, GpuError> {
+        let params = DiagonalParams::new(shape, k, value)?;
         let out = self.alloc(&shape)?;
         let [rows, cols] = shape;
-        self.dispatch(&Eye, &[], &out, &params, Grid::Elements([cols, rows, 1]))?;
+        let grid = Grid::Elements([cols, rows, 1]);
+        self.dispatch(&FillDiagonal { part }, &[], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -166,6 +215,41 @@ impl OpEncoder<'_> {
         };
         let grid = Grid::Elements([item_len, seq_len, batch]);
         self.dispatch(&ReverseSequence, &[&a, &lengths], &out, &params, grid)?;
+        Ok(out)
+    }
+
+    /// Apply rotary position embeddings to a `[batch, seq, heads, size]` tensor.
+    ///
+    /// `cos` and `sin` have shape `[batch, seq, pairs]`, and are broadcast to the first two
+    /// dimensions of `a`. The first `pairs * 2` elements of each vector are rotated. If
+    /// `interleaved` is true, pairs are adjacent elements. Otherwise, element `i` is paired with
+    /// element `i + pairs`.
+    pub fn rotary_embedding(
+        &mut self,
+        a: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        interleaved: bool,
+    ) -> Result<Tensor, GpuError> {
+        let &[batch, seq_len, heads, size] = a.shape() else {
+            return Err(GpuError::InvalidArgument("input is not 4D"));
+        };
+        let pairs = cos.shape().last().copied().unwrap_or(0);
+        if pairs == 0 || pairs > size / 2 {
+            return Err(GpuError::InvalidArgument("invalid number of rotated pairs"));
+        }
+        let angle_shape = [batch, seq_len, pairs];
+        let params = RotaryEmbeddingParams {
+            shape: innermost_first(a.shape())?,
+            a_strides: innermost_first(a.strides())?,
+            pairs: to_u32(pairs)?,
+            cos_strides: innermost_first(&cos.broadcast_strides(&angle_shape)?)?,
+            sin_strides: innermost_first(&sin.broadcast_strides(&angle_shape)?)?,
+        };
+        let out = self.alloc(a.shape())?;
+        let grid = Grid::Elements([size, heads, seq_len * batch]);
+        let op = RotaryEmbedding { interleaved };
+        self.dispatch(&op, &[a, cos, sin], &out, &params, grid)?;
         Ok(out)
     }
 }

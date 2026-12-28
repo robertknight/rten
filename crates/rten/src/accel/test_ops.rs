@@ -8,8 +8,9 @@ use rten_tensor::test_util::expect_equal_with_tolerance;
 
 use super::Accelerator;
 use crate::graph::builder::{Expr, OutputMeta};
-use crate::graph::{Dimension, Graph};
+use crate::graph::{Dimension, Graph, NodeId};
 use crate::infer_shapes::{InferShapeOptions, Shape, infer_shapes};
+use crate::operator::Operator;
 use crate::ops;
 use crate::ops::transform_inputs::TransformInputsBuilder;
 use crate::value::{DataType, Scalar, Value, ValueType};
@@ -739,6 +740,7 @@ pub fn op_cases() -> Vec<Case> {
     cases.extend(other_op_cases());
     cases.extend(elementwise_op_cases());
     cases.extend(indexing_op_cases());
+    cases.extend(attention_op_cases());
     cases
 }
 
@@ -803,6 +805,37 @@ impl CaseList {
 
     fn add(&mut self, name: &'static str, outputs: &[Expr]) {
         let mut graph = Expr::make_graph([self.x.clone()], outputs);
+        add_shapes(&mut graph);
+        self.cases.push(Case { name, graph });
+    }
+
+    /// Add a graph whose outputs are the first `n_outputs` outputs of an operator.
+    ///
+    /// Each input must be different.
+    fn add_op<Op: Operator + Send + Sync>(
+        &mut self,
+        name: &'static str,
+        op: Op,
+        inputs: &[Option<Expr>],
+        n_outputs: usize,
+    ) {
+        // Create a graph which computes the inputs, then add the operator.
+        let input_exprs: Vec<Expr> = inputs.iter().flatten().cloned().collect();
+        let mut graph = Expr::make_graph([self.x.clone()], &input_exprs);
+        let mut ids = graph.output_ids().to_vec().into_iter();
+        assert_eq!(ids.len(), input_exprs.len());
+        let input_ids: Vec<Option<NodeId>> = inputs
+            .iter()
+            .map(|input| input.as_ref().and_then(|_| ids.next()))
+            .collect();
+        let output_ids: Vec<NodeId> = (0..n_outputs)
+            .map(|_| graph.add_value(None, None, None).unwrap())
+            .collect();
+        let outputs: Vec<Option<NodeId>> = output_ids.iter().copied().map(Some).collect();
+        graph
+            .add_op(None, Arc::new(op), &input_ids, &outputs)
+            .unwrap();
+        graph.set_output_ids(&output_ids);
         add_shapes(&mut graph);
         self.cases.push(Case { name, graph });
     }
@@ -1020,6 +1053,279 @@ fn indexing_op_cases() -> Vec<Case> {
         );
         cases.add("TopK", &[output.output(0), output.output(1)]);
     }
+
+    cases.cases
+}
+
+/// Create graphs which test attention operators.
+fn attention_op_cases() -> Vec<Case> {
+    let mut cases = CaseList::new();
+    let x = cases.x.clone();
+    let reshape =
+        |shape: &[i32]| x.binary(ops::Reshape { allow_zero: false }, constant_ints(shape));
+    let ints =
+        |shape: &[usize], values: &[i32]| Expr::constant(Tensor::from_data(shape, values.to_vec()));
+
+    // Dimensions of the inputs. Keys and values have 6 steps and 3 past ones where possible.
+    let (heads, size) = (4, 12);
+    let hidden_size = heads * size;
+    let batch_query = |batch: i32| reshape(&[batch, -1, hidden_size as i32]);
+    let query = batch_query(2);
+
+    // Standard attention
+    let key_value = |heads: usize| {
+        [
+            constant_floats(&[2, 6, heads * size]),
+            constant_floats(&[2, 6, heads * 7]),
+        ]
+        .map(Some)
+    };
+    let past = |batch: usize, heads: usize, value_size: usize| {
+        [
+            constant_floats(&[batch, heads, 3, size]),
+            constant_floats(&[batch, heads, 3, value_size]),
+        ]
+        .map(Some)
+    };
+    let attention = |kv_heads: usize| ops::Attention {
+        is_causal: false,
+        kv_num_heads: Some(kv_heads as u32),
+        q_num_heads: Some(heads as u32),
+        scale: None,
+        softcap: 0.,
+    };
+    let bool_mask = |len| {
+        let mask: Vec<i32> = (0..len).map(|i| (i != 1) as i32).collect();
+        Some(ints(&[1, len as usize], &mask))
+    };
+
+    for (name, op, mask, past, lengths) in [
+        ("Attention", attention(4), None, [None, None], None),
+        (
+            "Attention with groups and float mask",
+            ops::Attention {
+                scale: Some(0.5),
+                softcap: 2.,
+                ..attention(2)
+            },
+            Some(constant_floats(&[2, 1, 1, 9])),
+            past(2, 2, 7),
+            None,
+        ),
+        (
+            "Attention with causal and bool masks",
+            ops::Attention {
+                is_causal: true,
+                ..attention(4)
+            },
+            bool_mask(9),
+            past(2, 4, 7),
+            None,
+        ),
+        (
+            "Attention with lengths",
+            attention(4),
+            None,
+            [None, None],
+            Some(constant_ints(&[6, 2])),
+        ),
+    ] {
+        let [key, value] = key_value(op.kv_num_heads.unwrap() as usize);
+        let [past_key, past_value] = past;
+        let inputs = [
+            Some(query.clone()),
+            key,
+            value,
+            mask,
+            past_key,
+            past_value,
+            lengths,
+        ];
+        cases.add_op(name, op, &inputs, 3);
+    }
+
+    // Causal attention with lengths, where the number of queries and keys match.
+    let split_query = batch_query(1).apply(
+        ops::Split {
+            axis: -1,
+            num_outputs: Some(3),
+        },
+        &[],
+        &[const { OutputMeta::NoMeta }; 3],
+    );
+    let seq_len = batch_query(1).unary(ops::Shape {
+        start: Some(1),
+        end: Some(2),
+    });
+    let op = ops::Attention {
+        is_causal: true,
+        q_num_heads: Some(2),
+        ..attention(2)
+    };
+    let mut inputs = [0, 1, 2].map(|i| Some(split_query.output(i))).to_vec();
+    inputs.extend([None, None, None, Some(seq_len.clone())]);
+    cases.add_op("Causal attention with lengths", op, &inputs, 1);
+
+    let rotary_caches = || {
+        [
+            Expr::constant(test_tensor(&[300, size / 2], 4)),
+            Expr::constant(test_tensor(&[300, size / 2], 5)),
+        ]
+        .map(Some)
+    };
+
+    #[cfg(feature = "contrib")]
+    {
+        let multi_head = |unidirectional| ops::MultiHeadAttention {
+            mask_filter_value: -3.,
+            num_heads: heads as u32,
+            scale: None,
+            unidirectional,
+        };
+        let packed = reshape(&[1, -1, heads as i32, 3, 8]);
+        cases.add_op(
+            "MultiHeadAttention with packed input",
+            multi_head(true),
+            &[Some(packed)],
+            1,
+        );
+        cases.add_op(
+            "MultiHeadAttention with one input",
+            multi_head(false),
+            &[Some(query.clone())],
+            1,
+        );
+        let [key, value] = key_value(heads);
+        let [past_key, past_value] = past(2, heads, 7);
+        let padding_mask = [1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+        let inputs = [
+            Some(query.clone()),
+            key,
+            value,
+            Some(constant_floats(&[hidden_size * 2 + heads * 7])),
+            Some(ints(&[2, 9], &padding_mask)),
+            Some(constant_floats(&[1, heads, 1, 9])),
+            past_key,
+            past_value,
+        ];
+        cases.add_op(
+            "MultiHeadAttention with masks",
+            multi_head(true),
+            &inputs,
+            3,
+        );
+
+        let group_query = |kv_heads: usize| ops::GroupQueryAttention {
+            num_heads: heads as u32,
+            kv_num_heads: kv_heads as u32,
+            scale: None,
+            do_rotary: false,
+            rotary_interleaved: false,
+            local_window_size: None,
+            softcap: 0.,
+            smooth_softmax: false,
+        };
+
+        // Input which contains the queries, keys and values.
+        let packed = reshape(&[1, -1, N_COLS as i32]);
+        let len = packed.unary(ops::Shape {
+            start: Some(1),
+            end: Some(2),
+        });
+        let last_position = len.clone() + Expr::constant(-1);
+        let scalar = |x: &Expr| x.binary(ops::Squeeze {}, constant_ints(&[0]));
+        let [cos, sin] = rotary_caches();
+        let inputs = [
+            Some(packed),
+            None,
+            None,
+            None,
+            None,
+            Some(last_position),
+            Some(scalar(&len)),
+            cos,
+            sin,
+        ];
+        let op = ops::GroupQueryAttention {
+            do_rotary: true,
+            ..group_query(2)
+        };
+        cases.add_op("GroupQueryAttention with packed input", op, &inputs, 3);
+
+        // Separate inputs with a past key and value.
+        let query = batch_query(1);
+        let split = query.apply(
+            ops::Split {
+                axis: -1,
+                num_outputs: Some(2),
+            },
+            &[],
+            &[OutputMeta::NoMeta, OutputMeta::NoMeta],
+        );
+        let last_position = seq_len.clone() + Expr::constant(2);
+        let total_len = scalar(&seq_len) + Expr::constant(3);
+        let [cos, sin] = rotary_caches();
+        let [past_key, past_value] = past(1, 2, size);
+        let inputs = [
+            Some(query),
+            Some(split.output(0)),
+            Some(split.output(1)),
+            past_key,
+            past_value,
+            Some(last_position),
+            Some(total_len),
+            cos,
+            sin,
+            None,
+            Some(constant_floats(&[1, heads, 300, 300])),
+        ];
+        let op = ops::GroupQueryAttention {
+            do_rotary: true,
+            rotary_interleaved: true,
+            local_window_size: Some(4),
+            softcap: 3.,
+            ..group_query(2)
+        };
+        cases.add_op("GroupQueryAttention with past", op, &inputs, 3);
+
+        let [cos, sin] = rotary_caches();
+        let op = ops::RotaryEmbeddingMicrosoft {
+            interleaved: false,
+            num_heads: None,
+            rotary_embedding_dim: 0,
+        };
+        let inputs = [Some(batch_query(2)), Some(ints(&[1], &[40])), cos, sin];
+        cases.add_op("RotaryEmbeddingMicrosoft", op, &inputs, 1);
+    }
+
+    // Input with shape `[batch, heads, seq, size]`, where only part of each head is rotated.
+    let input = reshape(&[-1, 2, 3, 16]);
+    for interleaved in [false, true] {
+        let [cos, sin] = rotary_caches();
+        let positions = input
+            .unary(ops::Shape {
+                start: Some(0),
+                end: Some(1),
+            })
+            .binary(ops::Concat { axis: 0 }, constant_ints(&[3]));
+        let positions = constant_ints(&[7, 0, 299]).binary(ops::Expand {}, positions);
+        let op = ops::RotaryEmbedding {
+            interleaved,
+            num_heads: 0,
+            rotary_embedding_dim: size,
+        };
+        let inputs = [Some(input.clone()), cos, sin, Some(positions)];
+        cases.add_op("RotaryEmbedding with positions", op, &inputs, 1);
+    }
+    let op = ops::RotaryEmbedding {
+        interleaved: false,
+        num_heads: 8,
+        rotary_embedding_dim: 0,
+    };
+    let caches = [4, 5].map(|seed| Some(Expr::constant(test_tensor(&[1, 3, 2], seed))));
+    let [cos, sin] = caches;
+    let inputs = [Some(reshape(&[-1, 3, 32])), cos, sin];
+    cases.add_op("RotaryEmbedding", op, &inputs, 1);
 
     cases.cases
 }

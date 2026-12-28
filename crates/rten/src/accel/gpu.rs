@@ -10,6 +10,7 @@ use rten_gpu::{Device, GpuError};
 use super::{AcceleratorError, Backend, BackendOptions};
 use crate::graph::Graph;
 
+mod attention;
 mod executor;
 mod operators;
 
