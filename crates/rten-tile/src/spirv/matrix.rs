@@ -81,7 +81,7 @@ struct SoftmaxState {
 
 impl Writer<'_> {
     pub(super) fn write_matrix_kernel(mut self) -> Result<Vec<u32>, String> {
-        let layout = self.kernel.matrices.as_ref().unwrap().layout;
+        let layout = self.kernel.matrices().layout;
         let [tile_rows, tile_cols] = layout.tile();
         let id = self.code.built_in(BuiltIn::WorkgroupId);
         let [x, y, z] = [0, 1, 2].map(|dim| self.code.component(id, dim));
@@ -163,7 +163,7 @@ impl Writer<'_> {
 
     /// Return the thread's part of the tile, as numbers of rows and columns.
     fn thread_tile(&self) -> [usize; 2] {
-        match self.kernel.matrices.as_ref().unwrap().layout {
+        match self.kernel.matrices().layout {
             MatrixLayout::Threads { thread_tile, .. } => thread_tile,
             MatrixLayout::SplitDepth { thread_cols, .. } => [1, thread_cols],
             MatrixLayout::Blocks { .. } => unreachable!("layout is not supported"),
@@ -472,7 +472,7 @@ impl Writer<'_> {
         first_k: Value,
     ) {
         let [thread_rows, thread_cols] = shared.thread_tile;
-        if let Some(scores) = &self.kernel.scores {
+        if let Some(scores) = self.kernel.scores() {
             let vecs = self.zero_vecs(shared.thread_tile);
             // Scores have a column for each part of the depth of the outer matrix multiplication.
             let first_col = std::mem::replace(&mut self.matrix_mut().first_col, first_k);

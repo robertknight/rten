@@ -1,12 +1,12 @@
 //! Types for writing kernels, which record the operations that are applied to them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
 use crate::ir::{
-    Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Literal, Loads, Loop, LoopBody,
-    MatMul, Matrices, Op, Param, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
+    Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads, Loop,
+    LoopBody, MatMul, Matrices, Op, Param, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
 };
 use crate::size::Size;
 
@@ -48,14 +48,6 @@ pub trait Number: Element {}
 impl Number for f32 {}
 impl Number for u32 {}
 
-/// What a kernel computes.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum Kind {
-    Rows,
-    Grid,
-    Matrices,
-}
-
 /// Records the operations that a kernel uses.
 ///
 /// This is passed to the function which describes a kernel. See [`Kernel::record`].
@@ -68,16 +60,11 @@ pub struct Recorder {
     output: RefCell<Option<Buffer>>,
     loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
-    grid: RefCell<Option<Vec<Size>>>,
-    splits: RefCell<Vec<Split>>,
-    matrices: RefCell<Option<Matrices>>,
-    matmul: RefCell<Option<MatMul>>,
-    scores: RefCell<Option<MatMul>>,
 
-    /// What each workgroup computes.
-    kind: Cell<Option<Kind>>,
+    /// What the kernel computes. This is set by the first declaration which depends on it.
+    kind: RefCell<Option<Kind>>,
 
-    /// The loop which is being recorded.
+    /// Index in `loops` of the innermost loop which is being recorded, or `None` outside of loops.
     current_loop: Cell<Option<usize>>,
 
     /// The values stored by the current loop.
@@ -100,18 +87,16 @@ impl Kernel {
             output.access != Access::RowValue || row_value.is_some(),
             "kernel doesn't store anything"
         );
+        // Methods which declare outputs set this.
+        let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let mut kernel = Kernel {
+            kind,
             values: recorder.values.into_inner(),
             inputs: recorder.inputs.into_inner(),
             output,
             loops: recorder.loops.into_inner(),
             row_value,
-            grid: recorder.grid.into_inner(),
-            splits: recorder.splits.into_inner(),
             divisors: Vec::new(),
-            matrices: recorder.matrices.into_inner(),
-            matmul: recorder.matmul.into_inner(),
-            scores: recorder.scores.into_inner(),
         };
         let uses = kernel.find_uses();
         let mut divisors = Vec::new();
@@ -136,19 +121,36 @@ impl Kernel {
 }
 
 impl Recorder {
-    /// Record what the kernel computes. Panics if it already computes something else.
+    /// Record what the kernel computes.
+    ///
+    /// Panics if it already computes something else, or another grid or batch of matrices.
     pub(crate) fn set_kind(&self, kind: Kind) {
-        let previous = self.kind.replace(Some(kind)).unwrap_or(kind);
-        assert!(
-            previous == kind,
-            "kernels can't compute both {previous:?} and {kind:?}"
-        );
+        let mut current = self.kind.borrow_mut();
+        match (&*current, &kind) {
+            (None, _) => *current = Some(kind),
+            (Some(Kind::Rows), Kind::Rows) => {}
+            (Some(Kind::Grid { .. }), Kind::Grid { .. }) => {
+                panic!("kernels can only have one grid")
+            }
+            (Some(Kind::Matrices(_)), Kind::Matrices(_)) => {
+                panic!("kernels can only compute one matrix")
+            }
+            (Some(previous), _) => panic!(
+                "kernels can't compute both {} and {}",
+                previous.name(),
+                kind.name()
+            ),
+        }
     }
 
-    /// Set the matrices that the kernel computes. Panics if there already are some.
-    pub(crate) fn set_matrices(&self, matrices: Matrices) {
-        let previous = self.matrices.replace(Some(matrices));
-        assert!(previous.is_none(), "kernels can only compute one matrix");
+    /// Return the matrices that the kernel computes.
+    ///
+    /// Panics if it computes something else.
+    fn matrices_mut(&self) -> RefMut<'_, Matrices> {
+        RefMut::map(self.kind.borrow_mut(), |kind| match kind {
+            Some(Kind::Matrices(matrices)) => matrices,
+            _ => panic!("kernel doesn't compute matrices"),
+        })
     }
 
     /// Return the shape of the batch of matrices that the kernel computes, innermost dimension
@@ -156,9 +158,7 @@ impl Recorder {
     ///
     /// Panics if the kernel doesn't compute matrices.
     pub(crate) fn batch_shape(&self) -> Vec<Param> {
-        let matrices = self.matrices.borrow();
-        let matrices = matrices.as_ref().expect("kernel should compute matrices");
-        matrices.batch_shape.clone()
+        self.matrices_mut().batch_shape.clone()
     }
 
     /// Set the matrix multiplication that computes the output.
@@ -169,11 +169,12 @@ impl Recorder {
             self.loops.borrow()[matmul.left].body,
             LoopBody::Softmax { .. }
         );
+        let mut matrices = self.matrices_mut();
         assert!(
-            is_softmax || self.scores.borrow().is_none(),
+            is_softmax || matrices.scores.is_none(),
             "scores can only be used by a softmax"
         );
-        let previous = self.matmul.replace(Some(matmul));
+        let previous = matrices.matmul.replace(matmul);
         assert!(
             previous.is_none(),
             "kernels can only have one matrix multiplication"
@@ -183,40 +184,51 @@ impl Recorder {
     /// Set the matrix multiplication that computes scores for a softmax. Panics if there already
     /// is one.
     pub(crate) fn set_scores(&self, matmul: MatMul) {
-        let previous = self.scores.replace(Some(matmul));
+        let previous = self.matrices_mut().scores.replace(matmul);
         assert!(previous.is_none(), "kernels can only compute scores once");
+    }
+
+    /// Call `f` with the shape and splits of the grid that the kernel computes.
+    ///
+    /// Panics if it computes something else.
+    fn with_grid<R>(&self, f: impl FnOnce(&[Size], &mut Vec<Split>) -> R) -> R {
+        match &mut *self.kind.borrow_mut() {
+            Some(Kind::Grid { shape, splits }) => f(shape, splits),
+            _ => panic!("kernel doesn't compute a grid"),
+        }
     }
 
     /// Record that a dimension of the grid contains part of several dimensions, and return the
     /// index of the split.
     pub(crate) fn add_split(&self, split: Split) -> usize {
-        let mut splits = self.splits.borrow_mut();
-        splits.push(split);
-        splits.len() - 1
+        self.with_grid(|_, splits| {
+            splits.push(split);
+            splits.len() - 1
+        })
     }
 
     /// Return the split with a given index.
     pub(crate) fn split(&self, index: usize) -> Split {
-        self.splits.borrow()[index].clone()
+        self.with_grid(|_, splits| splits[index].clone())
     }
 
     /// Check that an output uses each dimension of the grid, unless its size is one.
     ///
     /// `used` contains the coordinates that determine where elements are stored.
     pub(crate) fn check_covers_grid(&self, used: &[Coord]) {
-        let grid = self.grid.borrow();
-        let splits = self.splits.borrow();
-        for (dim, size) in grid.iter().flatten().enumerate() {
-            let is_split = splits.iter().enumerate().any(|(index, split)| {
-                let mut parts = 0..=split.shape.len();
-                split.dim == dim
-                    && parts.all(|part| used.contains(&Coord::Part { split: index, part }))
-            });
-            assert!(
-                size.as_constant() == Some(1) || used.contains(&Coord::Grid(dim)) || is_split,
-                "output doesn't use dimension {dim} of the grid"
-            );
-        }
+        self.with_grid(|shape, splits| {
+            for (dim, size) in shape.iter().enumerate() {
+                let is_split = splits.iter().enumerate().any(|(index, split)| {
+                    let mut parts = 0..=split.shape.len();
+                    split.dim == dim
+                        && parts.all(|part| used.contains(&Coord::Part { split: index, part }))
+                });
+                assert!(
+                    size.as_constant() == Some(1) || used.contains(&Coord::Grid(dim)) || is_split,
+                    "output doesn't use dimension {dim} of the grid"
+                );
+            }
+        });
     }
 
     /// Return the loop with a given index, if it has been recorded.
@@ -433,7 +445,6 @@ impl Recorder {
     /// `shape` contains the size of each dimension, innermost first.
     pub fn grid<const N: usize>(&self, shape: [impl Into<Size>; N]) -> Grid<'_, N> {
         assert!(N >= 3, "grids must have at least 3 dimensions");
-        self.set_kind(Kind::Grid);
         let shape = shape.map(|size| size.into());
         let shape = Vec::from_iter((0..N).map(|dim| shape[dim].for_dim(dim)));
         let is_valid = |dim: usize| dim < 2 || dim == N - 1 || !shape[dim].is_launch();
@@ -441,8 +452,10 @@ impl Recorder {
             (0..N).all(is_valid),
             "the size of the launch can only be used for the first two dimensions and the last one"
         );
-        let previous = self.grid.borrow_mut().replace(shape);
-        assert!(previous.is_none(), "kernels can only have one grid");
+        self.set_kind(Kind::Grid {
+            shape,
+            splits: Vec::new(),
+        });
         Grid { recorder: self }
     }
 

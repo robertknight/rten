@@ -8,8 +8,8 @@ use std::fmt::Write;
 mod matrix;
 
 use crate::ir::{
-    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Literal, LoopBody, Op, Param, ReduceOp,
-    Stride, UnaryOp, ValueId, ValueType,
+    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, Literal, LoopBody, Op, Param,
+    ReduceOp, Stride, UnaryOp, ValueId, ValueType,
 };
 use crate::size::Size;
 
@@ -75,8 +75,6 @@ impl Kernel {
             })
             .collect();
         buffers.push((buffer_name(&self.output), "OutFloats"));
-        let is_grid = self.grid.is_some();
-        let layout = self.matrices.as_ref().map(|matrices| matrices.layout);
         match language {
             Language::Metal => {
                 source += &format!("\nkernel void {name}(\n");
@@ -85,16 +83,17 @@ impl Kernel {
                 }
                 let binding = buffers.len();
                 source += &format!("    constant {params_type}& params [[buffer({binding})]],\n");
-                source += if layout.is_some() {
-                    "    uint3 tile [[threadgroup_position_in_grid]],
+                source += match self.kind {
+                    Kind::Matrices(_) => {
+                        "    uint3 tile [[threadgroup_position_in_grid]],
     uint subgroup [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint thread_index = subgroup * 32u + lane;\n"
-                } else if is_grid {
-                    "    uint3 pos [[thread_position_in_grid]]\n) {\n"
-                } else {
-                    "    uint3 workgroup [[threadgroup_position_in_grid]],
+                    }
+                    Kind::Grid { .. } => "    uint3 pos [[thread_position_in_grid]]\n) {\n",
+                    Kind::Rows => {
+                        "    uint3 workgroup [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint subgroup [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -102,6 +101,7 @@ impl Kernel {
     const uint row = workgroup.x;
     const uint n_subgroups = WORKGROUP_SIZE / 32u;
     threadgroup float partial[32];\n"
+                    }
                 };
             }
             Language::Cuda => {
@@ -110,25 +110,29 @@ impl Kernel {
                     source += &format!("    {ty} {buffer},\n");
                 }
                 source += &format!("    const {params_type} params,\n    Grid grid\n) {{\n");
-                source += if layout.is_some() {
-                    "    const uint thread_index = threadIdx.x;
+                source += match self.kind {
+                    Kind::Matrices(_) => {
+                        "    const uint thread_index = threadIdx.x;
     const Grid tile = {
         blockIdx.x % grid.x,
         blockIdx.x / grid.x % grid.y,
         blockIdx.x / grid.x / grid.y
     };\n"
-                } else if is_grid {
-                    "    Grid pos;
+                    }
+                    Kind::Grid { .. } => {
+                        "    Grid pos;
     if (!grid_position(grid, pos)) {
         return;
     }\n"
-                } else {
-                    "    const uint row = blockIdx.x;
+                    }
+                    Kind::Rows => {
+                        "    const uint row = blockIdx.x;
     const uint thread_index = threadIdx.x;
     const uint subgroup = threadIdx.x / 32;
     const uint lane = threadIdx.x % 32;
     const uint WORKGROUP_SIZE = blockDim.x;
     const uint n_subgroups = blockDim.x / 32;\n"
+                    }
                 };
             }
         }
@@ -419,7 +423,7 @@ impl<'a> Writer<'a> {
             Extent::Operand(..) => unreachable!("operands are written by `write_matmul`"),
             Extent::Grid => {
                 // The grid's depth is the product of all dimensions after the first two.
-                let shape = self.kernel.grid.as_ref().unwrap();
+                let shape = self.kernel.grid_shape();
                 let mut rest = "pos.z".to_string();
                 for (dim, size) in shape.iter().enumerate().skip(2) {
                     if dim == shape.len() - 1 {
@@ -499,7 +503,7 @@ impl<'a> Writer<'a> {
             }
             Access::Matrix { start } => {
                 let start = &self.expressions[start];
-                let matrices = self.kernel.matrices.as_ref().unwrap();
+                let matrices = self.kernel.matrices();
                 format!("{start} + row * {} + col", write_param(matrices.cols))
             }
             Access::Vector(axis) => matrix::axis_name(*axis).to_string(),

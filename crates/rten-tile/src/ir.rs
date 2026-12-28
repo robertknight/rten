@@ -100,7 +100,7 @@ pub(crate) enum Op {
     /// The matrix that the workgroup computes part of.
     Matrix,
 
-    /// Position of the element in a dimension of [`Kernel::grid`].
+    /// Position of the element in a dimension of [`Kind::Grid`].
     Position(usize),
 
     /// Position of the element in a dimension of a matrix.
@@ -109,10 +109,10 @@ pub(crate) enum Op {
     /// Position in the loop with this index, whose extent is a range.
     RangeIndex(usize),
 
-    /// An element of the result of [`Kernel::matmul`].
+    /// An element of the result of [`Matrices::matmul`].
     Product,
 
-    /// An element of the result of [`Kernel::scores`].
+    /// An element of the result of [`Matrices::scores`].
     Scores,
     Unary(UnaryOp, ValueId),
     Binary(BinaryOp, ValueId, ValueId),
@@ -194,7 +194,7 @@ pub(crate) enum Extent {
     /// Part of the workgroup's row, which has this length.
     Row(Param),
 
-    /// Part of [`Kernel::grid`].
+    /// Part of [`Kind::Grid`].
     Grid,
 
     /// Integers less than a value. Each thread visits all of these.
@@ -216,10 +216,10 @@ pub(crate) enum Axis {
     /// Columns of the output.
     Column,
 
-    /// The depth of [`Kernel::matmul`], which has this size.
+    /// The depth of [`Matrices::matmul`], which has this size.
     Depth(Param),
 
-    /// The depth of [`Kernel::scores`], which has this size.
+    /// The depth of [`Matrices::scores`], which has this size.
     ScoreDepth(Param),
 }
 
@@ -321,6 +321,12 @@ pub(crate) struct Matrices {
     /// Shape of the batch, innermost dimension first.
     pub batch_shape: Vec<Param>,
     pub layout: MatrixLayout,
+
+    /// Computes a tile of the output matrix.
+    pub matmul: Option<MatMul>,
+
+    /// Computes values that the left operand of `matmul` is calculated from.
+    pub scores: Option<MatMul>,
 }
 
 /// A matrix multiplication.
@@ -399,7 +405,7 @@ pub(crate) enum Access {
     /// One contiguous row that every workgroup uses.
     SharedRow { row_len: Param },
 
-    /// Elements of [`Kernel::grid`], with the stride of each dimension.
+    /// Elements of [`Kind::Grid`], with the stride of each dimension.
     Grid { strides: Vec<Size> },
 
     /// Elements whose positions are computed by the kernel.
@@ -532,7 +538,7 @@ pub(crate) enum LoopBody {
     /// Compute an operand of a matrix multiplication.
     Operand(ValueId),
 
-    /// Compute the left operand of [`Kernel::matmul`] by applying a softmax to each row.
+    /// Compute the left operand of [`Matrices::matmul`] by applying a softmax to each row.
     Softmax {
         value: ValueId,
 
@@ -559,12 +565,41 @@ pub(crate) struct Loop {
     pub body: LoopBody,
 }
 
+/// What a kernel computes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Kind {
+    /// Each workgroup computes a row.
+    Rows,
+
+    /// Threads compute the elements of a grid independently.
+    Grid {
+        /// Size of each dimension, innermost first.
+        shape: Vec<Size>,
+        splits: Vec<Split>,
+    },
+
+    /// Each workgroup computes a tile of a matrix.
+    Matrices(Matrices),
+}
+
+impl Kind {
+    /// Return the name to use in errors.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Rows => "Rows",
+            Kind::Grid { .. } => "Grid",
+            Kind::Matrices(_) => "Matrices",
+        }
+    }
+}
+
 /// A recorded kernel.
 ///
 /// Values are stored in the order they were created, so operands precede the values that use
 /// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kernel {
+    pub(crate) kind: Kind,
     pub(crate) values: Vec<Value>,
     pub(crate) inputs: Vec<Buffer>,
     pub(crate) output: Buffer,
@@ -573,22 +608,8 @@ pub struct Kernel {
     /// The value that is stored for each row, if the output's access is `RowValue`.
     pub(crate) row_value: Option<ValueId>,
 
-    /// Shape of the grid of elements that the kernel computes, innermost first. This is
-    /// `None` if each workgroup computes a row or matrix tile.
-    pub(crate) grid: Option<Vec<Size>>,
-    pub(crate) splits: Vec<Split>,
-
     /// Sizes that the kernel divides by.
     pub(crate) divisors: Vec<Size>,
-
-    /// The matrices that the kernel computes, if each workgroup computes a tile of a matrix.
-    pub(crate) matrices: Option<Matrices>,
-
-    /// Computes a tile of the output matrix.
-    pub(crate) matmul: Option<MatMul>,
-
-    /// Computes values that the left operand of `matmul` is calculated from.
-    pub(crate) scores: Option<MatMul>,
 }
 
 /// Types of values in kernels.
@@ -608,7 +629,10 @@ impl Kernel {
 
     /// Return the number of threads in each workgroup, if each one computes a tile of a matrix.
     pub fn tile_threads(&self) -> Option<usize> {
-        (self.matrices.as_ref()).map(|matrices| matrices.layout.threads())
+        match &self.kind {
+            Kind::Matrices(matrices) => Some(matrices.layout.threads()),
+            Kind::Rows | Kind::Grid { .. } => None,
+        }
     }
 
     /// Return the type of elements in each input, in the order they were declared.
@@ -616,10 +640,38 @@ impl Kernel {
         self.inputs.iter().map(|input| input.element)
     }
 
+    /// Return the shape of the grid that the kernel computes.
+    ///
+    /// Panics if it computes something else.
+    pub(crate) fn grid_shape(&self) -> &[Size] {
+        match &self.kind {
+            Kind::Grid { shape, .. } => shape,
+            Kind::Rows | Kind::Matrices(_) => panic!("kernel doesn't compute a grid"),
+        }
+    }
+
+    /// Return the matrices that the kernel computes.
+    ///
+    /// Panics if it computes something else.
+    pub(crate) fn matrices(&self) -> &Matrices {
+        match &self.kind {
+            Kind::Matrices(matrices) => matrices,
+            Kind::Rows | Kind::Grid { .. } => panic!("kernel doesn't compute matrices"),
+        }
+    }
+
+    /// Return the matrix multiplication that computes the output, if there is one.
+    pub(crate) fn matmul(&self) -> Option<&MatMul> {
+        match &self.kind {
+            Kind::Matrices(matrices) => matrices.matmul.as_ref(),
+            Kind::Rows | Kind::Grid { .. } => None,
+        }
+    }
+
     /// Return the matrix multiplication that computes the output if the kernel uses its result.
     pub(crate) fn used_matmul(&self) -> Option<&MatMul> {
         let is_used = self.values.iter().any(|value| value.op == Op::Product);
-        self.matmul.as_ref().filter(|_| is_used)
+        self.matmul().filter(|_| is_used)
     }
 
     /// Return true if the left operand of a matrix multiplication is computed by a softmax.
@@ -632,9 +684,9 @@ impl Kernel {
     ///
     /// Panics if the kernel has no matrix multiplication.
     pub(crate) fn operand_vecs(&self) -> [usize; 2] {
-        let [rows, cols] = self.matrices.as_ref().unwrap().layout.tile();
+        let [rows, cols] = self.matrices().layout.tile();
         // Scores have the same number of columns as the tile.
-        let matmuls = self.matmul.iter().chain(&self.scores);
+        let matmuls = self.matmul().into_iter().chain(self.scores());
         let depth = matmuls.map(|matmul| matmul.depth_step).max().unwrap();
         [rows * depth / 4, cols * depth / 4]
     }
@@ -662,6 +714,14 @@ impl Kernel {
             }
             _ => None,
         })
+    }
+
+    /// Return the matrix multiplication that computes scores for a softmax, if there is one.
+    pub(crate) fn scores(&self) -> Option<&MatMul> {
+        match &self.kind {
+            Kind::Matrices(matrices) => matrices.scores.as_ref(),
+            Kind::Rows | Kind::Grid { .. } => None,
+        }
     }
 
     pub(crate) fn value_type(&self, id: ValueId) -> ValueType {
@@ -750,10 +810,10 @@ impl Kernel {
                 }
                 Op::Product | Op::Scores => {
                     let matmul = match value.op {
-                        Op::Product => &self.matmul,
-                        _ => &self.scores,
+                        Op::Product => self.matmul(),
+                        _ => self.scores(),
                     };
-                    let matmul = matmul.as_ref().expect("kernel has no matmul");
+                    let matmul = matmul.expect("kernel has no matmul");
                     for index in [matmul.left, matmul.right] {
                         uses[self.loops[index].body.operand()].push(Some(index));
                     }

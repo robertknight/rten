@@ -2,10 +2,10 @@
 
 use crate::indexed::IndexedInput;
 use crate::ir::{
-    Access, Axis, BLOCK, Extent, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param,
-    SUBGROUP_SIZE, Stride, ValueId,
+    Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op,
+    Param, SUBGROUP_SIZE, Stride, ValueId,
 };
-use crate::record::{Chunk, Element, Input, Kind, Output, Recorder, Scalar, Tile, zip_dims};
+use crate::record::{Chunk, Element, Input, Output, Recorder, Scalar, Tile, zip_dims};
 use crate::size::Size;
 
 impl Recorder {
@@ -20,7 +20,6 @@ impl Recorder {
         batch_shape: [Param; N],
         layout: MatrixLayout,
     ) -> MatrixGrid<'_> {
-        self.set_kind(Kind::Matrices);
         match layout {
             MatrixLayout::Threads { tile, thread_tile } => {
                 let is_divisible = |[size, thread_size]: [usize; 2]| {
@@ -46,12 +45,14 @@ impl Recorder {
             is_valid_size(layout.threads()) && layout.tile().into_iter().all(is_valid_size),
             "tile is empty or too large"
         );
-        self.set_matrices(Matrices {
+        self.set_kind(Kind::Matrices(Matrices {
             rows,
             cols,
             batch_shape: batch_shape.to_vec(),
             layout,
-        });
+            matmul: None,
+            scores: None,
+        }));
         MatrixGrid {
             recorder: self,
             rows,

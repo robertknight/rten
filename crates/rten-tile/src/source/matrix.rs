@@ -5,7 +5,7 @@
 
 use super::{Language, Writer, buffer_name, write_param, write_unary};
 use crate::ir::{
-    Access, Axis, BLOCK, Kernel, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
+    Access, Axis, BLOCK, Kernel, Kind, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
     UnaryOp, Value, ValueType,
 };
 
@@ -35,7 +35,7 @@ pub(super) fn declarations(kernel: &Kernel, language: Language) -> String {
     let Some(matmul) = kernel.used_matmul() else {
         return String::new();
     };
-    let layout = kernel.matrices.as_ref().unwrap().layout;
+    let layout = kernel.matrices().layout;
     match (layout, language) {
         (MatrixLayout::Threads { .. }, Language::Metal) => "
 static float4 mul_add(float x, float4 y, float4 z) {
@@ -129,7 +129,7 @@ struct BlockLoad<'a> {
 
 impl Writer<'_> {
     fn layout(&self) -> MatrixLayout {
-        self.kernel.matrices.as_ref().unwrap().layout
+        self.kernel.matrices().layout
     }
 
     fn axis_size(&self, axis: Axis) -> String {
@@ -191,9 +191,9 @@ impl Writer<'_> {
 
     /// Write the kernel's matrix multiplication, if its result is used.
     pub(super) fn write_matmul(&mut self) -> Result<(), String> {
-        if self.kernel.matrices.is_none() {
+        let Kind::Matrices(_) = self.kernel.kind else {
             return Ok(());
-        }
+        };
         let [tile_rows, tile_cols] = self.layout().tile();
         let sizes = self.matrix_size();
         for (dim, tile, tile_size, size) in [
@@ -538,7 +538,7 @@ impl Writer<'_> {
         thread_tile: [usize; 2],
     ) -> Result<(), String> {
         let [thread_rows, thread_cols] = thread_tile;
-        if let Some(scores) = &self.kernel.scores {
+        if let Some(scores) = self.kernel.scores() {
             self.declare_vecs("scores", thread_tile);
             let depth = write_param(scores.depth);
             self.open_for("first_score_k", "0u", &depth, scores.depth_step);
@@ -936,7 +936,7 @@ impl Writer<'_> {
         let keys = write_param(matmul.depth);
         let infinity = self.negative_infinity();
 
-        let matmuls: Vec<_> = [matmul].into_iter().chain(&self.kernel.scores).collect();
+        let matmuls: Vec<_> = [matmul].into_iter().chain(self.kernel.scores()).collect();
         self.declare_load_array(&matmuls, block_rows.max(step_blocks), 1);
         self.declare_block_array("weights", tile_rows * step, 1);
         // Keep the result in threadgroup memory between steps, as there are too many blocks to
@@ -968,7 +968,7 @@ impl Writer<'_> {
             "first_k",
             &format!("{keys} < {step}u ? 0u : min(next_k, {keys} - {step}u)"),
         );
-        if let Some(scores) = &self.kernel.scores {
+        if let Some(scores) = self.kernel.scores() {
             let score_blocks = [block_rows, step_blocks];
             self.declare_blocks("scores", score_blocks);
             let depth = write_param(scores.depth);
@@ -1354,7 +1354,7 @@ impl Writer<'_> {
     /// Return the current element of the result of the matrix multiplication.
     pub(super) fn product_element(&self) -> String {
         let is_softmax =
-            (self.kernel.matmul.as_ref()).is_some_and(|matmul| self.kernel.is_softmax(matmul));
+            (self.kernel.matmul()).is_some_and(|matmul| self.kernel.is_softmax(matmul));
         match self.layout() {
             MatrixLayout::Threads { thread_tile, .. } => {
                 let element = self.vec_element("product", thread_tile[1]);
@@ -1386,7 +1386,7 @@ impl Writer<'_> {
         match self.layout() {
             MatrixLayout::Threads { thread_tile, .. } => self.vec_element("scores", thread_tile[1]),
             _ => {
-                let step = self.kernel.matmul.as_ref().unwrap().depth_step;
+                let step = self.kernel.matmul().unwrap().depth_step;
                 format!("weights[thread_row * {step}u + thread_col + c]")
             }
         }

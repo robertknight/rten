@@ -18,8 +18,8 @@ use builder::{Array, Builder, BuiltIn, F32, I32, Value, Variable};
 use matrix::MatrixState;
 
 use crate::ir::{
-    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kernel, LoopBody, Op, Param, ReduceOp,
-    StoreValue, Stride, ValueId,
+    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, LoopBody, Op, Param,
+    ReduceOp, StoreValue, Stride, ValueId,
 };
 use crate::size::Size;
 
@@ -99,12 +99,10 @@ impl Kernel {
             partial: None,
             code,
         };
-        if self.matrices.is_some() {
-            writer.write_matrix_kernel()
-        } else if self.grid.is_some() {
-            writer.write_grid_kernel(grid)
-        } else {
-            writer.write_row_kernel(grid[0])
+        match self.kind {
+            Kind::Rows => writer.write_row_kernel(grid[0]),
+            Kind::Grid { .. } => writer.write_grid_kernel(grid),
+            Kind::Matrices(_) => writer.write_matrix_kernel(),
         }
     }
 }
@@ -283,7 +281,7 @@ impl Writer<'_> {
         let is_inside = self.code.less(z, grid[2]);
         self.write_if(is_inside, |w| {
             // The grid's depth is the product of all dimensions after the first two.
-            let shape = w.kernel.grid.as_ref().unwrap();
+            let shape = w.kernel.grid_shape();
             w.position = vec![x, y];
             let mut rest = z;
             for (dim, size) in shape.iter().enumerate().skip(2) {
@@ -438,7 +436,7 @@ impl Writer<'_> {
                 index
             }
             Access::Matrix { start } => {
-                let matrices = self.kernel.matrices.as_ref().unwrap();
+                let matrices = self.kernel.matrices();
                 let [row, col] = [Axis::Row, Axis::Column].map(|axis| self.axis_position(axis));
                 let cols = self.param(matrices.cols);
                 let row_start = self.code.mul(row, cols);

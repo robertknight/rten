@@ -1,9 +1,9 @@
 //! Checks the arguments of kernels, and runs them on the CPU for testing.
 
 use crate::ir::{
-    Access, Axis, BLOCK, BinaryOp, Coord, ElementType, Extent, Kernel, Literal, Loads, LoopBody,
-    MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param, ReduceOp, Split, StoreValue, Stride,
-    UnaryOp, ValueId,
+    Access, Axis, BLOCK, BinaryOp, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads,
+    LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param, ReduceOp, Split, StoreValue,
+    Stride, UnaryOp, ValueId,
 };
 use crate::size::{Size, launch_param};
 
@@ -200,20 +200,15 @@ impl Kernel {
         let params = &self.launch_params(params, grid)?;
         let n_rows = self.check_grid(params, grid)?;
 
-        let matrices = self.matrices.iter();
-        let matrix_sizes = matrices.flat_map(|matrices| [matrices.rows, matrices.cols]);
-        let matmuls = self.matmul.iter().chain(&self.scores);
-        let depth = matmuls.map(|matmul| matmul.depth);
-        for size in matrix_sizes.chain(depth) {
-            // Adding the size of a tile to an index must not overflow.
-            if get_param(params, size)? > u32::MAX - MAX_LANES as u32 {
-                return Err("matrix is too large".to_string());
+        match &self.kind {
+            Kind::Rows => {}
+            Kind::Grid { splits, .. } => {
+                for split in splits {
+                    // Adding the first position must not overflow.
+                    self.split_end(params, split)?;
+                }
             }
-        }
-        if let Some(matrices) = &self.matrices
-            && let MatrixLayout::Blocks { whole: true, .. } = matrices.layout
-        {
-            self.check_whole_blocks(params, matrices)?;
+            Kind::Matrices(matrices) => self.check_matrices(params, matrices)?,
         }
         for info in &self.loops {
             // Adding the number of lanes to an index must not overflow.
@@ -228,10 +223,6 @@ impl Kernel {
             if get_size(params, *size)? == 0 {
                 return Err("size used as a divisor is zero".to_string());
             }
-        }
-        for split in &self.splits {
-            // Adding the first position must not overflow.
-            self.split_end(params, split)?;
         }
 
         if let Access::Grid { .. } | Access::Block { .. } = &self.output.access {
@@ -265,12 +256,28 @@ impl Kernel {
         Ok(())
     }
 
+    /// Check that the sizes of matrices are supported.
+    fn check_matrices(&self, params: &dyn Params, matrices: &Matrices) -> Result<(), String> {
+        let matmuls = matrices.matmul.iter().chain(&matrices.scores);
+        let depth = matmuls.map(|matmul| matmul.depth);
+        for size in [matrices.rows, matrices.cols].into_iter().chain(depth) {
+            // Adding the size of a tile to an index must not overflow.
+            if get_param(params, size)? > u32::MAX - MAX_LANES as u32 {
+                return Err("matrix is too large".to_string());
+            }
+        }
+        if let MatrixLayout::Blocks { whole: true, .. } = matrices.layout {
+            self.check_whole_blocks(params, matrices)?;
+        }
+        Ok(())
+    }
+
     /// Check that matrices can be divided into whole blocks.
     fn check_whole_blocks(&self, params: &dyn Params, matrices: &Matrices) -> Result<(), String> {
         let size = self.matrix_size(params)?;
         let mut is_whole =
             (size.iter().zip(matrices.layout.tile())).all(|(size, tile)| *size as usize >= tile);
-        for matmul in self.matmul.iter().chain(&self.scores) {
+        for matmul in matrices.matmul.iter().chain(&matrices.scores) {
             let depth = get_param(params, matmul.depth)? as usize;
             // The last step of a softmax can overlap the previous one.
             is_whole &= match self.loops[matmul.left].body {
@@ -292,7 +299,7 @@ impl Kernel {
         grid: LaunchGrid,
     ) -> Result<LaunchParams<'a>, String> {
         let mut sizes = Vec::new();
-        if let (Some(shape), LaunchGrid::Elements(size)) = (&self.grid, grid) {
+        if let (Kind::Grid { shape, .. }, LaunchGrid::Elements(size)) = (&self.kind, grid) {
             let to_u32 = |size: usize| u32::try_from(size).map_err(|_| "grid is too large");
             let [width, height, depth] = size;
             sizes = vec![(0, to_u32(width)?), (1, to_u32(height)?)];
@@ -310,7 +317,7 @@ impl Kernel {
 
     /// Return the end of the range of positions that a grid dimension contains.
     fn split_end(&self, params: &dyn Params, split: &Split) -> Result<u32, String> {
-        let len = get_size(params, self.grid.as_ref().unwrap()[split.dim])?;
+        let len = get_size(params, self.grid_shape()[split.dim])?;
         get_param(params, split.first)?
             .checked_add(len)
             .ok_or_else(|| "position in grid is too large".to_string())
@@ -319,9 +326,12 @@ impl Kernel {
     /// Return the number of values that a coordinate can have.
     fn coord_len(&self, params: &dyn Params, coord: Coord) -> Result<u64, String> {
         match coord {
-            Coord::Grid(dim) => get_size(params, self.grid.as_ref().unwrap()[dim]).map(u64::from),
+            Coord::Grid(dim) => get_size(params, self.grid_shape()[dim]).map(u64::from),
             Coord::Part { split, part } => {
-                let split = &self.splits[split];
+                let Kind::Grid { splits, .. } = &self.kind else {
+                    unreachable!("kernel doesn't compute a grid");
+                };
+                let split = &splits[split];
                 if let Some(size) = split.shape.get(part) {
                     return get_param(params, *size).map(u64::from);
                 }
@@ -353,7 +363,7 @@ impl Kernel {
                 .collect::<Result<Vec<_>, String>>()
         };
         match access {
-            Access::Grid { strides } => std::iter::zip(self.grid.iter().flatten(), strides)
+            Access::Grid { strides } => std::iter::zip(self.grid_shape(), strides)
                 .map(|(size, stride)| {
                     let [size, stride] = [size, stride].map(|x| get_size(params, *x));
                     Ok((u64::from(size?), u64::from(stride?)))
@@ -391,11 +401,11 @@ impl Kernel {
 
     /// Check that a grid matches the parameters, and return the number of rows or matrices.
     fn check_grid(&self, params: &dyn Params, grid: LaunchGrid) -> Result<u32, String> {
-        match (&self.grid, grid) {
-            (None, LaunchGrid::Rows(count)) if self.matrices.is_none() => {
+        match (&self.kind, grid) {
+            (Kind::Rows, LaunchGrid::Rows(count)) => {
                 u32::try_from(count).map_err(|_| "too many rows".to_string())
             }
-            (Some(shape), LaunchGrid::Elements(size)) => {
+            (Kind::Grid { shape, .. }, LaunchGrid::Elements(size)) => {
                 let mut expected = [1u64; 3];
                 for (dim, param) in shape.iter().enumerate() {
                     let expected = &mut expected[dim.min(2)];
@@ -411,7 +421,7 @@ impl Kernel {
                 }
                 Ok(1)
             }
-            (None, LaunchGrid::Tiles(size)) if let Some(matrices) = &self.matrices => {
+            (Kind::Matrices(matrices), LaunchGrid::Tiles(size)) => {
                 let [tile_rows, tile_cols] = matrices.layout.tile();
                 let mut count = 1u32;
                 for size in &matrices.batch_shape {
@@ -503,7 +513,7 @@ impl Kernel {
 
     /// Return the size of a dimension of a matrix.
     pub(crate) fn axis_size(&self, axis: Axis) -> Param {
-        let matrices = self.matrices.as_ref().expect("kernel has no matrices");
+        let matrices = self.matrices();
         match axis {
             Axis::Row => matrices.rows,
             Axis::Column => matrices.cols,
@@ -513,7 +523,7 @@ impl Kernel {
 
     /// Return the number of rows and columns in each output matrix.
     fn matrix_size(&self, params: &dyn Params) -> Result<[u32; 2], String> {
-        let matrices = self.matrices.as_ref().expect("kernel has no matrices");
+        let matrices = self.matrices();
         Ok([
             get_param(params, matrices.rows)?,
             get_param(params, matrices.cols)?,
@@ -621,14 +631,18 @@ impl<'a> Interpreter<'a> {
         inputs: Vec<InputData<'a>>,
         lanes: usize,
     ) -> Result<Interpreter<'a>, String> {
-        let grid = (kernel.grid.iter().flatten())
-            .map(|size| get_size(params, *size))
-            .collect::<Result<Vec<_>, _>>()?;
-        let matrix_size = match kernel.matrices {
-            Some(_) => kernel.matrix_size(params)?,
-            None => [0; 2],
-        };
-        let get_depth = |matmul: &Option<MatMul>| match matmul {
+        let mut grid = Vec::new();
+        let mut matrix_size = [0; 2];
+        match &kernel.kind {
+            Kind::Rows => {}
+            Kind::Grid { shape, .. } => {
+                for size in shape {
+                    grid.push(get_size(params, *size)?);
+                }
+            }
+            Kind::Matrices(_) => matrix_size = kernel.matrix_size(params)?,
+        }
+        let get_depth = |matmul: Option<&MatMul>| match matmul {
             Some(matmul) => get_param(params, matmul.depth),
             None => Ok(0),
         };
@@ -668,8 +682,8 @@ impl<'a> Interpreter<'a> {
             lanes,
             grid,
             matrix_size,
-            depth: get_depth(&kernel.matmul)?,
-            score_depth: get_depth(&kernel.scores)?,
+            depth: get_depth(kernel.matmul())?,
+            score_depth: get_depth(kernel.scores())?,
             product: Vec::new(),
             scores: Vec::new(),
             loop_lens,
@@ -691,10 +705,10 @@ impl<'a> Interpreter<'a> {
             });
         }
         let [rows, cols] = self.matrix_size;
-        if let Some(scores) = &self.kernel.scores {
+        if let Some(scores) = self.kernel.scores() {
             self.scores = self.multiply(scores, [rows, self.score_depth, self.depth]);
         }
-        if let Some(matmul) = &self.kernel.matmul {
+        if let Some(matmul) = self.kernel.matmul() {
             self.product = self.multiply(matmul, [rows, self.depth, cols]);
         }
         // Reductions were computed above, so only loops which store tiles remain.
