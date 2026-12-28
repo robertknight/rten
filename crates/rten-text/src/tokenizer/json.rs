@@ -149,6 +149,9 @@ pub mod models {
 
         /// When encoding a string piece, look up the piece in the vocabulary
         /// before applying merge rules.
+        ///
+        /// This is missing from files created by older versions of Hugging Face Tokenizers.
+        #[serde(default)]
         pub ignore_merges: bool,
     }
 }
