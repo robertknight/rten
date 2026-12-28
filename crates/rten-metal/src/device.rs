@@ -144,11 +144,12 @@ impl MetalDevice {
     /// each threadgroup.
     fn pipeline(&self, kernel: &TileKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
         let key = (kernel.id(), workgroup_size);
-        let mut pipelines = self.pipelines.lock().unwrap();
-        if let Some(pipeline) = pipelines.get(&key) {
-            return Ok(pipeline.clone());
+        let existing = self.pipelines.lock().unwrap().get(&key).cloned();
+        if let Some(pipeline) = existing {
+            return Ok(pipeline);
         }
 
+        // Unlock the map, so that other threads can use and compile kernels at the same time.
         let library = self.library(kernel)?;
         let values = MTLFunctionConstantValues::new();
         // Safety: The pointer is valid and has the specified type.
@@ -170,6 +171,7 @@ impl MetalDevice {
         if pipeline.threadExecutionWidth() != SIMD_WIDTH {
             return Err(GpuError::Unsupported("GPU has a different SIMD width"));
         }
+        let mut pipelines = self.pipelines.lock().unwrap();
         pipelines.insert(key, pipeline.clone());
         Ok(pipeline)
     }
@@ -224,26 +226,6 @@ unsafe impl Device for MetalDevice {
             last_end_time: 0.,
             timings: Vec::new(),
         }))
-    }
-}
-
-/// Number of threadgroups and number of threads in each, or the total number of
-/// threads if the size of threadgroups should be chosen automatically.
-enum ThreadGrid {
-    Threads([usize; 3]),
-    Groups([usize; 3], usize),
-}
-
-impl ThreadGrid {
-    /// `row_simd_groups` returns the number of SIMD groups to use for a row with a given length.
-    fn new(grid: Grid, row_simd_groups: impl Fn(usize) -> usize) -> ThreadGrid {
-        match grid {
-            Grid::Elements(size) => Self::Threads(size),
-            Grid::Rows { count, row_len } => {
-                Self::Groups([count, 1, 1], row_simd_groups(row_len) * SIMD_WIDTH)
-            }
-            Grid::Tiles { count, threads } => Self::Groups(count, threads),
-        }
     }
 }
 
@@ -311,94 +293,6 @@ fn mtl_size([width, height, depth]: [usize; 3]) -> MTLSize {
 }
 
 impl MetalCommands<'_> {
-    /// Run a kernel, which only writes to the last buffer. This does nothing if the grid is
-    /// empty.
-    fn dispatch_threads(
-        &mut self,
-        kernel: &TileKernel,
-        buffers: &[BufferSlice],
-        params: &[u8],
-        grid: ThreadGrid,
-    ) -> Result<(), GpuError> {
-        let (size, workgroup_size) = match grid {
-            ThreadGrid::Threads(size) => (size, 0),
-            ThreadGrid::Groups(groups, threads) => (groups, threads as u32),
-        };
-        if size.contains(&0) {
-            return Ok(());
-        }
-        let pipeline = self.device.pipeline(kernel, workgroup_size)?;
-        let current = match &mut self.current {
-            Some(current) => current,
-            None => {
-                let error = || GpuError::Framework("failed to create commands".to_string());
-                let (commands, encoder) = autoreleasepool(|_| {
-                    let commands = self.device.queue.commandBuffer().ok_or_else(error)?;
-                    let encoder = commands
-                        .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-                        .ok_or_else(error)?;
-                    Ok::<_, GpuError>((commands, encoder))
-                })?;
-                self.current.insert(CurrentCommandBuffer {
-                    commands,
-                    encoder,
-                    n_ops: 0,
-                    reads: Vec::new(),
-                    writes: Vec::new(),
-                })
-            }
-        };
-
-        current.add_barrier(buffers);
-        let encoder = &current.encoder;
-        encoder.setComputePipelineState(&pipeline);
-        for (i, slice) in buffers.iter().enumerate() {
-            // Safety: The offset is inside the buffer. The command buffer
-            // retains the buffer until it completes.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(&slice.downcast::<MetalBuffer>().0),
-                    slice.byte_offset,
-                    i,
-                );
-            }
-        }
-        // Safety: The pointer is valid for the given length and the data is
-        // copied by the call.
-        unsafe {
-            encoder.setBytes_length_atIndex(
-                NonNull::from(params).cast::<c_void>(),
-                params.len(),
-                buffers.len(),
-            );
-        }
-        match grid {
-            ThreadGrid::Threads(size) => {
-                let max_threads = pipeline.maxTotalThreadsPerThreadgroup().min(256);
-                let width = size[0].min(max_threads);
-                let height = size[1].min(max_threads / width);
-                encoder.dispatchThreads_threadsPerThreadgroup(
-                    mtl_size(size),
-                    mtl_size([width, height, 1]),
-                );
-            }
-            ThreadGrid::Groups(groups, threads) => {
-                encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                    mtl_size(groups),
-                    mtl_size([threads, 1, 1]),
-                );
-            }
-        }
-
-        current.n_ops += 1;
-        let max_ops = (MIN_OPS_PER_COMMAND_BUFFER * (self.command_buffers.len() + 1))
-            .min(MAX_OPS_PER_COMMAND_BUFFER);
-        if current.n_ops >= max_ops {
-            self.submit();
-        }
-        Ok(())
-    }
-
     /// Start running the operations recorded so far.
     fn submit(&mut self) {
         if let Some(current) = self.current.take() {
@@ -453,15 +347,92 @@ unsafe impl Commands for MetalCommands<'_> {
         params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let n_simd_groups = |row_len: usize| {
-            if kernel.split_rows() {
-                (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS)
-            } else {
-                1
+        // Get the number of threadgroups and the number of threads in each one, or the total
+        // number of threads if the size of threadgroups should be chosen automatically.
+        let (size, group_threads) = match grid {
+            Grid::Elements(size) => (size, None),
+            Grid::Rows { count, row_len } => {
+                let simd_groups = if kernel.split_rows() {
+                    (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS)
+                } else {
+                    1
+                };
+                ([count, 1, 1], Some(simd_groups * SIMD_WIDTH))
+            }
+            Grid::Tiles(count) => (count, Some(kernel.tile_threads())),
+        };
+        if size.contains(&0) {
+            return Ok(());
+        }
+        let pipeline = self
+            .device
+            .pipeline(kernel, group_threads.unwrap_or(0) as u32)?;
+        let current = match &mut self.current {
+            Some(current) => current,
+            None => {
+                let error = || GpuError::Framework("failed to create commands".to_string());
+                let (commands, encoder) = autoreleasepool(|_| {
+                    let commands = self.device.queue.commandBuffer().ok_or_else(error)?;
+                    let encoder = commands
+                        .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                        .ok_or_else(error)?;
+                    Ok::<_, GpuError>((commands, encoder))
+                })?;
+                self.current.insert(CurrentCommandBuffer {
+                    commands,
+                    encoder,
+                    n_ops: 0,
+                    reads: Vec::new(),
+                    writes: Vec::new(),
+                })
             }
         };
-        let grid = ThreadGrid::new(grid, n_simd_groups);
-        self.dispatch_threads(kernel, buffers, params, grid)
+
+        current.add_barrier(buffers);
+        let encoder = &current.encoder;
+        encoder.setComputePipelineState(&pipeline);
+        for (i, slice) in buffers.iter().enumerate() {
+            // Safety: The offset is inside the buffer. The command buffer
+            // retains the buffer until it completes.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(
+                    Some(&slice.downcast::<MetalBuffer>().0),
+                    slice.byte_offset,
+                    i,
+                );
+            }
+        }
+        // Safety: The pointer is valid for the given length and the data is
+        // copied by the call.
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                NonNull::from(params).cast::<c_void>(),
+                params.len(),
+                buffers.len(),
+            );
+        }
+        if let Some(threads) = group_threads {
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(size),
+                mtl_size([threads, 1, 1]),
+            );
+        } else {
+            let max_threads = pipeline.maxTotalThreadsPerThreadgroup().min(256);
+            let width = size[0].min(max_threads);
+            let height = size[1].min(max_threads / width);
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                mtl_size(size),
+                mtl_size([width, height, 1]),
+            );
+        }
+
+        current.n_ops += 1;
+        let max_ops = (MIN_OPS_PER_COMMAND_BUFFER * (self.command_buffers.len() + 1))
+            .min(MAX_OPS_PER_COMMAND_BUFFER);
+        if current.n_ops >= max_ops {
+            self.submit();
+        }
+        Ok(())
     }
 
     fn set_label(&mut self, label: Option<u32>) {

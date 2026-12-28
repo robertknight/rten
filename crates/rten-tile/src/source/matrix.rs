@@ -3,10 +3,10 @@
 //! The position of an element in each dimension is in the variable given by [`axis_name`], and
 //! the start of the current tile or step is in the variable `first_{name}`.
 
-use super::{Language, Writer, buffer_name, write_param};
+use super::{Language, Writer, buffer_name, write_param, write_unary};
 use crate::ir::{
     Access, Axis, BLOCK, Extent, Kernel, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
-    Value, ValueType,
+    UnaryOp, Value, ValueType,
 };
 
 /// Return the name of the variable that contains the position in a dimension.
@@ -217,10 +217,7 @@ impl Writer<'_> {
     }
 
     fn exp(&self, x: &str) -> String {
-        match self.language {
-            Language::Metal => format!("exp({x})"),
-            Language::Cuda => format!("expf({x})"),
-        }
+        write_unary(UnaryOp::Exp, x, self.language)
     }
 
     /// Write the kernel's matrix multiplication, if its result is used.
@@ -653,8 +650,8 @@ impl Writer<'_> {
         self.close_blocks(1);
     }
 
-    /// Declare an array which each SIMD group uses to load or store up to `n_blocks` blocks,
-    /// and which threads can access the elements of.
+    /// Declare an array of `len` elements for each SIMD group, which it uses to load or store
+    /// blocks, and which threads can access the elements of.
     fn declare_block_array(&mut self, name: &str, len: usize, subgroups: usize) {
         self.line(&format!(
             "threadgroup float4 {name}_vecs[{}];",
@@ -843,31 +840,26 @@ impl Writer<'_> {
 
         // Load whole blocks directly from the inputs if possible. This leaves the end of the
         // depth dimension, and tiles that are partly outside of the matrix.
-        let is_whole = self.is_whole();
-        for (load, index, dim, start, n_blocks) in [
+        let operands = [
             (&loads[0], matmul.left, 0, "first_row", block_rows),
             (&loads[1], matmul.right, 1, cols, block_cols),
-        ] {
+        ];
+        for (load, index, dim, start, n_blocks) in operands {
             if load.is_none() {
                 self.write_line_values(index, dim, start, n_blocks)?;
             }
         }
         let mut start = start;
         let full_end = &format!("full_{depth_name}");
-        let is_full: Vec<_> = [
-            (&loads[0], matmul.left, 0, "first_row", block_rows),
-            (&loads[1], matmul.right, 1, cols, block_cols),
-        ]
-        .into_iter()
-        .filter(|(load, ..)| load.is_some())
-        .map(|(_, index, dim, start, n_blocks)| self.is_full(index, dim, start, n_blocks))
-        .collect();
+        let is_full: Vec<_> = operands
+            .into_iter()
+            .filter(|(load, ..)| load.is_some())
+            .map(|(_, index, dim, start, n_blocks)| self.is_full(index, dim, start, n_blocks))
+            .collect();
         let [left, right] = &loads;
         let direct = [left.as_ref(), right.as_ref()];
-        let loops = if is_whole {
+        let loops = if self.is_whole() || is_full.is_empty() {
             vec![(end, direct)]
-        } else if is_full.is_empty() {
-            vec![(end, [None, None])]
         } else {
             self.declare(
                 full_end,
@@ -1162,18 +1154,25 @@ impl Writer<'_> {
             .operand_axes(loop_index)
             .iter()
             .position(|x| *x == axis)?;
+        let (input, strides) = self.plain_input(loop_index)?;
+        let input = &self.kernel.inputs[input];
+        (strides[contiguous_dim] == Stride::One).then(|| {
+            let index = self.element_index(&input.access);
+            format!("load4({} + ({index}))", buffer_name(input))
+        })
+    }
+
+    /// Return the index and strides of the input that contains an operand's elements, if the
+    /// operand is not computed from them.
+    fn plain_input(&self, loop_index: usize) -> Option<(usize, &[Stride; 2])> {
         let LoopBody::Operand(id) = self.kernel.loops[loop_index].body else {
             return None;
         };
         let Op::Load(input) = self.kernel.values[id].op else {
             return None;
         };
-        let input = &self.kernel.inputs[input];
-        match &input.access {
-            Access::Operand { strides, .. } if strides[contiguous_dim] == Stride::One => {
-                let index = self.element_index(&input.access);
-                Some(format!("load4({} + ({index}))", buffer_name(input)))
-            }
+        match &self.kernel.inputs[input].access {
+            Access::Operand { strides, .. } => Some((input, strides)),
             _ => None,
         }
     }
@@ -1181,15 +1180,7 @@ impl Writer<'_> {
     /// Return how to load an operand's blocks from an input using matrix instructions, if this
     /// is possible.
     fn direct_load(&self, loop_index: usize) -> Option<DirectLoad> {
-        let LoopBody::Operand(id) = self.kernel.loops[loop_index].body else {
-            return None;
-        };
-        let Op::Load(input) = self.kernel.values[id].op else {
-            return None;
-        };
-        let Access::Operand { strides, .. } = &self.kernel.inputs[input].access else {
-            return None;
-        };
+        let (input, strides) = self.plain_input(loop_index)?;
         let (stride, transpose) = match strides {
             [stride, Stride::One] => (stride, false),
             [Stride::One, stride] => (stride, true),

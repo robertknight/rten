@@ -19,7 +19,7 @@ pub(crate) enum MatMulMethod {
     /// Use the backend's BLAS library.
     Blas,
 
-    /// Use a kernel which is written using rten-tile.
+    /// Use a kernel which computes tiles of the output.
     Tiles(TileMatMul),
 }
 
@@ -73,13 +73,21 @@ impl MatMulOptions {
 
 /// Contiguous values to add to the output of a matrix multiplication. These are the
 /// same for every matrix in the batch.
-#[derive(Copy, Clone)]
-pub(crate) enum MatMulBias<'a> {
+#[derive(Clone)]
+pub(crate) enum Bias {
     /// Contains an element to add to each row.
-    Rows(&'a Tensor),
+    Rows(Tensor),
 
     /// Contains an element to add to each column.
-    Columns(&'a Tensor),
+    Columns(Tensor),
+}
+
+impl Bias {
+    pub fn tensor(&self) -> &Tensor {
+        match self {
+            Self::Rows(bias) | Self::Columns(bias) => bias,
+        }
+    }
 }
 
 /// A batch of matrix multiplications which compute
@@ -93,7 +101,7 @@ pub(crate) struct MatMul<'a> {
     pub b: &'a Tensor,
     pub out: &'a Tensor,
 
-    pub bias: Option<MatMulBias<'a>>,
+    pub bias: Option<&'a Bias>,
 
     /// Contiguous tensor with the same shape as the output, which is added to it before
     /// applying the activation.
@@ -201,15 +209,24 @@ fn matmul_with_blas(enc: &mut Encoder, op: &MatMul, tf32: bool) -> Result<(), Gp
     Ok(())
 }
 
-/// Return the type of a bias and its tensor.
-///
-/// If there isn't a bias, this returns `unused`. Kernels need a tensor for each argument, but
-/// don't read this one.
-fn bias_tensor<'a>(bias: Option<MatMulBias<'a>>, unused: &'a Tensor) -> (BiasType, &'a Tensor) {
-    match bias {
-        Some(MatMulBias::Rows(bias)) => (BiasType::Rows, bias),
-        Some(MatMulBias::Columns(bias)) => (BiasType::Columns, bias),
-        None => (BiasType::None, unused),
+impl<'a> MatMul<'a> {
+    fn output_ops(&self) -> OutputOps {
+        OutputOps {
+            bias: match self.bias {
+                Some(Bias::Rows(_)) => BiasType::Rows,
+                Some(Bias::Columns(_)) => BiasType::Columns,
+                None => BiasType::None,
+            },
+            has_addend: self.addend.is_some(),
+            activation: UnaryFn(self.activation),
+        }
+    }
+
+    /// Return the bias and addend, or `unused` in place of those which don't exist. Kernels need
+    /// a tensor for each argument, but don't read these.
+    fn output_inputs(&self, unused: &'a Tensor) -> [&'a Tensor; 2] {
+        let bias = self.bias.map(|bias| bias.tensor());
+        [bias, self.addend].map(|input| input.unwrap_or(unused))
     }
 }
 
@@ -221,11 +238,8 @@ fn finish_matmul(enc: &mut Encoder, op: &MatMul) -> Result<(), GpuError> {
     if op.bias.is_none() && op.addend.is_none() && op.activation == UnaryOp::Identity {
         return Ok(());
     }
-    let (bias_type, bias) = bias_tensor(op.bias, op.out);
     let kernel = MatMulOutput {
-        bias: bias_type,
-        has_addend: op.addend.is_some(),
-        activation: UnaryFn(op.activation),
+        output: op.output_ops(),
     };
     let MatMulParams { rows, cols, .. } = op.params;
     let params = MatMulOutputParams {
@@ -234,12 +248,18 @@ fn finish_matmul(enc: &mut Encoder, op: &MatMul) -> Result<(), GpuError> {
         args: op.activation.args(),
     };
     let grid = Grid::Elements([cols as usize, rows as usize, op.params.batch_size()]);
-    let inputs = [op.out, bias, op.addend.unwrap_or(op.out)];
+    let [bias, addend] = op.output_inputs(op.out);
+    let inputs = [op.out, bias, addend];
     // Safety: Each thread reads and then writes one element of the output.
     unsafe { enc.dispatch_in_place(&kernel, &inputs, op.out, &params, grid) }
 }
 
-/// Compute a matrix multiplication using a kernel which is written using rten-tile.
+/// Return whether the elements of each column, and of each row, are contiguous.
+fn is_contiguous(strides: [u32; 2]) -> [bool; 2] {
+    strides.map(|stride| stride == 1)
+}
+
+/// Compute a matrix multiplication using a kernel.
 ///
 /// This does nothing if the output is empty.
 fn matmul_with_tiles(
@@ -247,23 +267,19 @@ fn matmul_with_tiles(
     op: &MatMul,
     implementation: TileMatMul,
 ) -> Result<(), GpuError> {
-    let (bias_type, bias) = bias_tensor(op.bias, op.a);
     let tile = implementation.tile_size(&op.params);
     let kernel = TiledMatMul {
         tile,
-        a_contiguous: op.params.a_strides.map(|stride| stride == 1),
-        b_contiguous: op.params.b_strides.map(|stride| stride == 1),
-        output: OutputOps {
-            bias: bias_type,
-            has_addend: op.addend.is_some(),
-            activation: UnaryFn(op.activation),
-        },
+        a_contiguous: is_contiguous(op.params.a_strides),
+        b_contiguous: is_contiguous(op.params.b_strides),
+        output: op.output_ops(),
     };
     let params = TileMatMulParams {
         matmul: op.params,
         args: op.activation.args(),
     };
-    let inputs = [op.a, op.b, bias, op.addend.unwrap_or(op.a)];
+    let [bias, addend] = op.output_inputs(op.a);
+    let inputs = [op.a, op.b, bias, addend];
     enc.dispatch(
         &kernel,
         &inputs,
@@ -282,10 +298,7 @@ pub(crate) fn matmul_grid(tile: TileSize, params: &MatMulParams) -> Grid {
 /// Return the grid for a batch of matrices with `[rows, cols]` elements.
 fn tile_grid(layout: MatrixLayout, size: [u32; 2], batch: usize) -> Grid {
     let [rows, cols] = [0, 1].map(|dim| (size[dim] as usize).div_ceil(layout.tile()[dim]));
-    Grid::Tiles {
-        count: [cols, rows, batch],
-        threads: layout.threads(),
-    }
+    Grid::Tiles([cols, rows, batch])
 }
 
 /// A batch of attention operations, which compute
@@ -320,7 +333,6 @@ pub(crate) fn attention(
     let tile = (options.method.attention_tiles())
         .attention_tile_size(params)
         .ok_or(GpuError::Unsupported("attention with these shapes"))?;
-    let is_contiguous = |strides: [u32; 2]| strides.map(|stride| stride == 1);
     let kernel = TiledAttention {
         tile,
         q_contiguous: is_contiguous(params.q_strides),

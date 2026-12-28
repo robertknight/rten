@@ -709,11 +709,12 @@ impl<'a> Interpreter<'a> {
     fn run_loop(&mut self, index: usize, output: &mut [f32]) -> f32 {
         let kernel = self.kernel;
         let info = &kernel.loops[index];
-        let start = match info.body {
-            LoopBody::Reduce(ReduceOp::Max, _) => f32::MIN,
-            _ => 0.,
+        // The result of loops which aren't reductions is not used.
+        let op = match info.body {
+            LoopBody::Reduce(op, _) => op,
+            _ => ReduceOp::Sum,
         };
-        let mut results = vec![start; self.lanes];
+        let mut results = vec![op.identity(); self.lanes];
         for i in 0..self.loop_lens[index] {
             let mut position = Position {
                 index: i,
@@ -727,8 +728,7 @@ impl<'a> Interpreter<'a> {
             let values = &self.values;
             let result = &mut results[i as usize % self.lanes];
             match &info.body {
-                LoopBody::Reduce(ReduceOp::Sum, id) => *result += f32_value(values, *id),
-                LoopBody::Reduce(ReduceOp::Max, id) => *result = result.max(f32_value(values, *id)),
+                LoopBody::Reduce(op, id) => *result = op.combine(*result, f32_value(values, *id)),
                 LoopBody::Store(stores) => {
                     for StoreValue {
                         index,
@@ -754,10 +754,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        match info.body {
-            LoopBody::Reduce(ReduceOp::Max, _) => results.into_iter().fold(start, f32::max),
-            _ => results.into_iter().sum(),
-        }
+        (results.into_iter()).fold(op.identity(), |result, value| op.combine(result, value))
     }
 
     /// Compute the values of a loop for one element.
@@ -774,17 +771,10 @@ impl<'a> Interpreter<'a> {
         let (Extent::Range(count), &LoopBody::Reduce(op, id)) = (info.extent, &info.body) else {
             unreachable!("loop is not a reduction over a range");
         };
-        let mut result = match op {
-            ReduceOp::Sum => 0.,
-            ReduceOp::Max => f32::MIN,
-        };
+        let mut result = op.identity();
         for range in 0..u32_value(&self.values, count) {
             self.eval_loop(index, Position { range, ..position });
-            let value = f32_value(&self.values, id);
-            result = match op {
-                ReduceOp::Sum => result + value,
-                ReduceOp::Max => result.max(value),
-            };
+            result = op.combine(result, f32_value(&self.values, id));
         }
         result
     }

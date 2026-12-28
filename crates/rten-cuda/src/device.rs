@@ -262,13 +262,14 @@ impl CudaDevice {
 
     /// Return a compiled kernel. The device's context must be bound.
     pub(crate) fn kernel(&self, kernel: &TileKernel) -> Result<cuda::CUfunction, GpuError> {
-        let mut kernels = self.kernels.lock().unwrap();
-        if let Some(function) = kernels.get(&kernel.id()) {
-            return Ok(*function);
+        let existing = self.kernels.lock().unwrap().get(&kernel.id()).copied();
+        if let Some(function) = existing {
+            return Ok(function);
         }
+        // Unlock the map, so that other threads can use and compile kernels at the same time.
         let source = PRELUDE.to_string() + &kernel.source(Language::Cuda)?;
         let function = Module::compile(source, self.arch)?.function(kernel.name())?;
-        kernels.insert(kernel.id(), function);
+        self.kernels.lock().unwrap().insert(kernel.id(), function);
         Ok(function)
     }
 

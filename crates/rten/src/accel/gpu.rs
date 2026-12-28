@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use rten_gpu::{Device, GpuError};
 
-use super::{AcceleratorError, Backend};
+use super::{AcceleratorError, Backend, BackendOptions};
 use crate::graph::Graph;
 
 mod executor;
 mod operators;
+
+pub use operators::GpuOp;
 
 impl Backend {
     /// Backends to try if one is not specified, in order of preference.
@@ -64,18 +66,14 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
 
 /// Run operators in `graph` on a GPU where possible.
 ///
-/// This uses the first backend that is available if `backend` is `None`. See
-/// [`BackendOptions::tf32`](super::BackendOptions::tf32) for the meaning of `tf32`.
-///
-/// This has no effect if no GPU is available. It fails if there is a problem after
-/// connecting to the GPU, such as not having enough memory for the weights.
+/// This has no effect if the backend is not available. It fails if there is a problem
+/// after connecting to the GPU, such as not having enough memory for the weights.
 pub fn accelerate_graph(
     graph: &mut Graph,
-    backend: Option<Backend>,
-    tf32: bool,
+    options: &BackendOptions,
 ) -> Result<(), AcceleratorError> {
     let connect = || {
-        let device = match backend {
+        let device = match options.backend {
             Some(backend) => backend.shared_device(),
             None => automatic_device(),
         };
@@ -88,7 +86,7 @@ pub fn accelerate_graph(
             .ok()
     };
     if let Some(mut executor) = executor::GpuExecutor::new(connect, graph)? {
-        executor.set_tf32(tf32);
+        executor.set_tf32(options.tf32);
         graph.set_accelerator(Some(Arc::new(executor)));
     }
     Ok(())

@@ -108,11 +108,11 @@ pub enum Grid {
     /// zero.
     Rows { count: usize, row_len: usize },
 
-    /// A group of `threads` threads computes each tile in a batch of matrices.
+    /// A group of threads computes each tile in a batch of matrices.
     ///
-    /// `count` is the number of tiles in the columns and rows of each matrix, and the number
-    /// of matrices.
-    Tiles { count: [usize; 3], threads: usize },
+    /// This contains the number of tiles in the columns and rows of each matrix, and the
+    /// number of matrices. The number of threads is [`TileKernel::tile_threads`].
+    Tiles([usize; 3]),
 }
 
 /// Describes how a matrix is stored, in the way that BLAS libraries use.

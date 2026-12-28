@@ -5,27 +5,11 @@ use rten_gpu::{Encoder, GpuError, Grid, Tensor};
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::kernels::binary_params;
-use crate::matmul::{Attention, MatMul, MatMulBias, MatMulOptions, attention, matmul};
+use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
-use crate::tiles::{Binary, DepthwiseConv, ElementwiseParams, Softmax, SoftmaxParams};
-
-/// The bias of a matrix multiplication.
-#[derive(Clone)]
-pub(crate) enum Bias {
-    /// Contains an element to add to each row.
-    Rows(Tensor),
-
-    /// Contains an element to add to each column.
-    Columns(Tensor),
-}
-
-impl Bias {
-    pub fn tensor(&self) -> &Tensor {
-        match self {
-            Self::Rows(bias) | Self::Columns(bias) => bias,
-        }
-    }
-}
+use crate::tiles::{
+    Binary, DepthwiseConv, DepthwiseConvParams, ElementwiseParams, Softmax, SoftmaxParams,
+};
 
 /// Matrices which are multiplied to compute scores in attention.
 #[derive(Clone)]
@@ -215,17 +199,11 @@ impl PendingOp {
     /// Add `mask` to the scores in attention, if this operation computes the scores.
     ///
     /// `mask` is broadcast to the shape of `scores`, which must have the same elements as the
-    /// output. `use_attention` returns true if the backend can combine a matrix
-    /// multiplication and mask with later operations.
+    /// output.
     ///
     /// Returns true if successful. In that case this operation must run after the one that
     /// computes `mask`.
-    pub fn set_mask(
-        &mut self,
-        mask: &Tensor,
-        scores: &Tensor,
-        use_attention: impl Fn(&ScoreInputs, &Tensor) -> bool,
-    ) -> bool {
+    pub fn set_mask(&mut self, mask: &Tensor, scores: &Tensor) -> bool {
         if self.activation != UnaryOp::Identity
             || !scores.has_same_data(&self.out)
             || mask.shares_buffer(&self.out)
@@ -233,30 +211,23 @@ impl PendingOp {
             return false;
         }
         let Computation::MatMul {
-            a,
-            b,
             bias: None,
             addend: addend @ None,
-            params,
+            ..
         } = &mut self.computation
         else {
             return false;
-        };
-        let inputs = ScoreInputs {
-            q: a.clone(),
-            k: b.clone(),
-            params: *params,
         };
         // The scores can have been reshaped to add or remove a batch dimension.
         let mask = mask
             .broadcast(scores.shape())
             .and_then(|mask| mask.replace_unit_dims(self.out.shape()));
         match mask {
-            Ok(mask) if use_attention(&inputs, &mask) => {
+            Ok(mask) => {
                 *addend = Some(mask);
                 true
             }
-            _ => false,
+            Err(_) => false,
         }
     }
 
@@ -357,9 +328,9 @@ impl PendingOp {
                     has_bias: bias.is_some(),
                     activation: UnaryFn(activation),
                 };
-                let params = WindowParams {
+                let params = DepthwiseConvParams {
+                    window: *params,
                     args: activation.args(),
-                    ..*params
                 };
                 // Pass any tensor in place of the bias if there isn't one.
                 let bias = bias.as_ref().unwrap_or(input);
@@ -381,10 +352,7 @@ impl PendingOp {
                     a,
                     b,
                     out,
-                    bias: bias.as_ref().map(|bias| match bias {
-                        Bias::Rows(bias) => MatMulBias::Rows(bias),
-                        Bias::Columns(bias) => MatMulBias::Columns(bias),
-                    }),
+                    bias: bias.as_ref(),
                     addend: contiguous_addend,
                     activation: if mask.is_some() {
                         UnaryOp::Identity

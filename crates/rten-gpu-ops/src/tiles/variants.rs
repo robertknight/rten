@@ -15,7 +15,7 @@ use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
 
 const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
 
-/// Return the variants of all kernels that are written using rten-tile.
+/// Return the variants of all kernels.
 ///
 /// For kernels which support an activation and other options, this has a variant for each
 /// activation and for each combination of the other options, but not all combinations of both.
@@ -88,11 +88,6 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
         has_addend: false,
         activation: identity,
     };
-    let output = MatMulOutput {
-        bias: BiasType::None,
-        has_addend: false,
-        activation: identity,
-    };
     let matmul = TiledMatMul {
         tile: TileSize::Shared { rows: 64 },
         a_contiguous: [false; 2],
@@ -101,9 +96,11 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
     };
     for bias in BIAS_TYPES {
         let outputs = [false, true].map(|has_addend| MatMulOutput {
-            bias,
-            has_addend,
-            ..output
+            output: OutputOps {
+                bias,
+                has_addend,
+                ..output_ops
+            },
         });
         add(&mut kernels, outputs);
         for tile in TileSize::all() {
@@ -133,8 +130,10 @@ pub(crate) fn tile_kernel_variants() -> Vec<Arc<TileKernel>> {
         }
     }
     let with_activation = |activation| MatMulOutput {
-        activation,
-        ..output
+        output: OutputOps {
+            activation,
+            ..output_ops.clone()
+        },
     };
     add(&mut kernels, activations.map(with_activation));
     let with_activation = |activation| TiledMatMul {

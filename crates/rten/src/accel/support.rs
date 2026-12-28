@@ -4,6 +4,7 @@ use rten_tensor::Layout;
 use rustc_hash::FxHashMap;
 
 use super::RunOpError;
+use super::gpu::GpuOp;
 use crate::graph::{Constant, Graph, NodeId};
 
 /// Matrix multiplications with at least this many weights are worth running on an
@@ -55,16 +56,11 @@ pub fn to_2d(sizes: &[usize]) -> Result<[usize; 2], RunOpError> {
 /// Running these on the CPU would only move the point where data is copied to the
 /// accelerator. This excludes operators whose outputs are also needed by the CPU.
 ///
-/// `ops` contains the operators which the accelerator supports, and `support` returns the
-/// field to update for each one.
-pub fn promote_light_ops<T>(
-    graph: &Graph,
-    ops: &mut FxHashMap<NodeId, T>,
-    support: impl Fn(&mut T) -> &mut OpSupport,
-) {
+/// `ops` contains the operators which the accelerator supports.
+pub fn promote_light_ops(graph: &Graph, ops: &mut FxHashMap<NodeId, GpuOp>) {
     let mut queue: Vec<NodeId> = ops
-        .iter_mut()
-        .filter_map(|(id, op)| (*support(op) == OpSupport::Heavy).then_some(*id))
+        .iter()
+        .filter_map(|(id, op)| (op.support == OpSupport::Heavy).then_some(*id))
         .collect();
     while let Some(op_id) = queue.pop() {
         let Some(op_node) = graph.get_node(op_id).and_then(|node| node.as_operator()) else {
@@ -86,11 +82,11 @@ pub fn promote_light_ops<T>(
                         .is_some_and(|op_node| op_node.operator().uses_only_shape());
                     !only_uses_shape && !ops.contains_key(consumer_id)
                 });
-            if let Some(source) = ops.get_mut(&source_id).map(&support)
-                && *source == OpSupport::Light
+            if let Some(source) = ops.get_mut(&source_id)
+                && source.support == OpSupport::Light
                 && !used_by_cpu
             {
-                *source = OpSupport::Heavy;
+                source.support = OpSupport::Heavy;
                 queue.push(source_id);
             }
         }

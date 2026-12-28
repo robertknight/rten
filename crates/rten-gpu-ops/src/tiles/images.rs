@@ -4,11 +4,19 @@ use rten_gpu::{TileOp, params};
 use rten_tile::{BlockDim, Coord, Grid, Group, IndexedInput, Output, Size, Tile};
 
 use super::elementwise::{apply_unary, op_args};
-use crate::elementwise::UnaryFn;
+use crate::elementwise::{N_ARGS, UnaryFn};
 use crate::kernels::{DEPTHWISE_TILE, PoolOp};
 use crate::params::WindowParams;
 
 params! {
+    /// Parameters for [`DepthwiseConv`].
+    pub(crate) struct DepthwiseConvParams {
+        pub window: WindowParams,
+
+        /// Additional parameters used by some activations. See [`UnaryOp::args`].
+        pub args: [f32; N_ARGS],
+    }
+
     /// The input coordinate for output coordinate `i` is `i * scale + offset`.
     pub(crate) struct ResizeParams {
         pub in_h: u32,
@@ -48,6 +56,12 @@ pub(super) fn image_dims([height, width]: ImageSize) -> [[Size; 2]; 2] {
     [[height, width], [width, 1.into()]]
 }
 
+/// Declare the input of a kernel which loads the pixels of images. `image` is the dimension of the
+/// grid which contains the index of the image.
+fn image_input<'g>(grid: Grid<'g, 3>, image: Coord, size: ImageSize) -> IndexedInput<'g, f32, 2> {
+    grid.indexed_input("a", &[(image, size[0] * size[1])], image_dims(size))
+}
+
 /// Declare the output of a kernel which computes the pixels of images. The first two dimensions
 /// of the grid are X and Y.
 fn image_output<'g>(grid: Grid<'g, 3>, [height, width]: ImageSize) -> Output<'g> {
@@ -68,8 +82,15 @@ pub(super) fn window_position<'g>(
     out * stride + kernel * dilation - padding
 }
 
+/// Names of parameters in [`WindowParams`] for [`window_position`].
 const WINDOW_Y: [&str; 3] = ["stride_y", "dilation_y", "pad_top"];
 const WINDOW_X: [&str; 3] = ["stride_x", "dilation_x", "pad_left"];
+
+/// Names of the same parameters for kernels where the [`WindowParams`] field is named `window`.
+pub(super) const NESTED_WINDOW_Y: [&str; 3] =
+    ["window.stride_y", "window.dilation_y", "window.pad_top"];
+pub(super) const NESTED_WINDOW_X: [&str; 3] =
+    ["window.stride_x", "window.dilation_x", "window.pad_left"];
 
 /// Copy the elements in each position of a window to the columns of a matrix.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -86,11 +107,7 @@ impl TileOp for Im2Col {
         let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
         let grid = g.grid([cols, rows, Size::LAUNCH]);
         let [col, row, image] = grid.coords();
-        let a = grid.indexed_input(
-            "a",
-            &[(image, in_size[0] * in_size[1])],
-            image_dims(in_size),
-        );
+        let a = image_input(grid, image, in_size);
         let out = grid.output("result", [1.into(), cols, rows * cols]);
 
         grid.for_each(|c| {
@@ -180,11 +197,7 @@ impl TileOp for Pool {
         let kernel_size = image_size(g, ["kernel_h", "kernel_w"]);
         let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [out_x, out_y, image] = grid.coords();
-        let a = grid.indexed_input(
-            "a",
-            &[(image, in_size[0] * in_size[1])],
-            image_dims(in_size),
-        );
+        let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
 
         grid.for_each(|c| {
@@ -236,16 +249,17 @@ pub(crate) struct DepthwiseConv {
 
 impl TileOp for DepthwiseConv {
     const NAME: &'static str = "conv_depthwise";
-    type Params = WindowParams;
+    type Params = DepthwiseConvParams;
 
     fn record<'g>(&self, g: &'g Group) {
-        let in_size = image_size(g, ["in_h", "in_w"]);
-        let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
+        let in_size = image_size(g, ["window.in_h", "window.in_w"]);
+        let [out_h, out_w] = image_size(g, ["window.out_h", "window.out_w"]);
         let [kernel_h, kernel_w] = match self.tiled_kernel {
             Some(size) => [Size::from(size as u32); 2],
-            None => image_size(g, ["kernel_h", "kernel_w"]),
+            None => image_size(g, ["window.kernel_h", "window.kernel_w"]),
         };
-        let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| g.param(name));
+        let [in_channels, out_channels] =
+            ["window.in_channels", "window.out_channels"].map(|name| g.param(name));
         let [grid_w, grid_h] = match self.tiled_kernel {
             Some(_) => [Size::LAUNCH; 2],
             None => [out_w, out_h],
@@ -296,9 +310,9 @@ impl TileOp for DepthwiseConv {
 
             let Some(size) = self.tiled_kernel else {
                 let sum = g.sum_over(g.size_value(kernel_h), |ky| {
-                    let in_y = window_position(g, y.position(g), ky, WINDOW_Y);
+                    let in_y = window_position(g, y.position(g), ky, NESTED_WINDOW_Y);
                     g.sum_over(g.size_value(kernel_w), |kx| {
-                        let in_x = window_position(g, x.position(g), kx, WINDOW_X);
+                        let in_x = window_position(g, x.position(g), kx, NESTED_WINDOW_X);
                         load(in_y, in_x) * weights.load_clamped([ky, kx])
                     })
                 });
@@ -310,8 +324,8 @@ impl TileOp for DepthwiseConv {
             let first = |coord: Coord, len: usize, pad| {
                 coord.position(g) * index(len) - g.size_value(g.param(pad))
             };
-            let first_y = first(y, tile_h, "pad_top");
-            let first_x = first(x, tile_w, "pad_left");
+            let first_y = first(y, tile_h, "window.pad_top");
+            let first_x = first(x, tile_w, "window.pad_left");
 
             // Process one row of the input at a time, to limit how many values are used at once.
             let mut kernel_rows: Vec<Vec<_>> = Vec::new();
@@ -364,11 +378,7 @@ impl TileOp for ResizeLinear {
         let out_size = image_size(g, ["out_h", "out_w"]);
         let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [x, y, image] = grid.coords();
-        let a = grid.indexed_input(
-            "a",
-            &[(image, in_size[0] * in_size[1])],
-            image_dims(in_size),
-        );
+        let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
 
         grid.for_each(|c| {

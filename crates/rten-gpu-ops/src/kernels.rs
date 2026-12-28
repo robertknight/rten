@@ -3,9 +3,10 @@
 use rten_gpu::{DimVec, GpuError, Grid, Tensor, checked_len};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
+use crate::matmul::Bias;
 use crate::op_encoder::OpEncoder;
-use crate::params::{AttentionParams, Dims, MatMulParams, WindowParams};
-use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
+use crate::params::{AttentionParams, MatMulParams, WindowParams};
+use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
     Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
     GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Pool, Reduce, ReduceParams,
@@ -115,7 +116,6 @@ impl WindowParams {
             dilation_x: to_u32(window.dilations[1])?,
             pad_top: to_u32(window.pad_start[0])?,
             pad_left: to_u32(window.pad_start[1])?,
-            args: [0.; N_ARGS],
         })
     }
 }
@@ -199,10 +199,10 @@ pub(crate) fn binary_params(
         ],
     )?;
     let params = ElementwiseParams {
-        shape: shape.into(),
-        out_strides: out_strides.into(),
-        a_strides: a_strides.into(),
-        b_strides: b_strides.into(),
+        shape,
+        out_strides,
+        a_strides,
+        b_strides,
         args: [0.; N_ARGS],
     };
     Ok((params, elementwise_grid(&shape)))
@@ -263,25 +263,19 @@ fn matrix_strides(x: &Tensor, batch_shape: &[usize]) -> Result<([u32; 2], DimVec
 /// Return parameters for computing `softmax(q @ k * alpha + bias) @ v`.
 ///
 /// `matmul` contains the parameters for computing the scores, and `scores_shape` is their
-/// shape. If `v` is `None`, it is assumed to be contiguous.
+/// shape.
 fn attention_params(
     q: &Tensor,
     k: &Tensor,
     matmul: &MatMulParams,
     scores_shape: &[usize],
     bias: Option<&Tensor>,
-    v: Option<&Tensor>,
+    v: &Tensor,
 ) -> Result<AttentionParams, GpuError> {
     let (batch_shape, _) = split_last_dims(scores_shape, 2)?;
     let (q_strides, q_batch_strides) = matrix_strides(q, batch_shape)?;
     let (k_strides, k_batch_strides) = matrix_strides(k, batch_shape)?;
-    let (v_strides, v_batch_strides) = match v {
-        Some(v) => matrix_strides(v, batch_shape)?,
-        None => (
-            [matmul.depth, 1],
-            DimVec::from_iter(std::iter::repeat_n(0, batch_shape.len())),
-        ),
-    };
+    let (v_strides, v_batch_strides) = matrix_strides(v, batch_shape)?;
     let (bias_strides, bias_batch_strides) = match bias {
         Some(bias) => matrix_strides(&bias.broadcast(scores_shape)?, batch_shape)?,
         None => (
@@ -334,10 +328,10 @@ impl OpEncoder<'_> {
         let (shape, [out_strides, a_strides]) =
             merge_dims(out.shape(), [out.strides(), a.strides()])?;
         let params = ElementwiseParams {
-            shape: shape.into(),
-            out_strides: out_strides.into(),
-            a_strides: a_strides.into(),
-            b_strides: Dims::default(),
+            shape,
+            out_strides,
+            a_strides,
+            b_strides: [0; MAX_DIMS],
             args: op.args(),
         };
         self.dispatch(
@@ -363,12 +357,6 @@ impl OpEncoder<'_> {
         can_overwrite: [bool; 2],
     ) -> Result<Tensor, GpuError> {
         if op == BinaryOp::Add {
-            let method = self.matmul_options.method;
-            let use_attention = |scores: &ScoreInputs, mask: &Tensor| {
-                let ScoreInputs { q, k, params } = scores;
-                attention_params(q, k, params, mask.shape(), Some(mask), None)
-                    .is_ok_and(|params| method.use_attention(&params))
-            };
             // If both inputs have been deferred, combine this with the later one.
             let combined = self
                 .pending
@@ -380,9 +368,7 @@ impl OpEncoder<'_> {
                         .into_iter()
                         .zip(can_overwrite)
                         .find(|((out, other), can_overwrite)| {
-                            *can_overwrite
-                                && (op.set_addend(other, out)
-                                    || op.set_mask(other, out, use_attention))
+                            *can_overwrite && (op.set_addend(other, out) || op.set_mask(other, out))
                         })
                         .map(|((out, _), _)| (index, out))
                 });
@@ -430,11 +416,11 @@ impl OpEncoder<'_> {
             ],
         )?;
         let params = SelectParams {
-            shape: shape.into(),
-            cond_strides: cond_strides.into(),
-            a_strides: a_strides.into(),
-            b_strides: b_strides.into(),
-            out_strides: out_strides.into(),
+            shape,
+            cond_strides,
+            a_strides,
+            b_strides,
+            out_strides,
         };
         let grid = elementwise_grid(&shape);
         self.dispatch(&Select, &[cond, a, b], &out, &params, grid)?;
@@ -549,7 +535,7 @@ impl OpEncoder<'_> {
         let Some(&size) = a.shape().get(dim) else {
             return Err(GpuError::InvalidArgument("gather dimension is invalid"));
         };
-        // The kernel doesn't check indices.
+        // The kernel would use the last entry for indices which are out of range.
         let is_valid = |index: i32| usize::try_from(index).is_ok_and(|index| index < size);
         if !indices.iter().all(|index| is_valid(*index)) {
             return Err(GpuError::InvalidArgument("gather index is out of range"));
@@ -599,20 +585,17 @@ impl OpEncoder<'_> {
         bias: Option<&Tensor>,
         flush_nans_to_zero: bool,
     ) -> Result<Tensor, GpuError> {
-        let can_combine = |op: &PendingOp| match &op.computation {
-            Computation::MatMul {
-                a: q,
-                b: k,
-                bias: None,
-                addend,
-                params,
-            } if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none()) => {
-                // Assume that `v` has the usual layout.
-                attention_params(q, k, params, a.shape(), bias.or(addend.as_ref()), None)
-                    .is_ok_and(|params| self.matmul_options.method.use_attention(&params))
-            }
-            _ => false,
+        let can_combine = |op: &PendingOp| {
+            matches!(
+                &op.computation,
+                Computation::MatMul { bias: None, addend, .. }
+                    if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none())
+            )
         };
+        if let Some(bias) = bias {
+            // Check this before removing the pending operation.
+            bias.broadcast(a.shape())?;
+        }
         let pending = self
             .pending
             .iter()
@@ -869,7 +852,7 @@ impl OpEncoder<'_> {
                 return None;
             }
             // This fails if `v` has batch dimensions that the scores don't.
-            let params = attention_params(q, k, params, a.shape(), bias.as_ref(), Some(b)).ok()?;
+            let params = attention_params(q, k, params, a.shape(), bias.as_ref(), b).ok()?;
             let params = AttentionParams {
                 out_scale: alpha,
                 ..params
@@ -973,8 +956,8 @@ impl OpEncoder<'_> {
             if bias.shape() != &weights.shape()[..1] {
                 return Err(GpuError::InvalidArgument("conv bias has wrong shape"));
             }
-            // Backends don't support a bias if there are several groups, so add it separately.
-            // Depthwise convolutions use a shared kernel which supports it.
+            // Add the bias separately if there are several groups, except in depthwise
+            // convolutions. The kernels for matrix multiplications add the same bias to each group.
             let is_depthwise = weights.shape().get(1) == Some(&1);
             if groups > 1 && !is_depthwise {
                 let result = self.conv(a, weights, None, groups, window)?;

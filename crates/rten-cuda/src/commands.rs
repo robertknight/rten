@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::{HostMemory, Staging, Timer};
+use rten_gpu::util::Timer;
 use rten_gpu::{
     BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, TileKernel,
+    checked_len,
 };
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
@@ -23,6 +24,8 @@ const BLOCK_SIZE: usize = 256;
 const MAX_ROW_BLOCK_SIZE: usize = 256;
 
 /// Memory on the CPU which the GPU can copy from asynchronously.
+///
+/// `ptr` is valid for `byte_len` bytes.
 struct HostBuffer {
     ptr: *mut u8,
     byte_len: usize,
@@ -47,14 +50,52 @@ impl Drop for HostBuffer {
     }
 }
 
-// Safety: `ptr` is valid for `byte_len` bytes.
-unsafe impl HostMemory for HostBuffer {
-    fn ptr(&self) -> *mut u8 {
-        self.ptr
+/// Holds data that is being copied to the GPU.
+#[derive(Default)]
+struct Staging {
+    buffers: Vec<HostBuffer>,
+
+    /// Number of bytes used in the last entry of `buffers`.
+    used: usize,
+}
+
+impl Staging {
+    const MIN_BUFFER_SIZE: usize = 1 << 20;
+
+    /// Copy data to host memory and return its address, which is valid until
+    /// [`reset`](Self::reset) is called.
+    fn push(&mut self, data: &[u8]) -> Result<*const u8, GpuError> {
+        let has_space = self
+            .buffers
+            .last()
+            .is_some_and(|buffer| buffer.byte_len - self.used >= data.len());
+        if !has_space {
+            // Only the largest buffer is kept by `reset`. Increase the size each
+            // time, so that similar runs later will fit in one buffer.
+            let prev_size = self.buffers.last().map_or(0, |buffer| buffer.byte_len);
+            let min_size = Self::MIN_BUFFER_SIZE.max(prev_size * 2);
+            self.buffers
+                .push(HostBuffer::new(data.len().max(min_size))?);
+            self.used = 0;
+        }
+        let buffer = self.buffers.last().unwrap();
+        // Safety: There is enough unused space after `used`.
+        let dest = unsafe {
+            let dest = buffer.ptr.add(self.used);
+            dest.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            dest
+        };
+        self.used += data.len();
+        Ok(dest)
     }
 
-    fn byte_len(&self) -> usize {
-        self.byte_len
+    /// Allow the memory to be reused. The caller must wait for copies from it to
+    /// complete first.
+    fn reset(&mut self) {
+        // Keep the largest buffer.
+        self.buffers.sort_by_key(|buffer| buffer.byte_len);
+        self.buffers.drain(..self.buffers.len().saturating_sub(1));
+        self.used = 0;
     }
 }
 
@@ -62,7 +103,7 @@ unsafe impl HostMemory for HostBuffer {
 pub(crate) struct Queue {
     stream: cuda::CUstream,
     blas: blas::cublasHandle_t,
-    staging: Staging<HostBuffer>,
+    staging: Staging,
 
     /// Events that are not in use.
     events: Vec<cuda::CUevent>,
@@ -130,10 +171,10 @@ pub(crate) struct CudaCommands<'a> {
     timer: Timer<cuda::CUevent>,
 }
 
+const TOO_LARGE: GpuError = GpuError::Unsupported("tensor is too large");
+
 fn to_int(value: usize) -> Result<c_int, GpuError> {
-    value
-        .try_into()
-        .map_err(|_| GpuError::Unsupported("tensor is too large"))
+    value.try_into().map_err(|_| TOO_LARGE)
 }
 
 impl<'a> CudaCommands<'a> {
@@ -242,9 +283,7 @@ unsafe impl Commands for CudaCommands<'_> {
         self.begin_command()?;
         let dest = buffer.downcast::<CudaBuffer>().address(0);
         let queue = self.queue();
-        let (src, offset) = queue.staging.push(data, HostBuffer::new)?;
-        // Safety: `offset` is inside the buffer.
-        let src = unsafe { src.ptr.add(offset) };
+        let src = queue.staging.push(data)?;
         // Safety: `src` is valid until the stream is synchronized, and the buffer
         // is at least as large as `data`.
         check(unsafe { cuda::cuMemcpyHtoDAsync_v2(dest, src.cast(), data.len(), queue.stream) })?;
@@ -258,35 +297,28 @@ unsafe impl Commands for CudaCommands<'_> {
         params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError> {
-        const ERROR: GpuError = GpuError::Unsupported("tensor is too large");
         match grid {
             Grid::Elements(size) => {
                 // Kernels use 32-bit thread indices.
-                let n_threads = size
-                    .iter()
-                    .try_fold(1usize, |len, size| len.checked_mul(*size))
+                let n_threads = checked_len(&size)
                     .filter(|len| *len <= u32::MAX as usize - BLOCK_SIZE)
-                    .ok_or(ERROR)?;
+                    .ok_or(TOO_LARGE)?;
                 let blocks = n_threads.div_ceil(BLOCK_SIZE) as u32;
                 let size = size.map(|size| size as u32);
                 self.launch(kernel, buffers, params, size, blocks, BLOCK_SIZE)
             }
             Grid::Rows { count, row_len } => {
-                let blocks = c_int::try_from(count).map_err(|_| ERROR)? as u32;
+                let blocks = to_int(count)? as u32;
                 let block_size = (row_len / 4)
                     .next_multiple_of(WARP_SIZE)
                     .clamp(WARP_SIZE, MAX_ROW_BLOCK_SIZE);
                 let grid = [blocks, 1, 1];
                 self.launch(kernel, buffers, params, grid, blocks, block_size)
             }
-            Grid::Tiles { count, threads } => {
-                let blocks = count
-                    .iter()
-                    .try_fold(1usize, |len, size| len.checked_mul(*size))
-                    .and_then(|len| c_int::try_from(len).ok())
-                    .ok_or(ERROR)?;
+            Grid::Tiles(count) => {
+                let blocks = to_int(checked_len(&count).ok_or(TOO_LARGE)?)? as u32;
                 let grid = count.map(|size| size as u32);
-                self.launch(kernel, buffers, params, grid, blocks as u32, threads)
+                self.launch(kernel, buffers, params, grid, blocks, kernel.tile_threads())
             }
         }
     }

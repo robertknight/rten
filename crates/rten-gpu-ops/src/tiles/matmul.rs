@@ -1,16 +1,16 @@
 //! Matrix multiplication.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Chunk, Group, MatrixGrid, MatrixLayout, Param, Size, Stride, Tile};
+use rten_tile::{Chunk, Group, Input, MatrixGrid, MatrixLayout, Param, Scalar, Size, Stride, Tile};
 
 use super::elementwise::{apply_unary, op_args};
-use super::images::{image_dims, image_size, window_position};
+use super::images::{NESTED_WINDOW_X, NESTED_WINDOW_Y, image_dims, image_size, window_position};
 use crate::elementwise::{N_ARGS, UnaryFn};
 use crate::kernels::MAX_DIMS;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 params! {
-    /// Parameters for matrix multiplications which are written using rten-tile.
+    /// Parameters for [`TiledMatMul`].
     pub(crate) struct TileMatMulParams {
         pub matmul: MatMulParams,
 
@@ -57,6 +57,8 @@ const BLOCK: usize = 8;
 
 impl TileMatMul {
     /// Return the best size of tile for a matrix multiplication.
+    ///
+    /// Convolutions whose right operand is loaded from an image have `b_strides` of zero.
     pub(crate) fn tile_size(self, params: &MatMulParams) -> TileSize {
         let [rows, cols] = [params.rows, params.cols].map(|size| size as usize);
         match self {
@@ -73,29 +75,14 @@ impl TileMatMul {
                     is_transposed,
                 }
             }
-            Self::Blocks => {
-                Self::block_tile_size(rows, cols, params.depth as usize, params.batch_size())
-            }
+            Self::Blocks => Self::block_tile_size(params),
             Self::Shared => TileSize::Shared {
                 rows: if rows <= 64 { 64 } else { 128 },
             },
         }
     }
 
-    /// Return the best size of tile for a convolution, which is computed as a matrix
-    /// multiplication.
-    pub(crate) fn conv_tile_size(self, params: &MatMulParams) -> TileSize {
-        match self {
-            Self::Blocks => {
-                let [rows, cols, depth] =
-                    [params.rows, params.cols, params.depth].map(|size| size as usize);
-                Self::block_tile_size(rows, cols, depth, params.batch_size())
-            }
-            Self::Shared => self.tile_size(params),
-        }
-    }
-
-    fn block_tile_size(rows: usize, cols: usize, depth: usize, batch: usize) -> TileSize {
+    fn block_tile_size(params: &MatMulParams) -> TileSize {
         // Total number of SIMD groups to use, if possible.
         const TARGET_SIMD_GROUPS: usize = 1024;
 
@@ -104,6 +91,10 @@ impl TileMatMul {
 
         // Size of outputs for which there are enough tiles to use larger ones.
         const MIN_LARGE_OUTPUT: usize = 512 * 1024;
+
+        let [rows, cols, depth] =
+            [params.rows, params.cols, params.depth].map(|size| size as usize);
+        let batch = params.batch_size();
 
         // Blocks can only be loaded efficiently if the tile is not larger than the output.
         let n_blocks = |size, max| match size {
@@ -365,15 +356,25 @@ impl OutputOps {
         };
         let addend = grid.input("addend");
         let args = op_args(g);
-        move |c, mut x| {
-            if self.bias != BiasType::None {
-                x = x + bias.load(c);
-            }
-            if self.has_addend {
-                x = x + addend.load(c);
-            }
-            apply_unary(self.activation, x, args)
+        move |c, x| self.apply(c, x, bias, addend, args)
+    }
+
+    /// Apply the operations to a tile of the output.
+    fn apply<'g>(
+        &self,
+        c: Chunk,
+        mut x: Tile<'g, f32>,
+        bias: Input<'g, f32>,
+        addend: Input<'g, f32>,
+        args: [Scalar<'g, f32>; N_ARGS],
+    ) -> Tile<'g, f32> {
+        if self.bias != BiasType::None {
+            x = x + bias.load(c);
         }
+        if self.has_addend {
+            x = x + addend.load(c);
+        }
+        apply_unary(self.activation, x, args)
     }
 }
 
@@ -462,8 +463,6 @@ impl TileOp for TiledConv {
         let channel_dim = [in_channels, in_size[0] * in_size[1]];
         let b_batch_strides = g.param_array::<BATCH_DIMS>("matmul.b_batch_strides");
         let b = grid.indexed_input("b", b_batch_strides, [channel_dim, y_dim, x_dim]);
-        let y_params = ["window.stride_y", "window.dilation_y", "window.pad_top"];
-        let x_params = ["window.stride_x", "window.dilation_x", "window.pad_left"];
         let apply_output_ops = self.output.record(g, grid);
         let out = grid.output("result");
 
@@ -475,8 +474,8 @@ impl TileOp for TiledConv {
                 let (row, col) = (step.position(c), grid.column(c));
                 let channel = row / (kernel_h * kernel_w);
                 let row = row % (kernel_h * kernel_w);
-                let y = window_position(g, col / out_w, row / kernel_w, y_params);
-                let x = window_position(g, col % out_w, row % kernel_w, x_params);
+                let y = window_position(g, col / out_w, row / kernel_w, NESTED_WINDOW_Y);
+                let x = window_position(g, col % out_w, row % kernel_w, NESTED_WINDOW_X);
                 b.load_or([channel, y, x], 0.0)
             });
             a.matmul(b)
@@ -545,15 +544,10 @@ impl TileOp for TiledAttention {
     }
 }
 
-/// Compute `activation(products + bias + addend)`, where `products` is the result of a matrix
-/// multiplication.
-///
-/// See [`OutputOps`].
+/// Apply [`OutputOps`] to the result of a matrix multiplication.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MatMulOutput {
-    pub bias: BiasType,
-    pub has_addend: bool,
-    pub activation: UnaryFn,
+    pub output: OutputOps,
 }
 
 impl TileOp for MatMulOutput {
@@ -565,7 +559,7 @@ impl TileOp for MatMulOutput {
         let grid = g.grid([cols.into(), rows.into(), Size::LAUNCH]);
         let strides = [1.into(), cols.into(), rows * cols];
         let products = grid.input("products", strides);
-        let bias_strides = match self.bias {
+        let bias_strides = match self.output.bias {
             BiasType::Rows => [0, 1, 0],
             BiasType::None | BiasType::Columns => [1, 0, 0],
         };
@@ -574,14 +568,8 @@ impl TileOp for MatMulOutput {
         let out = grid.output("result", strides);
         let args = op_args(g);
         grid.for_each(|c| {
-            let mut x = products.load(c);
-            if self.bias != BiasType::None {
-                x = x + bias.load(c);
-            }
-            if self.has_addend {
-                x = x + addend.load(c);
-            }
-            out.store(c, apply_unary(self.activation, x, args));
+            let x = products.load(c);
+            out.store(c, self.output.apply(c, x, bias, addend, args));
         });
     }
 }

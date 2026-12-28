@@ -1,4 +1,4 @@
-//! Kernels that are written using rten-tile.
+//! Kernels for each operation.
 
 mod elementwise;
 mod gru;
@@ -14,7 +14,8 @@ pub(crate) use elementwise::{
 };
 pub(crate) use gru::{GruParams, GruStep};
 pub(crate) use images::{
-    Col2Im, DepthwiseConv, GridSample, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
+    Col2Im, DepthwiseConv, DepthwiseConvParams, GridSample, GridSampleParams, Im2Col, Pool,
+    ResizeLinear, ResizeParams,
 };
 pub(crate) use matmul::{
     BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileConvParams, TileMatMul,

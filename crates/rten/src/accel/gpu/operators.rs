@@ -86,9 +86,9 @@ fn one_output(
     Box::new(move |inputs, encoder| Ok(vec![encode(inputs, encoder)?]))
 }
 
-/// Refers to an operator's floating point input, which is stored on the GPU.
+/// Refers to an operator's input which is stored on the GPU.
 #[derive(Copy, Clone)]
-struct FloatInput(usize);
+struct TensorInput(usize);
 
 /// Refers to an operator's integer input.
 ///
@@ -109,7 +109,7 @@ pub struct InputValues<'a, 'v> {
 }
 
 impl InputValues<'_, '_> {
-    fn float(&self, input: FloatInput) -> &GpuTensor {
+    fn tensor(&self, input: TensorInput) -> &GpuTensor {
         &self.tensors[input.0]
     }
 
@@ -126,6 +126,10 @@ impl InputValues<'_, '_> {
     /// Get the value of an input which should be a vector.
     fn int_vec(&self, input: &IntInput) -> Result<Vec<i32>> {
         Ok(self.int(input)?.to_vec())
+    }
+
+    fn optional_int_vec(&self, input: &Option<IntInput>) -> Result<Option<Vec<i32>>> {
+        input.as_ref().map(|input| self.int_vec(input)).transpose()
     }
 
     /// Get the value of an input which should be a vector of sizes.
@@ -162,22 +166,27 @@ impl<'a> OpBuilder<'a> {
     }
 
     /// Declare an input which contains floats.
-    fn float(&mut self, index: usize) -> Result<FloatInput> {
+    fn float(&mut self, index: usize) -> Result<TensorInput> {
+        self.tensor(index, DataType::Float)
+    }
+
+    /// Declare an input to copy to the GPU, which contains elements of a given type.
+    fn tensor(&mut self, index: usize, dtype: DataType) -> Result<TensorInput> {
         let input = self.operand(index)?.clone();
         match self.graph.get_node(input.id).and_then(|node| node.dtype()) {
-            Some(ValueType::Tensor(DataType::Float)) => {}
+            Some(ValueType::Tensor(actual)) if actual == dtype => {}
             Some(other) => return unsupported(format!("unsupported type {other}")),
             None => return unsupported("unknown type"),
         }
         self.inputs.push(input);
-        Ok(FloatInput(self.inputs.len() - 1))
+        Ok(TensorInput(self.inputs.len() - 1))
     }
 
-    fn optional_float(&mut self, index: usize) -> Result<Option<FloatInput>> {
+    fn optional_float(&mut self, index: usize) -> Result<Option<TensorInput>> {
         self.has_input(index).then(|| self.float(index)).transpose()
     }
 
-    /// Declare an input which contains integers.
+    /// Declare an input which contains integers that the CPU reads.
     fn int(&self, index: usize) -> Result<IntInput> {
         let operand = self.operand(index)?;
         if operand.perm.is_some() {
@@ -418,9 +427,9 @@ fn unary(op: UnaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
         let result = if inputs.can_overwrite[x.0] {
-            encoder.unary_overwrite(op, inputs.float(x))
+            encoder.unary_overwrite(op, inputs.tensor(x))
         } else {
-            encoder.unary(op, inputs.float(x))
+            encoder.unary(op, inputs.tensor(x))
         };
         Ok(result?)
     }))
@@ -433,7 +442,7 @@ fn binary(op: BinaryOp, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, y) = (node.float(0)?, node.float(1)?);
     Ok(one_output(move |inputs, encoder| {
         let can_overwrite = [x, y].map(|input| inputs.can_overwrite[input.0]);
-        Ok(encoder.binary_overwrite(op, inputs.float(x), inputs.float(y), can_overwrite)?)
+        Ok(encoder.binary_overwrite(op, inputs.tensor(x), inputs.tensor(y), can_overwrite)?)
     }))
 }
 
@@ -446,9 +455,9 @@ fn matmul(alpha: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
     node.set_support_from_weights(MIN_HEAVY_WEIGHTS);
 
     Ok(one_output(move |inputs, encoder| {
-        let bias = bias.map(|bias| inputs.float(bias));
+        let bias = bias.map(|bias| inputs.tensor(bias));
         let can_overwrite = inputs.can_overwrite[x.0] && bias.is_none();
-        let (mut x, mut y) = (inputs.float(x).clone(), inputs.float(y).clone());
+        let (mut x, mut y) = (inputs.tensor(x).clone(), inputs.tensor(y).clone());
         // Convert vectors to matrices with one row or column.
         if x_is_vector {
             x = x.unsqueeze(0)?;
@@ -481,7 +490,7 @@ fn gemm(op: &ops::Gemm, node: &mut OpBuilder) -> Result<EncodeFn> {
         transpose_b,
     } = op;
     Ok(one_output(move |inputs, encoder| {
-        let (x, y) = (inputs.float(x), inputs.float(y));
+        let (x, y) = (inputs.tensor(x), inputs.tensor(y));
         if x.ndim() != 2 || y.ndim() != 2 {
             return unsupported("inputs are not matrices");
         }
@@ -493,7 +502,7 @@ fn gemm(op: &ops::Gemm, node: &mut OpBuilder) -> Result<EncodeFn> {
             }
         };
         let (x, y) = (transpose(x, transpose_a)?, transpose(y, transpose_b)?);
-        let bias = bias.map(|bias| inputs.float(bias));
+        let bias = bias.map(|bias| inputs.tensor(bias));
 
         // Add the bias as part of the matmul if possible, as this is faster.
         if let Some(bias) = bias
@@ -527,7 +536,7 @@ fn grouped_matmul(op: &ops::GroupedQueryAttentionMatMul, node: &mut OpBuilder) -
     let (x, y) = (node.float(0)?, node.float(1)?);
     let (alpha, repeats, transpose_rhs) = (op.alpha.unwrap_or(1.), op.repeats, op.transpose_rhs);
     Ok(one_output(move |inputs, encoder| {
-        let (x, y) = (inputs.float(x), inputs.float(y));
+        let (x, y) = (inputs.tensor(x), inputs.tensor(y));
         let (&[batch, heads, seq, _], 4) = (x.shape(), y.ndim()) else {
             return unsupported("inputs are not 4D");
         };
@@ -555,7 +564,7 @@ fn einsum(op: &ops::Einsum, node: &mut OpBuilder) -> Result<EncodeFn> {
         return unsupported("equation is not supported");
     };
     Ok(one_output(move |inputs, encoder| {
-        let (x, y) = (inputs.float(x), inputs.float(y));
+        let (x, y) = (inputs.tensor(x), inputs.tensor(y));
         let Some(shapes) = einsum.shapes(x.shape(), y.shape()) else {
             return unsupported("equation doesn't match input shapes");
         };
@@ -625,10 +634,10 @@ fn conv(op: &ops::Conv, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (padding, strides, dilations) =
         (op.padding.clone(), op.strides.clone(), op.dilations.clone());
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let is_1d = x.ndim() == 3;
         let x = expand_1d_to_2d(x)?;
-        let weights = expand_1d_to_2d(inputs.float(weights))?;
+        let weights = expand_1d_to_2d(inputs.tensor(weights))?;
         let &[_, _, kernel_h, kernel_w] = weights.shape() else {
             return unsupported("kernel has unsupported shape");
         };
@@ -640,7 +649,7 @@ fn conv(op: &ops::Conv, node: &mut OpBuilder) -> Result<EncodeFn> {
             &dilations,
             RoundMode::Floor,
         )?;
-        let bias = bias.map(|bias| inputs.float(bias));
+        let bias = bias.map(|bias| inputs.tensor(bias));
         let result = encoder.conv(&x, &weights, bias, groups, &window)?;
         Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
@@ -655,10 +664,10 @@ fn conv_transpose(op: &ops::ConvTranspose, node: &mut OpBuilder) -> Result<Encod
     let (padding, strides) = (op.padding.clone(), op.strides.clone());
     let output_padding = op.output_padding.clone();
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let is_1d = x.ndim() == 3;
         let x = expand_1d_to_2d(x)?;
-        let weights = expand_1d_to_2d(inputs.float(weights))?;
+        let weights = expand_1d_to_2d(inputs.tensor(weights))?;
         let (&[_, _, in_h, in_w], &[_, _, kernel_h, kernel_w]) = (x.shape(), weights.shape())
         else {
             return unsupported("input has unsupported shape");
@@ -689,7 +698,7 @@ fn conv_transpose(op: &ops::ConvTranspose, node: &mut OpBuilder) -> Result<Encod
             pad_start: [pad_top, pad_left],
             out_size,
         };
-        let bias = bias.map(|bias| inputs.float(bias));
+        let bias = bias.map(|bias| inputs.tensor(bias));
         let result = encoder.conv_transpose(&x, &weights, bias, &window)?;
         Ok(if is_1d { result.squeeze(2)? } else { result })
     }))
@@ -712,7 +721,7 @@ fn pool(
     };
     let (padding, strides) = (padding.clone(), strides.to_vec());
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let is_1d = x.ndim() == 3;
         let x = expand_1d_to_2d(x)?;
         let window = conv_window(
@@ -746,7 +755,7 @@ fn pool(
 fn global_average_pool(node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let n_dims = x
             .ndim()
             .checked_sub(2)
@@ -773,11 +782,11 @@ fn gru(op: &ops::GRU, node: &mut OpBuilder) -> Result<EncodeFn> {
     Ok(Box::new(move |inputs, encoder| {
         let outputs = encoder.gru(
             direction,
-            inputs.float(x),
-            inputs.float(weights),
-            inputs.float(recurrent_weights),
-            bias.map(|bias| inputs.float(bias)),
-            initial_hidden.map(|hidden| inputs.float(hidden)),
+            inputs.tensor(x),
+            inputs.tensor(weights),
+            inputs.tensor(recurrent_weights),
+            bias.map(|bias| inputs.tensor(bias)),
+            initial_hidden.map(|hidden| inputs.tensor(hidden)),
         )?;
         Ok(outputs.into())
     }))
@@ -803,7 +812,7 @@ fn encode_with_last_axis(
 fn log_softmax(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
-        encode_with_last_axis(inputs.float(x), axis, |x| encoder.log_softmax(x))
+        encode_with_last_axis(inputs.tensor(x), axis, |x| encoder.log_softmax(x))
     }))
 }
 
@@ -820,9 +829,9 @@ fn softmax(
     let x = node.float(0)?;
     let bias = if add_bias { Some(node.float(1)?) } else { None };
     Ok(one_output(move |inputs, encoder| {
-        let bias = bias.map(|bias| inputs.float(bias));
+        let bias = bias.map(|bias| inputs.tensor(bias));
         let can_overwrite = inputs.can_overwrite[x.0];
-        encode_with_last_axis(inputs.float(x), axis, |x| {
+        encode_with_last_axis(inputs.tensor(x), axis, |x| {
             if can_overwrite {
                 encoder.softmax_overwrite(x, bias, flush_nans_to_zero)
             } else {
@@ -854,9 +863,9 @@ fn layer_norm(
     let epsilon = epsilon.unwrap_or(1e-5);
 
     Ok(one_output(move |inputs, encoder| {
-        let scale = scale.map(|scale| inputs.float(scale));
-        let bias = bias.map(|bias| inputs.float(bias));
-        Ok(encoder.layer_norm(inputs.float(x), n_dims, scale, bias, epsilon, rms)?)
+        let scale = scale.map(|scale| inputs.tensor(scale));
+        let bias = bias.map(|bias| inputs.tensor(bias));
+        Ok(encoder.layer_norm(inputs.tensor(x), n_dims, scale, bias, epsilon, rms)?)
     }))
 }
 
@@ -864,7 +873,7 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
     let (x, scale, bias) = (node.float(0)?, node.float(1)?, node.float(2)?);
     let epsilon = op.epsilon.unwrap_or(1e-5);
     Ok(one_output(move |inputs, encoder| {
-        let (x, scale, bias) = (inputs.float(x), inputs.float(scale), inputs.float(bias));
+        let (x, scale, bias) = (inputs.tensor(x), inputs.tensor(scale), inputs.tensor(bias));
         Ok(encoder.instance_norm(x, scale, bias, epsilon)?)
     }))
 }
@@ -886,7 +895,7 @@ fn reduce(
         (None, None) => None,
     };
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let mut axes = match &axes {
             Some(axes) => ops::resolve_axes(x.ndim(), inputs.int_vec(axes)?.iter())?.to_vec(),
             None => Vec::new(),
@@ -916,9 +925,9 @@ fn concat(op: &ops::Concat, node: &mut OpBuilder) -> Result<EncodeFn> {
     }
     let axis = op.axis;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(xs[0]);
+        let x = inputs.tensor(xs[0]);
         let axis = ops::resolve_axis(x.ndim(), axis)?;
-        let tensors: Vec<GpuTensor> = xs.iter().map(|x| inputs.float(*x).clone()).collect();
+        let tensors: Vec<GpuTensor> = xs.iter().map(|x| inputs.tensor(*x).clone()).collect();
         Ok(encoder.concat(&tensors, axis)?)
     }))
 }
@@ -926,7 +935,7 @@ fn concat(op: &ops::Concat, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn expand(node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, shape) = (node.float(0)?, node.int(1)?);
     Ok(one_output(move |inputs, _encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let shape = inputs.int_vec(&shape)?;
         let shape = expand_output_shape(x.shape(), &shape.as_slice().into())?;
         Ok(x.broadcast(&shape)?)
@@ -937,7 +946,7 @@ fn flatten(op: &ops::Flatten, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     let axis = op.axis;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         Ok(encoder.reshape(x, &flattened_shape(x.shape(), axis)?)?)
     }))
 }
@@ -946,7 +955,7 @@ fn gather(op: &ops::Gather, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, indices) = (node.float(0)?, node.int(1)?);
     let axis = op.axis;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let axis = ops::resolve_axis(x.ndim(), axis)?;
         let size = x.shape()[axis];
         let indices = inputs.int(&indices)?;
@@ -971,7 +980,7 @@ fn pad(op: &ops::Pad, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, padding) = (node.float(0)?, node.int(1)?);
     let value = node.constant_scalar(2, 0.)?;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let padding = inputs.int_vec(&padding)?;
         if padding.len() != x.ndim() * 2 {
             return unsupported("invalid padding length");
@@ -1002,7 +1011,7 @@ fn reshape(op: &ops::Reshape, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, shape) = (node.float(0)?, node.int(1)?);
     let allow_zero = op.allow_zero;
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let shape = inputs.int_vec(&shape)?;
         let shape = resolve_shape(
             x.shape(),
@@ -1016,7 +1025,7 @@ fn reshape(op: &ops::Reshape, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn grid_sample(align_corners: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, coords) = (node.float(0)?, node.float(1)?);
     Ok(one_output(move |inputs, encoder| {
-        Ok(encoder.grid_sample(inputs.float(x), inputs.float(coords), align_corners)?)
+        Ok(encoder.grid_sample(inputs.tensor(x), inputs.tensor(coords), align_corners)?)
     }))
 }
 
@@ -1034,7 +1043,7 @@ fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
     };
     let (mode, coord_mode, nearest_mode) = (op.mode, op.coord_mode, op.nearest_mode);
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let geometry = match &target {
             ResizeTarget::Scales(scales) => {
                 let scales = NdTensorView::from_data([scales.len()], scales.as_slice());
@@ -1101,14 +1110,11 @@ fn slice(node: &mut OpBuilder) -> Result<EncodeFn> {
     let (starts, ends) = (node.int(1)?, node.int(2)?);
     let (axes, steps) = (node.optional_int(3)?, node.optional_int(4)?);
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let starts = inputs.int_vec(&starts)?;
         let ends = inputs.int_vec(&ends)?;
-        let axes = axes.as_ref().map(|axes| inputs.int_vec(axes)).transpose()?;
-        let steps = steps
-            .as_ref()
-            .map(|steps| inputs.int_vec(steps))
-            .transpose()?;
+        let axes = inputs.optional_int_vec(&axes)?;
+        let steps = inputs.optional_int_vec(&steps)?;
         let ranges = slice_ranges(
             x.shape(),
             &starts.as_slice().into(),
@@ -1150,12 +1156,9 @@ fn split(op: &ops::Split, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, sizes) = (node.float(0)?, node.optional_int(1)?);
     let axis = op.axis;
     Ok(Box::new(move |inputs, _encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let axis = ops::resolve_axis(x.ndim(), axis)?;
-        let sizes = sizes
-            .as_ref()
-            .map(|sizes| inputs.int_vec(sizes))
-            .transpose()?;
+        let sizes = inputs.optional_int_vec(&sizes)?;
         let sizes = match &sizes {
             Some(sizes) => SplitSizes::from(sizes.as_slice()),
             None => SplitSizes::NumSplits(n_outputs as u32),
@@ -1174,7 +1177,7 @@ fn split(op: &ops::Split, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn squeeze(node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, axes) = (node.float(0)?, node.optional_int(1)?);
     Ok(one_output(move |inputs, _encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let axes = match &axes {
             Some(axes) => ops::resolve_axes(x.ndim(), inputs.int_vec(axes)?.iter())?.to_vec(),
             None => (0..x.ndim()).filter(|dim| x.shape()[*dim] == 1).collect(),
@@ -1189,7 +1192,7 @@ fn squeeze(node: &mut OpBuilder) -> Result<EncodeFn> {
 fn tile(node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, repeats) = (node.float(0)?, node.int(1)?);
     Ok(one_output(move |inputs, encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let repeats = inputs.sizes(&repeats)?;
         if repeats.len() != x.ndim() || repeats.contains(&0) {
             return unsupported("invalid repeats");
@@ -1208,7 +1211,7 @@ fn transpose(op: &ops::Transpose, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     let perm = op.perm.clone();
     Ok(one_output(move |inputs, _encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         Ok(match &perm {
             Some(perm) => x.permute(perm)?,
             None => x.permute(&(0..x.ndim()).rev().collect::<Vec<_>>())?,
@@ -1219,7 +1222,7 @@ fn transpose(op: &ops::Transpose, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn unsqueeze(node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, axes) = (node.float(0)?, node.int(1)?);
     Ok(one_output(move |inputs, _encoder| {
-        let x = inputs.float(x);
+        let x = inputs.tensor(x);
         let axes = inputs.int_vec(&axes)?;
         let resolved = ops::resolve_axes(x.ndim() + axes.len(), axes.iter())?;
         if resolved.len() != axes.len() {
@@ -1232,10 +1235,10 @@ fn unsqueeze(node: &mut OpBuilder) -> Result<EncodeFn> {
 }
 
 fn where_op(node: &mut OpBuilder) -> Result<EncodeFn> {
-    let (condition, x, y) = (node.int(0)?, node.float(1)?, node.float(2)?);
+    let condition = node.tensor(0, DataType::Int32)?;
+    let (x, y) = (node.float(1)?, node.float(2)?);
     Ok(one_output(move |inputs, encoder| {
-        let condition = inputs.int(&condition)?;
-        let condition = encoder.tensor(condition.to_contiguous().data(), condition.shape())?;
-        Ok(encoder.select(&condition, inputs.float(x), inputs.float(y))?)
+        let [condition, x, y] = [condition, x, y].map(|input| inputs.tensor(input));
+        Ok(encoder.select(condition, x, y)?)
     }))
 }

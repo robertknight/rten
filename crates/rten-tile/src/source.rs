@@ -154,18 +154,10 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
     }
 }
 
-/// Return the initial value of a reduction.
-fn identity(op: ReduceOp) -> Literal {
-    Literal::F32(match op {
-        ReduceOp::Sum => 0.,
-        ReduceOp::Max => f32::MIN,
-    })
-}
-
 /// Return a function which combines a value from each thread in a workgroup.
 fn reduce_function(op: ReduceOp, language: Language) -> String {
     let name = reduce_name(op);
-    let identity = write_literal(identity(op)).unwrap();
+    let identity = write_literal(Literal::F32(op.identity())).unwrap();
     let combined = write_binary(combine_op(op), "result", "partial[i]", language);
     let combined = strip_parens(&combined);
     let subgroup_op = match (op, language) {
@@ -641,7 +633,7 @@ impl<'a> Writer<'a> {
             unreachable!("loop is not a reduction");
         };
         let result = self.new_variable();
-        let initial = write_literal(identity(op))?;
+        let initial = write_literal(Literal::F32(op.identity()))?;
         self.line(&format!("float {result} = {initial};"));
         self.start_loop(index)?;
         let combined = write_binary(

@@ -8,25 +8,26 @@ use rten_tile::{Group, IndexedInput, Input, Scalar, Size, Tile};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
-use crate::params::Dims;
 
 params! {
+    /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
     pub(crate) struct ElementwiseParams {
-        pub shape: Dims,
-        pub out_strides: Dims,
-        pub a_strides: Dims,
-        pub b_strides: Dims,
+        pub shape: [u32; MAX_DIMS],
+        pub out_strides: [u32; MAX_DIMS],
+        pub a_strides: [u32; MAX_DIMS],
+        pub b_strides: [u32; MAX_DIMS],
 
         /// Additional parameters used by some unary operations. See [`UnaryOp::args`].
         pub args: [f32; N_ARGS],
     }
 
+    /// Shapes and strides are described by [`ElementwiseParams`].
     pub(crate) struct SelectParams {
-        pub shape: Dims,
-        pub cond_strides: Dims,
-        pub a_strides: Dims,
-        pub b_strides: Dims,
-        pub out_strides: Dims,
+        pub shape: [u32; MAX_DIMS],
+        pub cond_strides: [u32; MAX_DIMS],
+        pub a_strides: [u32; MAX_DIMS],
+        pub b_strides: [u32; MAX_DIMS],
+        pub out_strides: [u32; MAX_DIMS],
     }
 
     pub(crate) struct FillParams {
@@ -56,9 +57,9 @@ impl TileOp for Unary {
     type Params = ElementwiseParams;
 
     fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-        let a = grid.input("a", g.param_array("a_strides.dims"));
-        let out = grid.output("result", g.param_array("out_strides.dims"));
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
+        let a = grid.input("a", g.param_array("a_strides"));
+        let out = grid.output("result", g.param_array("out_strides"));
         let args = op_args(g);
         grid.for_each(|c| out.store(c, apply_unary(self.op, a.load(c), args)));
     }
@@ -76,10 +77,10 @@ impl TileOp for Binary {
     type Params = ElementwiseParams;
 
     fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-        let a = grid.input("a", g.param_array("a_strides.dims"));
-        let b = grid.input("b", g.param_array("b_strides.dims"));
-        let out = grid.output("result", g.param_array("out_strides.dims"));
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
+        let a = grid.input("a", g.param_array("a_strides"));
+        let b = grid.input("b", g.param_array("b_strides"));
+        let out = grid.output("result", g.param_array("out_strides"));
         let args = op_args(g);
         grid.for_each(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
@@ -97,11 +98,11 @@ impl TileOp for Select {
     type Params = SelectParams;
 
     fn record(&self, g: &Group) {
-        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-        let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides.dims"));
-        let a = grid.input("a", g.param_array("a_strides.dims"));
-        let b = grid.input("b", g.param_array("b_strides.dims"));
-        let out = grid.output("result", g.param_array("out_strides.dims"));
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape"));
+        let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides"));
+        let a = grid.input("a", g.param_array("a_strides"));
+        let b = grid.input("b", g.param_array("b_strides"));
+        let out = grid.output("result", g.param_array("out_strides"));
         grid.for_each(|c| {
             let is_zero = cond.load(c).to_u32().eq(0);
             out.store(c, is_zero.select(b.load(c), a.load(c)));
@@ -295,10 +296,10 @@ mod tests {
         let a = [1., 2., 3., 4., 5., 6.];
         let b = [10., 20.];
         let params = [
-            ("shape.dims", &[3, 2, 1, 1, 1][..]),
-            ("a_strides.dims", &[2, 1, 0, 0, 0]),
-            ("b_strides.dims", &[0, 1, 0, 0, 0]),
-            ("out_strides.dims", &[1, 3, 0, 0, 0]),
+            ("shape", &[3, 2, 1, 1, 1][..]),
+            ("a_strides", &[2, 1, 0, 0, 0]),
+            ("b_strides", &[0, 1, 0, 0, 0]),
+            ("out_strides", &[1, 3, 0, 0, 0]),
             ("args", &[0; 2]),
         ];
         let op = Binary {
@@ -331,10 +332,10 @@ mod tests {
         let b = cases.map(|(_, y, _)| y);
         let strides = &[1, 0, 0, 0, 0][..];
         let params = [
-            ("shape.dims", &[8, 1, 1, 1, 1][..]),
-            ("a_strides.dims", strides),
-            ("b_strides.dims", strides),
-            ("out_strides.dims", strides),
+            ("shape", &[8, 1, 1, 1, 1][..]),
+            ("a_strides", strides),
+            ("b_strides", strides),
+            ("out_strides", strides),
             ("args", &[0; 2]),
         ];
         let op = Binary {

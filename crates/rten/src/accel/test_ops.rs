@@ -670,12 +670,12 @@ pub fn op_cases() -> Vec<Case> {
     );
     add_case("Where with computed condition", &[&a], &[selected]);
 
+    cases.extend(other_op_cases());
     cases
 }
 
-/// Create graphs which test operators that are only supported by GPU backends.
-#[cfg(feature = "gpu")]
-pub fn gpu_op_cases() -> Vec<Case> {
+/// Create graphs which test operators that need inputs with other shapes.
+fn other_op_cases() -> Vec<Case> {
     let x = float_input("x", &[seq_dim(), Dimension::Fixed(N_COLS)]);
     let vector = || Expr::constant(test_tensor(&[N_COLS], 3));
     let reshape = |shape: &[i32]| {

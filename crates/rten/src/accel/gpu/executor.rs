@@ -57,7 +57,7 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
             }
         }
     }
-    promote_light_ops(graph, &mut ops, |op| &mut op.support);
+    promote_light_ops(graph, &mut ops);
     (ops, unsupported)
 }
 
@@ -131,10 +131,15 @@ impl GpuExecutor {
         let mut constants = FxHashMap::default();
         for input in ops.values().flat_map(|op| &op.inputs) {
             if let Some(Node::Constant(constant)) = graph.get_node(input.id)
-                && let Some(view) = TypedConstant::<f32>::as_typed_view(constant)
                 && !constants.contains_key(&input.id)
             {
-                let tensor = device.tensor(view.to_contiguous().data(), view.shape())?;
+                let tensor = if let Some(view) = TypedConstant::<f32>::as_typed_view(constant) {
+                    device.tensor(view.to_contiguous().data(), view.shape())?
+                } else if let Some(view) = TypedConstant::<i32>::as_typed_view(constant) {
+                    device.tensor(view.to_contiguous().data(), view.shape())?
+                } else {
+                    continue;
+                };
                 constants.insert(input.id, tensor);
             }
         }
@@ -228,11 +233,17 @@ impl GpuRun<'_> {
         if let Some(tensor) = existing.or_else(|| self.tensors.get(&id)) {
             return Ok(tensor.clone());
         }
-        let Some(ValueView::FloatTensor(view)) = host_values(id) else {
-            return unsupported("expected float input");
+        let tensor = match host_values(id) {
+            Some(ValueView::FloatTensor(view)) => {
+                let data = view.to_contiguous_in(pool).auto_return(pool);
+                self.encoder.tensor(data.data(), data.shape())?
+            }
+            Some(ValueView::Int32Tensor(view)) => {
+                let data = view.to_contiguous_in(pool).auto_return(pool);
+                self.encoder.tensor(data.data(), data.shape())?
+            }
+            _ => return unsupported("expected float or integer input"),
         };
-        let data = view.to_contiguous_in(pool).auto_return(pool);
-        let tensor = self.encoder.tensor(data.data(), data.shape())?;
         // Keep the tensor in case it is used again.
         self.tensors.insert(id, tensor.clone());
         Ok(tensor)
@@ -261,13 +272,13 @@ impl GpuRun<'_> {
         // as `Reshape`.
         let can_overwrite = |(input, tensor): (&GpuInput, &GpuTensor)| {
             is_last_use(input.id)
+                && !self.executor.constants.contains_key(&input.id)
+                // The input is also used to verify the output.
+                && !self.verify
                 && self
                     .tensors
                     .iter()
                     .all(|(id, other)| *id == input.id || !other.shares_buffer(tensor))
-                && !self.executor.constants.contains_key(&input.id)
-                // The input is also used to verify the output.
-                && !self.verify
         };
         let can_overwrite = op.inputs.iter().zip(&tensors).map(can_overwrite).collect();
         let inputs = InputValues {
@@ -516,7 +527,7 @@ mod tests {
 
     use super::{GpuExecutor, OpSupport};
     use crate::accel::test_ops::{
-        check_invalid_op_case, check_op_case, gpu_op_cases, invalid_op_cases, op_cases,
+        check_invalid_op_case, check_op_case, invalid_op_cases, op_cases,
     };
     use crate::graph::builder::{Expr, OutputMeta};
     use crate::graph::{Dimension, Graph, NodeId};
@@ -539,7 +550,7 @@ mod tests {
         for device in devices() {
             // Use several threads, because some devices are slow to compile the kernels that are
             // used by each case.
-            let cases = Mutex::new(op_cases().into_iter().chain(gpu_op_cases()));
+            let cases = Mutex::new(op_cases().into_iter());
             let next_case = || cases.lock().unwrap().next();
             std::thread::scope(|scope| {
                 for _ in 0..16 {

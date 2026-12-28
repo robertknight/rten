@@ -113,6 +113,14 @@ impl TileKernel {
         self.split_rows
     }
 
+    /// Return the number of threads which compute each tile, for kernels which are launched
+    /// with [`Grid::Tiles`].
+    ///
+    /// Panics for other kernels.
+    pub fn tile_threads(&self) -> usize {
+        (self.kernel.tile_threads()).expect("kernel should compute tiles of matrices")
+    }
+
     /// Return the source of the kernel. See [`Language`] for the definitions it needs.
     pub fn source(&self, language: Language) -> Result<String, GpuError> {
         let kernel = self
@@ -136,13 +144,6 @@ impl TileKernel {
         params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError> {
-        if let Grid::Tiles { threads, .. } = grid
-            && self.kernel.tile_threads() != Some(threads)
-        {
-            return Err(GpuError::Framework(format!(
-                "wrong number of threads in launch of {self:?}"
-            )));
-        }
         let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
         self.kernel
             .check_launch(&self.param_fields(params), buffer_lens, launch_grid(grid))
@@ -191,7 +192,7 @@ fn launch_grid(grid: Grid) -> LaunchGrid {
     match grid {
         Grid::Elements(size) => LaunchGrid::Elements(size),
         Grid::Rows { count, .. } => LaunchGrid::Rows(count),
-        Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
+        Grid::Tiles(count) => LaunchGrid::Tiles(count),
     }
 }
 
@@ -232,7 +233,7 @@ impl rten_tile::Params for ParamFields<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Group, MatrixLayout, Param, Params as _};
+    use rten_tile::{Group, Param, Params as _};
 
     use super::{ParamFields, TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
@@ -344,40 +345,6 @@ mod tests {
                 cols: row_len,
             };
             let result = kernel.check_launch(&[slice(byte_len), slice(8)], params.as_bytes(), grid);
-            assert_eq!(result.is_ok(), is_valid, "{result:?}");
-        }
-    }
-
-    #[test]
-    fn test_check_launch_threads() {
-        /// Copies a matrix, using four threads for each tile.
-        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-        struct Copy;
-
-        impl TileOp for Copy {
-            const NAME: &'static str = "copy";
-            type Params = Sizes;
-
-            fn record(&self, g: &Group) {
-                let layout = MatrixLayout::Threads {
-                    tile: [8, 8],
-                    thread_tile: [4, 4],
-                };
-                let grid = g.matrices([g.param("rows"), g.param("cols")], [], layout);
-                let a = grid.input("a");
-                let out = grid.output("result");
-                grid.for_each(|c| out.store(c, a.load(c)));
-            }
-        }
-
-        let kernel = TileKernel::record(&Copy);
-        let params = Sizes { rows: 2, cols: 5 };
-        for (threads, is_valid) in [(4, true), (8, false)] {
-            let grid = Grid::Tiles {
-                count: [1, 1, 1],
-                threads,
-            };
-            let result = kernel.check_launch(&[slice(40), slice(40)], params.as_bytes(), grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }

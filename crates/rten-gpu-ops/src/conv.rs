@@ -4,7 +4,7 @@ use rten_gpu::{Encoder, GpuError, Grid, Tensor};
 
 use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::kernels::to_u32;
-use crate::matmul::{MatMul, MatMulBias, MatMulMethod, MatMulOptions, matmul, matmul_grid};
+use crate::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
 use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{BiasType, Im2Col, OutputOps, TileConvParams, TileMatMul, TiledConv};
 use crate::winograd::{conv_winograd, use_winograd};
@@ -118,7 +118,7 @@ fn conv_direct(enc: &mut Encoder, implementation: TileMatMul, op: &Conv) -> Resu
         },
         args: op.activation.args(),
     };
-    let tile = implementation.conv_tile_size(&matmul);
+    let tile = implementation.tile_size(&matmul);
     let kernel = TiledConv {
         tile,
         kernel: [window.kernel_h, window.kernel_w],
@@ -183,11 +183,12 @@ fn conv_with_im2col(enc: &mut Encoder, options: MatMulOptions, op: &Conv) -> Res
     ]);
     enc.dispatch(&Im2Col, &[op.input], columns, &window, grid)?;
 
+    let bias = op.bias.cloned().map(Bias::Rows);
     let product = MatMul {
         a: op.weights,
         b: columns,
         out: op.out,
-        bias: op.bias.map(MatMulBias::Rows),
+        bias: bias.as_ref(),
         addend: op.addend,
         activation: op.activation,
         params: MatMulParams {

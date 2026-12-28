@@ -69,6 +69,24 @@ pub(crate) enum ReduceOp {
     Max,
 }
 
+impl ReduceOp {
+    /// Return the initial value of a reduction.
+    pub fn identity(self) -> f32 {
+        match self {
+            Self::Sum => 0.,
+            Self::Max => f32::MIN,
+        }
+    }
+
+    /// Combine two values in a reduction.
+    pub fn combine(self, a: f32, b: f32) -> f32 {
+        match self {
+            Self::Sum => a + b,
+            Self::Max => a.max(b),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Literal(Literal),

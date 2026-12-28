@@ -2,18 +2,9 @@
 
 use rten_gpu::params;
 
-use crate::elementwise::N_ARGS;
 use crate::kernels::MAX_DIMS;
 
 params! {
-    /// Shape or strides of a tensor, innermost first. Shapes are padded at the end
-    /// with ones.
-    ///
-    /// This is a struct because arrays can't be passed to functions in all languages.
-    pub(crate) struct Dims {
-        pub dims: [u32; MAX_DIMS],
-    }
-
     /// Parameters for kernels which apply a sliding window to an image.
     pub struct WindowParams {
         pub in_channels: u32,
@@ -30,9 +21,6 @@ params! {
         pub dilation_x: u32,
         pub pad_top: u32,
         pub pad_left: u32,
-
-        /// Arguments of the activation, for shared kernels that support one.
-        pub args: [f32; N_ARGS],
     }
 
     /// Parameters for a batch of matrix multiplications.
@@ -87,12 +75,6 @@ params! {
         pub k_batch_strides: [u32; MAX_DIMS - 2],
         pub v_batch_strides: [u32; MAX_DIMS - 2],
         pub bias_batch_strides: [u32; MAX_DIMS - 2],
-    }
-}
-
-impl From<[u32; MAX_DIMS]> for Dims {
-    fn from(dims: [u32; MAX_DIMS]) -> Dims {
-        Dims { dims }
     }
 }
 

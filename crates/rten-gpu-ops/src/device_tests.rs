@@ -195,7 +195,7 @@ fn test_matmul() {
     check_matmul(device, None);
 }
 
-/// Test matmuls using a kernel which is written using rten-tile.
+/// Test matmuls using each type of tile.
 #[test]
 fn test_tile_matmul() {
     let device = device();
@@ -955,16 +955,6 @@ fn test_attention_mask() {
     let k = tensor(&[heads, depth, keys], 2);
     let v = tensor(&[heads, keys, depth], 3);
 
-    // Check whether the backend can combine the operations in attention.
-    let mut has_attention = false;
-    eval(device, |enc| {
-        let scores = enc.matmul(&q, &k, 0.5)?;
-        let weights = enc.softmax_overwrite(&scores, None, false)?;
-        has_attention = weights.has_same_data(&scores);
-        Ok(weights)
-    })
-    .unwrap();
-
     // The mask has a batch dimension that the scores don't.
     for mask_shape in [
         [1, 1, rows, keys],
@@ -994,14 +984,12 @@ fn test_attention_mask() {
 
                 let masked =
                     enc.binary_overwrite(BinaryOp::Add, &batch_scores, &mask, [true, false])?;
-                // A mask with the same shape as the scores can be added by any combined operation.
-                let is_addend = mask_shape == [1, heads, rows, keys];
-                assert_eq!(masked.has_same_data(&scores), has_attention || is_addend);
+                assert!(masked.has_same_data(&scores));
                 if !with_softmax {
                     return enc.unary_overwrite(UnaryOp::Sigmoid, &masked);
                 }
                 let weights = enc.softmax_overwrite(&masked.squeeze(0)?, None, false)?;
-                assert_eq!(weights.has_same_data(&scores), has_attention);
+                assert!(weights.has_same_data(&scores));
                 enc.matmul_overwrite(&weights, &v, 1.)
             });
             result.unwrap()
@@ -1606,7 +1594,6 @@ fn test_empty_outputs() {
                 dilation_x: 1,
                 pad_top: 0,
                 pad_left: 0,
-                args: [0.; 2],
             },
         };
         // Safety: The output is empty.
@@ -1679,7 +1666,7 @@ fn test_conv() {
             pad: [0, 5],
             ..default
         },
-        // Large output with many channels. The Metal backend uses a separate method for this.
+        // Large output with many channels. This uses `im2col`, even if the method can compute convolutions directly.
         Case {
             in_shape: [1, 4, 1, 1200],
             out_channels: 512,
@@ -2434,7 +2421,7 @@ fn bench_matmul() {
     measure_matmul(device, None);
 }
 
-/// Print the speed of matmuls using a kernel which is written using rten-tile.
+/// Print the speed of matmuls using tiles.
 #[test]
 #[ignore = "benchmark"]
 fn bench_tile_matmul() {

@@ -1,9 +1,5 @@
 //! Options for choosing the accelerator that runs a model.
 
-use super::AcceleratorError;
-use super::gpu;
-use crate::graph::Graph;
-
 /// Specifies which hardware runs supported parts of a model, and the API used to access it.
 ///
 /// Each backend is enabled by the crate feature with the same name.
@@ -24,8 +20,8 @@ pub enum Backend {
 /// See [`ModelOptions::backend`](crate::ModelOptions::backend).
 #[derive(Clone, Debug, Default)]
 pub struct BackendOptions {
-    backend: Option<Backend>,
-    tf32: bool,
+    pub(super) backend: Option<Backend>,
+    pub(super) tf32: bool,
 }
 
 impl BackendOptions {
@@ -54,15 +50,4 @@ impl BackendOptions {
         self.tf32 = enable;
         self
     }
-}
-
-/// Run operators in `graph` on an accelerator where possible.
-///
-/// This has no effect if the backend is not available. It fails if there is a problem
-/// after connecting to the accelerator, such as not having enough memory for the weights.
-pub fn accelerate_graph(
-    graph: &mut Graph,
-    options: &BackendOptions,
-) -> Result<(), AcceleratorError> {
-    gpu::accelerate_graph(graph, options.backend, options.tf32)
 }
