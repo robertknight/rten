@@ -10,6 +10,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | --- | --- |
 | [rten-base](rten-base/) | Common utilities shared by other RTen crates |
 | [rten-gpu](rten-gpu/) | Parts of GPU support which are the same for all types of GPU |
+| [rten-metal](rten-metal/) | Kernels for Apple GPUs using Metal |
 | [rten-fft](rten-fft/) | SIMD-vectorized Fast Fourier Transform |
 | [rten-gemm](rten-gemm/) | Matrix multiplication kernels optimized for machine learning workloads |
 | [rten-model-file](rten-model-file/) | Low-level parser for `.rten` model files |

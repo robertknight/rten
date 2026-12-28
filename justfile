@@ -69,7 +69,8 @@ miri:
 
 # Run tests for all crates, with all features that work on stable Rust.
 test:
-    cargo test --no-fail-fast --workspace --features rten/all-ops,rten/mmap,rten-generate/text-decoder,rten-tensor/serde,rten-serialize/npy,rten-serialize/npz
+    # Accelerator backends are excluded because their tests need supported hardware.
+    cargo test --no-fail-fast --workspace --exclude rten-metal --features rten/all-ops,rten/mmap,rten-generate/text-decoder,rten-tensor/serde,rten-serialize/npy,rten-serialize/npz
 
 # Generate the C API header from the rten-capi crate. Requires cbindgen
 # (`cargo install cbindgen`).
