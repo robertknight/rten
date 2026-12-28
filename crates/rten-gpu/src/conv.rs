@@ -1,13 +1,14 @@
 //! Convolutions.
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Grid};
+use crate::device::Grid;
 use crate::elementwise::UnaryOp;
-use crate::encoder::Recorder;
+use crate::encoder::Encoder;
 use crate::kernels::to_u32;
-use crate::matmul::{MatMul, MatMulBias, MatMulMethod, matmul};
+use crate::matmul::{MatMul, MatMulBias, MatMulMethod, MatMulOptions, matmul};
 use crate::metal;
 use crate::params::{MatMulParams, WindowParams};
+use crate::tensor::Tensor;
 use crate::tiles::Im2Col;
 use crate::winograd::{conv_winograd, use_winograd};
 
@@ -17,17 +18,17 @@ use crate::winograd::{conv_winograd, use_winograd};
 /// contiguously. The number of weights must fit in a `u32`.
 #[derive(Copy, Clone)]
 pub(crate) struct Conv<'a> {
-    pub input: BufferSlice<'a>,
-    pub weights: BufferSlice<'a>,
-    pub out: BufferSlice<'a>,
+    pub input: &'a Tensor,
+    pub weights: &'a Tensor,
+    pub out: &'a Tensor,
 
     /// Contiguous values to add to each output channel. This must be `None` if there
     /// are several groups.
-    pub bias: Option<BufferSlice<'a>>,
+    pub bias: Option<&'a Tensor>,
 
     /// Contiguous tensor with the same shape as the output, which is added to it before
     /// applying the activation.
-    pub addend: Option<BufferSlice<'a>>,
+    pub addend: Option<&'a Tensor>,
 
     /// Operation to apply to the output, or [`UnaryOp::Identity`] if there isn't one.
     pub activation: UnaryOp,
@@ -43,20 +44,20 @@ pub(crate) struct Conv<'a> {
 ///
 /// # Safety
 ///
-/// The requirements for buffers are the same as for
-/// [`Commands::dispatch`](crate::Commands::dispatch). The input, weights, output, bias and addend
-/// must be inside the buffers. The recorder's pool must not be dropped until the commands have
-/// completed.
-pub(crate) unsafe fn conv(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError> {
-    // Safety: These have the same requirements.
-    unsafe {
-        if use_winograd(op) {
-            conv_winograd(rec, op)
-        } else if rec.matmul_method == MatMulMethod::Metal && !metal::use_im2col(op) {
-            metal::conv(rec, op)
-        } else {
-            conv_with_im2col(rec, op)
-        }
+/// The input, weights, output, bias and addend must be inside the tensors.
+pub(crate) unsafe fn conv(
+    enc: &mut Encoder,
+    options: MatMulOptions,
+    op: &Conv,
+) -> Result<(), GpuError> {
+    if use_winograd(op) {
+        conv_winograd(enc, options, op)
+    } else if options.method == MatMulMethod::Metal && !metal::use_im2col(op) {
+        // Safety: This has the same requirements.
+        unsafe { metal::conv(enc, op) }
+    } else {
+        // Safety: This has the same requirements.
+        unsafe { conv_with_im2col(enc, options, op) }
     }
 }
 
@@ -69,7 +70,11 @@ pub(crate) unsafe fn conv(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError>
 /// # Safety
 ///
 /// See [`conv`].
-unsafe fn conv_with_im2col(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError> {
+unsafe fn conv_with_im2col(
+    enc: &mut Encoder,
+    options: MatMulOptions,
+    op: &Conv,
+) -> Result<(), GpuError> {
     let &Conv {
         batch,
         groups,
@@ -92,23 +97,13 @@ unsafe fn conv_with_im2col(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError
     let input_shape = [batch, window.in_channels, window.in_h, window.in_w];
     to_u32(input_shape.map(|size| size as usize).iter().product())?;
 
-    let byte_len = image_len * batch as usize * size_of::<f32>();
-    let columns = rec.alloc(byte_len)?;
-    let columns = BufferSlice {
-        buffer: columns.as_ref(),
-        byte_offset: 0,
-    };
+    let columns = &enc.alloc(&[image_len, batch as usize])?;
     let grid = Grid::Elements([
         cols as usize,
         kernel_len as usize,
         batch as usize * window.in_channels as usize,
     ]);
-    // Safety: The grid covers the elements of `columns`, which is kept alive by the pool.
-    // The caller ensures that the input is valid.
-    unsafe {
-        rec.commands
-            .dispatch_op(&Im2Col, &[op.input, columns], &window, grid)
-    }?;
+    enc.dispatch(&Im2Col, &[op.input], columns, &window, grid)?;
 
     let product = MatMul {
         a: op.weights,
@@ -130,6 +125,6 @@ unsafe fn conv_with_im2col(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError
         },
     };
     // Safety: The parameters match the size of `columns`. The caller ensures that the
-    // other buffers are valid.
-    unsafe { matmul(rec, &product) }
+    // other tensors are valid.
+    unsafe { matmul(enc, options, &product) }
 }

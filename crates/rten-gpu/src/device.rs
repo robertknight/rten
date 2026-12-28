@@ -39,17 +39,12 @@ pub struct BufferSlice<'a> {
     /// Offset of the first element. This must be a multiple of the element size,
     /// which is 4 bytes for all types.
     pub byte_offset: usize,
+
+    /// Size of the slice in bytes.
+    pub byte_len: usize,
 }
 
 impl<'a> BufferSlice<'a> {
-    /// Return the part of this slice after the first `byte_len` bytes.
-    pub(crate) fn offset(self, byte_len: usize) -> BufferSlice<'a> {
-        BufferSlice {
-            byte_offset: self.byte_offset + byte_len,
-            ..self
-        }
-    }
-
     /// Return the buffer as the type used by a backend.
     ///
     /// Panics if the buffer was created by a different backend.
@@ -149,13 +144,15 @@ pub struct BlasLayout {
     pub leading_dim: usize,
 }
 
-/// An input of a [`BlasMatMul`].
-#[derive(Copy, Clone)]
-pub struct BlasMatrix<'a> {
-    pub data: BufferSlice<'a>,
+/// Describes the location of an input of a [`BlasMatMul`] in its buffer. Offsets are in units of
+/// elements.
+#[derive(Copy, Clone, Debug)]
+pub struct BlasMatrix {
+    /// Offset of the first matrix.
+    pub offset: usize,
     pub layout: BlasLayout,
 
-    /// Offset between matrices in the batch, in elements.
+    /// Offset between matrices in the batch.
     pub batch_stride: usize,
 }
 
@@ -163,11 +160,13 @@ pub struct BlasMatrix<'a> {
 ///
 /// The output is written contiguously, and is filled with zeros if the depth is zero. Other
 /// sizes are not zero.
-#[derive(Copy, Clone)]
-pub struct BlasMatMul<'a> {
-    pub a: BlasMatrix<'a>,
-    pub b: BlasMatrix<'a>,
-    pub out: BufferSlice<'a>,
+#[derive(Copy, Clone, Debug)]
+pub struct BlasMatMul {
+    pub a: BlasMatrix,
+    pub b: BlasMatrix,
+
+    /// Offset of the first element of the output, in units of elements.
+    pub out_offset: usize,
     pub alpha: f32,
     pub rows: usize,
     pub cols: usize,
@@ -176,6 +175,61 @@ pub struct BlasMatMul<'a> {
 
     /// Allow inputs to be rounded to the TF32 format, if this is faster.
     pub tf32: bool,
+}
+
+impl BlasMatMul {
+    /// Return the lengths that the buffers for `a`, `b` and the output must have, in elements.
+    ///
+    /// Fails if a size is zero, other than the depth, or a layout is invalid.
+    pub(crate) fn min_lens(&self) -> Result<[usize; 3], GpuError> {
+        const ERROR: GpuError = GpuError::InvalidArgument("invalid BLAS matmul");
+        let &BlasMatMul {
+            rows,
+            cols,
+            depth,
+            batch,
+            ..
+        } = self;
+        if [rows, cols, batch].contains(&0) {
+            return Err(ERROR);
+        }
+        // Return the end of a range which starts at `offset`, and ends after the last of `count`
+        // items with length `len`.
+        let end = |offset: usize, count: usize, stride: usize, len: usize| {
+            (count - 1)
+                .checked_mul(stride)?
+                .checked_add(len)?
+                .checked_add(offset)
+        };
+        let input_len = |matrix: &BlasMatrix, rows: usize, cols: usize| {
+            let BlasLayout {
+                transposed,
+                leading_dim,
+            } = matrix.layout;
+            let [major, minor] = if transposed {
+                [cols, rows]
+            } else {
+                [rows, cols]
+            };
+            if leading_dim < minor.max(1) {
+                return None;
+            }
+            if major == 0 || minor == 0 {
+                return Some(0);
+            }
+            let matrix_len = end(0, major, leading_dim, minor)?;
+            end(matrix.offset, batch, matrix.batch_stride, matrix_len)
+        };
+        let out_len = || {
+            let matrix_len = rows.checked_mul(cols)?;
+            end(self.out_offset, batch, matrix_len, matrix_len)
+        };
+        Ok([
+            input_len(&self.a, rows, depth).ok_or(ERROR)?,
+            input_len(&self.b, depth, cols).ok_or(ERROR)?,
+            out_len().ok_or(ERROR)?,
+        ])
+    }
 }
 
 /// Records commands and submits them to the GPU.
@@ -258,8 +312,13 @@ pub unsafe trait Commands {
     /// # Safety
     ///
     /// The requirements for buffers are the same as for [`dispatch`](Self::dispatch). The
-    /// matrices must be inside the buffers.
-    unsafe fn blas_matmul(&mut self, _op: &BlasMatMul) -> Result<(), GpuError> {
+    /// matrices must be inside the buffers, and the output must not overlap an input.
+    unsafe fn blas_matmul(
+        &mut self,
+        _op: &BlasMatMul,
+        _inputs: [BufferSlice; 2],
+        _output: BufferSlice,
+    ) -> Result<(), GpuError> {
         Err(GpuError::Unsupported("BLAS"))
     }
 
@@ -287,4 +346,55 @@ pub unsafe trait Commands {
     ///
     /// Panics if `dest` is larger than `src`.
     fn read(&mut self, src: BufferSlice, dest: &mut [MaybeUninit<u8>]) -> Result<(), GpuError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlasLayout, BlasMatMul, BlasMatrix};
+
+    #[test]
+    fn test_blas_matmul_min_lens() {
+        let matrix = |offset, transposed, leading_dim, batch_stride| BlasMatrix {
+            offset,
+            layout: BlasLayout {
+                transposed,
+                leading_dim,
+            },
+            batch_stride,
+        };
+        let op = BlasMatMul {
+            a: matrix(1, false, 6, 20),
+            b: matrix(0, true, 5, 0),
+            out_offset: 10,
+            alpha: 1.,
+            rows: 2,
+            cols: 3,
+            depth: 5,
+            batch: 2,
+            tf32: false,
+        };
+        // The last element of `a` is at 1 + 20 + 6 + 4.
+        assert_eq!(op.min_lens(), Ok([32, 15, 22]));
+        assert_eq!(BlasMatMul { depth: 0, ..op }.min_lens(), Ok([0, 0, 22]));
+
+        let invalid = [
+            BlasMatMul { rows: 0, ..op },
+            // The leading dimension is less than the depth.
+            BlasMatMul {
+                a: matrix(0, false, 4, 0),
+                ..op
+            },
+            BlasMatMul {
+                a: matrix(0, false, 5, usize::MAX),
+                ..op
+            },
+            BlasMatMul {
+                a: matrix(usize::MAX, false, 5, 0),
+                ..op
+            },
+        ];
+        for op in invalid {
+            assert!(op.min_lens().is_err());
+        }
+    }
 }

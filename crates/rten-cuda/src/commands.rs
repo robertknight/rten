@@ -291,7 +291,12 @@ unsafe impl Commands for CudaCommands<'_> {
         }
     }
 
-    unsafe fn blas_matmul(&mut self, op: &BlasMatMul) -> Result<(), GpuError> {
+    unsafe fn blas_matmul(
+        &mut self,
+        op: &BlasMatMul,
+        [a, b]: [BufferSlice; 2],
+        out: BufferSlice,
+    ) -> Result<(), GpuError> {
         use blas::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
 
         let (rows, cols) = (to_int(op.rows)?, to_int(op.cols)?);
@@ -304,9 +309,9 @@ unsafe impl Commands for CudaCommands<'_> {
         // Safety: The handle is valid.
         check_blas(unsafe { blas::cublasSetMathMode(self.queue().blas, math_mode) })?;
 
-        let address = |slice: BufferSlice| {
-            let buffer = slice.downcast::<CudaBuffer>();
-            buffer.address(slice.byte_offset) as *mut f32
+        let address = |slice: BufferSlice, offset: usize| {
+            let byte_offset = slice.byte_offset + offset * size_of::<f32>();
+            slice.downcast::<CudaBuffer>().address(byte_offset) as *mut f32
         };
         let transpose = |matrix: &BlasMatrix| match matrix.layout.transposed {
             true => CUBLAS_OP_T,
@@ -327,14 +332,14 @@ unsafe impl Commands for CudaCommands<'_> {
                 rows,
                 depth,
                 &op.alpha,
-                address(op.b.data),
+                address(b, op.b.offset),
                 to_int(op.b.layout.leading_dim)?,
                 op.b.batch_stride as c_longlong,
-                address(op.a.data),
+                address(a, op.a.offset),
                 to_int(op.a.layout.leading_dim)?,
                 op.a.batch_stride as c_longlong,
                 &0.,
-                address(op.out),
+                address(out, op.out_offset),
                 cols,
                 (op.rows * op.cols) as c_longlong,
                 batch,

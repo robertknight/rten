@@ -8,11 +8,11 @@
 
 use crate::GpuError;
 use crate::conv::Conv;
-use crate::device::{BufferSlice, Grid};
+use crate::device::Grid;
 use crate::elementwise::{UnaryFn, UnaryOp};
-use crate::encoder::Recorder;
+use crate::encoder::Encoder;
 use crate::kernels::to_u32;
-use crate::matmul::{MatMul, matmul};
+use crate::matmul::{MatMul, MatMulOptions, matmul};
 use crate::params::MatMulParams;
 use crate::tiles::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
 
@@ -70,11 +70,11 @@ pub(crate) fn use_winograd(op: &Conv) -> bool {
 ///
 /// The transformed weights are not stored for later use, as they are four times larger than
 /// the originals.
-///
-/// # Safety
-///
-/// See [`conv`](crate::conv::conv).
-pub(crate) unsafe fn conv_winograd(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError> {
+pub(crate) fn conv_winograd(
+    enc: &mut Encoder,
+    options: MatMulOptions,
+    op: &Conv,
+) -> Result<(), GpuError> {
     let window = &op.params;
     let [in_channels, out_channels] =
         [window.in_channels, window.out_channels].map(|size| size as usize);
@@ -90,20 +90,10 @@ pub(crate) unsafe fn conv_winograd(rec: &mut Recorder, op: &Conv) -> Result<(), 
         .min(total_tiles);
 
     let weights_len = in_channels * out_channels;
-    let mut buffers = Vec::new();
-    for matrix_len in [
-        weights_len,
-        in_channels * chunk_tiles,
-        out_channels * chunk_tiles,
-    ] {
-        let len = matrix_len * TRANSFORMED_LEN;
-        to_u32(len)?;
-        buffers.push(rec.alloc(len * size_of::<f32>())?);
-    }
-    let [weights, input, products] = [0, 1, 2].map(|i| BufferSlice {
-        buffer: buffers[i].as_ref(),
-        byte_offset: 0,
-    });
+    let mut alloc = |matrix_len| enc.alloc(&[TRANSFORMED_LEN, matrix_len]);
+    let weights = &alloc(weights_len)?;
+    let input = &alloc(in_channels * chunk_tiles)?;
+    let products = &alloc(out_channels * chunk_tiles)?;
 
     let mut params = WinogradParams {
         in_channels: window.in_channels,
@@ -121,19 +111,14 @@ pub(crate) unsafe fn conv_winograd(rec: &mut Recorder, op: &Conv) -> Result<(), 
         args: op.activation.args(),
     };
     let grid = Grid::Elements([in_channels, out_channels, 1]);
-    // Safety: `weights` has 36 elements for each position in the grid, and is kept alive by
-    // the pool. The caller ensures that `op.weights` is valid.
-    unsafe {
-        rec.commands
-            .dispatch_op(&WinogradWeights, &[op.weights, weights], &params, grid)
-    }?;
+    enc.dispatch(&WinogradWeights, &[op.weights], weights, &params, grid)?;
 
     let transform_output = WinogradOutput {
         has_bias: op.bias.is_some(),
         has_addend: op.addend.is_some(),
         activation: UnaryFn(op.activation),
     };
-    // Pass any buffer in place of the bias and addend if they are not used.
+    // Pass any tensor in place of the bias and addend if they are not used.
     let bias = op.bias.unwrap_or(op.input);
     let addend = op.addend.unwrap_or(op.input);
     for first_tile in (0..total_tiles).step_by(chunk_tiles) {
@@ -161,28 +146,26 @@ pub(crate) unsafe fn conv_winograd(rec: &mut Recorder, op: &Conv) -> Result<(), 
         };
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
-        let output_buffers = [products, bias, addend, op.out];
-        // Safety: `input` and `products` have 36 elements for each position in the grids, and
-        // are kept alive by the pool. Kernels only access parts of tiles which are inside the
-        // images. The caller ensures that the other buffers are valid.
-        unsafe {
-            rec.commands
-                .dispatch_op(&WinogradInput, &[op.input, input], &params, input_grid)?;
-            matmul(rec, &product)?;
-            rec.commands
-                .dispatch_op(&transform_output, &output_buffers, &params, output_grid)?;
-        }
+        enc.dispatch(&WinogradInput, &[op.input], input, &params, input_grid)?;
+        // Safety: The tensors have a matrix for each of the 36 elements in a tile, whose size is
+        // at least the number of channels multiplied by `n_tiles`.
+        unsafe { matmul(enc, options, &product) }?;
+        let inputs = [products, bias, addend];
+        enc.dispatch(&transform_output, &inputs, op.out, &params, output_grid)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::use_winograd;
     use crate::conv::Conv;
-    use crate::device::{Buffer, BufferSlice};
+    use crate::device::Buffer;
     use crate::elementwise::UnaryOp;
     use crate::params::WindowParams;
+    use crate::tensor::{DataType, Tensor};
 
     #[derive(Debug)]
     struct EmptyBuffer;
@@ -258,14 +241,11 @@ mod tests {
             expected,
         } in cases
         {
-            let buffer = BufferSlice {
-                buffer: &EmptyBuffer,
-                byte_offset: 0,
-            };
+            let tensor = &Tensor::from_buffer(Arc::new(EmptyBuffer), DataType::Float32, &[0], None);
             let op = Conv {
-                input: buffer,
-                weights: buffer,
-                out: buffer,
+                input: tensor,
+                weights: tensor,
+                out: tensor,
                 bias: None,
                 addend: None,
                 activation: UnaryOp::Identity,

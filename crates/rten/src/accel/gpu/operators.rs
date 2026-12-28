@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use rten_gpu::Tensor as GpuTensor;
 use rten_gpu::{
-    BinaryOp, Direction, Encoder, GpuError, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window,
+    BinaryOp, Direction, GpuError, OpEncoder, PoolOp, ReduceOp, ResizeAxis, UnaryOp, Window,
 };
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
@@ -79,11 +79,11 @@ fn permute_dims<T: Clone>(dims: &[T], perm: &[usize]) -> Option<Vec<T>> {
     perm.iter().map(|&dim| dims.get(dim).cloned()).collect()
 }
 
-type EncodeFn = Box<dyn Fn(&InputValues, &mut Encoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
+type EncodeFn = Box<dyn Fn(&InputValues, &mut OpEncoder) -> Result<Vec<GpuTensor>> + Send + Sync>;
 
 /// Create an [`EncodeFn`] for an operator with one output.
 fn one_output(
-    encode: impl Fn(&InputValues, &mut Encoder) -> Result<GpuTensor> + Send + Sync + 'static,
+    encode: impl Fn(&InputValues, &mut OpEncoder) -> Result<GpuTensor> + Send + Sync + 'static,
 ) -> EncodeFn {
     Box::new(move |inputs, encoder| Ok(vec![encode(inputs, encoder)?]))
 }

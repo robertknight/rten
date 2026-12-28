@@ -5,12 +5,12 @@ use std::mem::MaybeUninit;
 use std::sync::Mutex;
 
 use crate::conv::{Conv, conv};
-use crate::encoder::Recorder;
-use crate::matmul::{MatMul, MatMulMethod, matmul};
+use crate::encoder::Encoder;
+use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
 use crate::tiles::{Fill, FillParams, LayerNorm, Reduce, ReduceParams, Softmax};
 use crate::{
-    BinaryOp, BufferPool, BufferSlice, DataType, Device, Direction, Encoder, GpuError, Grid,
+    BinaryOp, BufferPool, BufferSlice, DataType, Device, Direction, GpuError, Grid, OpEncoder,
     PoolOp, ReduceOp, ResizeAxis, Tensor, TileMatMul, UnaryOp, Window,
 };
 
@@ -47,6 +47,7 @@ macro_rules! device_tests {
             test_timings
             test_gather_and_concat
             test_empty_commands
+            test_invalid_launches
             test_empty_inputs
             test_invalid_windows
             test_drop_inputs
@@ -136,9 +137,9 @@ fn best_time(
     device: &dyn Device,
     n_runs: usize,
     n_ops: usize,
-    mut op: impl FnMut(&mut Encoder) -> Result<Tensor, GpuError>,
+    mut op: impl FnMut(&mut OpEncoder) -> Result<Tensor, GpuError>,
 ) -> f64 {
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let time = (0..n_runs)
         .map(|_| {
             for _ in 0..n_ops {
@@ -163,9 +164,9 @@ fn check_values(name: &str, actual: &[f32], expected: &[f32]) {
 
 fn eval(
     device: &dyn Device,
-    op: impl FnOnce(&mut Encoder) -> Result<Tensor, GpuError>,
+    op: impl FnOnce(&mut OpEncoder) -> Result<Tensor, GpuError>,
 ) -> Result<Vec<f32>, GpuError> {
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let out = op(&mut encoder)?;
     let out = encoder.contiguous(&out)?;
     encoder.finish()?;
@@ -177,9 +178,9 @@ fn eval(
 /// Compute a tensor which can be used by other encoders.
 fn eval_tensor(
     device: &dyn Device,
-    op: impl FnOnce(&mut Encoder) -> Result<Tensor, GpuError>,
+    op: impl FnOnce(&mut OpEncoder) -> Result<Tensor, GpuError>,
 ) -> Tensor {
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let out = op(&mut encoder).unwrap();
     encoder.finish().unwrap();
     out
@@ -241,8 +242,9 @@ pub fn test_tile_matmul(device: &dyn Device, implementation: TileMatMul) {
 }
 
 /// Use an implementation of matmuls instead of the default for the device, if it is set.
-fn set_matmul_method(encoder: &mut Encoder, method: Option<MatMulMethod>) {
-    encoder.matmul_method = method.unwrap_or(encoder.matmul_method);
+fn set_matmul_method(encoder: &mut OpEncoder, method: Option<MatMulMethod>) {
+    let options = &mut encoder.matmul_options;
+    options.method = method.unwrap_or(options.method);
 }
 
 fn check_matmul(device: &dyn Device, method: Option<MatMulMethod>) {
@@ -403,7 +405,7 @@ fn check_matmul_bias(device: &dyn Device, method: Option<MatMulMethod>) {
 
 /// Test operations which can be combined with the unary operation after them.
 pub fn test_activation(device: &dyn Device) {
-    type Compute<'a> = &'a (dyn Fn(&mut Encoder) -> Result<Tensor, GpuError> + Sync);
+    type Compute<'a> = &'a (dyn Fn(&mut OpEncoder) -> Result<Tensor, GpuError> + Sync);
 
     let x = device
         .tensor(&values(2 * 3 * 12 * 13, 1), &[2, 3, 12, 13])
@@ -1033,28 +1035,29 @@ pub fn test_addend(device: &dyn Device) {
 
     // Compare the result with separate operations. `compute` returns the inputs of the
     // addition.
-    let check = |name: &str,
-                 can_overwrite: [bool; 2],
-                 is_combined: bool,
-                 compute: &dyn Fn(&mut Encoder) -> Result<[Tensor; 2], GpuError>| {
-        let result = eval(device, |enc| {
-            let [x, y] = compute(enc)?;
-            let sum = enc.binary_overwrite(BinaryOp::Add, &x, &y, can_overwrite)?;
-            assert_eq!(
-                sum.has_same_data(&x) || sum.has_same_data(&y),
-                is_combined,
-                "{name}"
-            );
-            enc.unary_overwrite(RELU, &sum)
-        });
-        let expected = eval(device, |enc| {
-            let [x, y] = compute(enc)?;
-            let sum = enc.binary(BinaryOp::Add, &x, &y)?;
-            enc.unary(RELU, &sum)
-        });
-        let diff = max_diff(&result.unwrap(), &expected.unwrap());
-        assert!(diff < 1e-4, "{name} {can_overwrite:?}: {diff}");
-    };
+    let check =
+        |name: &str,
+         can_overwrite: [bool; 2],
+         is_combined: bool,
+         compute: &dyn Fn(&mut OpEncoder) -> Result<[Tensor; 2], GpuError>| {
+            let result = eval(device, |enc| {
+                let [x, y] = compute(enc)?;
+                let sum = enc.binary_overwrite(BinaryOp::Add, &x, &y, can_overwrite)?;
+                assert_eq!(
+                    sum.has_same_data(&x) || sum.has_same_data(&y),
+                    is_combined,
+                    "{name}"
+                );
+                enc.unary_overwrite(RELU, &sum)
+            });
+            let expected = eval(device, |enc| {
+                let [x, y] = compute(enc)?;
+                let sum = enc.binary(BinaryOp::Add, &x, &y)?;
+                enc.unary(RELU, &sum)
+            });
+            let diff = max_diff(&result.unwrap(), &expected.unwrap());
+            assert!(diff < 1e-4, "{name} {can_overwrite:?}: {diff}");
+        };
 
     // Matrix multiplications. These include outputs that are not a multiple of the size of
     // tiles, that have few rows, and that are smaller than a tile.
@@ -1457,14 +1460,14 @@ pub fn test_timings(device: &dyn Device) {
     let x = device
         .tensor(&vec![1.; 1 << 20], &[1 << 10, 1 << 10])
         .unwrap();
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
 
     // Record more operations than fit in one command buffer.
     for _ in 0..100 {
         encoder.unary(UnaryOp::Exp, &x).unwrap();
     }
-    // Use the result of each labeled operation in the next one, so that they don't run at
-    // the same time.
+    // Use the result of each operation in the next one, so that they don't run at the same
+    // time as a labeled one.
     encoder.set_label(Some(5));
     let y = encoder.matmul(&x, &x, 1.).unwrap();
     encoder.set_label(Some(3));
@@ -1473,9 +1476,9 @@ pub fn test_timings(device: &dyn Device) {
     encoder.set_label(Some(4));
     let sum = encoder.binary(BinaryOp::Add, &y, &y).unwrap();
     encoder.set_label(Some(6));
-    encoder.unary_overwrite(UnaryOp::Exp, &sum).unwrap();
+    let y = encoder.unary_overwrite(UnaryOp::Exp, &sum).unwrap();
     encoder.set_label(None);
-    encoder.unary(UnaryOp::Exp, &x).unwrap();
+    encoder.unary(UnaryOp::Exp, &y).unwrap();
 
     let total = encoder.finish().unwrap();
     let timings = encoder.take_timings();
@@ -1530,17 +1533,55 @@ pub fn test_gather_and_concat(device: &dyn Device) {
     }
 }
 
+/// Test that an encoder rejects kernels which would access memory that they shouldn't.
+pub fn test_invalid_launches(device: &dyn Device) {
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let input = device.tensor(&[1f32; 8], &[8]).unwrap();
+    let out = encoder.alloc(&[8]).unwrap();
+    let mut reduce = |input: &Tensor, out: &Tensor| {
+        let grid = Grid::Rows {
+            count: 2,
+            row_len: 4,
+        };
+        let op = Reduce { op: ReduceOp::Sum };
+        encoder.dispatch(&op, &[input], out, &ReduceParams { row_len: 4 }, grid)
+    };
+    let slice = |tensor: &Tensor, start, end| tensor.slice(0, start, end).unwrap();
+    reduce(&input, &slice(&out, 0, 2)).unwrap();
+
+    // The tensors are too small, although their buffers aren't.
+    assert!(reduce(&slice(&input, 0, 7), &slice(&out, 0, 2)).is_err());
+    assert!(reduce(&input, &slice(&out, 0, 1)).is_err());
+
+    // The output overlaps the input.
+    let is_invalid = |result| matches!(result, Err(GpuError::InvalidArgument(_)));
+    assert!(is_invalid(reduce(&out, &slice(&out, 6, 8))));
+
+    // The output could be in use by another encoder.
+    assert!(is_invalid(reduce(&input, &input.slice(0, 0, 2).unwrap())));
+    let other = device.tensor(&[1f32; 2], &[2]).unwrap();
+    assert!(is_invalid(reduce(&input, &other)));
+    encoder.finish().unwrap();
+    let mut fill = |out: &Tensor| {
+        let grid = Grid::Elements([8, 1, 1]);
+        encoder.dispatch(&Fill, &[], out, &FillParams { value: 1. }, grid)
+    };
+    assert!(is_invalid(fill(&out)));
+}
+
 /// Test that commands do nothing if there is no output or data to copy.
 pub fn test_empty_commands(device: &dyn Device) {
-    let input = device.tensor(&[1f32; 4], &[4]).unwrap();
-    let out = device.tensor(&[5f32; 4], &[4]).unwrap();
-    let mut pool = BufferPool::new();
-    let mut commands = device.commands().unwrap();
-
+    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let options = MatMulOptions::for_language(device.language());
+    let input = encoder.tensor(&[1f32; 4], &[4]).unwrap();
+    let out = encoder.alloc(&[4]).unwrap();
+    let mut fill = |value, size| {
+        let params = FillParams { value };
+        encoder.dispatch(&Fill, &[], &out, &params, Grid::Elements(size))
+    };
+    fill(5., [4, 1, 1]).unwrap();
     for size in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
-        let (params, grid) = (FillParams { value: 1. }, Grid::Elements(size));
-        // Safety: The grid is empty.
-        unsafe { (commands.as_mut()).dispatch_op(&Fill, &[out.data()], &params, grid) }.unwrap();
+        fill(1., size).unwrap();
     }
     let (params, grid) = (
         ReduceParams { row_len: 4 },
@@ -1550,22 +1591,15 @@ pub fn test_empty_commands(device: &dyn Device) {
         },
     );
     let reduce = Reduce { op: ReduceOp::Sum };
-    let buffers = [input.data(), out.data()];
-    // Safety: The grid is empty.
-    unsafe { (commands.as_mut()).dispatch_op(&reduce, &buffers, &params, grid) }.unwrap();
+    encoder
+        .dispatch(&reduce, &[&input], &out, &params, grid)
+        .unwrap();
 
-    let mut recorder = Recorder {
-        device,
-        commands: commands.as_mut(),
-        pool: &mut pool,
-        matmul_method: MatMulMethod::for_language(device.language()),
-        tf32: false,
-    };
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let op = MatMul {
-            a: input.data(),
-            b: input.data(),
-            out: out.data(),
+            a: &input,
+            b: &input,
+            out: &out,
             bias: None,
             addend: None,
             activation: UnaryOp::Identity,
@@ -1581,14 +1615,14 @@ pub fn test_empty_commands(device: &dyn Device) {
             },
         };
         // Safety: The output is empty.
-        unsafe { matmul(&mut recorder, &op) }.unwrap();
+        unsafe { matmul(&mut encoder, options, &op) }.unwrap();
     }
 
     for [batch, out_channels, out_h] in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
         let op = Conv {
-            input: input.data(),
-            weights: input.data(),
-            out: out.data(),
+            input: &input,
+            weights: &input,
+            out: &out,
             bias: None,
             addend: None,
             activation: UnaryOp::Identity,
@@ -1613,16 +1647,15 @@ pub fn test_empty_commands(device: &dyn Device) {
             },
         };
         // Safety: The output is empty.
-        unsafe { conv(&mut recorder, &op) }.unwrap();
+        unsafe { conv(&mut encoder, options, &op) }.unwrap();
     }
 
-    // Safety: The buffer is kept alive by `pool`.
-    unsafe { commands.upload(&[], &mut pool) }.unwrap();
-    commands.finish().unwrap();
-    commands.read(out.data(), &mut []).unwrap();
-    drop(commands);
-
-    assert_eq!(eval(device, |_| Ok(out.clone())).unwrap(), [5.; 4]);
+    let empty = encoder.tensor::<f32>(&[], &[0]).unwrap();
+    let mut data: Vec<f32> = Vec::new();
+    encoder.read(&empty, &mut data).unwrap();
+    assert!(data.is_empty());
+    encoder.read(&out, &mut data).unwrap();
+    assert_eq!(data, [5.; 4]);
 }
 
 /// Test convolutions which are not depthwise.
@@ -2029,7 +2062,7 @@ pub fn test_conv_3x3(device: &dyn Device) {
 pub fn test_empty_inputs(device: &dyn Device) {
     // Fill the buffer that will be used for the output, to check that it is
     // overwritten.
-    let eval = |op: &dyn Fn(&mut Encoder) -> Result<Tensor, GpuError>| {
+    let eval = |op: &dyn Fn(&mut OpEncoder) -> Result<Tensor, GpuError>| {
         eval(device, |enc| {
             let x = enc.tensor(&[5f32], &[1])?;
             enc.pad(&x, &[(0, 1023)], 5.)?;
@@ -2278,8 +2311,8 @@ pub fn test_drop_inputs(device: &dyn Device) {
     let n = 256;
     let data = values(n * n, 1);
     let expected: Vec<f32> = data.iter().map(|x| -x).collect();
-    let mut other = Encoder::new(device, BufferPool::new()).unwrap();
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut other = OpEncoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let mut results = Vec::new();
     for _ in 0..20 {
         let x = device.tensor(&data, &[n, n]).unwrap();
@@ -2313,7 +2346,7 @@ pub fn test_read_waits(device: &dyn Device) {
     let n = 512;
     let data = values(n * n, 1);
     let x = device.tensor(&data, &[n, n]).unwrap();
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let mut result: Vec<f32> = Vec::new();
 
     let mut y = x.clone();
@@ -2342,6 +2375,7 @@ pub fn test_read_waits(device: &dyn Device) {
     let src = BufferSlice {
         buffer: buffer.as_ref(),
         byte_offset: 0,
+        byte_len: bytes.len(),
     };
     commands.read(src, &mut dest).unwrap();
     // Safety: All of the elements are initialized.
@@ -2351,8 +2385,8 @@ pub fn test_read_waits(device: &dyn Device) {
 /// Test that the results of operations can't be accessed before they are ready.
 pub fn test_incomplete_operations(device: &dyn Device) {
     let x = device.tensor(&[1f32, 2.], &[2]).unwrap();
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
-    let mut other = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
+    let mut other = OpEncoder::new(device, BufferPool::new()).unwrap();
     let mut data: Vec<f32> = Vec::new();
 
     let y = encoder.unary(UnaryOp::Neg, &x).unwrap();
@@ -2389,7 +2423,7 @@ pub fn test_invalid_shapes(device: &dyn Device) {
     assert!(x.split_dim(0, &wraps_to_4).is_err());
     assert!(scalar.broadcast(&huge).is_err());
 
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     assert!(encoder.reshape(&x, &wraps_to_4).is_err());
 
     // Slices without elements have an offset inside the buffer.
@@ -2439,7 +2473,7 @@ pub fn bench_matmul_few_rows(device: &dyn Device) {
                     .unwrap();
                 let mut best = f64::MAX;
                 for _ in 0..8 {
-                    let mut enc = Encoder::new(device, BufferPool::new()).unwrap();
+                    let mut enc = OpEncoder::new(device, BufferPool::new()).unwrap();
                     for b in &bs {
                         enc.matmul(&a, b, 1.).unwrap();
                     }
@@ -2572,7 +2606,7 @@ pub fn test_layout(device: &dyn Device) {
 
     let row = sliced.slice(0, 1, 2).unwrap();
     assert!(row.is_contiguous());
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let mut values: Vec<f32> = Vec::new();
     encoder.read(&row, &mut values).unwrap();
     assert_eq!(values, [16., 17., 18., 19.]);
@@ -2581,7 +2615,7 @@ pub fn test_layout(device: &dyn Device) {
 /// Test that invalid arguments are reported as errors.
 pub fn test_invalid_layouts(device: &dyn Device) {
     let x = device.tensor(&[1f32; 6], &[1, 2, 3]).unwrap();
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     for result in [
         x.permute(&[0, 1]),
         x.permute(&[0, 0, 1]),
@@ -2614,7 +2648,7 @@ pub fn test_dtypes(device: &dyn Device) {
     assert_eq!(floats.dtype(), DataType::Float32);
     assert_eq!(ints.dtype(), DataType::Int32);
 
-    let mut encoder = Encoder::new(device, BufferPool::new()).unwrap();
+    let mut encoder = OpEncoder::new(device, BufferPool::new()).unwrap();
     let image = |x: &Tensor| x.unsqueeze(0).unwrap().unsqueeze(0).unwrap();
     let window = Window {
         strides: [1, 1],
@@ -2654,7 +2688,7 @@ pub fn test_concurrent_encoders(device: &dyn Device) {
             scope.spawn(move || {
                 let mut pool = BufferPool::new();
                 for _ in 0..20 {
-                    let mut encoder = Encoder::new(device, pool).unwrap();
+                    let mut encoder = OpEncoder::new(device, pool).unwrap();
                     let mut sum = x.clone();
                     // Reuse buffers which are needed by earlier operations.
                     for j in 0..10 {

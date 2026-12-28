@@ -26,7 +26,7 @@ const N_GATES: u32 = 3;
 
 /// Compute the next state, given the products of the inputs and state with the weights.
 ///
-/// See [`Encoder::gru`](crate::Encoder::gru).
+/// See [`OpEncoder::gru`](crate::OpEncoder::gru).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GruStep {
     pub has_bias: bool,

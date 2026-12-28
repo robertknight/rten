@@ -168,6 +168,23 @@ impl Tensor {
             .sum()
     }
 
+    /// Return the distance from the first element to the end of the last one, in elements.
+    fn extent(&self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            self.max_index() + 1
+        }
+    }
+
+    /// Return true if the parts of buffers between the first and last elements of two tensors
+    /// overlap.
+    pub(crate) fn overlaps(&self, other: &Tensor) -> bool {
+        self.shares_buffer(other)
+            && self.offset < other.offset + other.extent()
+            && other.offset < self.offset + self.extent()
+    }
+
     /// Return true if elements are stored in row-major order without gaps.
     pub fn is_contiguous(&self) -> bool {
         let mut expected = 1;
@@ -375,6 +392,7 @@ impl Tensor {
         BufferSlice {
             buffer: self.buffer.as_ref(),
             byte_offset: self.offset * self.dtype.size(),
+            byte_len: self.extent() * self.dtype.size(),
         }
     }
 }

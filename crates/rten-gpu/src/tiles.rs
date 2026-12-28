@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use rten_tile::{ElementType, Group, Language, LaunchGrid, Param};
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Commands, Grid};
+use crate::device::{BufferSlice, Grid};
 use crate::params::{ParamStruct, Params};
 use crate::tensor::DataType;
 
@@ -148,7 +148,7 @@ impl TileKernel {
     /// Check that the kernel only accesses elements which are inside its buffers.
     ///
     /// This fails if the caller calculated the parameters incorrectly.
-    fn check_launch<P: Params>(
+    pub(crate) fn check_launch<P: Params>(
         &self,
         buffers: &[BufferSlice],
         params: &P,
@@ -159,10 +159,7 @@ impl TileKernel {
             Grid::Rows { count, .. } => LaunchGrid::Rows(count),
             Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
         };
-        let buffer_lens = buffers.iter().map(|slice| {
-            let byte_len = slice.buffer.byte_len();
-            byte_len.saturating_sub(slice.byte_offset) / size_of::<f32>()
-        });
+        let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
         self.kernel
             .check_launch(&ParamFields(params), buffer_lens, launch_grid)
             .map_err(|err| GpuError::Framework(format!("invalid launch of {self:?}: {err}")))
@@ -187,33 +184,6 @@ pub(crate) fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
     let kernel = Arc::new(TileKernel::record(op));
     variants.insert(op.clone(), kernel.clone());
     kernel
-}
-
-impl dyn Commands + '_ {
-    /// Record a command to run a kernel. This does nothing if the grid is empty.
-    ///
-    /// `buffers` contains the inputs followed by the output. Fails if the kernel would access
-    /// elements outside of them.
-    ///
-    /// # Safety
-    ///
-    /// The requirements for using the buffers at the same time as other commands, and for their
-    /// types, are the same as for [`Commands::dispatch`].
-    pub(crate) unsafe fn dispatch_op<K: TileOp>(
-        &mut self,
-        op: &K,
-        buffers: &[BufferSlice],
-        params: &K::Params,
-        grid: Grid,
-    ) -> Result<(), GpuError> {
-        let kernel = tile_kernel(op);
-        // `check_launch` ignores extra buffers.
-        assert_eq!(buffers.len(), kernel.dtypes.len());
-        kernel.check_launch(buffers, params, grid)?;
-        // Safety: The parameters have the type that the kernel uses, and accesses were checked.
-        // The caller ensures that the buffers can be used.
-        unsafe { self.dispatch(&kernel, buffers, params.as_bytes(), grid) }
-    }
 }
 
 /// Return all combinations of values for some flags.
@@ -274,42 +244,43 @@ mod tests {
 
         struct Case {
             row_len: u32,
-            byte_offset: usize,
+            byte_len: usize,
             is_valid: bool,
         }
         let cases = [
             Case {
                 row_len: 5,
-                byte_offset: 0,
+                byte_len: 40,
                 is_valid: true,
             },
             Case {
                 row_len: 6,
-                byte_offset: 0,
+                byte_len: 40,
                 is_valid: false,
             },
             Case {
                 row_len: 5,
-                byte_offset: 4,
+                byte_len: 36,
                 is_valid: false,
             },
         ];
         for Case {
             row_len,
-            byte_offset,
+            byte_len,
             is_valid,
         } in cases
         {
-            let slice = |byte_offset| BufferSlice {
+            let slice = |byte_len| BufferSlice {
                 buffer: &TestBuffer,
-                byte_offset,
+                byte_offset: 0,
+                byte_len,
             };
             let kernel = TileKernel::record(&Reduce { op: ReduceOp::Sum });
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
             };
-            let buffers = [slice(byte_offset), slice(0)];
+            let buffers = [slice(byte_len), slice(8)];
             let result = kernel.check_launch(&buffers, &ReduceParams { row_len }, grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }

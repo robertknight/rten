@@ -5,10 +5,8 @@ use std::sync::atomic::{Ordering, fence};
 use smallvec::SmallVec;
 
 use crate::GpuError;
-use crate::device::{Buffer, BufferSlice, Commands, Device, Grid};
-use crate::elementwise::UnaryOp;
-use crate::matmul::MatMulMethod;
-use crate::pending::{Computation, PendingOp};
+use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid, NativeKernel};
+use crate::params::Params;
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 use crate::tiles::{TileOp, tile_kernel};
 
@@ -94,65 +92,28 @@ impl BufferPool {
     }
 }
 
-/// Records commands for operations which use temporary buffers, or have several
-/// implementations.
-pub(crate) struct Recorder<'a> {
-    pub device: &'a dyn Device,
-    pub commands: &'a mut dyn Commands,
-    pub pool: &'a mut BufferPool,
-    pub matmul_method: MatMulMethod,
-
-    /// Whether matrix multiplications can use TF32. See [`Encoder::set_tf32`].
-    pub tf32: bool,
-}
-
-impl Recorder<'_> {
-    /// Allocate a temporary buffer from the pool.
-    pub fn alloc(&mut self, byte_len: usize) -> Result<Arc<dyn Buffer>, GpuError> {
-        self.pool.alloc(self.device, byte_len)
-    }
-}
-
-/// Maximum number of operations to keep in [`Encoder::pending`].
-///
-/// These keep the buffers for their inputs in use.
-const MAX_PENDING_OPS: usize = 8;
-
 const NOT_COMPLETE: GpuError =
     GpuError::InvalidArgument("operations which write to the tensor have not completed");
 
-/// Records operations to run on the GPU.
+/// Records kernels to run on the GPU.
 ///
-/// The results of operations can be used by later operations in the same encoder.
-/// They can only be used by other encoders after calling [`finish`](Self::finish).
+/// The outputs of kernels can be used by later ones in the same encoder. They can only be used by
+/// other encoders after calling [`finish`](Self::finish).
 ///
-/// Operations behave as if they run in the order they are recorded. The GPU can start running them
+/// Kernels behave as if they run in the order they are recorded. The GPU can start running them
 /// before [`finish`](Self::finish) is called.
 pub struct Encoder<'a> {
     device: &'a dyn Device,
 
     // This is dropped before `pool` and `retained`, so that commands complete before
     // the buffers which they use are freed.
-    pub(crate) commands: Box<dyn Commands + 'a>,
-    pub(crate) pool: BufferPool,
+    commands: Box<dyn Commands + 'a>,
+    pool: BufferPool,
 
-    /// Buffers used by pending operations, which may not be kept alive by `pool`.
+    /// Buffers used by kernels which have not completed, which may not be kept alive by `pool`.
     retained: Vec<Arc<dyn Buffer>>,
 
-    /// Operations which have not been passed to `commands` yet, so that later operations
-    /// can be combined with them.
-    ///
-    /// These don't depend on each other. They are passed to `commands` before recording an
-    /// operation that depends on them.
-    pub(crate) pending: Vec<PendingOp>,
-
-    pub(crate) matmul_method: MatMulMethod,
-    tf32: bool,
-
-    /// Label for operations which are recorded next.
-    label: Option<u32>,
-
-    /// Operations recorded since the last call to [`finish`](Self::finish).
+    /// Kernels recorded since the last call to [`finish`](Self::finish).
     batch: Batch,
 
     /// GPU time in seconds that has not been returned by [`finish`](Self::finish).
@@ -160,9 +121,9 @@ pub struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    /// Start recording operations.
+    /// Start recording kernels.
     ///
-    /// Temporary buffers are allocated from `pool`. This can be retrieved for
+    /// Outputs are allocated from `pool`. This can be retrieved for
     /// use by a later encoder with [`take_pool`](Self::take_pool).
     pub fn new(device: &'a dyn Device, pool: BufferPool) -> Result<Encoder<'a>, GpuError> {
         Ok(Encoder {
@@ -170,34 +131,9 @@ impl<'a> Encoder<'a> {
             commands: device.commands()?,
             pool,
             retained: Vec::new(),
-            pending: Vec::new(),
-            matmul_method: MatMulMethod::for_language(device.language()),
-            tf32: false,
-            label: None,
             batch: Batch::default(),
             unreported_time: 0.,
         })
-    }
-
-    /// Set whether matrix multiplications can round their inputs to the TF32
-    /// format, if this is faster.
-    ///
-    /// This is disabled by default, and has no effect if the backend doesn't
-    /// support it.
-    pub fn set_tf32(&mut self, enabled: bool) {
-        self.tf32 = enabled;
-    }
-
-    /// Return the operations which are waiting to be recorded, and a recorder for them.
-    fn recorder(&mut self) -> (&mut Vec<PendingOp>, Recorder<'_>) {
-        let recorder = Recorder {
-            device: self.device,
-            commands: self.commands.as_mut(),
-            pool: &mut self.pool,
-            matmul_method: self.matmul_method,
-            tf32: self.tf32,
-        };
-        (&mut self.pending, recorder)
     }
 
     /// Create a tensor by copying elements from `data`.
@@ -233,12 +169,11 @@ impl<'a> Encoder<'a> {
         ))
     }
 
-    /// Prepare to record a command which uses a tensor.
+    /// Return an error if a tensor can't be used by a kernel.
     ///
-    /// This keeps its buffer alive until the command has completed. It fails if the tensor
-    /// is too large, is the result of an operation in another encoder which has not
-    /// completed, or doesn't have the given type.
-    pub(crate) fn use_tensor(&mut self, tensor: &Tensor, dtype: DataType) -> Result<(), GpuError> {
+    /// This happens if it is too large, is the output of a kernel in another encoder which has
+    /// not completed, or doesn't have the given type.
+    pub(crate) fn check_tensor(&self, tensor: &Tensor, dtype: DataType) -> Result<(), GpuError> {
         if tensor.dtype() != dtype {
             return Err(GpuError::Unsupported("tensor has unsupported type"));
         }
@@ -246,19 +181,44 @@ impl<'a> Encoder<'a> {
         if tensor.max_index() > u32::MAX as usize {
             return Err(GpuError::Unsupported("tensor is too large"));
         }
-        match tensor.pending_batch() {
-            // The buffer is in `pool` or `retained`.
-            Some(batch) if batch.is_same(&self.batch) => {}
-            Some(_) => return Err(NOT_COMPLETE),
-            None => self.retained.push(tensor.buffer().clone()),
+        if (tensor.pending_batch()).is_some_and(|batch| !batch.is_same(&self.batch)) {
+            return Err(NOT_COMPLETE);
         }
         Ok(())
     }
 
-    /// Record a kernel. This does nothing if the grid is empty, and fails if
-    /// [`use_tensor`](Self::use_tensor) does.
+    /// Return the buffers to pass to a kernel, after checking the tensors.
     ///
-    /// The kernel must only access elements of the tensors, given `params` and `grid`.
+    /// This keeps the buffers alive until the kernel has completed. Fails if
+    /// [`check_tensor`](Self::check_tensor) does, or if the output was not allocated by this
+    /// encoder since the last call to [`finish`](Self::finish). Other encoders could be using it
+    /// in that case.
+    fn use_tensors<'t>(
+        &mut self,
+        inputs: &[&'t Tensor],
+        output: &'t Tensor,
+        dtypes: impl IntoIterator<Item = DataType>,
+    ) -> Result<SmallVec<BufferSlice<'t>, 5>, GpuError> {
+        let tensors = || inputs.iter().copied().chain([output]);
+        for (tensor, dtype) in tensors().zip(dtypes) {
+            self.check_tensor(tensor, dtype)?;
+        }
+        if output.pending_batch().is_none() {
+            return Err(GpuError::InvalidArgument("output is already in use"));
+        }
+        // Buffers which are used by the current batch are in `pool` or `retained`.
+        let completed = tensors().filter(|tensor| tensor.pending_batch().is_none());
+        (self.retained).extend(completed.map(|tensor| tensor.buffer().clone()));
+        Ok(tensors().map(|tensor| tensor.data()).collect())
+    }
+
+    /// Record a kernel. This does nothing if the grid is empty.
+    ///
+    /// `output` must have been returned by [`alloc`](Self::alloc) since the last call to
+    /// [`finish`](Self::finish), and must not overlap an input. This fails if a tensor has the
+    /// wrong type, or if the kernel would access elements outside of the tensors.
+    ///
+    /// Panics if the number of inputs is wrong.
     pub(crate) fn dispatch<K: TileOp>(
         &mut self,
         op: &K,
@@ -267,99 +227,87 @@ impl<'a> Encoder<'a> {
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        self.record_dependencies(inputs, output)?;
-        let tensors = || inputs.iter().copied().chain([output]);
-        for (tensor, dtype) in tensors().zip(tile_kernel(op).dtypes()) {
-            self.use_tensor(tensor, *dtype)?;
-        }
-        let buffers: SmallVec<BufferSlice, 5> = tensors().map(|tensor| tensor.data()).collect();
-        // Safety: `use_tensor` checked the types and keeps the buffers alive.
-        unsafe { (self.commands.as_mut()).dispatch_op(op, &buffers, params, grid) }
+        check_overlap(inputs, output)?;
+        // Safety: No elements are used for both an input and the output.
+        unsafe { self.dispatch_in_place(op, inputs, output, params, grid) }
     }
 
-    /// Record an operation, but wait before passing it to the backend if it could be
-    /// combined with a later one.
+    /// Record a kernel whose output can overlap its inputs. See [`dispatch`](Self::dispatch).
     ///
-    /// Fails if [`use_tensor`](Self::use_tensor) does.
-    pub(crate) fn defer(&mut self, computation: Computation, out: &Tensor) -> Result<(), GpuError> {
-        self.defer_op(PendingOp::new(computation, out.clone(), self.label))
-    }
-
-    /// Record an operation. See [`defer`](Self::defer).
-    pub(crate) fn defer_op(&mut self, op: PendingOp) -> Result<(), GpuError> {
-        let inputs: Vec<&Tensor> = op.inputs().collect();
-        self.record_dependencies(&inputs, &op.out)?;
-        for tensor in inputs.into_iter().chain([&op.out]) {
-            self.use_tensor(tensor, DataType::Float32)?;
-        }
-        if !op.can_combine() {
-            // Safety: `use_tensor` keeps the buffers alive.
-            return unsafe { op.record(&mut self.recorder().1) };
-        }
-        self.pending.push(op);
-        if self.pending.len() > MAX_PENDING_OPS {
-            self.record_pending(|index, _| index == 0)?;
-        }
-        Ok(())
-    }
-
-    /// Pass pending operations to the backend which must run before an operation that
-    /// reads `inputs` and writes to `output`.
-    fn record_dependencies(&mut self, inputs: &[&Tensor], output: &Tensor) -> Result<(), GpuError> {
-        self.record_pending(|_, op| op.must_run_before(inputs, output))
-    }
-
-    /// Pass pending operations to the backend for which a function returns true, given
-    /// their index.
-    fn record_pending(
+    /// # Safety
+    ///
+    /// Threads must not read elements that other threads write to. In kernels which process rows,
+    /// this applies to groups of threads instead, and a group must not write to elements that it
+    /// reads later.
+    pub(crate) unsafe fn dispatch_in_place<K: TileOp>(
         &mut self,
-        mut should_record: impl FnMut(usize, &PendingOp) -> bool,
+        op: &K,
+        inputs: &[&Tensor],
+        output: &Tensor,
+        params: &K::Params,
+        grid: Grid,
     ) -> Result<(), GpuError> {
-        let mut index = 0;
-        let (pending, mut recorder) = self.recorder();
-        let ready = pending.extract_if(.., |op| {
-            index += 1;
-            should_record(index - 1, op)
-        });
-        for op in ready {
-            recorder.commands.set_label(op.label);
-            // Safety: `defer` called `use_tensor`, which keeps the buffers alive.
-            unsafe { op.record(&mut recorder) }.map_err(|err| match err {
-                // Callers would think that a later operation is unsupported.
-                GpuError::Unsupported(details) => GpuError::Framework(details.to_string()),
-                err => err,
-            })?;
-        }
-        self.commands.set_label(self.label);
-        Ok(())
+        let kernel = tile_kernel(op);
+        assert_eq!(inputs.len() + 1, kernel.dtypes().len());
+        let buffers = self.use_tensors(inputs, output, kernel.dtypes().iter().copied())?;
+        kernel.check_launch(&buffers, params, grid)?;
+        // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
+        // checked which elements are accessed.
+        unsafe { (self.commands).dispatch(&kernel, &buffers, params.as_bytes(), grid) }
     }
 
-    /// Apply an operation to each element of a tensor whose content is not needed
-    /// afterwards.
+    /// Record a kernel which is written in the device's language. This does nothing if the grid is
+    /// empty, and fails if the backend doesn't support it.
     ///
-    /// This is the same as [`unary`](Self::unary), except that it can overwrite `a` and
-    /// any tensors which share its buffer. It is faster if it can be combined with the
-    /// operation that computes `a`. This requires that no other operations have used `a`,
-    /// and few were recorded in between.
-    pub fn unary_overwrite(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
-        let is_combined = self
-            .pending
-            .iter_mut()
-            .any(|pending| pending.set_activation(op, a));
-        if is_combined {
-            return Ok(a.clone());
-        }
-        self.unary(op, a)
+    /// The requirements for `output` are the same as for [`dispatch`](Self::dispatch).
+    ///
+    /// # Safety
+    ///
+    /// - The number and types of tensors, and the type of `params`, must match the kernel.
+    /// - Elements that the kernel accesses, given `params` and the grid, must be inside the
+    ///   tensors.
+    /// - The kernel must only write to `output`.
+    pub(crate) unsafe fn dispatch_native<P: Params>(
+        &mut self,
+        kernel: &NativeKernel,
+        inputs: &[&Tensor],
+        output: &Tensor,
+        params: &P,
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        check_overlap(inputs, output)?;
+        let dtypes = inputs.iter().chain([&output]).map(|tensor| tensor.dtype());
+        let buffers = self.use_tensors(inputs, output, dtypes)?;
+        // Safety: `use_tensors` keeps the buffers alive. The caller ensures that the arguments
+        // match the kernel.
+        unsafe { (self.commands).dispatch_native(kernel, &buffers, params.as_bytes(), grid) }
     }
 
-    /// Set the label for operations recorded after this call.
+    /// Multiply matrices using a BLAS library. Fails if the backend doesn't have one, or if the
+    /// matrices are not inside the tensors.
     ///
-    /// The time spent running labeled operations is available from
-    /// [`take_timings`](Self::take_timings). If operations are combined, this uses the
-    /// label of the first one. Changing the label adds some
-    /// overhead.
+    /// The requirements for `output` are the same as for [`dispatch`](Self::dispatch).
+    pub(crate) fn blas_matmul(
+        &mut self,
+        op: &BlasMatMul,
+        inputs: [&Tensor; 2],
+        output: &Tensor,
+    ) -> Result<(), GpuError> {
+        check_overlap(&inputs, output)?;
+        let buffers = self.use_tensors(&inputs, output, [DataType::Float32; 3])?;
+        let mut lens = buffers.iter().zip(op.min_lens()?);
+        if !lens.all(|(buffer, len)| len <= buffer.byte_len / size_of::<f32>()) {
+            return Err(GpuError::InvalidArgument("matrix is outside of its tensor"));
+        }
+        // Safety: `use_tensors` keeps the buffers alive, and the sizes were checked above.
+        unsafe { (self.commands).blas_matmul(op, [buffers[0], buffers[1]], buffers[2]) }
+    }
+
+    /// Set the label for kernels recorded after this call.
+    ///
+    /// The time spent running labeled kernels is available from
+    /// [`take_timings`](Self::take_timings). Changing the label adds some overhead.
     pub fn set_label(&mut self, label: Option<u32>) {
-        self.label = label;
         self.commands.set_label(label);
     }
 
@@ -383,7 +331,6 @@ impl<'a> Encoder<'a> {
 
     /// Wait for the operations recorded so far, and update `unreported_time`.
     fn wait(&mut self) -> Result<(), GpuError> {
-        self.record_pending(|_, _| true)?;
         self.unreported_time += self.commands.finish()?;
         self.retained.clear();
         std::mem::take(&mut self.batch).set_complete();
@@ -402,10 +349,7 @@ impl<'a> Encoder<'a> {
         if tensor.dtype() != T::DTYPE {
             return Err(GpuError::InvalidArgument("tensor has a different type"));
         }
-        if tensor
-            .pending_batch()
-            .is_some_and(|batch| !batch.is_same(&self.batch))
-        {
+        if (tensor.pending_batch()).is_some_and(|batch| !batch.is_same(&self.batch)) {
             return Err(NOT_COMPLETE);
         }
         // Wait here, because `Commands::read` discards the time spent on operations.
@@ -436,13 +380,19 @@ impl<'a> Encoder<'a> {
     ///
     /// The encoder continues with an empty pool.
     pub fn take_pool(&mut self) -> BufferPool {
-        self.pending.clear();
         self.commands.cancel();
         self.retained.clear();
         // Results of operations which were discarded can't be used.
         self.batch = Batch::default();
         std::mem::take(&mut self.pool)
     }
+}
+
+fn check_overlap(inputs: &[&Tensor], output: &Tensor) -> Result<(), GpuError> {
+    if inputs.iter().any(|input| input.overlaps(output)) {
+        return Err(GpuError::InvalidArgument("output overlaps an input"));
+    }
+    Ok(())
 }
 
 /// Map the pages of newly allocated memory, before it is used as the destination

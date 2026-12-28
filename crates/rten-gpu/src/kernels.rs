@@ -3,7 +3,7 @@
 use crate::GpuError;
 use crate::device::Grid;
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
-use crate::encoder::Encoder;
+use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, Dims, MatMulParams, WindowParams};
 use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
 use crate::tensor::{DimVec, Tensor, broadcast_shapes, checked_len};
@@ -306,7 +306,7 @@ fn attention_params(
     })
 }
 
-impl Encoder<'_> {
+impl OpEncoder<'_> {
     /// Apply an operation to each element of a tensor.
     pub fn unary(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
         let out = self.alloc(a.shape())?;
@@ -347,7 +347,7 @@ impl Encoder<'_> {
         can_overwrite: [bool; 2],
     ) -> Result<Tensor, GpuError> {
         if op == BinaryOp::Add {
-            let method = self.matmul_method;
+            let method = self.matmul_options.method;
             let use_attention = |scores: &ScoreInputs, mask: &Tensor| {
                 let ScoreInputs { q, k, params } = scores;
                 attention_params(q, k, params, mask.shape(), Some(mask), None)
@@ -593,7 +593,7 @@ impl Encoder<'_> {
             } if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none()) => {
                 // Assume that `v` has the usual layout.
                 attention_params(q, k, params, a.shape(), bias.or(addend.as_ref()), None)
-                    .is_ok_and(|params| self.matmul_method.use_attention(&params))
+                    .is_ok_and(|params| self.matmul_options.method.use_attention(&params))
             }
             _ => false,
         };
@@ -858,7 +858,7 @@ impl Encoder<'_> {
                 out_scale: alpha,
                 ..params
             };
-            if !self.matmul_method.use_attention(&params) {
+            if !self.matmul_options.method.use_attention(&params) {
                 return None;
             }
             let computation = Computation::Attention {
@@ -930,7 +930,8 @@ impl Encoder<'_> {
             unreachable!("inputs have at least two dims");
         };
         if self
-            .matmul_method
+            .matmul_options
+            .method
             .supports_matrix(rows, cols, [row_stride, col_stride])
         {
             Ok(x.clone())

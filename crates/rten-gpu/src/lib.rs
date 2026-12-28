@@ -2,14 +2,14 @@
 //!
 //! This crate has no knowledge of rten's graphs or operators. Backends such as
 //! rten-metal and rten-cuda implement the [`Device`] and [`Commands`] traits,
-//! which compile and run the kernels that are used by [`Encoder`].
+//! which compile and run the kernels that are used by [`OpEncoder`].
 //!
 //! To run kernels:
 //!
 //! 1. Connect to a [`Device`] and upload data using `device.tensor(...)`.
-//! 2. Create an [`Encoder`] and call its methods to record operations. Each
+//! 2. Create an [`OpEncoder`] and call its methods to record operations. Each
 //!    returns a [`Tensor`] for the result, whose content is not available yet.
-//! 3. Call [`Encoder::read`] to wait for the operations to complete and get the
+//! 3. Call [`OpEncoder::read`] to wait for the operations to complete and get the
 //!    results.
 //!
 //! Tensors are strided views of buffers, so operations which only change the
@@ -24,6 +24,7 @@ mod encoder;
 mod kernels;
 mod matmul;
 mod metal;
+mod op_encoder;
 mod params;
 mod pending;
 mod tensor;
@@ -40,6 +41,7 @@ pub use device::{
 pub use elementwise::{BinaryOp, UnaryOp};
 pub use encoder::{BufferPool, Encoder};
 pub use kernels::{Direction, PoolOp, ReduceOp, ResizeAxis, Window};
+pub use op_encoder::OpEncoder;
 pub use params::{ParamStruct, Params};
 pub use rten_tile::Language;
 pub use tensor::{DataType, Element, Tensor};

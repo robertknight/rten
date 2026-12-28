@@ -4,13 +4,14 @@
 
 use crate::GpuError;
 use crate::conv::Conv;
-use crate::device::{BufferSlice, Grid, NativeKernel, NativeLibrary};
+use crate::device::{Grid, NativeKernel, NativeLibrary};
 use crate::elementwise::{N_ARGS, UnaryOp, unary_op_constants};
-use crate::encoder::Recorder;
+use crate::encoder::Encoder;
 use crate::kernels::MAX_DIMS;
 use crate::matmul::{MatMul, MatMulBias};
 use crate::params;
 use crate::params::{AttentionParams, MatMulParams, Params, WindowParams};
+use crate::tensor::Tensor;
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
@@ -102,13 +103,13 @@ fn source() -> String {
 /// The output is written contiguously. No dimensions are empty.
 #[derive(Copy, Clone)]
 pub(crate) struct Attention<'a> {
-    pub q: BufferSlice<'a>,
-    pub k: BufferSlice<'a>,
-    pub v: BufferSlice<'a>,
-    pub out: BufferSlice<'a>,
+    pub q: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub out: &'a Tensor,
 
     /// Values to add to the scores, which can be negative infinity.
-    pub bias: Option<BufferSlice<'a>>,
+    pub bias: Option<&'a Tensor>,
 
     /// If true, the output is zero for rows where all scores are negative infinity.
     /// Otherwise it is NaN.
@@ -193,7 +194,7 @@ fn matmul_kernel(
 /// Return the flags for the bias, addend and activation in matmul kernels.
 fn combined_op_flags(
     bias: Option<MatMulBias>,
-    addend: Option<BufferSlice>,
+    addend: Option<&Tensor>,
     activation: UnaryOp,
 ) -> i32 {
     let bias = match bias {
@@ -214,7 +215,7 @@ pub(crate) fn supports_matrix(rows: usize, cols: usize, strides: [usize; 2]) -> 
 /// # Safety
 ///
 /// See [`matmul`](crate::matmul::matmul).
-pub(crate) unsafe fn matmul(rec: &mut Recorder, op: &MatMul) -> Result<(), GpuError> {
+pub(crate) unsafe fn matmul(enc: &mut Encoder, op: &MatMul) -> Result<(), GpuError> {
     let params = MatMulKernelParams {
         matmul: op.params,
         window: WindowParams::default(),
@@ -227,12 +228,12 @@ pub(crate) unsafe fn matmul(rec: &mut Recorder, op: &MatMul) -> Result<(), GpuEr
         b_strides: [_, b_col_stride],
         ..
     } = op.params;
-    // Pass any buffer in place of the bias and addend if they are not used.
+    // Pass any tensor in place of the bias and addend if they are not used.
     let bias = match op.bias {
         Some(MatMulBias::Rows(bias) | MatMulBias::Columns(bias)) => bias,
         None => op.a,
     };
-    let buffers = [op.a, op.b, bias, op.addend.unwrap_or(op.a), op.out];
+    let inputs = [op.a, op.b, bias, op.addend.unwrap_or(op.a)];
     let variant =
         op.params.contiguous_rows() | combined_op_flags(op.bias, op.addend, op.activation);
     let batch = op.params.batch_size();
@@ -254,19 +255,13 @@ pub(crate) unsafe fn matmul(rec: &mut Recorder, op: &MatMul) -> Result<(), GpuEr
             name: "matmul_few_rows",
             variant,
         };
-        // Safety: The caller ensures that this is safe.
-        return unsafe {
-            rec.commands
-                .dispatch_native(&kernel, &buffers, params.as_bytes(), grid)
-        };
+        // Safety: The caller ensures that accesses are inside the tensors.
+        return unsafe { enc.dispatch_native(&kernel, &inputs, op.out, &params, grid) };
     }
 
     let (kernel, grid) = matmul_kernel(variant, rows, cols, depth, batch);
-    // Safety: The caller ensures that this is safe.
-    unsafe {
-        rec.commands
-            .dispatch_native(&kernel, &buffers, params.as_bytes(), grid)
-    }
+    // Safety: The caller ensures that accesses are inside the tensors.
+    unsafe { enc.dispatch_native(&kernel, &inputs, op.out, &params, grid) }
 }
 
 /// Compute a convolution without creating a matrix for the input. This does nothing if the
@@ -275,7 +270,7 @@ pub(crate) unsafe fn matmul(rec: &mut Recorder, op: &MatMul) -> Result<(), GpuEr
 /// # Safety
 ///
 /// See [`conv`](crate::conv::conv).
-pub(crate) unsafe fn conv(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError> {
+pub(crate) unsafe fn conv(enc: &mut Encoder, op: &Conv) -> Result<(), GpuError> {
     let &Conv {
         batch,
         groups,
@@ -305,19 +300,15 @@ pub(crate) unsafe fn conv(rec: &mut Recorder, op: &Conv) -> Result<(), GpuError>
     let n_matrices = batch as usize * groups as usize;
     let flags = 1 | 4 | combined_op_flags(op.bias.map(MatMulBias::Rows), op.addend, op.activation);
     let (kernel, grid) = matmul_kernel(flags, rows, cols, depth, n_matrices);
-    // Pass any buffer in place of the bias and addend if they are not used.
-    let buffers = [
+    // Pass any tensor in place of the bias and addend if they are not used.
+    let inputs = [
         op.weights,
         op.input,
         op.bias.unwrap_or(op.weights),
         op.addend.unwrap_or(op.weights),
-        op.out,
     ];
-    // Safety: The caller ensures that this is safe.
-    unsafe {
-        rec.commands
-            .dispatch_native(&kernel, &buffers, params.as_bytes(), grid)
-    }
+    // Safety: The caller ensures that accesses are inside the tensors.
+    unsafe { enc.dispatch_native(&kernel, &inputs, op.out, &params, grid) }
 }
 
 /// Return true if [`attention`] supports inputs with the given layout, and is expected to be
@@ -335,13 +326,11 @@ pub(crate) fn use_attention(params: &AttentionParams) -> bool {
 ///
 /// # Safety
 ///
-/// The requirements for buffers are the same as for
-/// [`Commands::dispatch`](crate::Commands::dispatch). The inputs, output and bias must be inside
-/// the buffers.
-pub(crate) unsafe fn attention(rec: &mut Recorder, op: &Attention) -> Result<(), GpuError> {
-    let params = &op.params;
+/// The inputs, output and bias must be inside the tensors.
+pub(crate) unsafe fn attention(enc: &mut Encoder, op: &Attention) -> Result<(), GpuError> {
+    let params = op.params;
     let name = attention_kernel(params.depth)
-        .filter(|_| use_attention(params))
+        .filter(|_| use_attention(&params))
         .ok_or(GpuError::Unsupported("attention with these shapes"))?;
     let kernel = NativeKernel {
         library: &LIBRARY,
@@ -357,15 +346,12 @@ pub(crate) unsafe fn attention(rec: &mut Recorder, op: &Attention) -> Result<(),
         params.batch_size(),
         1,
     ];
-    // Pass any buffer in place of the bias if there isn't one.
-    let buffers = [op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out];
+    // Pass any tensor in place of the bias if there isn't one.
+    let inputs = [op.q, op.k, op.v, op.bias.unwrap_or(op.q)];
     let grid = Grid::Tiles {
         count: groups,
         threads: SIMD_WIDTH,
     };
-    // Safety: The caller ensures that this is safe.
-    unsafe {
-        rec.commands
-            .dispatch_native(&kernel, &buffers, params.as_bytes(), grid)
-    }
+    // Safety: The caller ensures that accesses are inside the tensors.
+    unsafe { enc.dispatch_native(&kernel, &inputs, op.out, &params, grid) }
 }

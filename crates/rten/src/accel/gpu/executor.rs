@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rten_gpu::Tensor as GpuTensor;
-use rten_gpu::{BufferPool as GpuBufferPool, DataType as GpuDataType, Device, Element, Encoder};
+use rten_gpu::{BufferPool as GpuBufferPool, DataType as GpuDataType, Device, Element, OpEncoder};
 use rten_tensor::Tensor;
 use rten_tensor::prelude::*;
 use rustc_hash::FxHashMap;
@@ -172,7 +172,7 @@ impl GpuExecutor {
 impl Accelerator for GpuExecutor {
     fn start_run(&self, profile: bool) -> Result<Box<dyn AcceleratorRun + '_>, AcceleratorError> {
         let pool = self.pools.lock().unwrap().pop().unwrap_or_default();
-        let mut encoder = Encoder::new(self.device.as_ref(), pool)?;
+        let mut encoder = OpEncoder::new(self.device.as_ref(), pool)?;
         encoder.set_tf32(self.tf32);
         Ok(Box::new(GpuRun {
             executor: self,
@@ -202,7 +202,7 @@ struct Stats {
 
 struct GpuRun<'a> {
     executor: &'a GpuExecutor,
-    encoder: Encoder<'a>,
+    encoder: OpEncoder<'a>,
 
     /// Values in GPU memory, other than constants.
     tensors: FxHashMap<NodeId, GpuTensor>,
