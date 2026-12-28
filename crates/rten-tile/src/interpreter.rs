@@ -171,6 +171,11 @@ impl Kernel {
                 Ok(u64::from(get_param(params, *row_len)?).checked_mul(u64::from(n_rows)))
             }
             Access::RowValue => Ok(Some(u64::from(n_rows))),
+            Access::SharedRow { row_len } => Ok(Some(u64::from(get_param(params, *row_len)?))),
+            Access::RepeatedValue { count, .. } => match get_param(params, *count)? {
+                0 => Err("has a size of zero".to_string()),
+                count => Ok(Some(u64::from(count))),
+            },
             Access::StridedRows { row_len, .. } if get_param(params, *row_len)? == 0 => Ok(Some(0)),
             Access::StridedRows {
                 row_len,
@@ -399,6 +404,8 @@ impl Kernel {
                 }
                 index
             }
+            Access::SharedRow { .. } => element,
+            Access::RepeatedValue { index, .. } => u32_value(values, *index),
             Access::RowValue => unreachable!("access is only used for outputs"),
         };
         Ok(index as usize)

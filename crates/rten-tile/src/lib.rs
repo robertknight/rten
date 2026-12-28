@@ -58,6 +58,7 @@ mod source;
 pub use interpreter::{Buffers, LaunchGrid, Params};
 pub use ir::{Kernel, Param};
 pub use record::{
-    Chunk, Chunks, Element, Grid, Group, Input, IntoTile, Number, Output, OutputValue, Scalar, Tile,
+    Chunk, Chunks, Element, Grid, Group, Input, InputValue, IntoTile, Number, Output, OutputValue,
+    Scalar, Tile,
 };
 pub use source::Language;

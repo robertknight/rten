@@ -217,6 +217,20 @@ impl Group {
         self.add_input(name, access)
     }
 
+    /// Declare a contiguous input that contains one row, which every group uses.
+    pub fn shared_input_row(&self, name: &'static str, row_len: Param) -> Input<'_> {
+        self.add_input(name, Access::SharedRow { row_len })
+    }
+
+    /// Declare an input that contains one element for each row.
+    ///
+    /// The input has `count` elements. If there are more rows than this, elements are repeated.
+    pub fn repeated_input_values(&self, name: &'static str, count: Param) -> InputValue<'_> {
+        let index = (self.row() % self.param_value(count)).id;
+        let input = self.add_input(name, Access::RepeatedValue { count, index });
+        InputValue(input)
+    }
+
     /// Declare the output, which is contiguous. Each group writes one row.
     pub fn output_rows(&self, name: &'static str, row_len: Param) -> Output<'_> {
         let start = (self.row() * self.param_value(row_len)).id;
@@ -369,6 +383,23 @@ impl<'g> Input<'g> {
             "input and chunk have different shapes"
         );
         self.group.tile(Op::Load(self.index))
+    }
+}
+
+/// An input which contains one element for each row.
+#[derive(Copy, Clone)]
+pub struct InputValue<'g>(Input<'g>);
+
+impl<'g> InputValue<'g> {
+    /// Load the element for the group's row.
+    pub fn load(&self) -> Scalar<'g, f32> {
+        let Input { group, index } = self.0;
+        Scalar {
+            group,
+            // Load this outside of any loop, because it is the same for every chunk.
+            id: group.push(Op::Load(index), None),
+            element: PhantomData,
+        }
     }
 }
 
@@ -653,6 +684,13 @@ impl<'g, T: Element> Scalar<'g, T> {
     /// Return whether this is greater than `other`.
     pub fn gt(self, other: T) -> Scalar<'g, bool> {
         self.binary(BinaryOp::Greater, self.group.constant(other))
+    }
+}
+
+impl<'g, T> Scalar<'g, T> {
+    /// Copy this to every lane of a tile.
+    pub fn to_tile(self) -> Tile<'g, T> {
+        self.into_tile(self.group)
     }
 }
 

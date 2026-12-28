@@ -490,6 +490,8 @@ impl<'a> Writer<'a> {
                     .collect();
                 terms.join(" + ")
             }
+            Access::SharedRow { .. } => "i".to_string(),
+            Access::RepeatedValue { index, .. } => self.expressions[index].clone(),
             Access::RowValue => "row".to_string(),
         }
     }

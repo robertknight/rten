@@ -1,9 +1,9 @@
 //! Operations on rows.
 
-use rten_tile::{Chunk, Group};
+use rten_tile::{Chunk, Group, Input, InputValue, Tile};
 
 use crate::kernels::MAX_DIMS;
-use crate::rows::{ReduceOp, SoftmaxOp};
+use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 
 /// Reduce each row to one value.
 pub fn reduce(g: &Group, op: ReduceOp) {
@@ -24,6 +24,63 @@ pub fn reduce(g: &Group, op: ReduceOp) {
             sum.sqrt()
         }
         ReduceOp::Max => chunks.max(|c| a.load(c)),
+    });
+}
+
+/// The scale or bias for a normalization.
+enum Weights<'g> {
+    /// Contains an element for each position in a row.
+    Elements(Input<'g>),
+
+    /// Contains an element for each channel. Each row is one channel.
+    Channels(InputValue<'g>),
+}
+
+impl<'g> Weights<'g> {
+    fn load(&self, chunk: Chunk) -> Tile<'g, f32> {
+        match self {
+            Weights::Elements(input) => input.load(chunk),
+            Weights::Channels(input) => input.load().to_tile(),
+        }
+    }
+}
+
+/// Normalize each row, which is a channel for instance normalization.
+pub fn layer_norm(g: &Group, op: LayerNormOp) {
+    let row_len = g.param("row_len");
+    let a = g.input_rows("a", row_len);
+
+    let [scale, bias] = ["scale", "bias"].map(|name| {
+        if op.is_instance_norm {
+            Weights::Channels(g.repeated_input_values(name, g.param("channels")))
+        } else {
+            Weights::Elements(g.shared_input_row(name, row_len))
+        }
+    });
+    let out = g.output_rows("result", row_len);
+
+    let chunks = g.chunks(row_len);
+    let float_len = g.param_value(row_len).to_f32();
+    let mean = (!op.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
+    let centered = |c: Chunk| {
+        let x = a.load(c);
+        mean.map_or(x, |mean| x - mean)
+    };
+    let sum_squares = chunks.sum(|c| {
+        let x = centered(c);
+        x * x
+    });
+    let variance = sum_squares / float_len;
+    let multiplier = 1.0 / (variance + g.float_param(g.param("epsilon"))).sqrt();
+    chunks.for_each(|c| {
+        let mut x = centered(c) * multiplier;
+        if op.has_scale {
+            x = x * scale.load(c);
+        }
+        if op.has_bias {
+            x = x + bias.load(c);
+        }
+        out.store(c, x);
     });
 }
 
@@ -67,8 +124,8 @@ pub fn softmax(g: &Group, op: SoftmaxOp) {
 mod tests {
     use rten_tile::{Buffers, Kernel, LaunchGrid};
 
-    use super::{reduce, softmax};
-    use crate::rows::{ReduceOp, SoftmaxOp};
+    use super::{layer_norm, reduce, softmax};
+    use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
 
@@ -156,6 +213,68 @@ mod tests {
                 .run(&params, &mut buffers, LaunchGrid::Rows(2), 3)
                 .unwrap();
             assert_eq!(result, expected, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn test_layer_norm() {
+        let [n_rows, row_len, channels] = [6, 5, 3];
+        let a: Vec<f32> = (0..n_rows * row_len).map(|i| (i * 7 % 13) as f32).collect();
+        let scale = [2., 3., 4., 5., 6.];
+        let bias = [1., -1., 2., -2., 3.];
+        let epsilon = 0.5f32;
+        let params = [
+            ("row_len", &[row_len as u32][..]),
+            ("channels", &[channels as u32]),
+            ("epsilon", &[epsilon.to_bits()]),
+        ];
+
+        for op in (0..16).map(LayerNormOp::from_code) {
+            let mut expected = Vec::new();
+            for (row, values) in a.chunks(row_len).enumerate() {
+                let average = |values: &[f32]| values.iter().sum::<f32>() / row_len as f32;
+                let mean = if op.rms { 0. } else { average(values) };
+                let squares: Vec<f32> = values.iter().map(|x| (x - mean).powi(2)).collect();
+                let deviation = (average(&squares) + epsilon).sqrt();
+                expected.extend(values.iter().enumerate().map(|(i, x)| {
+                    let index = if op.is_instance_norm {
+                        row % channels
+                    } else {
+                        i
+                    };
+                    let scale = if op.has_scale { scale[index] } else { 1. };
+                    let bias = if op.has_bias { bias[index] } else { 0. };
+                    (x - mean) / deviation * scale + bias
+                }));
+            }
+
+            let kernel = Kernel::record(|g| layer_norm(g, op));
+            let param_len = if op.is_instance_norm {
+                channels
+            } else {
+                row_len
+            };
+            let run = |param_len| {
+                let mut result = vec![0.; a.len()];
+                let inputs = [
+                    ("a", &a[..]),
+                    ("scale", &scale[..param_len]),
+                    ("bias", &bias[..param_len]),
+                ];
+                let mut buffers = Buffers::new(inputs, ("result", &mut result));
+                kernel.run(&params, &mut buffers, LaunchGrid::Rows(n_rows), 4)?;
+                Ok::<_, String>(result)
+            };
+            for (actual, expected) in run(param_len).unwrap().iter().zip(&expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "{op:?} {actual} {expected}"
+                );
+            }
+
+            // The scale and bias are only required if they are used.
+            let is_valid = !op.has_scale && !op.has_bias;
+            assert_eq!(run(param_len - 1).is_ok(), is_valid, "{op:?}");
         }
     }
 

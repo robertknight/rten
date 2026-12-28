@@ -12,8 +12,8 @@ use rten_tile::{Language, LaunchGrid, Param};
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid, Kernel};
 use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::interface::{ElementwiseParams, Params, ReduceParams, SoftmaxParams};
-use crate::rows::{ReduceOp, SoftmaxOp};
+use crate::interface::{ElementwiseParams, LayerNormParams, Params, ReduceParams, SoftmaxParams};
+use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 
 mod elementwise;
 mod rows;
@@ -47,7 +47,7 @@ impl TileKernel {
 pub fn tile_kernel(kernel: Kernel) -> Option<Arc<TileKernel>> {
     static CACHE: LazyLock<Mutex<HashMap<Kernel, Arc<TileKernel>>>> = LazyLock::new(Mutex::default);
 
-    if !["unary", "binary", "reduce", "softmax"].contains(&kernel.name) {
+    if !["unary", "binary", "reduce", "layer_norm", "softmax"].contains(&kernel.name) {
         return None;
     }
     let mut cache = CACHE.lock().unwrap();
@@ -69,6 +69,10 @@ pub fn tile_kernel(kernel: Kernel) -> Option<Arc<TileKernel>> {
                 let op = ReduceOp::ALL[variant as usize];
                 TileKernel::new::<ReduceParams>(name, |g| rows::reduce(g, op))
             }
+            "layer_norm" => {
+                let op = LayerNormOp::from_code(variant);
+                TileKernel::new::<LayerNormParams>(name, |g| rows::layer_norm(g, op))
+            }
             "softmax" => {
                 let op = SoftmaxOp::from_code(variant);
                 TileKernel::new::<SoftmaxParams>(name, |g| rows::softmax(g, op))
@@ -87,10 +91,16 @@ pub fn tile_kernel_variants() -> Vec<Kernel> {
         UnaryOp::ALL.map(|activation| ("binary", op.code() | (activation.code() << 8)))
     });
     let reduce = ReduceOp::ALL.map(|op| ("reduce", op.code()));
+    let layer_norm = (0..16).map(|code| ("layer_norm", code));
     let softmax = SoftmaxOp::all().map(|op| ("softmax", op.code()));
-    (unary.into_iter().chain(binary).chain(reduce).chain(softmax))
-        .map(|(name, variant)| Kernel { name, variant })
-        .collect()
+    (unary
+        .into_iter()
+        .chain(binary)
+        .chain(reduce)
+        .chain(layer_norm)
+        .chain(softmax))
+    .map(|(name, variant)| Kernel { name, variant })
+    .collect()
 }
 
 /// Looks up fields of a kernel's parameters.

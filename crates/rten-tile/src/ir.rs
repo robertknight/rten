@@ -150,22 +150,28 @@ pub(crate) enum Access {
         outer: Vec<[Param; 2]>,
     },
 
+    /// One contiguous row that every workgroup uses.
+    SharedRow { row_len: Param },
+
     /// Elements of [`Kernel::grid`], with the stride of each dimension.
     Grid { strides: Vec<Param> },
 
     /// One element for each row.
     RowValue,
+
+    /// One element for each row, from a buffer with `count` elements which are repeated.
+    RepeatedValue { count: Param, index: ValueId },
 }
 
 impl Access {
     /// Return the elements that this can be used to access in a loop.
     pub fn extent(&self) -> Option<Extent> {
         match self {
-            Access::Rows { row_len, .. } | Access::StridedRows { row_len, .. } => {
-                Some(Extent::Row(*row_len))
-            }
+            Access::Rows { row_len, .. }
+            | Access::StridedRows { row_len, .. }
+            | Access::SharedRow { row_len } => Some(Extent::Row(*row_len)),
             Access::Grid { .. } => Some(Extent::Grid),
-            Access::RowValue => None,
+            Access::RowValue | Access::RepeatedValue { .. } => None,
         }
     }
 
@@ -173,7 +179,8 @@ impl Access {
     pub fn row_start(&self) -> Option<ValueId> {
         match self {
             Access::Rows { start, .. } | Access::StridedRows { start, .. } => Some(*start),
-            Access::Grid { .. } | Access::RowValue => None,
+            Access::RepeatedValue { index, .. } => Some(*index),
+            Access::SharedRow { .. } | Access::Grid { .. } | Access::RowValue => None,
         }
     }
 }

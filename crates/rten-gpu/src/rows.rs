@@ -34,14 +34,20 @@ pub(crate) struct LayerNormOp {
 }
 
 impl LayerNormOp {
-    #[cfg(feature = "testing")]
+    /// Return all variants except those for instance normalization.
+    #[cfg(any(test, feature = "testing"))]
     pub fn all() -> [LayerNormOp; 8] {
-        std::array::from_fn(|code| LayerNormOp {
+        std::array::from_fn(|code| Self::from_code(code as i32))
+    }
+
+    /// Return the variant that is identified by a value returned by [`code`](Self::code).
+    pub fn from_code(code: i32) -> LayerNormOp {
+        LayerNormOp {
             has_bias: code & 1 != 0,
             has_scale: code & 2 != 0,
             rms: code & 4 != 0,
-            is_instance_norm: false,
-        })
+            is_instance_norm: code & 8 != 0,
+        }
     }
 
     /// Return the value that identifies this variant in kernels.
