@@ -5,7 +5,7 @@ use std::sync::atomic::{Ordering, fence};
 use smallvec::SmallVec;
 
 use crate::GpuError;
-use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid, NativeKernel};
+use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
 use crate::kernel::{TileOp, tile_kernel};
 use crate::params::Params;
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
@@ -254,33 +254,6 @@ impl<'a> Encoder<'a> {
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.
         unsafe { (self.commands).dispatch(&kernel, &buffers, params.as_bytes(), grid) }
-    }
-
-    /// Record a kernel which is written in the device's language. This does nothing if the grid is
-    /// empty, and fails if the backend doesn't support it.
-    ///
-    /// The requirements for `output` are the same as for [`dispatch`](Self::dispatch).
-    ///
-    /// # Safety
-    ///
-    /// - The number and types of tensors, and the type of `params`, must match the kernel.
-    /// - Elements that the kernel accesses, given `params` and the grid, must be inside the
-    ///   tensors.
-    /// - The kernel must only write to `output`.
-    pub unsafe fn dispatch_native<P: Params>(
-        &mut self,
-        kernel: &NativeKernel,
-        inputs: &[&Tensor],
-        output: &Tensor,
-        params: &P,
-        grid: Grid,
-    ) -> Result<(), GpuError> {
-        check_overlap(inputs, output)?;
-        let dtypes = inputs.iter().chain([&output]).map(|tensor| tensor.dtype());
-        let buffers = self.use_tensors(inputs, output, dtypes)?;
-        // Safety: `use_tensors` keeps the buffers alive. The caller ensures that the arguments
-        // match the kernel.
-        unsafe { (self.commands).dispatch_native(kernel, &buffers, params.as_bytes(), grid) }
     }
 
     /// Multiply matrices using a BLAS library. Fails if the backend doesn't have one, or if the

@@ -17,7 +17,7 @@ use objc2_metal::{
 
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelId, Language,
-    NativeKernel, NativeLibrary, TileKernel,
+    TileKernel,
 };
 
 /// Number of threads in a SIMD group.
@@ -33,46 +33,6 @@ const MAX_ROW_SIMD_GROUPS: usize = 8;
 /// has the minimum number, so that the GPU is not idle for long, and later ones have more.
 const MIN_OPS_PER_COMMAND_BUFFER: usize = 8;
 const MAX_OPS_PER_COMMAND_BUFFER: usize = 64;
-
-/// Identifies a kernel.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-enum KernelKey {
-    Tile(KernelId),
-    Native {
-        library: LibraryId,
-        name: &'static str,
-        variant: i32,
-    },
-}
-
-/// Address of a [`NativeLibrary`]. These are never freed, so it is unique.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-struct LibraryId(usize);
-
-impl LibraryId {
-    fn new(library: &'static NativeLibrary) -> LibraryId {
-        LibraryId(std::ptr::from_ref(library).addr())
-    }
-}
-
-#[derive(Copy, Clone)]
-enum MetalKernel<'a> {
-    Tile(&'a TileKernel),
-    Native(&'a NativeKernel),
-}
-
-impl MetalKernel<'_> {
-    fn key(self) -> KernelKey {
-        match self {
-            Self::Tile(kernel) => KernelKey::Tile(kernel.id()),
-            Self::Native(kernel) => KernelKey::Native {
-                library: LibraryId::new(kernel.library),
-                name: kernel.name,
-                variant: kernel.variant,
-            },
-        }
-    }
-}
 
 /// Memory that is accessible from the CPU and GPU.
 struct MetalBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
@@ -106,15 +66,11 @@ pub struct MetalDevice {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
 
-    /// Libraries for kernels that are written using rten-tile, which are compiled when they
-    /// are first used.
-    tile_libraries: Mutex<HashMap<KernelId, Library>>,
-
-    /// Compiled [`NativeLibrary`]s.
-    native_libraries: Mutex<HashMap<LibraryId, Library>>,
+    /// Libraries which each contain a kernel, and are compiled when they are first used.
+    libraries: Mutex<HashMap<KernelId, Library>>,
 
     /// Pipelines for each kernel and number of threads in each threadgroup.
-    pipelines: Mutex<HashMap<(KernelKey, u32), Pipeline>>,
+    pipelines: Mutex<HashMap<(KernelId, u32), Pipeline>>,
 }
 
 impl fmt::Debug for MetalDevice {
@@ -128,8 +84,8 @@ impl fmt::Debug for MetalDevice {
 /// Definitions used by all kernels.
 const PRELUDE: &str = include_str!("prelude.metal");
 
-/// Return the source of a kernel that is written using rten-tile.
-fn tile_source(kernel: &TileKernel) -> Result<String, GpuError> {
+/// Return the source of a kernel.
+fn kernel_source(kernel: &TileKernel) -> Result<String, GpuError> {
     Ok(PRELUDE.to_string() + &kernel.source(Language::Metal)?)
 }
 
@@ -164,39 +120,21 @@ impl MetalDevice {
         Ok(MetalDevice {
             device,
             queue,
-            tile_libraries: Mutex::new(HashMap::new()),
-            native_libraries: Mutex::new(HashMap::new()),
+            libraries: Mutex::new(HashMap::new()),
             pipelines: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Return a library that contains a kernel which is written using rten-tile.
-    fn tile_library(&self, kernel: &TileKernel) -> Result<Library, GpuError> {
-        let existing = self
-            .tile_libraries
-            .lock()
-            .unwrap()
-            .get(&kernel.id())
-            .cloned();
+    /// Return a library that contains a kernel.
+    fn library(&self, kernel: &TileKernel) -> Result<Library, GpuError> {
+        let existing = self.libraries.lock().unwrap().get(&kernel.id()).cloned();
         if let Some(library) = existing {
             return Ok(library);
         }
         // Unlock the map, so that other threads can compile kernels at the same time.
-        let library = compile_library(&self.device, &tile_source(kernel)?)?;
-        let mut libraries = self.tile_libraries.lock().unwrap();
+        let library = compile_library(&self.device, &kernel_source(kernel)?)?;
+        let mut libraries = self.libraries.lock().unwrap();
         libraries.insert(kernel.id(), library.clone());
-        Ok(library)
-    }
-
-    fn native_library(&self, library: &'static NativeLibrary) -> Result<Library, GpuError> {
-        let mut libraries = self.native_libraries.lock().unwrap();
-        let id = LibraryId::new(library);
-        if let Some(library) = libraries.get(&id) {
-            return Ok(library.clone());
-        }
-        let source = PRELUDE.to_string() + &(library.source)();
-        let library = compile_library(&self.device, &source)?;
-        libraries.insert(id, library.clone());
         Ok(library)
     }
 
@@ -204,36 +142,25 @@ impl MetalDevice {
     ///
     /// `workgroup_size` is zero if the kernel doesn't depend on the number of threads in
     /// each threadgroup.
-    fn pipeline(&self, kernel: MetalKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
-        let key = (kernel.key(), workgroup_size);
+    fn pipeline(&self, kernel: &TileKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
+        let key = (kernel.id(), workgroup_size);
         let mut pipelines = self.pipelines.lock().unwrap();
         if let Some(pipeline) = pipelines.get(&key) {
             return Ok(pipeline.clone());
         }
 
-        let (library, name, variant) = match kernel {
-            MetalKernel::Tile(kernel) => (self.tile_library(kernel)?, kernel.name(), 0),
-            MetalKernel::Native(kernel) => {
-                let library = self.native_library(kernel.library)?;
-                (library, kernel.name, kernel.variant)
-            }
-        };
+        let library = self.library(kernel)?;
         let values = MTLFunctionConstantValues::new();
-        // Safety: The pointers are valid and have the specified types.
+        // Safety: The pointer is valid and has the specified type.
         unsafe {
             values.setConstantValue_type_atIndex(
                 NonNull::from(&workgroup_size).cast::<c_void>(),
                 MTLDataType::UInt,
                 0,
             );
-            values.setConstantValue_type_atIndex(
-                NonNull::from(&variant).cast::<c_void>(),
-                MTLDataType::Int,
-                1,
-            );
         }
         let function = library
-            .newFunctionWithName_constantValues_error(&NSString::from_str(name), &values)
+            .newFunctionWithName_constantValues_error(&NSString::from_str(kernel.name()), &values)
             .map_err(framework_error)?;
         let pipeline = self
             .device
@@ -259,7 +186,7 @@ unsafe impl Device for MetalDevice {
     }
 
     fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {
-        self.tile_library(kernel)?;
+        self.library(kernel)?;
         Ok(())
     }
 
@@ -388,7 +315,7 @@ impl MetalCommands<'_> {
     /// empty.
     fn dispatch_threads(
         &mut self,
-        kernel: MetalKernel,
+        kernel: &TileKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: ThreadGrid,
@@ -534,18 +461,7 @@ unsafe impl Commands for MetalCommands<'_> {
             }
         };
         let grid = ThreadGrid::new(grid, n_simd_groups);
-        self.dispatch_threads(MetalKernel::Tile(kernel), buffers, params, grid)
-    }
-
-    unsafe fn dispatch_native(
-        &mut self,
-        kernel: &NativeKernel,
-        buffers: &[BufferSlice],
-        params: &[u8],
-        grid: Grid,
-    ) -> Result<(), GpuError> {
-        let grid = ThreadGrid::new(grid, |_| 1);
-        self.dispatch_threads(MetalKernel::Native(kernel), buffers, params, grid)
+        self.dispatch_threads(kernel, buffers, params, grid)
     }
 
     fn set_label(&mut self, label: Option<u32>) {
@@ -595,7 +511,7 @@ impl Drop for MetalCommands<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu::{BufferPool, Device, Encoder, Grid, NativeKernel, NativeLibrary, params};
+    use rten_gpu::Device;
 
     use super::MetalDevice;
 
@@ -604,47 +520,4 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
-
-    #[test]
-    fn test_native_kernel() {
-        params! {
-            struct OffsetParams {
-                offset: f32,
-            }
-        }
-
-        static LIBRARY: NativeLibrary = NativeLibrary {
-            source: || {
-                "constant int VARIANT [[function_constant(1)]];
-                kernel void add_offset(
-                    device const float* a [[buffer(0)]],
-                    device float* result [[buffer(1)]],
-                    constant float& offset [[buffer(2)]],
-                    uint index [[thread_position_in_grid]]
-                ) {
-                    result[index] = a[index] + offset + VARIANT;
-                }"
-                .to_string()
-            },
-        };
-
-        let device = MetalDevice::new().unwrap();
-        let mut encoder = Encoder::new(&device, BufferPool::new()).unwrap();
-        let a = encoder.tensor(&[1f32, 2., 3.], &[3]).unwrap();
-        let grid = Grid::Elements([3, 1, 1]);
-        for variant in [0, 10] {
-            let kernel = NativeKernel {
-                library: &LIBRARY,
-                name: "add_offset",
-                variant,
-            };
-            let out = encoder.alloc(&[3]).unwrap();
-            let params = OffsetParams { offset: 0.5 };
-            // Safety: The arguments match the kernel, which accesses three elements.
-            unsafe { encoder.dispatch_native(&kernel, &[&a], &out, &params, grid) }.unwrap();
-            let mut data: Vec<f32> = Vec::new();
-            encoder.read(&out, &mut data).unwrap();
-            assert_eq!(data, [1.5, 2.5, 3.5].map(|x| x + variant as f32));
-        }
-    }
 }

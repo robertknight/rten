@@ -115,29 +115,6 @@ pub enum Grid {
     Tiles { count: [usize; 3], threads: usize },
 }
 
-/// Source of kernels which are written in the language of a type of GPU, instead of using
-/// rten-tile.
-///
-/// The source can use the definitions that [`Language`] lists. In Metal, the function constant
-/// with index 1 is an `int` which is set to [`NativeKernel::variant`].
-#[derive(Debug)]
-pub struct NativeLibrary {
-    /// Return the source. This is only called when compiling it.
-    pub source: fn() -> String,
-}
-
-/// Identifies a kernel in a [`NativeLibrary`].
-#[derive(Copy, Clone, Debug)]
-pub struct NativeKernel {
-    pub library: &'static NativeLibrary,
-
-    /// Name of the function.
-    pub name: &'static str,
-
-    /// Selects between versions of the kernel. The meaning is specific to each kernel.
-    pub variant: i32,
-}
-
 /// Describes how a matrix is stored, in the way that BLAS libraries use.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BlasLayout {
@@ -292,25 +269,6 @@ pub unsafe trait Commands {
         params: &[u8],
         grid: Grid,
     ) -> Result<(), GpuError>;
-
-    /// Run a kernel which is written in the language returned by [`Device::language`].
-    ///
-    /// The arguments are the same as for [`dispatch`](Self::dispatch). Fails if the backend
-    /// doesn't support this.
-    ///
-    /// # Safety
-    ///
-    /// The requirements are the same as for [`dispatch`](Self::dispatch), and the kernel must
-    /// only write to the last buffer.
-    unsafe fn dispatch_native(
-        &mut self,
-        _kernel: &NativeKernel,
-        _buffers: &[BufferSlice],
-        _params: &[u8],
-        _grid: Grid,
-    ) -> Result<(), GpuError> {
-        Err(GpuError::Unsupported("native kernels"))
-    }
 
     /// Multiply matrices using a BLAS library. Fails if there isn't one.
     ///
