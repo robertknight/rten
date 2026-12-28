@@ -101,7 +101,10 @@ impl Params for LaunchParams<'_> {
 
 fn get_stride(params: &dyn Params, stride: Stride) -> Result<u32, String> {
     match stride {
-        Stride::One => Ok(1),
+        Stride::Contiguous(param) => match get_param(params, param)? {
+            1 => Ok(1),
+            value => Err(format!("stride {param:?} should be one, but is {value}")),
+        },
         Stride::Param(param) => get_param(params, param),
     }
 }

@@ -599,8 +599,14 @@ mod tests {
         let kernel = Kernel::record(|g| {
             let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| g.param(name));
             let grid = g.matrices([rows, cols], [], layout);
-            let a = grid.left_input("a", depth, [Stride::Param(depth), Stride::One], []);
-            let b = grid.right_input("b", depth, [Stride::Param(cols), Stride::One], []);
+            let strides = |cols| {
+                [
+                    Stride::Param(cols),
+                    Stride::Contiguous(g.param("col_stride")),
+                ]
+            };
+            let a = grid.left_input("a", depth, strides(depth), []);
+            let b = grid.right_input("b", depth, strides(cols), []);
             let out = grid.output("result");
             let product = grid.depth_steps(depth, 1).sum(|step| {
                 let a = step.pack_left(|c| a.load(c));
@@ -613,6 +619,30 @@ mod tests {
             let source = kernel.write(language, "matmul", "Params").unwrap();
             assert!(source.contains("load4(b_data"), "{source}");
         }
+
+        // The kernel requires contiguous columns.
+        for (col_stride, is_valid) in [(1, true), (2, false)] {
+            let params = [
+                ("rows", &[1][..]),
+                ("cols", &[2]),
+                ("depth", &[2]),
+                ("col_stride", &[col_stride]),
+            ];
+            let inputs = [
+                ("a", &[1., 2., 0., 0.][..]),
+                ("b", &[3., 4., 5., 6., 0., 0.]),
+            ];
+            let mut result = [0.; 2];
+            let mut buffers = Buffers::new(inputs, ("result", &mut result));
+            let status = kernel.run(&params, &mut buffers, LaunchGrid::Tiles([1, 1, 1]), 4);
+            if is_valid {
+                status.unwrap();
+                assert_eq!(result, [13., 16.]);
+            } else {
+                let err = status.unwrap_err();
+                assert!(err.contains("should be one"), "{err}");
+            }
+        }
     }
 
     /// Compute `softmax(q @ k + bias) @ v`, where `k` is loaded from computed positions.
@@ -620,7 +650,12 @@ mod tests {
         let [rows, cols, keys, depth] = ["rows", "cols", "keys", "depth"].map(|name| g.param(name));
         let grid = g.matrices([rows, cols], [], layout);
         let score_matrix = grid.scores(keys, depth);
-        let strides = |cols| [Stride::Param(cols), Stride::One];
+        let strides = |cols| {
+            [
+                Stride::Param(cols),
+                Stride::Contiguous(g.param("col_stride")),
+            ]
+        };
         let q = score_matrix.left_input("q", strides(depth), []);
         let k = grid.indexed_input(
             "k",
@@ -663,6 +698,7 @@ mod tests {
                 ("cols", &[1]),
                 ("keys", &[3]),
                 ("depth", &[1]),
+                ("col_stride", &[1]),
             ];
             let inputs = [
                 ("q", &[1., 2.][..]),
@@ -704,8 +740,9 @@ mod tests {
         Kernel::record(|g| {
             let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| g.param(name));
             let grid = g.matrices([rows, cols], [], THREADS);
-            let a = grid.left_input("a", depth, [Stride::One; 2], []);
-            let b = grid.right_input("b", depth, [Stride::One; 2], []);
+            let strides = |name| g.param_array::<2>(name).map(Stride::Param);
+            let a = grid.left_input("a", depth, strides("a_strides"), []);
+            let b = grid.right_input("b", depth, strides("b_strides"), []);
             grid.depth_steps(depth, 8).sum(|step| {
                 let mut leaked = None;
                 let left = step.pack_left(|c| {

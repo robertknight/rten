@@ -491,7 +491,7 @@ impl<'a> Writer<'a> {
                 for (axis, stride) in axes.iter().zip(strides) {
                     let position = matrix::axis_name(*axis);
                     index += &match stride {
-                        Stride::One => format!(" + {position}"),
+                        Stride::Contiguous(_) => format!(" + {position}"),
                         Stride::Param(param) => format!(" + {position} * {}", write_param(*param)),
                     };
                 }

@@ -297,7 +297,7 @@ impl Writer<'_> {
             Op::Load(index) if value.parent == Some(loop_index) => {
                 match &self.kernel.inputs[index].access {
                     Access::Operand { strides, .. } => {
-                        strides.iter().position(|stride| *stride == Stride::One)
+                        strides.iter().position(|stride| stride.is_contiguous())
                     }
                     _ => None,
                 }
@@ -1156,7 +1156,7 @@ impl Writer<'_> {
             .position(|x| *x == axis)?;
         let (input, strides) = self.plain_input(loop_index)?;
         let input = &self.kernel.inputs[input];
-        (strides[contiguous_dim] == Stride::One).then(|| {
+        strides[contiguous_dim].is_contiguous().then(|| {
             let index = self.element_index(&input.access);
             format!("load4({} + ({index}))", buffer_name(input))
         })
@@ -1182,12 +1182,12 @@ impl Writer<'_> {
     fn direct_load(&self, loop_index: usize) -> Option<DirectLoad> {
         let (input, strides) = self.plain_input(loop_index)?;
         let (stride, transpose) = match strides {
-            [stride, Stride::One] => (stride, false),
-            [Stride::One, stride] => (stride, true),
+            [stride, Stride::Contiguous(_)] => (stride, false),
+            [Stride::Contiguous(_), stride] => (stride, true),
             _ => return None,
         };
         let stride = match stride {
-            Stride::One => "1".to_string(),
+            Stride::Contiguous(_) => "1".to_string(),
             Stride::Param(param) => write_param(*param),
         };
         Some(DirectLoad {

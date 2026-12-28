@@ -226,9 +226,16 @@ pub(crate) enum Axis {
 /// Distance between elements in a dimension.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Stride {
-    /// Elements are contiguous. This allows faster loads than a parameter whose value is one.
-    One,
+    /// Elements are contiguous. This allows faster loads than [`Stride::Param`]. Launches fail if
+    /// the parameter is not one.
+    Contiguous(Param),
     Param(Param),
+}
+
+impl Stride {
+    pub(crate) fn is_contiguous(self) -> bool {
+        matches!(self, Self::Contiguous(_))
+    }
 }
 
 /// How the threads of a workgroup divide a tile of a matrix.

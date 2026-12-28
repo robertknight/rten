@@ -385,7 +385,7 @@ const BATCH_DIMS: usize = MAX_DIMS - 2;
 fn matrix_strides(g: &Group, name: &'static str, contiguous: [bool; 2]) -> [Stride; 2] {
     let params = g.param_array::<2>(name);
     [0, 1].map(|dim| match contiguous[dim] {
-        true => Stride::One,
+        true => Stride::Contiguous(params[dim]),
         false => Stride::Param(params[dim]),
     })
 }
