@@ -20,10 +20,9 @@ use std::fmt;
 mod device;
 mod elementwise;
 mod encoder;
-mod interface;
 mod kernels;
+mod params;
 mod pending;
-mod rows;
 mod tensor;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -32,21 +31,17 @@ pub mod util;
 pub mod winograd;
 
 pub use device::{
-    Attention, Buffer, BufferSlice, Commands, Conv, Device, Grid, Kernel, MatMul, MatMulBias,
+    Attention, Buffer, BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias,
 };
-pub use elementwise::{BinaryOp, N_ARGS, UnaryOp};
+pub use elementwise::{BinaryOp, N_ARGS, UnaryOp, unary_op_constants};
 pub use encoder::{BufferPool, Encoder};
-pub use interface::{
-    AttentionParams, MatMulParams, ParamStruct, Params, WindowParams, params_source,
-    unary_op_constants,
-};
-pub use kernels::{Direction, MAX_DIMS, PoolOp, ResizeAxis, Window};
-pub use rows::ReduceOp;
+pub use kernels::{Direction, MAX_DIMS, PoolOp, ReduceOp, ResizeAxis, Window};
+pub use params::{AttentionParams, MatMulParams, ParamStruct, Params, WindowParams};
 pub use rten_tile::Language;
 pub use tensor::{DataType, Element, Tensor};
 #[cfg(feature = "testing")]
 pub use tiles::tile_kernel_variants;
-pub use tiles::{TileKernel, TileMatMul, tile_kernel};
+pub use tiles::{KernelId, TileKernel, TileMatMul};
 
 /// Errors running operations on the GPU.
 #[derive(Clone, Debug, PartialEq)]

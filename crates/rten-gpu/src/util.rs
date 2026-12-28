@@ -2,23 +2,28 @@
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul, MatMulBias};
-use crate::elementwise::UnaryOp;
+use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::encoder::BufferPool;
-use crate::interface::{
-    IM2COL, MATMUL_OUTPUT, MATMUL_TILES, MatMulOutputParams, MatMulParams, TileMatMulParams,
-};
 use crate::kernels::to_u32;
-use crate::tiles::{BiasType, MatMulOp, TileMatMul};
+use crate::params::MatMulParams;
+use crate::tiles::{
+    BiasType, Im2Col, MatMulOutput, MatMulOutputParams, TileMatMul, TileMatMulParams, TiledMatMul,
+};
 
-/// Flag for the `matmul_output` kernel, indicating that there is a bias for each row.
-pub(crate) const MATMUL_HAS_ROW_BIAS: i32 = 1;
-
-/// Flag for the `matmul_output` kernel, indicating that there is a bias for each column.
-pub(crate) const MATMUL_HAS_COLUMN_BIAS: i32 = 2;
-
-/// Flag for the `matmul_output` kernel, indicating that there is a tensor to add to the
-/// output.
-pub(crate) const MATMUL_HAS_ADDEND: i32 = 4;
+/// Return the type of a bias and its buffer.
+///
+/// If there isn't a bias, this returns `unused`. Kernels need a buffer for each argument, but
+/// don't read this one.
+fn bias_buffer<'a>(
+    bias: Option<MatMulBias<'a>>,
+    unused: BufferSlice<'a>,
+) -> (BiasType, BufferSlice<'a>) {
+    match bias {
+        Some(MatMulBias::Rows(bias)) => (BiasType::Rows, bias),
+        Some(MatMulBias::Columns(bias)) => (BiasType::Columns, bias),
+        None => (BiasType::None, unused),
+    }
+}
 
 /// Measures the time spent on commands with each label.
 ///
@@ -198,16 +203,12 @@ pub unsafe fn finish_matmul(commands: &mut dyn Commands, op: &MatMul) -> Result<
     if op.bias.is_none() && op.addend.is_none() && op.activation == UnaryOp::Identity {
         return Ok(());
     }
-    // Pass any buffer in place of the bias and addend if they are not used.
-    let (mut variant, bias) = match op.bias {
-        Some(MatMulBias::Rows(bias)) => (MATMUL_HAS_ROW_BIAS, bias),
-        Some(MatMulBias::Columns(bias)) => (MATMUL_HAS_COLUMN_BIAS, bias),
-        None => (0, op.out),
+    let (bias_type, bias) = bias_buffer(op.bias, op.out);
+    let kernel = MatMulOutput {
+        bias: bias_type,
+        has_addend: op.addend.is_some(),
+        activation: UnaryFn(op.activation),
     };
-    if op.addend.is_some() {
-        variant |= MATMUL_HAS_ADDEND;
-    }
-    variant |= op.activation.code() << 8;
     let MatMulParams { rows, cols, .. } = op.params;
     let params = MatMulOutputParams {
         rows,
@@ -218,7 +219,7 @@ pub unsafe fn finish_matmul(commands: &mut dyn Commands, op: &MatMul) -> Result<
     let buffers = [op.out, bias, op.addend.unwrap_or(op.out), op.out];
     // Safety: The grid covers the elements of the output. Each thread reads and then writes
     // one of them. The caller ensures that the buffers are valid.
-    unsafe { MATMUL_OUTPUT.dispatch(commands, variant, buffers, &params, grid) }
+    unsafe { commands.dispatch_op(&kernel, &buffers, &params, grid) }
 }
 
 /// Compute a matrix multiplication using a kernel which is written using rten-tile.
@@ -233,21 +234,16 @@ pub unsafe fn matmul_with_tiles(
     op: &MatMul,
     implementation: TileMatMul,
 ) -> Result<(), GpuError> {
-    // Pass any buffer in place of the bias and addend if they are not used.
-    let (bias_type, bias) = match op.bias {
-        Some(MatMulBias::Rows(bias)) => (BiasType::Rows, bias),
-        Some(MatMulBias::Columns(bias)) => (BiasType::Columns, bias),
-        None => (BiasType::None, op.a),
-    };
+    let (bias_type, bias) = bias_buffer(op.bias, op.a);
     let [rows, cols] = [op.params.rows, op.params.cols].map(|size| size as usize);
     let tile = implementation.tile_size(rows, cols);
-    let variant = MatMulOp {
+    let kernel = TiledMatMul {
         tile,
         a_contiguous: op.params.a_strides.map(|stride| stride == 1),
         b_contiguous: op.params.b_strides.map(|stride| stride == 1),
         bias: bias_type,
         has_addend: op.addend.is_some(),
-        activation: op.activation,
+        activation: UnaryFn(op.activation),
     };
     let params = TileMatMulParams {
         matmul: op.params,
@@ -265,7 +261,7 @@ pub unsafe fn matmul_with_tiles(
     };
     let buffers = [op.a, op.b, bias, op.addend.unwrap_or(op.a), op.out];
     // Safety: The caller ensures that the buffers are valid. Accesses are checked by `dispatch`.
-    unsafe { MATMUL_TILES.dispatch(commands, variant.code(), buffers, &params, grid) }
+    unsafe { commands.dispatch_op(&kernel, &buffers, &params, grid) }
 }
 
 /// Compute a convolution using a matrix multiplication.
@@ -318,7 +314,7 @@ pub(crate) unsafe fn conv_with_im2col(
     ]);
     // Safety: The grid covers the elements of `columns`, which is kept alive by `pool`.
     // The caller ensures that the input is valid.
-    unsafe { IM2COL.dispatch(commands, 0, [op.input, columns], &window, grid) }?;
+    unsafe { commands.dispatch_op(&Im2Col, &[op.input, columns], &window, grid) }?;
 
     let matmul = MatMul {
         a: op.weights,

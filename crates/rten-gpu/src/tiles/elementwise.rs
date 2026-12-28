@@ -5,71 +5,152 @@
 
 use rten_tile::{Group, IndexedInput, Input, Scalar, Size, Tile};
 
-use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
+use super::TileOp;
+use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
+use crate::params;
+use crate::params::Dims;
+
+params! {
+    pub(crate) struct ElementwiseParams {
+        pub shape: Dims,
+        pub out_strides: Dims,
+        pub a_strides: Dims,
+        pub b_strides: Dims,
+
+        /// Additional parameters used by some unary operations. See [`UnaryOp::args`].
+        pub args: [f32; N_ARGS],
+    }
+
+    pub(crate) struct SelectParams {
+        pub shape: Dims,
+        pub cond_strides: Dims,
+        pub a_strides: Dims,
+        pub b_strides: Dims,
+        pub out_strides: Dims,
+    }
+
+    pub(crate) struct FillParams {
+        pub value: f32,
+    }
+
+    pub(crate) struct GatherParams {
+        /// Number of elements in each entry that is selected.
+        pub entry_len: u32,
+        pub n_indices: u32,
+
+        /// Size of the indexed dimension.
+        pub axis_size: u32,
+    }
+}
 
 type Floats<'g> = Tile<'g, f32>;
 
 /// Apply an operation to each element.
-pub fn unary(g: &Group, op: UnaryOp) {
-    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-    let a = grid.input("a", g.param_array("a_strides.dims"));
-    let out = grid.output("result", g.param_array("out_strides.dims"));
-    let args = op_args(g);
-    grid.for_each(|c| out.store(c, apply_unary(op, a.load(c), args)));
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Unary {
+    pub op: UnaryFn,
+}
+
+impl TileOp for Unary {
+    const NAME: &'static str = "unary";
+    type Params = ElementwiseParams;
+
+    fn record(&self, g: &Group) {
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+        let a = grid.input("a", g.param_array("a_strides.dims"));
+        let out = grid.output("result", g.param_array("out_strides.dims"));
+        let args = op_args(g);
+        grid.for_each(|c| out.store(c, apply_unary(self.op, a.load(c), args)));
+    }
 }
 
 /// Apply an operation to pairs of elements, followed by a unary operation.
-pub fn binary(g: &Group, op: BinaryOp, activation: UnaryOp) {
-    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-    let a = grid.input("a", g.param_array("a_strides.dims"));
-    let b = grid.input("b", g.param_array("b_strides.dims"));
-    let out = grid.output("result", g.param_array("out_strides.dims"));
-    let args = op_args(g);
-    grid.for_each(|c| {
-        let value = apply_binary(op, a.load(c), b.load(c));
-        out.store(c, apply_unary(activation, value, args));
-    });
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Binary {
+    pub op: BinaryOp,
+    pub activation: UnaryFn,
+}
+
+impl TileOp for Binary {
+    const NAME: &'static str = "binary";
+    type Params = ElementwiseParams;
+
+    fn record(&self, g: &Group) {
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+        let a = grid.input("a", g.param_array("a_strides.dims"));
+        let b = grid.input("b", g.param_array("b_strides.dims"));
+        let out = grid.output("result", g.param_array("out_strides.dims"));
+        let args = op_args(g);
+        grid.for_each(|c| {
+            let value = apply_binary(self.op, a.load(c), b.load(c));
+            out.store(c, apply_unary(self.activation, value, args));
+        });
+    }
 }
 
 /// Copy elements from `a` where `cond` is not zero, and `b` otherwise.
-pub fn select(g: &Group) {
-    let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
-    let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides.dims"));
-    let a = grid.input("a", g.param_array("a_strides.dims"));
-    let b = grid.input("b", g.param_array("b_strides.dims"));
-    let out = grid.output("result", g.param_array("out_strides.dims"));
-    grid.for_each(|c| {
-        let is_zero = cond.load(c).to_u32().eq(0);
-        out.store(c, is_zero.select(b.load(c), a.load(c)));
-    });
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Select;
+
+impl TileOp for Select {
+    const NAME: &'static str = "select";
+    type Params = SelectParams;
+
+    fn record(&self, g: &Group) {
+        let grid = g.grid(g.param_array::<MAX_DIMS>("shape.dims"));
+        let cond: Input<i32> = grid.input("cond", g.param_array("cond_strides.dims"));
+        let a = grid.input("a", g.param_array("a_strides.dims"));
+        let b = grid.input("b", g.param_array("b_strides.dims"));
+        let out = grid.output("result", g.param_array("out_strides.dims"));
+        grid.for_each(|c| {
+            let is_zero = cond.load(c).to_u32().eq(0);
+            out.store(c, is_zero.select(b.load(c), a.load(c)));
+        });
+    }
 }
 
 /// Set each element to the same value.
-pub fn fill(g: &Group) {
-    let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
-    let out = grid.output("result", [1, 0, 0]);
-    let value = g.float_param(g.param("value"));
-    grid.for_each(|c| out.store(c, value));
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Fill;
+
+impl TileOp for Fill {
+    const NAME: &'static str = "fill";
+    type Params = FillParams;
+
+    fn record(&self, g: &Group) {
+        let grid = g.grid([Size::LAUNCH, 1.into(), 1.into()]);
+        let out = grid.output("result", [1, 0, 0]);
+        let value = g.float_param(g.param("value"));
+        grid.for_each(|c| out.store(c, value));
+    }
 }
 
 /// Select entries from the middle dimension of a 3D tensor.
-pub fn gather(g: &Group) {
-    let [entry_len, n_indices, axis_size] =
-        ["entry_len", "n_indices", "axis_size"].map(|name| g.param(name));
-    let grid = g.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
-    let [element, _, outer] = grid.coords();
-    let a: IndexedInput<f32, 1> = grid.indexed_input(
-        "a",
-        &[(element, 1.into()), (outer, entry_len * axis_size)],
-        [[axis_size.into(), entry_len.into()]],
-    );
-    let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
-    let out = grid.output(
-        "result",
-        [1.into(), entry_len.into(), entry_len * n_indices],
-    );
-    grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Gather;
+
+impl TileOp for Gather {
+    const NAME: &'static str = "gather";
+    type Params = GatherParams;
+
+    fn record(&self, g: &Group) {
+        let [entry_len, n_indices, axis_size] =
+            ["entry_len", "n_indices", "axis_size"].map(|name| g.param(name));
+        let grid = g.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
+        let [element, _, outer] = grid.coords();
+        let a: IndexedInput<f32, 1> = grid.indexed_input(
+            "a",
+            &[(element, 1.into()), (outer, entry_len * axis_size)],
+            [[axis_size.into(), entry_len.into()]],
+        );
+        let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
+        let out = grid.output(
+            "result",
+            [1.into(), entry_len.into(), entry_len * n_indices],
+        );
+        grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
+    }
 }
 
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
@@ -92,7 +173,7 @@ fn apply_binary<'g>(op: BinaryOp, x: Floats<'g>, y: Floats<'g>) -> Floats<'g> {
 
 /// Apply an operation, given its arguments from [`op_args`].
 pub(super) fn apply_unary<'g>(
-    op: UnaryOp,
+    UnaryFn(op): UnaryFn,
     x: Floats<'g>,
     [arg0, arg1]: [Scalar<'g, f32>; N_ARGS],
 ) -> Floats<'g> {
@@ -205,8 +286,9 @@ fn sin_cos(x: Floats, quadrant: f32) -> Floats {
 mod tests {
     use rten_tile::{Buffers, Kernel, LaunchGrid};
 
-    use super::binary;
-    use crate::elementwise::{BinaryOp, UnaryOp};
+    use super::Binary;
+    use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
+    use crate::tiles::TileOp;
 
     #[test]
     fn test_binary_strides() {
@@ -220,7 +302,11 @@ mod tests {
             ("out_strides.dims", &[1, 3, 0, 0, 0]),
             ("args", &[0; 2]),
         ];
-        let kernel = Kernel::record(|g| binary(g, BinaryOp::Sub, UnaryOp::Neg));
+        let op = Binary {
+            op: BinaryOp::Sub,
+            activation: UnaryFn(UnaryOp::Neg),
+        };
+        let kernel = Kernel::record(|g| op.record(g));
         let mut result = [0.; 6];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel
@@ -252,7 +338,11 @@ mod tests {
             ("out_strides.dims", strides),
             ("args", &[0; 2]),
         ];
-        let kernel = Kernel::record(|g| binary(g, BinaryOp::Pow, UnaryOp::Identity));
+        let op = Binary {
+            op: BinaryOp::Pow,
+            activation: UnaryFn(UnaryOp::Identity),
+        };
+        let kernel = Kernel::record(|g| op.record(g));
         let mut result = [0.; 8];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel

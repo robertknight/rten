@@ -1,5 +1,6 @@
 //! Definitions of elementwise operations, which are shared by all backends.
 
+use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 
 /// Number of arguments that are passed to kernels for unary operations.
@@ -104,8 +105,47 @@ impl UnaryOp {
     }
 }
 
+/// A [`UnaryOp`] in a kernel, which gets the arguments from its parameters.
+///
+/// Two of these are equal if they only differ in their arguments, so that a kernel is not
+/// compiled for each value.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct UnaryFn(pub UnaryOp);
+
+impl PartialEq for UnaryFn {
+    fn eq(&self, other: &UnaryFn) -> bool {
+        discriminant(&self.0) == discriminant(&other.0)
+    }
+}
+
+impl Eq for UnaryFn {}
+
+impl Hash for UnaryFn {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(&self.0).hash(state);
+    }
+}
+
+/// Return definitions of constants for each [`UnaryOp`], such as `UNARY_RELU`, for use by
+/// kernels that a backend implements itself.
+pub fn unary_op_constants() -> String {
+    let mut result = String::new();
+    for op in UnaryOp::ALL {
+        // Convert a value such as `LeakyRelu { alpha: 1. }` to `LEAKY_RELU`.
+        let mut name = "UNARY".to_string();
+        for c in (format!("{op:?}").chars()).take_while(|c| c.is_alphanumeric()) {
+            if c.is_uppercase() {
+                name.push('_');
+            }
+            name.push(c.to_ascii_uppercase());
+        }
+        result += &format!("#define {name} {}\n", op.code());
+    }
+    result
+}
+
 /// Elementwise operations with two inputs.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Add,
     Sub,
@@ -117,6 +157,7 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    #[cfg(feature = "testing")]
     pub(crate) const ALL: [BinaryOp; 7] = [
         Self::Add,
         Self::Sub,
@@ -126,9 +167,23 @@ impl BinaryOp {
         Self::Min,
         Self::Max,
     ];
+}
 
-    /// Return the value that identifies this operation in kernels.
-    pub(crate) fn code(self) -> i32 {
-        self as i32
+#[cfg(test)]
+mod tests {
+    use super::{UnaryFn, UnaryOp, unary_op_constants};
+
+    #[test]
+    fn test_unary_fn() {
+        let clip = |max| UnaryFn(UnaryOp::Clip { min: 0., max });
+        assert_eq!(clip(1.), clip(2.));
+        assert_ne!(clip(1.), UnaryFn(UnaryOp::Relu));
+    }
+
+    #[test]
+    fn test_unary_op_constants() {
+        let source = unary_op_constants();
+        assert!(source.starts_with("#define UNARY_IDENTITY 0\n"));
+        assert!(source.contains("#define UNARY_LEAKY_RELU "));
     }
 }

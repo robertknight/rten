@@ -7,7 +7,9 @@ use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use rten_gpu::util::{HostMemory, Staging, Timer, finish_matmul, matmul_with_tiles};
 use rten_gpu::winograd::conv_with_matmul;
-use rten_gpu::{Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, Kernel, MatMul};
+use rten_gpu::{
+    Buffer, BufferPool, BufferSlice, Commands, Conv, GpuError, Grid, MatMul, TileKernel,
+};
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
 
@@ -204,7 +206,7 @@ impl<'a> CudaCommands<'a> {
     /// each block.
     fn launch(
         &mut self,
-        kernel: Kernel,
+        kernel: &TileKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: [u32; 3],
@@ -226,7 +228,6 @@ impl<'a> CudaCommands<'a> {
             .map(|address| (&raw const *address).cast_mut().cast())
             .collect();
         args.push(params.as_ptr().cast_mut().cast());
-        args.push((&raw const kernel.variant).cast_mut().cast());
         args.push(grid.as_ptr().cast_mut().cast());
 
         // Safety: The arguments match the kernel's parameters. They are copied by
@@ -292,7 +293,7 @@ unsafe impl Commands for CudaCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: Kernel,
+        kernel: &TileKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

@@ -19,15 +19,16 @@ use rten_gpu::util::matmul_with_tiles;
 use rten_gpu::winograd::{conv_with_matmul, use_winograd};
 use rten_gpu::{
     Attention, AttentionParams, Buffer, BufferPool, BufferSlice, Commands, Conv, Device, GpuError,
-    Grid, Kernel, Language, MatMul, MatMulBias, MatMulParams, N_ARGS, Params, TileKernel,
-    TileMatMul, UnaryOp, WindowParams, params, params_source, tile_kernel, unary_op_constants,
+    Grid, KernelId, Language, MAX_DIMS, MatMul, MatMulBias, MatMulParams, N_ARGS, Params,
+    TileKernel, TileMatMul, UnaryOp, WindowParams, params, unary_op_constants,
 };
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
 
-/// Maximum number of SIMD groups in each threadgroup in the `softmax` kernel.
-const MAX_SOFTMAX_SIMD_GROUPS: usize = 8;
+/// Maximum number of SIMD groups that work together on a row, for kernels where
+/// [`TileKernel::split_rows`] is true.
+const MAX_ROW_SIMD_GROUPS: usize = 8;
 
 /// Rows and columns in the tiles computed by each threadgroup in the `matmul` kernel.
 const MATMUL_TILE: [usize; 2] = [16, 32];
@@ -92,15 +93,34 @@ const FEW_ROWS_SIMD_GROUPS: usize = 16;
 const MIN_OPS_PER_COMMAND_BUFFER: usize = 8;
 const MAX_OPS_PER_COMMAND_BUFFER: usize = 64;
 
-/// Return the maximum number of SIMD groups that work together on a row.
-///
-/// The softmax kernel reads rows several times, which is much slower if there are
-/// too many concurrent rows for them to stay in the cache.
-fn max_simd_groups(kernel_name: &str) -> usize {
-    if kernel_name == "softmax" {
-        MAX_SOFTMAX_SIMD_GROUPS
-    } else {
-        1
+/// Identifies a kernel which is not written using rten-tile.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct NativeKernel {
+    name: &'static str,
+
+    /// Selects between versions of the kernel. The meaning is specific to each kernel.
+    variant: i32,
+}
+
+#[derive(Copy, Clone)]
+enum MetalKernel<'a> {
+    Tile(&'a TileKernel),
+    Native(NativeKernel),
+}
+
+/// Identifies a [`MetalKernel`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum PipelineKey {
+    Tile(KernelId),
+    Native(NativeKernel),
+}
+
+impl MetalKernel<'_> {
+    fn key(self) -> PipelineKey {
+        match self {
+            Self::Tile(kernel) => PipelineKey::Tile(kernel.id()),
+            Self::Native(kernel) => PipelineKey::Native(kernel),
+        }
     }
 }
 
@@ -140,10 +160,10 @@ pub struct MetalDevice {
 
     /// Libraries for kernels that are written using rten-tile, which are compiled when they
     /// are first used.
-    tile_libraries: Mutex<HashMap<Kernel, Retained<ProtocolObject<dyn MTLLibrary>>>>,
+    tile_libraries: Mutex<HashMap<KernelId, Retained<ProtocolObject<dyn MTLLibrary>>>>,
 
     /// Pipelines for each kernel and number of threads in each threadgroup.
-    pipelines: Mutex<HashMap<(Kernel, u32), Pipeline>>,
+    pipelines: Mutex<HashMap<(PipelineKey, u32), Pipeline>>,
 
     /// Implementation of matrix multiplication to use instead of the `matmul` kernel. This is
     /// only set by tests.
@@ -158,10 +178,24 @@ impl fmt::Debug for MetalDevice {
     }
 }
 
-/// Return the definitions used by all kernels.
-fn prelude() -> String {
-    let params = params_source() + &MatMulKernelParams::source();
-    include_str!("prelude.metal").replace("\n#include \"params.h\"", &format!("\n{params}"))
+/// Definitions used by all kernels.
+const PRELUDE: &str = include_str!("prelude.metal");
+
+/// Return the source of the kernels that are not written using rten-tile.
+fn native_kernels() -> String {
+    let mut params = vec![format!("#define MAX_DIMS {MAX_DIMS}\n")];
+    MatMulKernelParams::add_definitions(&mut params);
+    AttentionParams::add_definitions(&mut params);
+    let unary_ops = unary_op_constants() + include_str!("unary_ops.metal");
+    include_str!("kernels.metal")
+        .replace("#include \"prelude.metal\"", PRELUDE)
+        .replace("#include \"params.h\"", &params.concat())
+        .replace("#include \"unary_ops.metal\"", &unary_ops)
+}
+
+/// Return the source of a kernel that is written using rten-tile.
+fn tile_source(kernel: &TileKernel) -> Result<String, GpuError> {
+    Ok(PRELUDE.to_string() + &kernel.source(Language::Metal)?)
 }
 
 fn compile_library(
@@ -192,11 +226,7 @@ impl MetalDevice {
             .newCommandQueue()
             .ok_or_else(|| error("failed to create queue"))?;
 
-        let unary_ops = unary_op_constants() + include_str!("unary_ops.metal");
-        let kernels =
-            include_str!("kernels.metal").replace("#include \"unary_ops.metal\"", &unary_ops);
-        let source = kernels.replace("#include \"prelude.metal\"", &prelude());
-        let library = compile_library(&device, &source)?;
+        let library = compile_library(&device, &native_kernels())?;
 
         Ok(MetalDevice {
             device,
@@ -208,19 +238,17 @@ impl MetalDevice {
         })
     }
 
-    /// Return a library that contains one variant of a kernel.
+    /// Return a library that contains a kernel which is written using rten-tile.
     fn tile_library(
         &self,
-        kernel: Kernel,
-        tile_kernel: &TileKernel,
+        kernel: &TileKernel,
     ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, GpuError> {
         let mut libraries = self.tile_libraries.lock().unwrap();
-        if let Some(library) = libraries.get(&kernel) {
+        if let Some(library) = libraries.get(&kernel.id()) {
             return Ok(library.clone());
         }
-        let source = prelude() + &tile_kernel.source(Language::Metal)?;
-        let library = compile_library(&self.device, &source)?;
-        libraries.insert(kernel, library.clone());
+        let library = compile_library(&self.device, &tile_source(kernel)?)?;
+        libraries.insert(kernel.id(), library.clone());
         Ok(library)
     }
 
@@ -228,33 +256,33 @@ impl MetalDevice {
     ///
     /// `workgroup_size` is zero if the kernel doesn't depend on the number of threads in
     /// each threadgroup.
-    fn pipeline(&self, kernel: Kernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
-        let key = (kernel, workgroup_size);
+    fn pipeline(&self, kernel: MetalKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
+        let key = (kernel.key(), workgroup_size);
         let mut pipelines = self.pipelines.lock().unwrap();
         if let Some(pipeline) = pipelines.get(&key) {
             return Ok(pipeline.clone());
         }
 
+        let (library, name, variant) = match kernel {
+            MetalKernel::Tile(kernel) => (self.tile_library(kernel)?, kernel.name(), 0),
+            MetalKernel::Native(kernel) => (self.library.clone(), kernel.name, kernel.variant),
+        };
         let values = MTLFunctionConstantValues::new();
         // Safety: The pointers are valid and have the specified types.
         unsafe {
             values.setConstantValue_type_atIndex(
-                NonNull::from(&kernel.variant).cast::<c_void>(),
-                MTLDataType::Int,
+                NonNull::from(&workgroup_size).cast::<c_void>(),
+                MTLDataType::UInt,
                 0,
             );
             values.setConstantValue_type_atIndex(
-                NonNull::from(&workgroup_size).cast::<c_void>(),
-                MTLDataType::UInt,
+                NonNull::from(&variant).cast::<c_void>(),
+                MTLDataType::Int,
                 1,
             );
         }
-        let library = match tile_kernel(kernel) {
-            Some(tile_kernel) => self.tile_library(kernel, &tile_kernel)?,
-            None => self.library.clone(),
-        };
         let function = library
-            .newFunctionWithName_constantValues_error(&NSString::from_str(kernel.name), &values)
+            .newFunctionWithName_constantValues_error(&NSString::from_str(name), &values)
             .map_err(framework_error)?;
         let pipeline = self
             .device
@@ -374,7 +402,7 @@ fn matmul_kernel(
     cols: u32,
     depth: u32,
     batch: usize,
-) -> (Kernel, ThreadGrid) {
+) -> (NativeKernel, ThreadGrid) {
     let [rows, cols, depth] = [rows, cols, depth].map(|size| size as usize);
     let [tile_rows, tile_cols] = MATMUL_TILE;
     let groups = [cols.div_ceil(tile_cols), rows.div_ceil(tile_rows), batch];
@@ -391,7 +419,7 @@ fn matmul_kernel(
 
     let small_output = rows < tile_rows || cols < tile_cols;
     let partial_depth = !depth.is_multiple_of(MATMUL_BLOCK);
-    let kernel = Kernel {
+    let kernel = NativeKernel {
         name,
         variant: flags | (small_output as i32 * 8) | (partial_depth as i32 * 16),
     };
@@ -483,7 +511,7 @@ impl MetalCommands<'_> {
     /// empty.
     fn dispatch_threads(
         &mut self,
-        kernel: Kernel,
+        kernel: MetalKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: ThreadGrid,
@@ -616,7 +644,7 @@ unsafe impl Commands for MetalCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: Kernel,
+        kernel: &TileKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,
@@ -624,12 +652,16 @@ unsafe impl Commands for MetalCommands<'_> {
         let grid = match grid {
             Grid::Elements(size) => ThreadGrid::Threads(size),
             Grid::Rows { count, row_len } => {
-                let n_simd_groups = (row_len / 256).clamp(1, max_simd_groups(kernel.name));
+                let n_simd_groups = if kernel.split_rows() {
+                    (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS)
+                } else {
+                    1
+                };
                 ThreadGrid::Groups([count, 1, 1], n_simd_groups * SIMD_WIDTH)
             }
             Grid::Tiles { count, threads } => ThreadGrid::Groups(count, threads),
         };
-        self.dispatch_threads(kernel, buffers, params, grid)
+        self.dispatch_threads(MetalKernel::Tile(kernel), buffers, params, grid)
     }
 
     fn supports_matrix(&self, rows: usize, cols: usize, strides: [usize; 2]) -> bool {
@@ -675,15 +707,25 @@ unsafe impl Commands for MetalCommands<'_> {
             };
             let groups = [(cols as usize).div_ceil(group_cols), rows as usize, batch];
             let grid = ThreadGrid::Groups(groups, FEW_ROWS_SIMD_GROUPS * SIMD_WIDTH);
-            let kernel = Kernel {
+            let kernel = NativeKernel {
                 name: "matmul_few_rows",
                 variant,
             };
-            return self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid);
+            return self.dispatch_threads(
+                MetalKernel::Native(kernel),
+                &buffers,
+                params.as_bytes(),
+                grid,
+            );
         }
 
         let (kernel, grid) = matmul_kernel(variant, rows, cols, depth, batch);
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(
+            MetalKernel::Native(kernel),
+            &buffers,
+            params.as_bytes(),
+            grid,
+        )
     }
 
     unsafe fn conv(&mut self, op: &Conv, pool: &mut BufferPool) -> Result<(), GpuError> {
@@ -730,7 +772,12 @@ unsafe impl Commands for MetalCommands<'_> {
             op.addend.unwrap_or(op.weights),
             op.out,
         ];
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(
+            MetalKernel::Native(kernel),
+            &buffers,
+            params.as_bytes(),
+            grid,
+        )
     }
 
     fn use_attention(&self, params: &AttentionParams) -> bool {
@@ -745,7 +792,7 @@ unsafe impl Commands for MetalCommands<'_> {
         let name = attention_kernel(params.depth)
             .filter(|_| self.use_attention(params))
             .ok_or(GpuError::Unsupported("attention with these shapes"))?;
-        let kernel = Kernel {
+        let kernel = NativeKernel {
             name,
             variant: (params.q_strides[1] == 1) as i32
                 | ((params.k_strides[1] == 1) as i32) << 1
@@ -761,7 +808,12 @@ unsafe impl Commands for MetalCommands<'_> {
         // Pass any buffer in place of the bias if there isn't one.
         let buffers = [op.q, op.k, op.v, op.bias.unwrap_or(op.q), op.out];
         let grid = ThreadGrid::Groups(groups, SIMD_WIDTH);
-        self.dispatch_threads(kernel, &buffers, params.as_bytes(), grid)
+        self.dispatch_threads(
+            MetalKernel::Native(kernel),
+            &buffers,
+            params.as_bytes(),
+            grid,
+        )
     }
 
     fn set_label(&mut self, label: Option<u32>) {
@@ -812,9 +864,9 @@ impl Drop for MetalCommands<'_> {
 #[cfg(test)]
 mod tests {
     use objc2_metal::MTLCreateSystemDefaultDevice;
-    use rten_gpu::{Device, Language, TileMatMul, testing, tile_kernel, tile_kernel_variants};
+    use rten_gpu::{Device, TileMatMul, testing, tile_kernel_variants};
 
-    use super::{MetalDevice, compile_library, prelude};
+    use super::{MetalDevice, compile_library, tile_source};
 
     fn device() -> MetalDevice {
         MetalDevice::new().unwrap()
@@ -845,8 +897,7 @@ mod tests {
     fn test_compile_tile_kernels() {
         let device = MTLCreateSystemDefaultDevice().unwrap();
         testing::for_each_parallel(tile_kernel_variants(), |kernel| {
-            let source = tile_kernel(kernel).unwrap().source(Language::Metal);
-            compile_library(&device, &(prelude() + &source.unwrap()))
+            compile_library(&device, &tile_source(&kernel).unwrap())
                 .unwrap_or_else(|err| panic!("{kernel:?}: {err}"));
         });
     }

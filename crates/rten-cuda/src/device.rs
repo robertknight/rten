@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex};
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
-use rten_gpu::{
-    Buffer, Commands, Device, GpuError, Kernel, Language, TileMatMul, params_source, tile_kernel,
-};
+use rten_gpu::{Buffer, Commands, Device, GpuError, KernelId, Language, TileKernel, TileMatMul};
 
 use crate::commands::{CudaCommands, Queue};
 
@@ -96,11 +94,8 @@ impl Drop for CudaBuffer {
     }
 }
 
-/// Return the definitions used by all kernels.
-fn prelude() -> String {
-    let params = params_source();
-    include_str!("prelude.cu").replace("\n#include \"params.h\"", &format!("\n{params}"))
-}
+/// Definitions used by all kernels.
+const PRELUDE: &str = include_str!("prelude.cu");
 
 /// A compiled kernel. This is not unloaded until the process exits.
 struct Module(cuda::CUmodule);
@@ -186,7 +181,7 @@ pub struct CudaDevice {
     arch: (c_int, c_int),
 
     /// Kernels, which are compiled when they are first used.
-    kernels: Mutex<HashMap<Kernel, cuda::CUfunction>>,
+    kernels: Mutex<HashMap<KernelId, cuda::CUfunction>>,
 
     /// Queues that are not in use.
     queues: Mutex<Vec<Queue>>,
@@ -271,16 +266,14 @@ impl CudaDevice {
     }
 
     /// Return a compiled kernel. The device's context must be bound.
-    pub(crate) fn kernel(&self, kernel: Kernel) -> Result<cuda::CUfunction, GpuError> {
+    pub(crate) fn kernel(&self, kernel: &TileKernel) -> Result<cuda::CUfunction, GpuError> {
         let mut kernels = self.kernels.lock().unwrap();
-        if let Some(function) = kernels.get(&kernel) {
+        if let Some(function) = kernels.get(&kernel.id()) {
             return Ok(*function);
         }
-        let tile_kernel =
-            tile_kernel(kernel).ok_or(GpuError::Unsupported("kernel is not available"))?;
-        let source = prelude() + &tile_kernel.source(Language::Cuda)?;
-        let function = Module::compile(source, self.arch)?.function(kernel.name)?;
-        kernels.insert(kernel, function);
+        let source = PRELUDE.to_string() + &kernel.source(Language::Cuda)?;
+        let function = Module::compile(source, self.arch)?.function(kernel.name())?;
+        kernels.insert(kernel.id(), function);
         Ok(function)
     }
 

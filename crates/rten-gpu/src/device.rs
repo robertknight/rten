@@ -8,8 +8,9 @@ use std::sync::Arc;
 use crate::GpuError;
 use crate::elementwise::UnaryOp;
 use crate::encoder::BufferPool;
-use crate::interface::{AttentionParams, MatMulParams, WindowParams};
+use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
+use crate::tiles::TileKernel;
 
 /// Memory that the GPU can access.
 pub trait Buffer: Any + Debug + Send + Sync {
@@ -80,16 +81,6 @@ impl dyn Device + '_ {
         let buffer = self.alloc_with_data(as_bytes(data))?;
         Ok(Tensor::from_buffer(buffer, T::DTYPE, shape, None))
     }
-}
-
-/// Identifies a kernel.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Kernel {
-    pub name: &'static str,
-
-    /// Selects between versions of the kernel. The meaning is specific to each
-    /// kernel.
-    pub variant: i32,
 }
 
 /// Describes how the work done by a kernel is divided.
@@ -244,7 +235,7 @@ pub unsafe trait Commands {
     ///   the buffers.
     unsafe fn dispatch(
         &mut self,
-        kernel: Kernel,
+        kernel: &TileKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

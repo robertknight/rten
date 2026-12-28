@@ -2,9 +2,39 @@
 
 use rten_tile::{BlockDim, Coord, Grid, Group, IndexedInput, Output, Size, Tile};
 
+use super::TileOp;
 use super::elementwise::{apply_unary, op_args};
-use crate::elementwise::UnaryOp;
+use crate::elementwise::UnaryFn;
 use crate::kernels::{DEPTHWISE_TILE, PoolOp};
+use crate::params;
+use crate::params::WindowParams;
+
+params! {
+    /// The input coordinate for output coordinate `i` is `i * scale + offset`.
+    pub(crate) struct ResizeParams {
+        pub in_h: u32,
+        pub in_w: u32,
+        pub out_h: u32,
+        pub out_w: u32,
+        pub scale_y: f32,
+        pub scale_x: f32,
+        pub offset_y: f32,
+        pub offset_x: f32,
+    }
+
+    pub(crate) struct GridSampleParams {
+        pub channels: u32,
+        pub in_h: u32,
+        pub in_w: u32,
+        pub out_h: u32,
+        pub out_w: u32,
+
+        /// Values which convert a coordinate in `[0, 1]` to a position in pixels.
+        pub scale_y: f32,
+        pub scale_x: f32,
+        pub offset: f32,
+    }
+}
 
 /// The height and width of images.
 type ImageSize = [Size; 2];
@@ -43,243 +73,278 @@ const WINDOW_Y: [&str; 3] = ["stride_y", "dilation_y", "pad_top"];
 const WINDOW_X: [&str; 3] = ["stride_x", "dilation_x", "pad_left"];
 
 /// Copy the elements in each position of a window to the columns of a matrix.
-pub fn im2col(g: &Group) {
-    let in_size = image_size(g, ["in_h", "in_w"]);
-    let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
-    let [kernel_h, kernel_w] = image_size(g, ["kernel_h", "kernel_w"]);
-    let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
-    let grid = g.grid([cols, rows, Size::LAUNCH]);
-    let [col, row, image] = grid.coords();
-    let a = grid.indexed_input(
-        "a",
-        &[(image, in_size[0] * in_size[1])],
-        image_dims(in_size),
-    );
-    let out = grid.output("result", [1.into(), cols, rows * cols]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Im2Col;
 
-    grid.for_each(|c| {
-        let [row, col] = [row, col].map(|coord| coord.position(g));
-        let [out_w, kernel_w] = [out_w, kernel_w].map(|size| g.size_value(size));
-        let y = window_position(g, col / out_w, row / kernel_w, WINDOW_Y);
-        let x = window_position(g, col % out_w, row % kernel_w, WINDOW_X);
-        out.store(c, a.load_or([y, x], 0.0));
-    });
+impl TileOp for Im2Col {
+    const NAME: &'static str = "im2col";
+    type Params = WindowParams;
+
+    fn record(&self, g: &Group) {
+        let in_size = image_size(g, ["in_h", "in_w"]);
+        let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
+        let [kernel_h, kernel_w] = image_size(g, ["kernel_h", "kernel_w"]);
+        let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
+        let grid = g.grid([cols, rows, Size::LAUNCH]);
+        let [col, row, image] = grid.coords();
+        let a = grid.indexed_input(
+            "a",
+            &[(image, in_size[0] * in_size[1])],
+            image_dims(in_size),
+        );
+        let out = grid.output("result", [1.into(), cols, rows * cols]);
+
+        grid.for_each(|c| {
+            let [row, col] = [row, col].map(|coord| coord.position(g));
+            let [out_w, kernel_w] = [out_w, kernel_w].map(|size| g.size_value(size));
+            let y = window_position(g, col / out_w, row / kernel_w, WINDOW_Y);
+            let x = window_position(g, col % out_w, row % kernel_w, WINDOW_X);
+            out.store(c, a.load_or([y, x], 0.0));
+        });
+    }
 }
 
 /// Add the columns of a matrix to each position of a window in the output. This is the
-/// opposite of [`im2col`].
-pub fn col2im(g: &Group, has_bias: bool) {
-    let [in_h, in_w] = image_size(g, ["in_h", "in_w"]);
-    let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
-    let [kernel_h, kernel_w] = image_size(g, ["kernel_h", "kernel_w"]);
-    let channels = g.param("out_channels");
-    let grid = g.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
-    let [x, y, channel, batch] = grid.coords();
-    let kernel_stride = kernel_h * kernel_w * in_h * in_w;
-    let a = grid.indexed_input(
-        "a",
-        &[(channel, kernel_stride), (batch, kernel_stride * channels)],
-        [
-            [kernel_h, kernel_w * in_h * in_w],
-            [kernel_w, in_h * in_w],
-            [in_h, in_w],
-            [in_w, 1.into()],
-        ],
-    );
-    let bias = grid.input("bias", [0, 0, 1, 0]);
-    let out_len = out_h * out_w;
-    let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+/// opposite of [`Im2Col`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Col2Im {
+    pub has_bias: bool,
+}
 
-    grid.for_each(|c| {
-        // Return the last input which contributes to the output, the position in the kernel where
-        // it does, and an upper bound for the number of inputs.
-        let find_inputs = |out: Coord, pad, stride, kernel_len| {
-            let [pad, stride] = [pad, stride].map(|name| g.size_value(g.param(name)));
-            let position = out.position(g) + pad;
-            let count = (g.size_value(kernel_len) + stride - g.constant(1)) / stride;
-            let last = position / stride;
-            (last, position - last * stride, stride, count)
-        };
-        let (last_y, first_ky, stride_y, count_y) = find_inputs(y, "pad_top", "stride_y", kernel_h);
-        let (last_x, first_kx, stride_x, count_x) =
-            find_inputs(x, "pad_left", "stride_x", kernel_w);
-        let mut sum = g.sum_over(count_y, |i| {
-            let [kernel_y, in_y] = [first_ky + i * stride_y, last_y - i];
-            g.sum_over(count_x, |j| {
-                a.load_or([kernel_y, first_kx + j * stride_x, in_y, last_x - j], 0.0)
-            })
+impl TileOp for Col2Im {
+    const NAME: &'static str = "col2im";
+    type Params = WindowParams;
+
+    fn record(&self, g: &Group) {
+        let [in_h, in_w] = image_size(g, ["in_h", "in_w"]);
+        let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
+        let [kernel_h, kernel_w] = image_size(g, ["kernel_h", "kernel_w"]);
+        let channels = g.param("out_channels");
+        let grid = g.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
+        let [x, y, channel, batch] = grid.coords();
+        let kernel_stride = kernel_h * kernel_w * in_h * in_w;
+        let a = grid.indexed_input(
+            "a",
+            &[(channel, kernel_stride), (batch, kernel_stride * channels)],
+            [
+                [kernel_h, kernel_w * in_h * in_w],
+                [kernel_w, in_h * in_w],
+                [in_h, in_w],
+                [in_w, 1.into()],
+            ],
+        );
+        let bias = grid.input("bias", [0, 0, 1, 0]);
+        let out_len = out_h * out_w;
+        let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+
+        grid.for_each(|c| {
+            // Return the last input which contributes to the output, the position in the kernel where
+            // it does, and an upper bound for the number of inputs.
+            let find_inputs = |out: Coord, pad, stride, kernel_len| {
+                let [pad, stride] = [pad, stride].map(|name| g.size_value(g.param(name)));
+                let position = out.position(g) + pad;
+                let count = (g.size_value(kernel_len) + stride - g.constant(1)) / stride;
+                let last = position / stride;
+                (last, position - last * stride, stride, count)
+            };
+            let (last_y, first_ky, stride_y, count_y) =
+                find_inputs(y, "pad_top", "stride_y", kernel_h);
+            let (last_x, first_kx, stride_x, count_x) =
+                find_inputs(x, "pad_left", "stride_x", kernel_w);
+            let mut sum = g.sum_over(count_y, |i| {
+                let [kernel_y, in_y] = [first_ky + i * stride_y, last_y - i];
+                g.sum_over(count_x, |j| {
+                    a.load_or([kernel_y, first_kx + j * stride_x, in_y, last_x - j], 0.0)
+                })
+            });
+            if self.has_bias {
+                sum = sum + bias.load(c);
+            }
+            out.store(c, sum);
         });
-        if has_bias {
-            sum = sum + bias.load(c);
-        }
-        out.store(c, sum);
-    });
+    }
 }
 
 /// Compute the maximum or average of each position of a window. The dilations must be one.
-pub fn pool<'g>(g: &'g Group, op: PoolOp) {
-    let in_size = image_size(g, ["in_h", "in_w"]);
-    let out_size = image_size(g, ["out_h", "out_w"]);
-    let kernel_size = image_size(g, ["kernel_h", "kernel_w"]);
-    let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
-    let [out_x, out_y, image] = grid.coords();
-    let a = grid.indexed_input(
-        "a",
-        &[(image, in_size[0] * in_size[1])],
-        image_dims(in_size),
-    );
-    let out = image_output(grid, out_size);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Pool {
+    pub op: PoolOp,
+}
 
-    grid.for_each(|c| {
-        // Return the first position in a dimension, starting from the padding.
-        let start = |out: Coord, stride| out.position(g) * g.size_value(g.param(stride));
-        let start_y = start(out_y, "stride_y");
-        let start_x = start(out_x, "stride_x");
-        let [pad_y, pad_x] = ["pad_top", "pad_left"].map(|name| g.size_value(g.param(name)));
-        let (first_y, first_x) = (start_y - pad_y, start_x - pad_x);
-        let [count_y, count_x] = kernel_size.map(|size| g.size_value(size));
-        let sum = || {
-            g.sum_over(count_y, |ky| {
-                let y = first_y + ky;
-                g.sum_over(count_x, |kx| a.load_or([y, first_x + kx], 0.0))
-            })
-        };
-        let value = match op {
-            PoolOp::Max => g.max_over(count_y, |ky| {
-                let y = first_y + ky;
-                g.max_over(count_x, |kx| a.load_or([y, first_x + kx], f32::MIN))
-            }),
-            PoolOp::Average => {
-                // Return the number of positions in a dimension that are inside the input.
-                let count_inside = |start: Tile<'g, u32>, count, pad, size: Size| {
-                    let end = (start + count).min(pad + g.size_value(size));
-                    let start = start.lt(pad).select(pad, start);
-                    (end - start).to_f32()
-                };
-                let rows = count_inside(start_y, count_y, pad_y, in_size[0]);
-                let cols = count_inside(start_x, count_x, pad_x, in_size[1]);
-                sum() / (rows * cols)
-            }
-            PoolOp::AverageWithPadding => sum() / (count_y * count_x).to_f32(),
-        };
-        out.store(c, value);
-    });
+impl TileOp for Pool {
+    const NAME: &'static str = "pool";
+    type Params = WindowParams;
+
+    fn record<'g>(&self, g: &'g Group) {
+        let in_size = image_size(g, ["in_h", "in_w"]);
+        let out_size = image_size(g, ["out_h", "out_w"]);
+        let kernel_size = image_size(g, ["kernel_h", "kernel_w"]);
+        let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
+        let [out_x, out_y, image] = grid.coords();
+        let a = grid.indexed_input(
+            "a",
+            &[(image, in_size[0] * in_size[1])],
+            image_dims(in_size),
+        );
+        let out = image_output(grid, out_size);
+
+        grid.for_each(|c| {
+            // Return the first position in a dimension, starting from the padding.
+            let start = |out: Coord, stride| out.position(g) * g.size_value(g.param(stride));
+            let start_y = start(out_y, "stride_y");
+            let start_x = start(out_x, "stride_x");
+            let [pad_y, pad_x] = ["pad_top", "pad_left"].map(|name| g.size_value(g.param(name)));
+            let (first_y, first_x) = (start_y - pad_y, start_x - pad_x);
+            let [count_y, count_x] = kernel_size.map(|size| g.size_value(size));
+            let sum = || {
+                g.sum_over(count_y, |ky| {
+                    let y = first_y + ky;
+                    g.sum_over(count_x, |kx| a.load_or([y, first_x + kx], 0.0))
+                })
+            };
+            let value = match self.op {
+                PoolOp::Max => g.max_over(count_y, |ky| {
+                    let y = first_y + ky;
+                    g.max_over(count_x, |kx| a.load_or([y, first_x + kx], f32::MIN))
+                }),
+                PoolOp::Average => {
+                    // Return the number of positions in a dimension that are inside the input.
+                    let count_inside = |start: Tile<'g, u32>, count, pad, size: Size| {
+                        let end = (start + count).min(pad + g.size_value(size));
+                        let start = start.lt(pad).select(pad, start);
+                        (end - start).to_f32()
+                    };
+                    let rows = count_inside(start_y, count_y, pad_y, in_size[0]);
+                    let cols = count_inside(start_x, count_x, pad_x, in_size[1]);
+                    sum() / (rows * cols)
+                }
+                PoolOp::AverageWithPadding => sum() / (count_y * count_x).to_f32(),
+            };
+            out.store(c, value);
+        });
+    }
 }
 
 /// Apply a convolution where each output channel has one input channel.
-///
-/// If `tiled_kernel` is set, this is the height and width of the kernel, and each thread computes
-/// several outputs. The strides and dilations must be one.
-pub fn conv_depthwise<'g>(
-    g: &'g Group,
-    tiled_kernel: Option<usize>,
-    has_bias: bool,
-    activation: UnaryOp,
-) {
-    let in_size = image_size(g, ["in_h", "in_w"]);
-    let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
-    let [kernel_h, kernel_w] = match tiled_kernel {
-        Some(size) => [Size::from(size as u32); 2],
-        None => image_size(g, ["kernel_h", "kernel_w"]),
-    };
-    let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| g.param(name));
-    let [grid_w, grid_h] = match tiled_kernel {
-        Some(_) => [Size::LAUNCH; 2],
-        None => [out_w, out_h],
-    };
-    let grid = g.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
-    let [x, y, channel, batch] = grid.coords();
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DepthwiseConv {
+    /// Height and width of the kernel, if each thread computes several outputs. The strides
+    /// and dilations must be one in that case.
+    pub tiled_kernel: Option<usize>,
+    pub has_bias: bool,
+    pub activation: UnaryFn,
+}
 
-    let in_len = in_size[0] * in_size[1];
-    let [rows, cols] = image_dims(in_size);
-    let a = grid.indexed_input(
-        "a",
-        &[(batch, in_len * in_channels)],
-        [[in_channels.into(), in_len], rows, cols],
-    );
-    let weights = grid.indexed_input(
-        "weights",
-        &[(channel, kernel_h * kernel_w)],
-        image_dims([kernel_h, kernel_w]),
-    );
-    let bias = grid.input("bias", [0, 0, 1, 0]);
+impl TileOp for DepthwiseConv {
+    const NAME: &'static str = "conv_depthwise";
+    type Params = WindowParams;
 
-    let [tile_h, tile_w] = match tiled_kernel {
-        Some(_) => DEPTHWISE_TILE,
-        None => [1, 1],
-    };
-    let out_len = out_h * out_w;
-    let out = grid.block_output(
-        "result",
-        &[(channel, out_len), (batch, out_len * out_channels)],
-        [
-            BlockDim::tiled(y, tile_h as u32, out_h, out_w),
-            BlockDim::tiled(x, tile_w as u32, out_w, 1),
-        ],
-    );
-
-    let args = op_args(g);
-    grid.for_each(|c| {
-        // The number of output channels is a multiple of the number of input channels.
-        let in_channel =
-            channel.position(g) * g.size_value(in_channels) / g.size_value(out_channels);
-        let load = |y, x| a.load_or([in_channel, y, x], 0.0);
-        let finish = |mut sum: Tile<'g, f32>| {
-            if has_bias {
-                sum = sum + bias.load(c);
-            }
-            sum
+    fn record<'g>(&self, g: &'g Group) {
+        let in_size = image_size(g, ["in_h", "in_w"]);
+        let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
+        let [kernel_h, kernel_w] = match self.tiled_kernel {
+            Some(size) => [Size::from(size as u32); 2],
+            None => image_size(g, ["kernel_h", "kernel_w"]),
         };
-
-        let Some(size) = tiled_kernel else {
-            let sum = g.sum_over(g.size_value(kernel_h), |ky| {
-                let in_y = window_position(g, y.position(g), ky, WINDOW_Y);
-                g.sum_over(g.size_value(kernel_w), |kx| {
-                    let in_x = window_position(g, x.position(g), kx, WINDOW_X);
-                    load(in_y, in_x) * weights.load_clamped([ky, kx])
-                })
-            });
-            out.store(c, |_| apply_unary(activation, finish(sum), args));
-            return;
+        let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| g.param(name));
+        let [grid_w, grid_h] = match self.tiled_kernel {
+            Some(_) => [Size::LAUNCH; 2],
+            None => [out_w, out_h],
         };
+        let grid = g.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
+        let [x, y, channel, batch] = grid.coords();
 
-        let index = |i: usize| g.constant(i as u32).to_tile();
-        let first = |coord: Coord, len: usize, pad| {
-            coord.position(g) * index(len) - g.size_value(g.param(pad))
+        let in_len = in_size[0] * in_size[1];
+        let [rows, cols] = image_dims(in_size);
+        let a = grid.indexed_input(
+            "a",
+            &[(batch, in_len * in_channels)],
+            [[in_channels.into(), in_len], rows, cols],
+        );
+        let weights = grid.indexed_input(
+            "weights",
+            &[(channel, kernel_h * kernel_w)],
+            image_dims([kernel_h, kernel_w]),
+        );
+        let bias = grid.input("bias", [0, 0, 1, 0]);
+
+        let [tile_h, tile_w] = match self.tiled_kernel {
+            Some(_) => DEPTHWISE_TILE,
+            None => [1, 1],
         };
-        let first_y = first(y, tile_h, "pad_top");
-        let first_x = first(x, tile_w, "pad_left");
+        let out_len = out_h * out_w;
+        let out = grid.block_output(
+            "result",
+            &[(channel, out_len), (batch, out_len * out_channels)],
+            [
+                BlockDim::tiled(y, tile_h as u32, out_h, out_w),
+                BlockDim::tiled(x, tile_w as u32, out_w, 1),
+            ],
+        );
 
-        // Process one row of the input at a time, to limit how many values are used at once.
-        let mut kernel_rows: Vec<Vec<_>> = Vec::new();
-        let mut sums = vec![vec![None; tile_w]; tile_h];
-        for in_y in 0..tile_h + size - 1 {
-            let input_y = first_y + index(in_y);
-            let row: Vec<_> = (0..tile_w + size - 1)
-                .map(|in_x| load(input_y, first_x + index(in_x)))
-                .collect();
-            if in_y < size {
-                let load_weight = |x| weights.load_clamped([index(in_y), index(x)]);
-                kernel_rows.push((0..size).map(load_weight).collect());
-            }
-            for (out_y, sums) in sums.iter_mut().enumerate() {
-                let kernel_row = in_y.checked_sub(out_y).and_then(|y| kernel_rows.get(y));
-                for (kernel_x, weight) in kernel_row.into_iter().flatten().enumerate() {
-                    for (out_x, sum) in sums.iter_mut().enumerate() {
-                        let x = row[out_x + kernel_x];
-                        *sum = Some(match *sum {
-                            Some(sum) => x.mul_add(*weight, sum),
-                            None => x * *weight,
-                        });
+        let args = op_args(g);
+        grid.for_each(|c| {
+            // The number of output channels is a multiple of the number of input channels.
+            let in_channel =
+                channel.position(g) * g.size_value(in_channels) / g.size_value(out_channels);
+            let load = |y, x| a.load_or([in_channel, y, x], 0.0);
+            let finish = |mut sum: Tile<'g, f32>| {
+                if self.has_bias {
+                    sum = sum + bias.load(c);
+                }
+                sum
+            };
+
+            let Some(size) = self.tiled_kernel else {
+                let sum = g.sum_over(g.size_value(kernel_h), |ky| {
+                    let in_y = window_position(g, y.position(g), ky, WINDOW_Y);
+                    g.sum_over(g.size_value(kernel_w), |kx| {
+                        let in_x = window_position(g, x.position(g), kx, WINDOW_X);
+                        load(in_y, in_x) * weights.load_clamped([ky, kx])
+                    })
+                });
+                out.store(c, |_| apply_unary(self.activation, finish(sum), args));
+                return;
+            };
+
+            let index = |i: usize| g.constant(i as u32).to_tile();
+            let first = |coord: Coord, len: usize, pad| {
+                coord.position(g) * index(len) - g.size_value(g.param(pad))
+            };
+            let first_y = first(y, tile_h, "pad_top");
+            let first_x = first(x, tile_w, "pad_left");
+
+            // Process one row of the input at a time, to limit how many values are used at once.
+            let mut kernel_rows: Vec<Vec<_>> = Vec::new();
+            let mut sums = vec![vec![None; tile_w]; tile_h];
+            for in_y in 0..tile_h + size - 1 {
+                let input_y = first_y + index(in_y);
+                let row: Vec<_> = (0..tile_w + size - 1)
+                    .map(|in_x| load(input_y, first_x + index(in_x)))
+                    .collect();
+                if in_y < size {
+                    let load_weight = |x| weights.load_clamped([index(in_y), index(x)]);
+                    kernel_rows.push((0..size).map(load_weight).collect());
+                }
+                for (out_y, sums) in sums.iter_mut().enumerate() {
+                    let kernel_row = in_y.checked_sub(out_y).and_then(|y| kernel_rows.get(y));
+                    for (kernel_x, weight) in kernel_row.into_iter().flatten().enumerate() {
+                        for (out_x, sum) in sums.iter_mut().enumerate() {
+                            let x = row[out_x + kernel_x];
+                            *sum = Some(match *sum {
+                                Some(sum) => x.mul_add(*weight, sum),
+                                None => x * *weight,
+                            });
+                        }
                     }
                 }
             }
-        }
-        out.store(c, |[y, x]| {
-            let sum = sums[y][x].expect("kernel is empty");
-            apply_unary(activation, finish(sum), args)
+            out.store(c, |[y, x]| {
+                let sum = sums[y][x].expect("kernel is empty");
+                apply_unary(self.activation, finish(sum), args)
+            });
         });
-    });
+    }
 }
 
 /// Interpolate between two values.
@@ -288,75 +353,91 @@ fn lerp<'g>(a: Tile<'g, f32>, b: Tile<'g, f32>, weight: Tile<'g, f32>) -> Tile<'
 }
 
 /// Resize images using bilinear interpolation.
-pub fn resize_linear(g: &Group) {
-    let in_size = image_size(g, ["in_h", "in_w"]);
-    let out_size = image_size(g, ["out_h", "out_w"]);
-    let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
-    let [x, y, image] = grid.coords();
-    let a = grid.indexed_input(
-        "a",
-        &[(image, in_size[0] * in_size[1])],
-        image_dims(in_size),
-    );
-    let out = image_output(grid, out_size);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ResizeLinear;
 
-    grid.for_each(|c| {
-        // Return the input positions to interpolate between, and the weight of the second one.
-        let positions = |out: Coord, size: Size, scale, offset| {
-            let [scale, offset] = [scale, offset].map(|name| g.float_param(g.param(name)));
-            let max = (g.size_value(size) - g.constant(1)).to_f32();
-            let position = out.position(g).to_f32() * scale + offset;
-            let position = position.max(0.0).min(max);
-            let start = position.to_u32();
-            ([start, start + 1], position - start.to_f32())
-        };
-        let ([y0, y1], weight_y) = positions(y, in_size[0], "scale_y", "offset_y");
-        let ([x0, x1], weight_x) = positions(x, in_size[1], "scale_x", "offset_x");
-        let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
-        out.store(c, lerp(load_row(y0), load_row(y1), weight_y));
-    });
+impl TileOp for ResizeLinear {
+    const NAME: &'static str = "resize_linear";
+    type Params = ResizeParams;
+
+    fn record(&self, g: &Group) {
+        let in_size = image_size(g, ["in_h", "in_w"]);
+        let out_size = image_size(g, ["out_h", "out_w"]);
+        let grid = g.grid([out_size[1], out_size[0], Size::LAUNCH]);
+        let [x, y, image] = grid.coords();
+        let a = grid.indexed_input(
+            "a",
+            &[(image, in_size[0] * in_size[1])],
+            image_dims(in_size),
+        );
+        let out = image_output(grid, out_size);
+
+        grid.for_each(|c| {
+            // Return the input positions to interpolate between, and the weight of the second one.
+            let positions = |out: Coord, size: Size, scale, offset| {
+                let [scale, offset] = [scale, offset].map(|name| g.float_param(g.param(name)));
+                let max = (g.size_value(size) - g.constant(1)).to_f32();
+                let position = out.position(g).to_f32() * scale + offset;
+                let position = position.max(0.0).min(max);
+                let start = position.to_u32();
+                ([start, start + 1], position - start.to_f32())
+            };
+            let ([y0, y1], weight_y) = positions(y, in_size[0], "scale_y", "offset_y");
+            let ([x0, x1], weight_x) = positions(x, in_size[1], "scale_x", "offset_x");
+            let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
+            out.store(c, lerp(load_row(y0), load_row(y1), weight_y));
+        });
+    }
 }
 
 /// Sample images at positions in `coords`, using bilinear interpolation.
-pub fn grid_sample(g: &Group) {
-    let in_size = image_size(g, ["in_h", "in_w"]);
-    let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
-    let channels = g.param("channels");
-    let grid = g.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
-    let [x, y, channel, batch] = grid.coords();
-    let in_len = in_size[0] * in_size[1];
-    let a = grid.indexed_input(
-        "a",
-        &[(channel, in_len), (batch, in_len * channels)],
-        image_dims(in_size),
-    );
-    let coords: IndexedInput<f32, 1> = grid.indexed_input(
-        "coords",
-        &[(x, 2.into()), (y, out_w * 2), (batch, out_h * out_w * 2)],
-        [[2.into(), 1.into()]],
-    );
-    let out_len = out_h * out_w;
-    let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GridSample;
 
-    grid.for_each(|c| {
-        // Return the position and weight of the pixel before a coordinate.
-        let position = |index: u32, scale, size: Size| {
-            let coord = coords.load_clamped([g.constant(index).to_tile()]);
-            let [scale, offset] = [scale, "offset"].map(|name| g.float_param(g.param(name)));
-            let position = (coord + 1.0) * 0.5 * scale + offset;
-            // Limit this to a range that includes positions where all pixels are outside.
-            let end = g.size_value(size).to_f32() + g.constant(1.0);
-            let position = position.max(-2.0).min(end);
-            let start = position.floor();
-            (start.to_u32(), position - start)
-        };
-        let (x, weight_x) = position(0, "scale_x", in_size[1]);
-        let (y, weight_y) = position(1, "scale_y", in_size[0]);
-        let load_row = |y| {
-            let [left, right] = [x, x + 1].map(|x| a.load_or([y, x], 0.0));
-            left + (right - left) * weight_x
-        };
-        let [top, bottom] = [y, y + 1].map(load_row);
-        out.store(c, top + (bottom - top) * weight_y);
-    });
+impl TileOp for GridSample {
+    const NAME: &'static str = "grid_sample";
+    type Params = GridSampleParams;
+
+    fn record(&self, g: &Group) {
+        let in_size = image_size(g, ["in_h", "in_w"]);
+        let [out_h, out_w] = image_size(g, ["out_h", "out_w"]);
+        let channels = g.param("channels");
+        let grid = g.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
+        let [x, y, channel, batch] = grid.coords();
+        let in_len = in_size[0] * in_size[1];
+        let a = grid.indexed_input(
+            "a",
+            &[(channel, in_len), (batch, in_len * channels)],
+            image_dims(in_size),
+        );
+        let coords: IndexedInput<f32, 1> = grid.indexed_input(
+            "coords",
+            &[(x, 2.into()), (y, out_w * 2), (batch, out_h * out_w * 2)],
+            [[2.into(), 1.into()]],
+        );
+        let out_len = out_h * out_w;
+        let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+
+        grid.for_each(|c| {
+            // Return the position and weight of the pixel before a coordinate.
+            let position = |index: u32, scale, size: Size| {
+                let coord = coords.load_clamped([g.constant(index).to_tile()]);
+                let [scale, offset] = [scale, "offset"].map(|name| g.float_param(g.param(name)));
+                let position = (coord + 1.0) * 0.5 * scale + offset;
+                // Limit this to a range that includes positions where all pixels are outside.
+                let end = g.size_value(size).to_f32() + g.constant(1.0);
+                let position = position.max(-2.0).min(end);
+                let start = position.floor();
+                (start.to_u32(), position - start)
+            };
+            let (x, weight_x) = position(0, "scale_x", in_size[1]);
+            let (y, weight_y) = position(1, "scale_y", in_size[0]);
+            let load_row = |y| {
+                let [left, right] = [x, x + 1].map(|x| a.load_or([y, x], 0.0));
+                left + (right - left) * weight_x
+            };
+            let [top, bottom] = [y, y + 1].map(load_row);
+            out.store(c, top + (bottom - top) * weight_y);
+        });
+    }
 }

@@ -4,7 +4,11 @@
 
 #include "prelude.metal"
 #include <metal_simdgroup_matrix>
+#include "params.h"
 #include "unary_ops.metal"
+
+// Selects between versions of a kernel. The meaning is specific to each kernel.
+constant int VARIANT [[function_constant(1)]];
 
 constant bool A_ROWS_CONTIGUOUS = VARIANT & 1;
 constant bool B_ROWS_CONTIGUOUS = VARIANT & 2;

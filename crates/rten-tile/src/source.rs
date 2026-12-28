@@ -33,7 +33,7 @@ impl Kernel {
     ///
     /// The kernel's arguments are its inputs in the order they were declared, the output, and
     /// a struct containing parameters whose type is `params_type`. In CUDA these are followed by
-    /// the variant, which is not used, and the grid.
+    /// the grid.
     pub fn write(
         &self,
         language: Language,
@@ -108,8 +108,7 @@ impl Kernel {
                 for (buffer, ty) in &buffers {
                     source += &format!("    {ty} {buffer},\n");
                 }
-                source +=
-                    &format!("    const {params_type} params,\n    int,\n    Grid grid\n) {{\n");
+                source += &format!("    const {params_type} params,\n    Grid grid\n) {{\n");
                 source += if layout.is_some() {
                     "    const uint thread_index = threadIdx.x;
     const Grid tile = {

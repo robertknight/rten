@@ -1,6 +1,4 @@
 // Definitions used by all kernels.
-//
-// The `#include "params.h"` line is replaced in `device.rs`.
 
 struct Grid {
     unsigned x;
@@ -39,5 +37,3 @@ __device__ float subgroup_max(float value) {
     }
     return value;
 }
-
-#include "params.h"

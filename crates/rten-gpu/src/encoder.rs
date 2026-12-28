@@ -2,12 +2,14 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
+use smallvec::SmallVec;
+
 use crate::GpuError;
-use crate::device::{Buffer, Commands, Device, Grid};
+use crate::device::{Buffer, BufferSlice, Commands, Device, Grid};
 use crate::elementwise::UnaryOp;
-use crate::interface::{KernelDef, Params};
 use crate::pending::{Computation, PendingOp};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
+use crate::tiles::{TileOp, tile_kernel};
 
 /// Buffers for temporary values which can be reused by later operations.
 ///
@@ -194,60 +196,54 @@ impl<'a> Encoder<'a> {
         ))
     }
 
-    /// Prepare to record a command which uses some tensors.
+    /// Prepare to record a command which uses a tensor.
     ///
-    /// This keeps their buffers alive until the command has completed. It fails if a
-    /// tensor is too large, is the result of an operation in another encoder which has
-    /// not completed, or doesn't have the corresponding type in `dtypes`.
-    pub(crate) fn use_tensors<const N: usize>(
-        &mut self,
-        tensors: [&Tensor; N],
-        dtypes: [DataType; N],
-    ) -> Result<(), GpuError> {
-        for (tensor, dtype) in tensors.into_iter().zip(dtypes) {
-            if tensor.dtype() != dtype {
-                return Err(GpuError::Unsupported("tensor has unsupported type"));
-            }
-            // Kernels use 32-bit integers for the indices of elements.
-            if tensor.max_index() > u32::MAX as usize {
-                return Err(GpuError::Unsupported("tensor is too large"));
-            }
-            match tensor.pending_batch() {
-                // The buffer is in `pool` or `retained`.
-                Some(batch) if batch.is_same(&self.batch) => {}
-                Some(_) => return Err(NOT_COMPLETE),
-                None => self.retained.push(tensor.buffer().clone()),
-            }
+    /// This keeps its buffer alive until the command has completed. It fails if the tensor
+    /// is too large, is the result of an operation in another encoder which has not
+    /// completed, or doesn't have the given type.
+    pub(crate) fn use_tensor(&mut self, tensor: &Tensor, dtype: DataType) -> Result<(), GpuError> {
+        if tensor.dtype() != dtype {
+            return Err(GpuError::Unsupported("tensor has unsupported type"));
+        }
+        // Kernels use 32-bit integers for the indices of elements.
+        if tensor.max_index() > u32::MAX as usize {
+            return Err(GpuError::Unsupported("tensor is too large"));
+        }
+        match tensor.pending_batch() {
+            // The buffer is in `pool` or `retained`.
+            Some(batch) if batch.is_same(&self.batch) => {}
+            Some(_) => return Err(NOT_COMPLETE),
+            None => self.retained.push(tensor.buffer().clone()),
         }
         Ok(())
     }
 
     /// Record a kernel. This does nothing if the grid is empty, and fails if
-    /// [`use_tensors`](Self::use_tensors) does.
+    /// [`use_tensor`](Self::use_tensor) does.
     ///
-    /// The kernel must only access elements of `tensors`, given `params` and `grid`. It must
-    /// only write to the last tensor.
-    pub(crate) fn dispatch<P: Params, const N: usize>(
+    /// The kernel must only access elements of the tensors, given `params` and `grid`.
+    pub(crate) fn dispatch<K: TileOp>(
         &mut self,
-        kernel: &KernelDef<P, N>,
-        variant: i32,
-        tensors: [&Tensor; N],
-        params: &P,
+        op: &K,
+        inputs: &[&Tensor],
+        output: &Tensor,
+        params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let (inputs, output) = tensors.split_at(N - 1);
-        self.record_dependencies(inputs, output[0])?;
-        self.use_tensors(tensors, kernel.dtypes(variant))?;
-        let buffers = tensors.map(|tensor| tensor.data());
-        // Safety: `use_tensors` keeps the buffers alive. Callers only pass parameters
-        // for which the kernel's accesses are inside the tensors.
-        unsafe { kernel.dispatch(self.commands.as_mut(), variant, buffers, params, grid) }
+        self.record_dependencies(inputs, output)?;
+        let tensors = || inputs.iter().copied().chain([output]);
+        for (tensor, dtype) in tensors().zip(tile_kernel(op).dtypes()) {
+            self.use_tensor(tensor, *dtype)?;
+        }
+        let buffers: SmallVec<BufferSlice, 5> = tensors().map(|tensor| tensor.data()).collect();
+        // Safety: `use_tensor` checked the types and keeps the buffers alive.
+        unsafe { (self.commands.as_mut()).dispatch_op(op, &buffers, params, grid) }
     }
 
     /// Record an operation, but wait before passing it to the backend if it could be
     /// combined with a later one.
     ///
-    /// Fails if [`use_tensors`](Self::use_tensors) does.
+    /// Fails if [`use_tensor`](Self::use_tensor) does.
     pub(crate) fn defer(&mut self, computation: Computation, out: &Tensor) -> Result<(), GpuError> {
         self.defer_op(PendingOp::new(computation, out.clone(), self.label))
     }
@@ -257,10 +253,10 @@ impl<'a> Encoder<'a> {
         let inputs: Vec<&Tensor> = op.inputs().collect();
         self.record_dependencies(&inputs, &op.out)?;
         for tensor in inputs.into_iter().chain([&op.out]) {
-            self.use_tensors([tensor], [DataType::Float32])?;
+            self.use_tensor(tensor, DataType::Float32)?;
         }
         if !op.can_combine() {
-            // Safety: `use_tensors` keeps the buffers alive.
+            // Safety: `use_tensor` keeps the buffers alive.
             return unsafe { op.record(self.commands.as_mut(), &mut self.pool) };
         }
         self.pending.push(op);
@@ -289,7 +285,7 @@ impl<'a> Encoder<'a> {
         });
         for op in ready {
             self.commands.set_label(op.label);
-            // Safety: `defer` called `use_tensors`, which keeps the buffers alive.
+            // Safety: `defer` called `use_tensor`, which keeps the buffers alive.
             unsafe { op.record(self.commands.as_mut(), &mut self.pool) }.map_err(
                 |err| match err {
                     // Callers would think that a later operation is unsupported.

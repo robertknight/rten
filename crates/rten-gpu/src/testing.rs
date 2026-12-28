@@ -4,11 +4,10 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
 
-use crate::interface::{FILL, FillParams, REDUCE, ReduceParams};
-use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+use crate::tiles::{Fill, FillParams, LayerNorm, Reduce, ReduceParams, Softmax};
 use crate::{
     BinaryOp, BufferPool, BufferSlice, Conv, DataType, Device, Direction, Encoder, GpuError, Grid,
-    MatMul, MatMulParams, PoolOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
+    MatMul, MatMulParams, PoolOp, ReduceOp, ResizeAxis, Tensor, UnaryOp, Window, WindowParams,
 };
 
 /// Define a test for each function in this module which should pass on all devices.
@@ -625,18 +624,20 @@ pub fn test_rows(device: &dyn Device) {
     for_each_parallel(pairs(&lengths, &ReduceOp::ALL), |(len, op)| {
         check_rows(device, len, RowOp::Reduce(op));
     });
-    for_each_parallel(pairs(&lengths, &LayerNormOp::all()), |(len, op)| {
+    let layer_norms: Vec<_> = LayerNorm::all().filter(|op| !op.is_instance_norm).collect();
+    for_each_parallel(pairs(&lengths, &layer_norms), |(len, op)| {
         check_rows(device, len, RowOp::LayerNorm(op));
     });
-    for_each_parallel(pairs(&lengths, &SoftmaxOp::all()), |(len, op)| {
+    let softmaxes: Vec<_> = Softmax::all().collect();
+    for_each_parallel(pairs(&lengths, &softmaxes), |(len, op)| {
         check_rows(device, len, RowOp::Softmax(op));
     });
 }
 
 enum RowOp {
     Reduce(ReduceOp),
-    LayerNorm(LayerNormOp),
-    Softmax(SoftmaxOp),
+    LayerNorm(LayerNorm),
+    Softmax(Softmax),
 }
 
 fn check_rows(device: &dyn Device, len: usize, op: RowOp) {
@@ -1507,7 +1508,7 @@ pub fn test_empty_commands(device: &dyn Device) {
     for size in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let (params, grid) = (FillParams { value: 1. }, Grid::Elements(size));
         // Safety: The grid is empty.
-        unsafe { FILL.dispatch(commands.as_mut(), 0, [out.data()], &params, grid) }.unwrap();
+        unsafe { (commands.as_mut()).dispatch_op(&Fill, &[out.data()], &params, grid) }.unwrap();
     }
     let (params, grid) = (
         ReduceParams { row_len: 4 },
@@ -1516,9 +1517,10 @@ pub fn test_empty_commands(device: &dyn Device) {
             row_len: 4,
         },
     );
+    let reduce = Reduce { op: ReduceOp::Sum };
     let buffers = [input.data(), out.data()];
     // Safety: The grid is empty.
-    unsafe { REDUCE.dispatch(commands.as_mut(), 0, buffers, &params, grid) }.unwrap();
+    unsafe { (commands.as_mut()).dispatch_op(&reduce, &buffers, &params, grid) }.unwrap();
 
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {
         let op = MatMul {

@@ -2,15 +2,12 @@
 
 use crate::GpuError;
 use crate::device::{Attention, Commands, Conv, Grid, MatMul, MatMulBias};
-use crate::elementwise::{BinaryOp, UnaryOp};
+use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 use crate::encoder::BufferPool;
-use crate::interface::{
-    AttentionParams, BINARY, CONV_DEPTHWISE, ElementwiseParams, MatMulParams, SOFTMAX,
-    SoftmaxParams, WindowParams,
-};
-use crate::kernels::{DEPTHWISE_HAS_BIAS, binary_params};
-use crate::rows::SoftmaxOp;
+use crate::kernels::binary_params;
+use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tensor::Tensor;
+use crate::tiles::{Binary, DepthwiseConv, ElementwiseParams, Softmax, SoftmaxParams};
 
 /// The bias of a matrix multiplication.
 #[derive(Clone)]
@@ -44,7 +41,7 @@ pub(crate) enum Computation {
     AttentionWeights {
         scores: ScoreInputs,
         bias: Option<Tensor>,
-        op: SoftmaxOp,
+        op: Softmax,
         params: SoftmaxParams,
         grid: Grid,
     },
@@ -79,7 +76,7 @@ pub(crate) enum Computation {
         bias: Option<Tensor>,
 
         /// Size of the kernel, if threads compute tiles of the output.
-        tiled_kernel: Option<i32>,
+        tiled_kernel: Option<usize>,
         params: WindowParams,
         grid: Grid,
     },
@@ -300,7 +297,7 @@ impl PendingOp {
                     // elements that other threads write to.
                     let bias = bias.as_ref().map_or(out, |bias| bias.data());
                     let buffers = [out, bias, out];
-                    SOFTMAX.dispatch(commands, op.code(), buffers, softmax_params, *grid)
+                    commands.dispatch_op(op, &buffers, softmax_params, *grid)
                 }
                 Computation::Attention {
                     q,
@@ -332,8 +329,11 @@ impl PendingOp {
                         args: activation.args(),
                         ..*params
                     };
-                    let variant = op.code() | (activation.code() << 8);
-                    BINARY.dispatch(commands, variant, [a.data(), b.data(), out], &params, *grid)
+                    let binary = Binary {
+                        op: *op,
+                        activation: UnaryFn(activation),
+                    };
+                    commands.dispatch_op(&binary, &[a.data(), b.data(), out], &params, *grid)
                 }
                 Computation::Conv {
                     input,
@@ -365,10 +365,11 @@ impl PendingOp {
                     params,
                     grid,
                 } => {
-                    let mut variant = tiled_kernel.unwrap_or(0) | (activation.code() << 8);
-                    if bias.is_some() {
-                        variant |= DEPTHWISE_HAS_BIAS;
-                    }
+                    let conv = DepthwiseConv {
+                        tiled_kernel: *tiled_kernel,
+                        has_bias: bias.is_some(),
+                        activation: UnaryFn(activation),
+                    };
                     let params = WindowParams {
                         args: activation.args(),
                         ..*params
@@ -376,7 +377,7 @@ impl PendingOp {
                     // Pass any buffer in place of the bias if there isn't one.
                     let bias = bias.as_ref().unwrap_or(input);
                     let buffers = [input.data(), weights.data(), bias.data(), out];
-                    CONV_DEPTHWISE.dispatch(commands, variant, buffers, &params, *grid)
+                    commands.dispatch_op(&conv, &buffers, &params, *grid)
                 }
                 Computation::MatMul {
                     a,
@@ -415,9 +416,12 @@ impl PendingOp {
                         args: activation.args(),
                         ..params
                     };
-                    let variant = BinaryOp::Add.code() | (activation.code() << 8);
+                    let add = Binary {
+                        op: BinaryOp::Add,
+                        activation: UnaryFn(activation),
+                    };
                     // Each thread reads and then writes one element of the output.
-                    BINARY.dispatch(commands, variant, [out, mask.data(), out], &params, grid)
+                    commands.dispatch_op(&add, &[out, mask.data(), out], &params, grid)
                 }
             }
         }

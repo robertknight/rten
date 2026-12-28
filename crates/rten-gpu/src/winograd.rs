@@ -8,20 +8,12 @@
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Commands, Conv, Device, Grid, MatMul};
-use crate::elementwise::UnaryOp;
+use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::encoder::BufferPool;
-use crate::interface::{
-    MatMulParams, WINOGRAD_INPUT, WINOGRAD_OUTPUT, WINOGRAD_WEIGHTS, WinogradParams,
-};
 use crate::kernels::to_u32;
+use crate::params::MatMulParams;
+use crate::tiles::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
 use crate::util::conv_with_im2col;
-
-/// Flag for the kernel which transforms the output, indicating that there is a bias.
-pub(crate) const WINOGRAD_HAS_BIAS: i32 = 1;
-
-/// Flag for the kernel which transforms the output, indicating that there is a tensor to add
-/// to the output.
-pub(crate) const WINOGRAD_HAS_ADDEND: i32 = 2;
 
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;
@@ -157,11 +149,13 @@ unsafe fn conv_winograd(
     let grid = Grid::Elements([in_channels, out_channels, 1]);
     // Safety: `weights` has 36 elements for each position in the grid, and is kept alive by
     // `pool`. The caller ensures that `op.weights` is valid.
-    unsafe { WINOGRAD_WEIGHTS.dispatch(commands, 0, [op.weights, weights], &params, grid) }?;
+    unsafe { commands.dispatch_op(&WinogradWeights, &[op.weights, weights], &params, grid) }?;
 
-    let output_variant = (op.bias.is_some() as i32 * WINOGRAD_HAS_BIAS)
-        | (op.addend.is_some() as i32 * WINOGRAD_HAS_ADDEND)
-        | (op.activation.code() << 8);
+    let transform_output = WinogradOutput {
+        has_bias: op.bias.is_some(),
+        has_addend: op.addend.is_some(),
+        activation: UnaryFn(op.activation),
+    };
     // Pass any buffer in place of the bias and addend if they are not used.
     let bias = op.bias.unwrap_or(op.input);
     let addend = op.addend.unwrap_or(op.input);
@@ -195,15 +189,9 @@ unsafe fn conv_winograd(
         // are kept alive by `pool`. Kernels only access parts of tiles which are inside the
         // images. The caller ensures that the other buffers are valid.
         unsafe {
-            WINOGRAD_INPUT.dispatch(commands, 0, [op.input, input], &params, input_grid)?;
+            commands.dispatch_op(&WinogradInput, &[op.input, input], &params, input_grid)?;
             commands.matmul(&matmul, pool)?;
-            WINOGRAD_OUTPUT.dispatch(
-                commands,
-                output_variant,
-                output_buffers,
-                &params,
-                output_grid,
-            )?;
+            commands.dispatch_op(&transform_output, &output_buffers, &params, output_grid)?;
         }
     }
     Ok(())
@@ -214,7 +202,7 @@ mod tests {
     use super::use_winograd;
     use crate::device::{Buffer, BufferSlice, Conv};
     use crate::elementwise::UnaryOp;
-    use crate::interface::WindowParams;
+    use crate::params::WindowParams;
 
     #[derive(Debug)]
     struct EmptyBuffer;

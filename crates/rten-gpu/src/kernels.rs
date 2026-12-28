@@ -2,34 +2,48 @@
 
 use crate::GpuError;
 use crate::device::Grid;
-use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
+use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::encoder::Encoder;
-use crate::interface::{
-    AttentionParams, COL2IM, Dims, ElementwiseParams, FILL, FillParams, GATHER, GRID_SAMPLE,
-    GRU_STEP, GatherParams, GridSampleParams, GruParams, LAYER_NORM, LayerNormParams, MatMulParams,
-    POOL, REDUCE, RESIZE_LINEAR, ReduceParams, ResizeParams, SELECT, SOFTMAX, SelectParams,
-    SoftmaxParams, UNARY, WindowParams,
-};
+use crate::params::{AttentionParams, Dims, MatMulParams, WindowParams};
 use crate::pending::{Bias, Computation, PendingOp, ScoreInputs};
-use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
 use crate::tensor::{DimVec, Tensor, broadcast_shapes, checked_len};
+use crate::tiles::{
+    Col2Im, ElementwiseParams, Fill, FillParams, Gather, GatherParams, GridSample,
+    GridSampleParams, GruParams, GruStep, LayerNorm, LayerNormParams, Pool, Reduce, ReduceParams,
+    ResizeLinear, ResizeParams, Select, SelectParams, Softmax, SoftmaxParams, Unary,
+};
 
 /// Maximum number of dimensions in elementwise operations.
 pub const MAX_DIMS: usize = 5;
 
 /// Operations applied to each position of a sliding window.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PoolOp {
-    Max = 0,
+    Max,
     /// Mean of the elements in the window that are inside the input.
-    Average = 1,
+    Average,
     /// Mean of all the elements in the window, including padding.
-    AverageWithPadding = 2,
+    AverageWithPadding,
 }
 
 impl PoolOp {
-    /// All operations, in the order of the values that identify them in kernels.
+    #[cfg(feature = "testing")]
     pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
+}
+
+/// Operations which reduce a sequence of elements to one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReduceOp {
+    Mean,
+    Sum,
+    /// Square root of the sum of squares.
+    L2,
+    Max,
+}
+
+impl ReduceOp {
+    #[cfg(feature = "testing")]
+    pub(crate) const ALL: [ReduceOp; 4] = [Self::Mean, Self::Sum, Self::L2, Self::Max];
 }
 
 /// How a sliding window is moved over the last two dimensions of an input.
@@ -56,20 +70,11 @@ pub enum Direction {
     Bidirectional,
 }
 
-/// Flag for the `col2im` kernel, indicating that there is a bias.
-pub(crate) const COL2IM_HAS_BIAS: i32 = 1;
-
-/// Flag for the depthwise convolution kernel, indicating that there is a bias.
-pub(crate) const DEPTHWISE_HAS_BIAS: i32 = 1 << 4;
-
 /// Height and width of the tiles that each thread computes in depthwise convolutions.
 pub(crate) const DEPTHWISE_TILE: [usize; 2] = [2, 4];
 
 /// Size of the largest kernel for which depthwise convolutions use tiles.
 pub(crate) const DEPTHWISE_MAX_TILED_KERNEL: usize = 7;
-
-/// Flag for the kernel which computes one step of a GRU, indicating that there is a bias.
-pub(crate) const GRU_HAS_BIAS: i32 = 1;
 
 /// How one dimension of an input is resized.
 ///
@@ -320,9 +325,9 @@ impl Encoder<'_> {
             args: op.args(),
         };
         self.dispatch(
-            &UNARY,
-            op.code(),
-            [a, out],
+            &Unary { op: UnaryFn(op) },
+            &[a],
+            out,
             &params,
             elementwise_grid(&shape),
         )
@@ -416,7 +421,7 @@ impl Encoder<'_> {
             out_strides: out_strides.into(),
         };
         let grid = elementwise_grid(&shape);
-        self.dispatch(&SELECT, 0, [cond, a, b, &out], &params, grid)?;
+        self.dispatch(&Select, &[cond, a, b], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -454,9 +459,9 @@ impl Encoder<'_> {
     fn fill(&mut self, shape: &[usize], value: f32) -> Result<Tensor, GpuError> {
         let out = self.alloc(shape)?;
         self.dispatch(
-            &FILL,
-            0,
-            [&out],
+            &Fill,
+            &[],
+            &out,
             &FillParams { value },
             Grid::Elements([out.len(), 1, 1]),
         )?;
@@ -544,7 +549,7 @@ impl Encoder<'_> {
             axis_size: to_u32(size)?,
         };
         let grid = Grid::Elements([entry_len, indices.len(), outer_shape.iter().product()]);
-        self.dispatch(&GATHER, 0, [&a, &indices, &out], &params, grid)?;
+        self.dispatch(&Gather, &[&a, &indices], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -558,7 +563,7 @@ impl Encoder<'_> {
         bias: Option<&Tensor>,
         flush_nans_to_zero: bool,
     ) -> Result<Tensor, GpuError> {
-        let op = SoftmaxOp {
+        let op = Softmax {
             has_bias: bias.is_some(),
             flush_nans: flush_nans_to_zero,
             log: false,
@@ -616,7 +621,7 @@ impl Encoder<'_> {
         };
         let bias = bias.cloned().or(addend);
         let (params, grid) = softmax_params(a, bias.as_ref())?;
-        let op = SoftmaxOp {
+        let op = Softmax {
             has_bias: bias.is_some(),
             flush_nans: flush_nans_to_zero,
             log: false,
@@ -638,7 +643,7 @@ impl Encoder<'_> {
 
     /// Compute the logarithm of `softmax(a)` over the last dimension.
     pub fn log_softmax(&mut self, a: &Tensor) -> Result<Tensor, GpuError> {
-        let op = SoftmaxOp {
+        let op = Softmax {
             has_bias: false,
             flush_nans: false,
             log: true,
@@ -648,20 +653,14 @@ impl Encoder<'_> {
 
     fn softmax_op(
         &mut self,
-        op: SoftmaxOp,
+        op: Softmax,
         a: &Tensor,
         bias: Option<&Tensor>,
     ) -> Result<Tensor, GpuError> {
         let (params, grid) = softmax_params(a, bias)?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(
-            &SOFTMAX,
-            op.code(),
-            [&a, bias.unwrap_or(&a), &out],
-            &params,
-            grid,
-        )?;
+        self.dispatch(&op, &[&a, bias.unwrap_or(&a)], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -686,7 +685,7 @@ impl Encoder<'_> {
         if !scale.is_none_or(is_param) || !bias.is_none_or(is_param) {
             return Err(GpuError::Unsupported("layer norm scale or bias shape"));
         }
-        let op = LayerNormOp {
+        let op = LayerNorm {
             has_scale: scale.is_some(),
             has_bias: bias.is_some(),
             rms,
@@ -711,7 +710,7 @@ impl Encoder<'_> {
             return Err(GpuError::InvalidArgument("scale or bias has wrong shape"));
         }
         let (scale, bias) = (self.contiguous(scale)?, self.contiguous(bias)?);
-        let op = LayerNormOp {
+        let op = LayerNorm {
             has_scale: true,
             has_bias: true,
             rms: false,
@@ -727,7 +726,7 @@ impl Encoder<'_> {
     /// is only used for instance normalization.
     fn normalize(
         &mut self,
-        op: LayerNormOp,
+        op: LayerNorm,
         a: &Tensor,
         n_dims: usize,
         channels: usize,
@@ -745,9 +744,9 @@ impl Encoder<'_> {
             epsilon,
         };
         self.dispatch(
-            &LAYER_NORM,
-            op.code(),
-            [&a, scale.unwrap_or(&a), bias.unwrap_or(&a), &out],
+            &op,
+            &[&a, scale.unwrap_or(&a), bias.unwrap_or(&a)],
+            &out,
             &params,
             Grid::Rows {
                 count: n_rows,
@@ -775,7 +774,7 @@ impl Encoder<'_> {
             count: out.len(),
             row_len,
         };
-        self.dispatch(&REDUCE, op.code(), [&a, &out], &params, grid)?;
+        self.dispatch(&Reduce { op }, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -1009,7 +1008,7 @@ impl Encoder<'_> {
                 input: a,
                 weights,
                 bias,
-                tiled_kernel: is_tiled.then_some(kernel_w as i32),
+                tiled_kernel: is_tiled.then_some(kernel_w),
                 params,
                 grid: Grid::Elements(grid),
             };
@@ -1093,10 +1092,12 @@ impl Encoder<'_> {
         let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
         let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
         self.dispatch(
-            &COL2IM,
-            if bias.is_some() { COL2IM_HAS_BIAS } else { 0 },
+            &Col2Im {
+                has_bias: bias.is_some(),
+            },
             // Pass any tensor in place of the bias if there isn't one.
-            [&columns, bias.as_ref().unwrap_or(&columns), &out],
+            &[&columns, bias.as_ref().unwrap_or(&columns)],
+            &out,
             &params,
             Grid::Elements([out_w, out_h, batch * out_channels]),
         )?;
@@ -1155,12 +1156,14 @@ impl Encoder<'_> {
         // Multiply the inputs for all steps by the weights.
         let a = self.reshape(a, &[1, seq_len * batch, input_size])?;
         let mut from_input = self.matmul(&a, &weights.permute(&[0, 2, 1])?, 1.)?;
-        let mut variant = 0;
         if let Some(bias) = bias {
             let bias = bias.split_dim(1, &[2, gates_size])?;
             from_input = self.concat(&[from_input, bias], 1)?;
-            variant = GRU_HAS_BIAS;
         }
+
+        let gru_step = GruStep {
+            has_bias: bias.is_some(),
+        };
 
         let recurrent_weights = self.contiguous(&recurrent_weights.permute(&[0, 2, 1])?)?;
         let mut state = match initial_hidden {
@@ -1183,9 +1186,9 @@ impl Encoder<'_> {
                 reverse_dirs,
             };
             self.dispatch(
-                &GRU_STEP,
-                variant,
-                [&from_input, &from_state, &state, &next_state],
+                &gru_step,
+                &[&from_input, &from_state, &state],
+                &next_state,
                 &params,
                 Grid::Elements([hidden_size, batch, n_dirs]),
             )?;
@@ -1228,7 +1231,7 @@ impl Encoder<'_> {
         let out = self.alloc(&[batch, channels, out_h, out_w])?;
         let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(&POOL, op as i32, [&a, &out], &params, grid)?;
+        self.dispatch(&Pool { op }, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -1269,7 +1272,7 @@ impl Encoder<'_> {
             offset: if align_corners { 0. } else { -0.5 },
         };
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(&GRID_SAMPLE, 0, [&a, &coords, &out], &params, grid)?;
+        self.dispatch(&GridSample, &[&a, &coords], &out, &params, grid)?;
         Ok(out)
     }
 
@@ -1303,7 +1306,7 @@ impl Encoder<'_> {
             offset_x: x.offset,
         };
         let grid = Grid::Elements([x.out_size, y.out_size, batch * channels]);
-        self.dispatch(&RESIZE_LINEAR, 0, [&a, &out], &params, grid)?;
+        self.dispatch(&ResizeLinear, &[&a], &out, &params, grid)?;
         Ok(out)
     }
 }

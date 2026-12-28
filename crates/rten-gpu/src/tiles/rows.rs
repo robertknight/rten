@@ -2,29 +2,65 @@
 
 use rten_tile::{Chunk, Group, Input, InputValue, Tile};
 
-use crate::kernels::MAX_DIMS;
-use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+use super::TileOp;
+#[cfg(any(test, feature = "testing"))]
+use super::all_flags;
+use crate::kernels::{MAX_DIMS, ReduceOp};
+use crate::params;
+
+params! {
+    pub(crate) struct ReduceParams {
+        pub row_len: u32,
+    }
+
+    pub(crate) struct SoftmaxParams {
+        pub row_len: u32,
+        pub bias_stride: u32,
+
+        /// Shape and strides of outer dimensions of `bias`, innermost first.
+        pub outer_shape: [u32; MAX_DIMS - 1],
+        pub bias_outer_strides: [u32; MAX_DIMS - 1],
+    }
+
+    pub(crate) struct LayerNormParams {
+        pub row_len: u32,
+
+        /// Number of channels for instance normalization. Each row is one channel.
+        pub channels: u32,
+        pub epsilon: f32,
+    }
+}
 
 /// Reduce each row to one value.
-pub fn reduce(g: &Group, op: ReduceOp) {
-    let row_len = g.param("row_len");
-    let a = g.input_rows("a", row_len);
-    let out = g.output_value("result");
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Reduce {
+    pub op: ReduceOp,
+}
 
-    let chunks = g.chunks(row_len);
-    let sum = || chunks.sum(|c| a.load(c));
-    out.store(match op {
-        ReduceOp::Sum => sum(),
-        ReduceOp::Mean => sum() / g.size_value(row_len).to_f32(),
-        ReduceOp::L2 => {
-            let sum = chunks.sum(|c| {
-                let x = a.load(c);
-                x * x
-            });
-            sum.sqrt()
-        }
-        ReduceOp::Max => chunks.max(|c| a.load(c)),
-    });
+impl TileOp for Reduce {
+    const NAME: &'static str = "reduce";
+    type Params = ReduceParams;
+
+    fn record(&self, g: &Group) {
+        let row_len = g.param("row_len");
+        let a = g.input_rows("a", row_len);
+        let out = g.output_value("result");
+
+        let chunks = g.chunks(row_len);
+        let sum = || chunks.sum(|c| a.load(c));
+        out.store(match self.op {
+            ReduceOp::Sum => sum(),
+            ReduceOp::Mean => sum() / g.size_value(row_len).to_f32(),
+            ReduceOp::L2 => {
+                let sum = chunks.sum(|c| {
+                    let x = a.load(c);
+                    x * x
+                });
+                sum.sqrt()
+            }
+            ReduceOp::Max => chunks.max(|c| a.load(c)),
+        });
+    }
 }
 
 /// The scale or bias for a normalization.
@@ -46,77 +82,137 @@ impl<'g> Weights<'g> {
 }
 
 /// Normalize each row, which is a channel for instance normalization.
-pub fn layer_norm(g: &Group, op: LayerNormOp) {
-    let row_len = g.param("row_len");
-    let a = g.input_rows("a", row_len);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LayerNorm {
+    pub has_scale: bool,
+    pub has_bias: bool,
 
-    let [scale, bias] = ["scale", "bias"].map(|name| {
-        if op.is_instance_norm {
-            Weights::Channels(g.repeated_input_values(name, g.param("channels")))
-        } else {
-            Weights::Elements(g.shared_input_row(name, row_len))
-        }
-    });
-    let out = g.output_rows("result", row_len);
+    /// Divide by the root mean square instead of subtracting the mean and dividing
+    /// by the standard deviation.
+    pub rms: bool,
 
-    let chunks = g.chunks(row_len);
-    let float_len = g.size_value(row_len).to_f32();
-    let mean = (!op.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
-    let centered = |c: Chunk| {
-        let x = a.load(c);
-        mean.map_or(x, |mean| x - mean)
-    };
-    let sum_squares = chunks.sum(|c| {
-        let x = centered(c);
-        x * x
-    });
-    let variance = sum_squares / float_len;
-    let multiplier = 1.0 / (variance + g.float_param(g.param("epsilon"))).sqrt();
-    chunks.for_each(|c| {
-        let mut x = centered(c) * multiplier;
-        if op.has_scale {
-            x = x * scale.load(c);
-        }
-        if op.has_bias {
-            x = x + bias.load(c);
-        }
-        out.store(c, x);
-    });
+    /// The scale and bias have an element for each channel instead of each element in a row.
+    pub is_instance_norm: bool,
+}
+
+impl LayerNorm {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn all() -> impl Iterator<Item = LayerNorm> {
+        all_flags().map(|[has_scale, has_bias, rms, is_instance_norm]| LayerNorm {
+            has_scale,
+            has_bias,
+            rms,
+            is_instance_norm,
+        })
+    }
+}
+
+impl TileOp for LayerNorm {
+    const NAME: &'static str = "layer_norm";
+    type Params = LayerNormParams;
+
+    fn record(&self, g: &Group) {
+        let row_len = g.param("row_len");
+        let a = g.input_rows("a", row_len);
+
+        let [scale, bias] = ["scale", "bias"].map(|name| {
+            if self.is_instance_norm {
+                Weights::Channels(g.repeated_input_values(name, g.param("channels")))
+            } else {
+                Weights::Elements(g.shared_input_row(name, row_len))
+            }
+        });
+        let out = g.output_rows("result", row_len);
+
+        let chunks = g.chunks(row_len);
+        let float_len = g.size_value(row_len).to_f32();
+        let mean = (!self.rms).then(|| chunks.sum(|c| a.load(c)) / float_len);
+        let centered = |c: Chunk| {
+            let x = a.load(c);
+            mean.map_or(x, |mean| x - mean)
+        };
+        let sum_squares = chunks.sum(|c| {
+            let x = centered(c);
+            x * x
+        });
+        let variance = sum_squares / float_len;
+        let multiplier = 1.0 / (variance + g.float_param(g.param("epsilon"))).sqrt();
+        chunks.for_each(|c| {
+            let mut x = centered(c) * multiplier;
+            if self.has_scale {
+                x = x * scale.load(c);
+            }
+            if self.has_bias {
+                x = x + bias.load(c);
+            }
+            out.store(c, x);
+        });
+    }
 }
 
 /// Compute the softmax of each row.
-pub fn softmax(g: &Group, op: SoftmaxOp) {
-    let row_len = g.param("row_len");
-    let a = g.input_rows("a", row_len);
-    let bias = g.strided_input_rows::<{ MAX_DIMS - 1 }>(
-        "bias",
-        row_len,
-        g.param_array("outer_shape"),
-        g.param_array("bias_outer_strides"),
-        g.param("bias_stride"),
-    );
-    let out = g.output_rows("result", row_len);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Softmax {
+    /// Add the second input to the first.
+    pub has_bias: bool,
 
-    let load = |c: Chunk| {
-        let x = a.load(c);
-        if op.has_bias { x + bias.load(c) } else { x }
-    };
-    let chunks = g.chunks(row_len);
+    /// Return zeros for rows where all inputs are negative infinity, instead of NaNs.
+    pub flush_nans: bool,
 
-    // This is finite even if all elements are negative infinity.
-    let highest = chunks.max(load);
-    let sum = chunks.sum(|c| (load(c) - highest).exp());
+    /// Return the logarithm of the result.
+    pub log: bool,
+}
 
-    if op.log {
-        let log_sum = sum.ln();
-        chunks.for_each(|c| out.store(c, load(c) - highest - log_sum));
-    } else {
-        let mut scale = 1.0 / sum;
-        if op.flush_nans {
-            // The sum is zero if all elements are negative infinity.
-            scale = sum.gt(0.0).select(scale, 0.0);
+impl Softmax {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn all() -> impl Iterator<Item = Softmax> {
+        all_flags().map(|[has_bias, flush_nans, log]| Softmax {
+            has_bias,
+            flush_nans,
+            log,
+        })
+    }
+}
+
+impl TileOp for Softmax {
+    const NAME: &'static str = "softmax";
+    const SPLIT_ROWS: bool = true;
+
+    type Params = SoftmaxParams;
+
+    fn record(&self, g: &Group) {
+        let row_len = g.param("row_len");
+        let a = g.input_rows("a", row_len);
+        let bias = g.strided_input_rows::<{ MAX_DIMS - 1 }>(
+            "bias",
+            row_len,
+            g.param_array("outer_shape"),
+            g.param_array("bias_outer_strides"),
+            g.param("bias_stride"),
+        );
+        let out = g.output_rows("result", row_len);
+
+        let load = |c: Chunk| {
+            let x = a.load(c);
+            if self.has_bias { x + bias.load(c) } else { x }
+        };
+        let chunks = g.chunks(row_len);
+
+        // This is finite even if all elements are negative infinity.
+        let highest = chunks.max(load);
+        let sum = chunks.sum(|c| (load(c) - highest).exp());
+
+        if self.log {
+            let log_sum = sum.ln();
+            chunks.for_each(|c| out.store(c, load(c) - highest - log_sum));
+        } else {
+            let mut scale = 1.0 / sum;
+            if self.flush_nans {
+                // The sum is zero if all elements are negative infinity.
+                scale = sum.gt(0.0).select(scale, 0.0);
+            }
+            chunks.for_each(|c| out.store(c, (load(c) - highest).exp() * scale));
         }
-        chunks.for_each(|c| out.store(c, (load(c) - highest).exp() * scale));
     }
 }
 
@@ -124,13 +220,14 @@ pub fn softmax(g: &Group, op: SoftmaxOp) {
 mod tests {
     use rten_tile::{Buffers, Kernel, LaunchGrid};
 
-    use super::{layer_norm, reduce, softmax};
-    use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+    use super::{LayerNorm, Reduce, Softmax};
+    use crate::kernels::ReduceOp;
+    use crate::tiles::TileOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
 
     /// Return the softmax of each row, computed in the simplest way.
-    fn reference(op: SoftmaxOp, a: &[f32], bias: &[f32], row_len: usize) -> Vec<f32> {
+    fn reference(op: &Softmax, a: &[f32], bias: &[f32], row_len: usize) -> Vec<f32> {
         let mut result = Vec::new();
         for (a, bias) in a.chunks(row_len).zip(bias.chunks(row_len)) {
             let inputs = a.iter().zip(bias);
@@ -175,9 +272,9 @@ mod tests {
             ("outer_shape", &[rows as u32, matrices as u32, 1, 1]),
             ("bias_outer_strides", &[0, row_len as u32, 0, 0]),
         ];
-        for op in SoftmaxOp::all() {
-            let kernel = Kernel::record(|g| softmax(g, op));
-            let expected = reference(op, &a, &expanded_bias, row_len);
+        for op in Softmax::all() {
+            let kernel = Kernel::record(|g| op.record(g));
+            let expected = reference(&op, &a, &expanded_bias, row_len);
             for lanes in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
                 let mut buffers =
@@ -205,7 +302,7 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record(|g| reduce(g, op));
+            let kernel = Kernel::record(|g| Reduce { op }.record(g));
             let mut result = [0.; 2];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut result));
             let params = [("row_len", &[4][..])];
@@ -229,7 +326,7 @@ mod tests {
             ("epsilon", &[epsilon.to_bits()]),
         ];
 
-        for op in (0..16).map(LayerNormOp::from_code) {
+        for op in LayerNorm::all() {
             let mut expected = Vec::new();
             for (row, values) in a.chunks(row_len).enumerate() {
                 let average = |values: &[f32]| values.iter().sum::<f32>() / row_len as f32;
@@ -248,7 +345,7 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record(|g| layer_norm(g, op));
+            let kernel = Kernel::record(|g| op.record(g));
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -329,12 +426,12 @@ mod tests {
             Case { n_rows: 0, ..valid },
             valid,
         ];
-        let op = SoftmaxOp {
+        let op = Softmax {
             has_bias: true,
             flush_nans: false,
             log: false,
         };
-        let kernel = Kernel::record(|g| softmax(g, op));
+        let kernel = Kernel::record(|g| op.record(g));
         for case in cases {
             let params = [
                 ("row_len", &[case.row_len][..]),

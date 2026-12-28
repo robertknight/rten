@@ -1,217 +1,225 @@
 //! Kernels that are written using rten-tile.
 //!
-//! Each variant of a kernel is recorded when it is first used. Backends get its source from
-//! [`tile_kernel`], and compile it.
+//! Each kernel is a type that implements [`TileOp`]. Kernels are recorded when they are first
+//! used. Backends get the source from a [`TileKernel`], and compile it.
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::fmt;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_tile::{ElementType, Language, LaunchGrid, Param};
+use rten_tile::{ElementType, Group, Language, LaunchGrid, Param};
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Grid, Kernel};
-use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::interface::{
-    ElementwiseParams, FillParams, GatherParams, GridSampleParams, GruParams, LayerNormParams,
-    MatMulOutputParams, ParamStruct, Params, ReduceParams, ResizeParams, SelectParams,
-    SoftmaxParams, TileMatMulParams, WindowParams, WinogradParams,
-};
-#[cfg(feature = "testing")]
-use crate::kernels::DEPTHWISE_MAX_TILED_KERNEL;
-use crate::kernels::{COL2IM_HAS_BIAS, DEPTHWISE_HAS_BIAS, GRU_HAS_BIAS, PoolOp};
-use crate::rows::{LayerNormOp, ReduceOp, SoftmaxOp};
+use crate::device::{BufferSlice, Commands, Grid};
+use crate::params::{ParamStruct, Params};
 use crate::tensor::DataType;
-use crate::util::{MATMUL_HAS_ADDEND, MATMUL_HAS_COLUMN_BIAS, MATMUL_HAS_ROW_BIAS};
-use crate::winograd::{WINOGRAD_HAS_ADDEND, WINOGRAD_HAS_BIAS};
 
 mod elementwise;
 mod gru;
 mod images;
 mod matmul;
 mod rows;
+#[cfg(feature = "testing")]
+mod variants;
 mod winograd;
 
+pub(crate) use elementwise::{
+    Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams, Select, SelectParams, Unary,
+};
+pub(crate) use gru::{GruParams, GruStep};
+pub(crate) use images::{
+    Col2Im, DepthwiseConv, GridSample, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
+};
 pub use matmul::TileMatMul;
-pub(crate) use matmul::{BiasType, MatMulOp};
+pub(crate) use matmul::{
+    BiasType, MatMulOutput, MatMulOutputParams, TileMatMulParams, TiledMatMul,
+};
+pub(crate) use rows::{LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
+#[cfg(feature = "testing")]
+pub use variants::tile_kernel_variants;
+pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
+
+/// A kernel which is written using rten-tile.
+///
+/// The value describes a variant of the kernel. Each one which is used is recorded and compiled
+/// separately, so it should not contain anything that can be a parameter instead.
+pub(crate) trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
+    /// Name of the function in the kernel's source.
+    const NAME: &'static str;
+
+    type Params: ParamStruct;
+
+    /// Whether to use more threads for long rows, if the kernel processes rows.
+    ///
+    /// This reduces the number of rows which are processed at the same time, so that they stay
+    /// in the cache if the kernel reads them several times. Backends can ignore this.
+    const SPLIT_ROWS: bool = false;
+
+    /// Record the operations in the kernel.
+    fn record(&self, g: &Group);
+}
+
+/// Identifies a [`TileKernel`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelId(u64);
 
 /// A recorded variant of a kernel.
 pub struct TileKernel {
+    id: KernelId,
     name: &'static str,
+
+    /// Describes the variant, for use in errors.
+    description: String,
+
     params_type: &'static str,
+
+    /// Definition of `params_type` and the types that it uses.
+    params_source: String,
+    split_rows: bool,
+
+    /// Types of elements in each input and the output.
+    dtypes: Vec<DataType>,
     kernel: rten_tile::Kernel,
 }
 
+impl fmt::Debug for TileKernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.description)
+    }
+}
+
 impl TileKernel {
-    fn new<P: ParamStruct>(
-        name: &'static str,
-        build: impl FnOnce(&rten_tile::Group),
-    ) -> TileKernel {
-        TileKernel {
-            name,
-            params_type: P::NAME,
-            kernel: rten_tile::Kernel::record(build),
-        }
-    }
+    fn record<K: TileOp>(op: &K) -> TileKernel {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    /// Return the source of the kernel. See [`Language`] for the definitions it needs, in
-    /// addition to those returned by [`params_source`](crate::params_source).
-    pub fn source(&self, language: Language) -> Result<String, GpuError> {
-        self.kernel
-            .write(language, self.name, self.params_type)
-            .map_err(|err| GpuError::Framework(format!("failed to write {}: {err}", self.name)))
-    }
-
-    /// Return the type of elements in each input and the output.
-    pub(crate) fn dtypes(&self) -> Vec<DataType> {
-        let inputs = self.kernel.input_types().map(|ty| match ty {
+        let kernel = rten_tile::Kernel::record(|g| op.record(g));
+        let inputs = kernel.input_types().map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
             ElementType::I32 => DataType::Int32,
         });
-        inputs.chain([DataType::Float32]).collect()
+        let dtypes = inputs.chain([DataType::Float32]).collect();
+        let mut definitions = Vec::new();
+        K::Params::add_definitions(&mut definitions);
+        TileKernel {
+            id: KernelId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+            name: K::NAME,
+            description: format!("{op:?}"),
+            params_type: K::Params::NAME,
+            params_source: definitions.concat(),
+            split_rows: K::SPLIT_ROWS,
+            dtypes,
+            kernel,
+        }
+    }
+
+    /// Return a value which is different for each kernel and variant.
+    pub fn id(&self) -> KernelId {
+        self.id
+    }
+
+    /// Return the name of the function in the kernel's source.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Return true if using more threads for long rows is expected to be faster, because the
+    /// kernel reads them several times.
+    pub fn split_rows(&self) -> bool {
+        self.split_rows
+    }
+
+    /// Return the source of the kernel. See [`Language`] for the definitions it needs.
+    pub fn source(&self, language: Language) -> Result<String, GpuError> {
+        let kernel = self
+            .kernel
+            .write(language, self.name, self.params_type)
+            .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))?;
+        Ok(format!("{}{kernel}", self.params_source))
+    }
+
+    /// Return the type of elements in each input and the output.
+    pub(crate) fn dtypes(&self) -> &[DataType] {
+        &self.dtypes
+    }
+
+    /// Check that the kernel only accesses elements which are inside its buffers.
+    ///
+    /// This fails if the caller calculated the parameters incorrectly.
+    fn check_launch<P: Params>(
+        &self,
+        buffers: &[BufferSlice],
+        params: &P,
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        let launch_grid = match grid {
+            Grid::Elements(size) => LaunchGrid::Elements(size),
+            Grid::Rows { count, .. } => LaunchGrid::Rows(count),
+            Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
+        };
+        let buffer_lens = buffers.iter().map(|slice| {
+            let byte_len = slice.buffer.byte_len();
+            byte_len.saturating_sub(slice.byte_offset) / size_of::<f32>()
+        });
+        self.kernel
+            .check_launch(&ParamFields(params), buffer_lens, launch_grid)
+            .map_err(|err| GpuError::Framework(format!("invalid launch of {self:?}: {err}")))
     }
 }
 
-/// Return a variant of a kernel, or `None` if the kernel isn't written using rten-tile.
-pub fn tile_kernel(kernel: Kernel) -> Option<Arc<TileKernel>> {
-    static CACHE: LazyLock<Mutex<HashMap<Kernel, Arc<TileKernel>>>> = LazyLock::new(Mutex::default);
+/// Return the recorded kernel for an operation.
+pub(crate) fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
+    /// Contains a `HashMap<K, Arc<TileKernel>>` for each type of kernel.
+    type Cache = HashMap<TypeId, Box<dyn Any + Send>>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
     let mut cache = CACHE.lock().unwrap();
-    if let Some(recorded) = cache.get(&kernel) {
-        return Some(recorded.clone());
+    let variants = cache
+        .entry(TypeId::of::<K>())
+        .or_insert_with(|| Box::new(HashMap::<K, Arc<TileKernel>>::new()))
+        .downcast_mut::<HashMap<K, Arc<TileKernel>>>()
+        .expect("entry should have the type for its key");
+    if let Some(kernel) = variants.get(op) {
+        return kernel.clone();
     }
-    let recorded = Arc::new(record_kernel(kernel)?);
-    cache.insert(kernel, recorded.clone());
-    Some(recorded)
+    let kernel = Arc::new(TileKernel::record(op));
+    variants.insert(op.clone(), kernel.clone());
+    kernel
 }
 
-fn record_kernel(Kernel { name, variant }: Kernel) -> Option<TileKernel> {
-    let has_flag = |flag| variant & flag != 0;
-    // Some kernels apply an activation, which is in the bits after the kernel's flags.
-    let activation = || UnaryOp::ALL[(variant >> 8) as usize];
-    Some(match name {
-        "unary" => {
-            let op = UnaryOp::ALL[variant as usize];
-            TileKernel::new::<ElementwiseParams>(name, |g| elementwise::unary(g, op))
-        }
-        "binary" => {
-            let op = BinaryOp::ALL[(variant & 0xff) as usize];
-            TileKernel::new::<ElementwiseParams>(name, |g| elementwise::binary(g, op, activation()))
-        }
-        "select" => TileKernel::new::<SelectParams>(name, elementwise::select),
-        "fill" => TileKernel::new::<FillParams>(name, elementwise::fill),
-        "gather" => TileKernel::new::<GatherParams>(name, elementwise::gather),
-        "reduce" => {
-            let op = ReduceOp::ALL[variant as usize];
-            TileKernel::new::<ReduceParams>(name, |g| rows::reduce(g, op))
-        }
-        "layer_norm" => {
-            let op = LayerNormOp::from_code(variant);
-            TileKernel::new::<LayerNormParams>(name, |g| rows::layer_norm(g, op))
-        }
-        "softmax" => {
-            let op = SoftmaxOp::from_code(variant);
-            TileKernel::new::<SoftmaxParams>(name, |g| rows::softmax(g, op))
-        }
-        "matmul_tiles" => {
-            let op = MatMulOp::from_code(variant);
-            TileKernel::new::<TileMatMulParams>(name, |g| matmul::matmul(g, op))
-        }
-        "matmul_output" => {
-            let bias = if has_flag(MATMUL_HAS_ROW_BIAS) {
-                BiasType::Rows
-            } else if has_flag(MATMUL_HAS_COLUMN_BIAS) {
-                BiasType::Columns
-            } else {
-                BiasType::None
-            };
-            TileKernel::new::<MatMulOutputParams>(name, |g| {
-                matmul::matmul_output(g, bias, has_flag(MATMUL_HAS_ADDEND), activation())
-            })
-        }
-        "gru_step" => TileKernel::new::<GruParams>(name, |g| {
-            gru::gru_step(g, has_flag(GRU_HAS_BIAS));
-        }),
-        "im2col" => TileKernel::new::<WindowParams>(name, images::im2col),
-        "col2im" => TileKernel::new::<WindowParams>(name, |g| {
-            images::col2im(g, has_flag(COL2IM_HAS_BIAS));
-        }),
-        "pool" => {
-            let op = PoolOp::ALL[variant as usize];
-            TileKernel::new::<WindowParams>(name, |g| images::pool(g, op))
-        }
-        "conv_depthwise" => {
-            let size = (variant & 0xf) as usize;
-            let size = (size > 0).then_some(size);
-            TileKernel::new::<WindowParams>(name, |g| {
-                images::conv_depthwise(g, size, has_flag(DEPTHWISE_HAS_BIAS), activation())
-            })
-        }
-        "resize_linear" => TileKernel::new::<ResizeParams>(name, images::resize_linear),
-        "grid_sample" => TileKernel::new::<GridSampleParams>(name, images::grid_sample),
-        "winograd_weights" => {
-            TileKernel::new::<WinogradParams>(name, winograd::transform_weights_kernel)
-        }
-        "winograd_input" => {
-            TileKernel::new::<WinogradParams>(name, winograd::transform_input_kernel)
-        }
-        "winograd_output" => TileKernel::new::<WinogradParams>(name, |g| {
-            let has_bias = has_flag(WINOGRAD_HAS_BIAS);
-            let has_addend = has_flag(WINOGRAD_HAS_ADDEND);
-            winograd::transform_output_kernel(g, has_bias, has_addend, activation());
-        }),
-        _ => return None,
-    })
+impl dyn Commands + '_ {
+    /// Record a command to run a kernel. This does nothing if the grid is empty.
+    ///
+    /// `buffers` contains the inputs followed by the output. Fails if the kernel would access
+    /// elements outside of them.
+    ///
+    /// # Safety
+    ///
+    /// The requirements for using the buffers at the same time as other commands, and for their
+    /// types, are the same as for [`Commands::dispatch`].
+    pub(crate) unsafe fn dispatch_op<K: TileOp>(
+        &mut self,
+        op: &K,
+        buffers: &[BufferSlice],
+        params: &K::Params,
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        let kernel = tile_kernel(op);
+        // `check_launch` ignores extra buffers.
+        assert_eq!(buffers.len(), kernel.dtypes.len());
+        kernel.check_launch(buffers, params, grid)?;
+        // Safety: The parameters have the type that the kernel uses, and accesses were checked.
+        // The caller ensures that the buffers can be used.
+        unsafe { self.dispatch(&kernel, buffers, params.as_bytes(), grid) }
+    }
 }
 
-/// Return all variants of the kernels that are written using rten-tile.
-#[cfg(feature = "testing")]
-pub fn tile_kernel_variants() -> Vec<Kernel> {
-    let unary = UnaryOp::ALL.map(|op| ("unary", op.code()));
-    let binary = BinaryOp::ALL.into_iter().flat_map(|op| {
-        UnaryOp::ALL.map(|activation| ("binary", op.code() | (activation.code() << 8)))
-    });
-    let reduce = ReduceOp::ALL.map(|op| ("reduce", op.code()));
-    let layer_norm = (0..16).map(|code| ("layer_norm", code));
-    let softmax = SoftmaxOp::all().map(|op| ("softmax", op.code()));
-    let matmul = MatMulOp::all().map(|op| ("matmul_tiles", op.code()));
-    let single = [
-        "select",
-        "fill",
-        "gather",
-        "im2col",
-        "resize_linear",
-        "grid_sample",
-        "winograd_weights",
-        "winograd_input",
-    ]
-    .map(|name| (name, 0));
-    let with_flags = [("gru_step", 2), ("col2im", 2), ("pool", 3)];
-    let with_flags = (with_flags.into_iter()).flat_map(|(name, n)| (0..n).map(move |i| (name, i)));
-    // Kernels which support activations, with the number of values of the other bits.
-    let with_activation = [
-        ("matmul_output", 8),
-        ("conv_depthwise", 32),
-        ("winograd_output", 4),
-    ];
-    let with_activation = with_activation.into_iter().flat_map(|(name, n)| {
-        let is_valid = move |i: &i32| {
-            name != "conv_depthwise" || (i & 0xf) as usize <= DEPTHWISE_MAX_TILED_KERNEL
-        };
-        let without_activation = (0..n).filter(is_valid);
-        (without_activation.chain(UnaryOp::ALL.map(|op| op.code() << 8))).map(move |i| (name, i))
-    });
-    (unary
-        .into_iter()
-        .chain(binary)
-        .chain(reduce)
-        .chain(layer_norm)
-        .chain(softmax)
-        .chain(matmul)
-        .chain(single)
-        .chain(with_flags)
-        .chain(with_activation))
-    .map(|(name, variant)| Kernel { name, variant })
-    .collect()
+/// Return all combinations of values for some flags.
+#[cfg(any(test, feature = "testing"))]
+fn all_flags<const N: usize>() -> impl Iterator<Item = [bool; N]> {
+    (0..1 << N).map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
 }
 
 /// Looks up fields of a kernel's parameters.
@@ -226,40 +234,16 @@ impl<P: Params> rten_tile::Params for ParamFields<'_, P> {
     }
 }
 
-/// Check that a kernel only accesses elements which are inside its buffers.
-///
-/// This fails if the caller calculated the parameters incorrectly.
-pub(crate) fn check_launch<P: Params>(
-    kernel: Kernel,
-    buffers: &[BufferSlice],
-    params: &P,
-    grid: Grid,
-) -> Result<(), GpuError> {
-    let tile_kernel = tile_kernel(kernel).expect("kernel should be defined");
-    let launch_grid = match grid {
-        Grid::Elements(size) => LaunchGrid::Elements(size),
-        Grid::Rows { count, .. } => LaunchGrid::Rows(count),
-        Grid::Tiles { count, .. } => LaunchGrid::Tiles(count),
-    };
-    let buffer_lens = buffers.iter().map(|slice| {
-        let byte_len = slice.buffer.byte_len();
-        byte_len.saturating_sub(slice.byte_offset) / size_of::<f32>()
-    });
-    tile_kernel
-        .kernel
-        .check_launch(&ParamFields(params), buffer_lens, launch_grid)
-        .map_err(|err| {
-            GpuError::Framework(format!("invalid launch of {} kernel: {err}", kernel.name))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use rten_tile::{Param, Params};
 
-    use super::{ParamFields, check_launch, tile_kernel};
-    use crate::device::{Buffer, BufferSlice, Grid, Kernel};
-    use crate::interface::{ElementwiseParams, ReduceParams};
+    use super::{
+        ElementwiseParams, ParamFields, Reduce, ReduceParams, TileKernel, Unary, tile_kernel,
+    };
+    use crate::device::{Buffer, BufferSlice, Grid};
+    use crate::elementwise::{UnaryFn, UnaryOp};
+    use crate::kernels::ReduceOp;
 
     #[test]
     fn test_param_fields() {
@@ -320,26 +304,26 @@ mod tests {
                 buffer: &TestBuffer,
                 byte_offset,
             };
-            let kernel = Kernel {
-                name: "reduce",
-                variant: 0,
-            };
+            let kernel = TileKernel::record(&Reduce { op: ReduceOp::Sum });
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
             };
             let buffers = [slice(byte_offset), slice(0)];
-            let result = check_launch(kernel, &buffers, &ReduceParams { row_len }, grid);
+            let result = kernel.check_launch(&buffers, &ReduceParams { row_len }, grid);
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }
 
     #[test]
-    fn test_other_kernels() {
-        let kernel = Kernel {
-            name: "attention",
-            variant: 0,
-        };
-        assert!(tile_kernel(kernel).is_none());
+    fn test_tile_kernel() {
+        let unary = |op| tile_kernel(&Unary { op: UnaryFn(op) }).id();
+        let clip = |max| UnaryOp::Clip { min: 0., max };
+        assert_eq!(unary(clip(1.)), unary(clip(2.)));
+        assert_ne!(unary(clip(1.)), unary(UnaryOp::Relu));
+
+        // Types of kernel with equal fields are different.
+        let sum = tile_kernel(&Reduce { op: ReduceOp::Sum });
+        assert_ne!(sum.id(), unary(UnaryOp::Identity));
     }
 }
