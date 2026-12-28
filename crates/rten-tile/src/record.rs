@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
 use crate::ir::{
-    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Literal, Loads, Loop, LoopBody, MatMul,
-    Matrices, Op, Param, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
+    Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Literal, Loads, Loop, LoopBody,
+    MatMul, Matrices, Op, Param, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
 };
 use crate::size::Size;
 
@@ -66,22 +66,22 @@ pub struct Recorder {
     values: RefCell<Vec<Value>>,
     inputs: RefCell<Vec<Buffer>>,
     output: RefCell<Option<Buffer>>,
-    pub(crate) loops: RefCell<Vec<Loop>>,
+    loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
-    pub(crate) grid: RefCell<Option<Vec<Size>>>,
-    pub(crate) splits: RefCell<Vec<Split>>,
-    pub(crate) matrices: RefCell<Option<Matrices>>,
-    pub(crate) matmul: RefCell<Option<MatMul>>,
-    pub(crate) scores: RefCell<Option<MatMul>>,
+    grid: RefCell<Option<Vec<Size>>>,
+    splits: RefCell<Vec<Split>>,
+    matrices: RefCell<Option<Matrices>>,
+    matmul: RefCell<Option<MatMul>>,
+    scores: RefCell<Option<MatMul>>,
 
     /// What each workgroup computes.
     kind: Cell<Option<Kind>>,
 
     /// The loop which is being recorded.
-    pub(crate) current_loop: Cell<Option<usize>>,
+    current_loop: Cell<Option<usize>>,
 
     /// The values stored by the current loop.
-    pub(crate) stored: RefCell<Vec<StoreValue>>,
+    stored: RefCell<Vec<StoreValue>>,
 }
 
 impl Kernel {
@@ -145,6 +145,99 @@ impl Recorder {
         );
     }
 
+    /// Set the matrices that the kernel computes. Panics if there already are some.
+    pub(crate) fn set_matrices(&self, matrices: Matrices) {
+        let previous = self.matrices.replace(Some(matrices));
+        assert!(previous.is_none(), "kernels can only compute one matrix");
+    }
+
+    /// Return the shape of the batch of matrices that the kernel computes, innermost dimension
+    /// first.
+    ///
+    /// Panics if the kernel doesn't compute matrices.
+    pub(crate) fn batch_shape(&self) -> Vec<Param> {
+        let matrices = self.matrices.borrow();
+        let matrices = matrices.as_ref().expect("kernel should compute matrices");
+        matrices.batch_shape.clone()
+    }
+
+    /// Set the matrix multiplication that computes the output.
+    ///
+    /// Panics if there already is one, or if the kernel computes scores which it doesn't use.
+    pub(crate) fn set_matmul(&self, matmul: MatMul) {
+        let is_softmax = matches!(
+            self.loops.borrow()[matmul.left].body,
+            LoopBody::Softmax { .. }
+        );
+        assert!(
+            is_softmax || self.scores.borrow().is_none(),
+            "scores can only be used by a softmax"
+        );
+        let previous = self.matmul.replace(Some(matmul));
+        assert!(
+            previous.is_none(),
+            "kernels can only have one matrix multiplication"
+        );
+    }
+
+    /// Set the matrix multiplication that computes scores for a softmax. Panics if there already
+    /// is one.
+    pub(crate) fn set_scores(&self, matmul: MatMul) {
+        let previous = self.scores.replace(Some(matmul));
+        assert!(previous.is_none(), "kernels can only compute scores once");
+    }
+
+    /// Record that a dimension of the grid contains part of several dimensions, and return the
+    /// index of the split.
+    pub(crate) fn add_split(&self, split: Split) -> usize {
+        let mut splits = self.splits.borrow_mut();
+        splits.push(split);
+        splits.len() - 1
+    }
+
+    /// Return the split with a given index.
+    pub(crate) fn split(&self, index: usize) -> Split {
+        self.splits.borrow()[index].clone()
+    }
+
+    /// Check that an output uses each dimension of the grid, unless its size is one.
+    ///
+    /// `used` contains the coordinates that determine where elements are stored.
+    pub(crate) fn check_covers_grid(&self, used: &[Coord]) {
+        let grid = self.grid.borrow();
+        let splits = self.splits.borrow();
+        for (dim, size) in grid.iter().flatten().enumerate() {
+            let is_split = splits.iter().enumerate().any(|(index, split)| {
+                let mut parts = 0..=split.shape.len();
+                split.dim == dim
+                    && parts.all(|part| used.contains(&Coord::Part { split: index, part }))
+            });
+            assert!(
+                size.as_constant() == Some(1) || used.contains(&Coord::Grid(dim)) || is_split,
+                "output doesn't use dimension {dim} of the grid"
+            );
+        }
+    }
+
+    /// Return the loop with a given index, if it has been recorded.
+    pub(crate) fn loop_info(&self, index: usize) -> Option<Loop> {
+        self.loops.borrow().get(index).cloned()
+    }
+
+    /// Check that code inside a loop is being recorded.
+    pub(crate) fn check_in_loop(&self) {
+        assert!(
+            self.current_loop.get().is_some(),
+            "tiles can only be used inside loops"
+        );
+    }
+
+    /// Store a value in the output for each iteration of the current loop.
+    pub(crate) fn store(&self, value: StoreValue) {
+        self.check_scope(value.value);
+        self.stored.borrow_mut().push(value);
+    }
+
     /// Check that a value can be used by the code which is being recorded.
     pub(crate) fn check_scope(&self, id: ValueId) {
         let parent = self.values.borrow()[id].parent;
@@ -185,8 +278,8 @@ impl Recorder {
     }
 
     pub(crate) fn tile<T>(&self, op: Op) -> Tile<'_, T> {
+        self.check_in_loop();
         let parent = self.current_loop.get();
-        assert!(parent.is_some(), "tiles can only be used inside loops");
         Tile {
             recorder: self,
             id: self.push(op, parent),

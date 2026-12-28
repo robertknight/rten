@@ -46,13 +46,12 @@ impl Recorder {
             is_valid_size(layout.threads()) && layout.tile().into_iter().all(is_valid_size),
             "tile is empty or too large"
         );
-        let previous = self.matrices.borrow_mut().replace(Matrices {
+        self.set_matrices(Matrices {
             rows,
             cols,
             batch_shape: batch_shape.to_vec(),
             layout,
         });
-        assert!(previous.is_none(), "kernels can only compute one matrix");
         MatrixGrid {
             recorder: self,
             rows,
@@ -138,14 +137,13 @@ impl<'r> MatrixGrid<'r> {
     /// Return the index of the first element of an input that the workgroup's matrix uses, and
     /// the sizes and strides of batch dimensions.
     fn batch_start(self, strides: &[Param]) -> (Scalar<'r, u32>, Vec<[Param; 2]>) {
-        let matrices = self.recorder.matrices.borrow();
-        let batch_shape = &matrices.as_ref().unwrap().batch_shape;
+        let batch_shape = self.recorder.batch_shape();
         assert_eq!(
             batch_shape.len(),
             strides.len(),
             "batch shape and strides have different lengths"
         );
-        let batch = zip_dims(batch_shape, strides);
+        let batch = zip_dims(&batch_shape, strides);
         (self.recorder.outer_start(self.index(), &batch), batch)
     }
 
@@ -292,37 +290,20 @@ impl<'r> DepthSteps<'r> {
     pub fn sum(self, f: impl FnOnce(DepthStep<'r>) -> StepProduct) -> Product<'r> {
         let recorder = self.grid.recorder;
         let product = f(DepthStep(self));
-        let matmul = self.matmul(product);
-        let is_softmax = {
-            let loops = recorder.loops.borrow();
-            matches!(loops[matmul.left].body, LoopBody::Softmax { .. })
-        };
-        assert!(
-            is_softmax || recorder.scores.borrow().is_none(),
-            "scores can only be used by a softmax"
-        );
-        let previous = recorder.matmul.borrow_mut().replace(matmul);
-        assert!(
-            previous.is_none(),
-            "kernels can only have one matrix multiplication"
-        );
+        recorder.set_matmul(self.matmul(product));
         Product { recorder }
     }
 
     /// Return the matrix multiplication for a product.
     fn matmul(self, StepProduct { left, right }: StepProduct) -> MatMul {
-        let loops = self.grid.recorder.loops.borrow();
-        for (index, axes) in [
-            (left.index, [Axis::Row, self.axis]),
-            (right.index, [self.axis, self.cols]),
-        ] {
-            assert_eq!(
-                loops.get(index).map(|info| info.extent),
-                Some(Extent::Operand(axes)),
-                "operand was not created by this step"
-            );
-        }
-        let is_softmax = matches!(loops[left.index].body, LoopBody::Softmax { .. });
+        let operand = |index, axes| {
+            (self.grid.recorder.loop_info(index))
+                .filter(|info| info.extent == Extent::Operand(axes))
+                .expect("operand was not created by this step")
+        };
+        let left_loop = operand(left.index, [Axis::Row, self.axis]);
+        operand(right.index, [self.axis, self.cols]);
+        let is_softmax = matches!(left_loop.body, LoopBody::Softmax { .. });
         let is_supported = match self.grid.layout {
             // The scores for each step must have the same size as a tile.
             MatrixLayout::Threads { tile, .. } if is_softmax => self.size == tile[1],
@@ -404,8 +385,7 @@ impl<'r> DepthStep<'r> {
             size: depth_step,
         };
         let matmul = steps.matmul(f(DepthStep(steps)));
-        let previous = grid.recorder.scores.borrow_mut().replace(matmul);
-        assert!(previous.is_none(), "kernels can only compute scores once");
+        grid.recorder.set_scores(matmul);
         Scores {
             recorder: grid.recorder,
             axis,

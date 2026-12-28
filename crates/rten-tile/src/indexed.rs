@@ -27,9 +27,7 @@ impl<'r, const N: usize> Grid<'r, N> {
         shape: [Param; M],
     ) -> ([Coord; M], Coord) {
         assert!(dim < N, "grid doesn't have dimension {dim}");
-        let mut splits = self.recorder.splits.borrow_mut();
-        let split = splits.len();
-        splits.push(Split {
+        let split = self.recorder.add_split(Split {
             dim,
             first,
             shape: shape.to_vec(),
@@ -79,19 +77,7 @@ impl<'r, const N: usize> Grid<'r, N> {
         let used: Vec<_> = (outer.iter().map(|(coord, _)| *coord))
             .chain(block.iter().filter_map(|dim| dim.coord))
             .collect();
-        let grid = self.recorder.grid.borrow();
-        let splits = self.recorder.splits.borrow();
-        for (dim, size) in grid.iter().flatten().enumerate() {
-            let is_split = splits.iter().enumerate().any(|(index, split)| {
-                let mut parts = 0..=split.shape.len();
-                split.dim == dim
-                    && parts.all(|part| used.contains(&Coord::Part { split: index, part }))
-            });
-            assert!(
-                size.as_constant() == Some(1) || used.contains(&Coord::Grid(dim)) || is_split,
-                "output doesn't use dimension {dim} of the grid"
-            );
-        }
+        self.recorder.check_covers_grid(&used);
         let access = Access::Block {
             outer: known_strides(outer),
             block: block.to_vec(),
@@ -154,7 +140,7 @@ impl Coord {
                 r.tile(Op::Position(dim))
             }
             Coord::Part { split, part } => {
-                let Split { dim, first, shape } = r.splits.borrow()[split].clone();
+                let Split { dim, first, shape } = r.split(split);
                 let mut index = Coord::Grid(dim).position(r) + r.size_value(first);
                 for size in &shape[..part] {
                     index = index / r.size_value(*size);
@@ -285,7 +271,6 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
                 rest /= lens[dim];
             }
             let value = f(position);
-            r.check_scope(value.id);
 
             let mut is_inside: Option<Tile<bool>> = None;
             let dims = std::iter::zip(position, self.block).map(|(offset, dim)| {
@@ -300,7 +285,7 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
             });
             let dims: Vec<_> = dims.collect();
             let index = element_index(r, &self.outer, dims).id;
-            r.stored.borrow_mut().push(StoreValue {
+            r.store(StoreValue {
                 index: Some(index),
                 condition: is_inside.map(|is_inside| is_inside.id),
                 value: value.id,
@@ -339,10 +324,7 @@ impl Recorder {
         count: impl IntoTile<'r, u32>,
         f: impl FnOnce(Tile<'r, u32>) -> Tile<'r, f32>,
     ) -> Tile<'r, f32> {
-        assert!(
-            self.current_loop.get().is_some(),
-            "tiles can only be used inside loops"
-        );
+        self.check_in_loop();
         let count = count.into_tile(self).id;
         self.check_scope(count);
         let index = self.record_nested(Extent::Range(count), |index| {
