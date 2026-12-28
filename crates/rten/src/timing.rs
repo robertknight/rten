@@ -471,6 +471,12 @@ impl<'a> Profiler<'a> {
         self.records.push(record);
     }
 
+    /// Return the records which have been added.
+    #[cfg(test)]
+    pub fn records(&self) -> &[TimingRecord<'a>] {
+        &self.records
+    }
+
     /// Update memory allocation metrics.
     pub fn add_pool_metrics(&mut self, allocs: usize, hits: usize) {
         self.pool_allocs += allocs;

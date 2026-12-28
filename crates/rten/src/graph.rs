@@ -15,16 +15,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use smallvec::SmallVec;
 
+use crate::accel::{Accelerator, RunOpError};
 use crate::buffer_pool::BufferPool;
 use crate::env::env_flag;
-use crate::operator::{
-    InPlaceInputs, InputList, OpRunContext, Operator, OutputList, PrepackedInput,
-};
+use crate::operator::{InPlaceInputs, InputList, OpRunContext, Operator, PrepackedInput};
 use crate::random_seed::RandomSeed;
 use crate::threading;
 use crate::timing::{Instant, ProfileFormat, Profiler, TimingFilter, TimingRecord, TimingSort};
 use crate::value::{Value, ValueMeta, ValueOrView, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
+
+mod accelerator_session;
+use accelerator_session::AcceleratorSession;
 
 #[cfg(test)]
 pub mod builder;
@@ -297,6 +299,9 @@ pub struct Graph {
 
     /// IDs of nodes that represent values captured from the parent scope.
     captures: Vec<NodeId>,
+
+    /// Runs some of the operators in the graph.
+    accelerator: Option<Arc<dyn Accelerator>>,
 }
 
 impl Graph {
@@ -316,8 +321,18 @@ impl Graph {
             input_ids: Vec::new(),
             output_ids: Vec::new(),
             captures: Vec::new(),
+            accelerator: None,
             node_id_from_name: HashMap::with_capacity(n_nodes),
         }
+    }
+
+    /// Set the accelerator which runs supported operators.
+    ///
+    /// The accelerator must have been created for this graph, and the graph must
+    /// not be modified afterwards.
+    #[allow(unused)] // Unused if no accelerators are enabled
+    pub fn set_accelerator(&mut self, accelerator: Option<Arc<dyn Accelerator>>) {
+        self.accelerator = accelerator;
     }
 
     /// Set which nodes are the default inputs for this graph.
@@ -1077,15 +1092,47 @@ impl Graph {
         // still come from the system allocator.
         let use_pool = env_flag("RTEN_USE_POOL", true);
 
-        // Execute the plan
-        let mut op_start = Instant::now();
+        let mut accelerator = AcceleratorSession::start(self, opts, profiler.is_some())?;
 
+        // Execute the plan
         for (step, &op_node_id) in plan.iter().enumerate() {
             let Some(Node::Operator(op_node)) = self.nodes.get(&op_node_id) else {
                 return Err(
                     RunErrorImpl::PlanningError("operator node not found".to_string()).into(),
                 );
             };
+
+            if let Some(accelerator) = &mut accelerator {
+                let host_value = |id: NodeId| {
+                    get_value_from_constant_or_input(id)
+                        .or_else(|| temp_values.get(id).map(|value| value.as_view()))
+                        .or_else(|| get_value_from_capture(&self.nodes, captures.as_ref(), id))
+                };
+                let is_last_use = |id: NodeId| temp_value_refcount.count(id) == 1;
+                match accelerator.run_op(step, op_node_id, op_node, &host_value, &is_last_use, pool)
+                {
+                    Ok(()) => {
+                        self.release_inputs(
+                            op_node,
+                            &mut temp_value_refcount,
+                            &mut temp_values,
+                            Some(accelerator),
+                            use_pool.then_some(pool),
+                        );
+                        continue;
+                    }
+                    Err(RunOpError::Unsupported(_) | RunOpError::NotWorthwhile) => {
+                        let values = accelerator.read_inputs(op_node, &host_value, pool)?;
+                        temp_values.extend(values.into_iter());
+                    }
+                    Err(RunOpError::Failed(err)) => {
+                        return Err(RunError::accelerator_error(Some(op_node), err));
+                    }
+                }
+            }
+
+            // Reading the time is relatively expensive for small operators.
+            let op_start = (profiler.is_some() || opts.verbose).then(Instant::now);
 
             // Choose the inputs that we'll try to modify in-place to avoid
             // allocating new buffers for the outputs.
@@ -1201,7 +1248,11 @@ impl Graph {
                 }
 
                 if let Some(node_id) = node_id {
-                    if let Some(value) = get_value_from_constant_or_input(*node_id) {
+                    if let Some(accelerator) = &accelerator
+                        && let Some(value) = accelerator.shape_only_input(op_node, *node_id)
+                    {
+                        op_inputs.push(Some(value));
+                    } else if let Some(value) = get_value_from_constant_or_input(*node_id) {
                         op_inputs.push(Some(value));
                     } else if let Some(value) = temp_values.get(*node_id) {
                         op_inputs.push(Some(value.as_view()));
@@ -1319,9 +1370,16 @@ impl Graph {
             // Print verbose logs if enabled. This is done before checking the
             // op's result, so logs will contain details of the failed operation
             // in the event of an error.
-            if opts.verbose {
+            if opts.verbose
+                && let Some(op_start) = op_start
+            {
                 let op_duration = Instant::now() - op_start;
-                self.print_op_timing(step, op_node, &op_result, op_duration, &input_meta);
+                let output_shapes: Vec<Vec<usize>> = op_result
+                    .iter()
+                    .flatten()
+                    .map(|output| output.shape().to_vec())
+                    .collect();
+                self.print_op_timing(step, op_node, &output_shapes, op_duration, &input_meta);
             }
 
             // Extract outputs or fail if an error occurred.
@@ -1363,20 +1421,16 @@ impl Graph {
             );
 
             // Remove temporary values that are no longer needed
-            for node_id in self.operator_dependencies(op_node) {
-                let rc = temp_value_refcount.dec(node_id);
-                if rc == Some(0)
-                    && use_pool
-                    && let Some(tensor) = temp_values.remove(node_id)
-                {
-                    tensor.add_to_pool(pool)
-                }
-            }
+            self.release_inputs(
+                op_node,
+                &mut temp_value_refcount,
+                &mut temp_values,
+                accelerator.as_mut(),
+                use_pool.then_some(pool),
+            );
 
-            if let Some(profiler) = &mut profiler {
-                let op_end = Instant::now();
-                let op_duration = op_end - op_start;
-                op_start = op_end;
+            if let (Some(profiler), Some(op_start)) = (&mut profiler, op_start) {
+                let op_duration = Instant::now() - op_start;
 
                 // Skip control flow ops to avoid double-counting the time from
                 // ops inside the subgraph.
@@ -1389,6 +1443,19 @@ impl Graph {
                     });
                 }
             }
+        }
+
+        if let Some(accelerator) = accelerator {
+            let ids: Vec<NodeId> = outputs
+                .iter()
+                .copied()
+                .filter(|id| {
+                    temp_values.get(*id).is_none()
+                        && get_value_from_constant_or_input(*id).is_none()
+                })
+                .collect();
+            let values = accelerator.finish(&ids, pool, profiler.as_deref_mut())?;
+            temp_values.extend(values.into_iter());
         }
 
         // Record memory allocation metrics
@@ -1437,12 +1504,39 @@ impl Graph {
         Ok(result)
     }
 
+    /// Remove an operator's inputs if they are not needed by later operators.
+    ///
+    /// Values in CPU memory are only removed if there is a `pool` to add their
+    /// buffers to.
+    fn release_inputs(
+        &self,
+        op_node: &OperatorNode,
+        refcounts: &mut NodeRefCount,
+        temp_values: &mut ValueMap,
+        mut accelerator: Option<&mut AcceleratorSession>,
+        pool: Option<&BufferPool>,
+    ) {
+        for node_id in self.operator_dependencies(op_node) {
+            if refcounts.dec(node_id) != Some(0) {
+                continue;
+            }
+            if let Some(accelerator) = &mut accelerator {
+                accelerator.remove(node_id);
+            }
+            if let Some(pool) = pool
+                && let Some(value) = temp_values.remove(node_id)
+            {
+                value.add_to_pool(pool);
+            }
+        }
+    }
+
     /// Print detailed information about an operation just after it has run.
     fn print_op_timing(
         &self,
         step: usize,
         op_node: &OperatorNode,
-        op_result: &Result<OutputList, RunError>,
+        output_shapes: &[Vec<usize>],
         op_duration: Duration,
         input_meta: &[(Option<NodeId>, Option<ValueMeta>)],
     ) {
@@ -1464,11 +1558,9 @@ impl Graph {
             }
         }
 
-        if let Ok(outputs) = op_result.as_ref() {
-            for (index, (id, output)) in op_node.output_ids().iter().zip(outputs).enumerate() {
-                let name = id.map(|id| self.node_name(id)).unwrap_or(String::new());
-                println!("  output {}: {} ({:?})", index, name, output.shape());
-            }
+        for (index, (id, shape)) in op_node.output_ids().iter().zip(output_shapes).enumerate() {
+            let name = id.map(|id| self.node_name(id)).unwrap_or(String::new());
+            println!("  output {}: {} ({:?})", index, name, shape);
         }
 
         println!("  time: {:.3}ms", op_duration.as_secs_f64() * 1000.0);

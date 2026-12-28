@@ -169,6 +169,7 @@
 #[allow(unused)] // Docs only
 use rten_tensor::{NdTensor, Tensor};
 
+mod accel;
 mod buffer_pool;
 mod constant_storage;
 mod env;

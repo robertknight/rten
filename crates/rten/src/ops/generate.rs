@@ -314,6 +314,10 @@ impl Operator for EyeLike {
         Some(1)
     }
 
+    fn uses_only_shape(&self) -> bool {
+        true
+    }
+
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let input = ctx.inputs().require(0)?;
         let ValueType::Tensor(input_dtype) = input.dtype() else {

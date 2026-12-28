@@ -26,6 +26,8 @@ use crate::timing::Profiler;
 use crate::value::{DataType, Value, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
 
+mod accelerator;
+
 #[derive(Clone, Debug, Default)]
 struct Metrics {
     run_count: u32,

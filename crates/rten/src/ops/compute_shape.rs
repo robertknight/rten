@@ -47,6 +47,10 @@ impl Operator for ComputeShape {
         None
     }
 
+    fn uses_only_shape(&self) -> bool {
+        true
+    }
+
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
 

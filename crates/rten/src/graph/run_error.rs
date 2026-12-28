@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+use crate::accel::AcceleratorError;
+use crate::graph::OperatorNode;
 use crate::operator::{OpError, OpRunContext};
 use crate::value::ValueMeta;
 
@@ -70,6 +72,19 @@ impl RunError {
         .into()
     }
 
+    /// Create an error for a failure of an accelerator, which was reported when
+    /// starting to run `op_node` if that is set.
+    pub(crate) fn accelerator_error(
+        op_node: Option<&OperatorNode>,
+        error: AcceleratorError,
+    ) -> Self {
+        RunErrorImpl::AcceleratorError {
+            name: op_node.map(|op_node| op_node.name().unwrap_or_default().to_string()),
+            error,
+        }
+        .into()
+    }
+
     pub(crate) fn subgraph_error(name: Option<&str>, error: Self) -> Self {
         RunErrorImpl::SubgraphError {
             name: name.unwrap_or_default().to_string(),
@@ -106,6 +121,11 @@ pub enum RunErrorKind {
     PlanningError,
     /// An error occurred when running an operator.
     OperatorError,
+    /// An accelerator, such as a GPU, failed while running the model.
+    ///
+    /// For example, it ran out of memory. This is not used for operators that the
+    /// accelerator doesn't support, which are run on the CPU instead.
+    AcceleratorError,
 }
 
 /// Internal implementation of [`RunError`].
@@ -153,6 +173,15 @@ pub(crate) enum RunErrorImpl {
         error: String,
     },
 
+    /// Running part of the graph on an accelerator failed.
+    AcceleratorError {
+        /// Name of the operator node, or `None` if the error was not reported while
+        /// starting to run an operator.
+        name: Option<String>,
+
+        error: AcceleratorError,
+    },
+
     /// An error occurred while running a subgraph.
     SubgraphError {
         /// Name of the operator which ran the subgraph.
@@ -172,6 +201,7 @@ impl RunErrorImpl {
             Self::InvalidInput { .. } => Kind::InvalidInput,
             Self::PlanningError(_) => Kind::PlanningError,
             Self::OperatorError { .. } | Self::OutputMismatch { .. } => Kind::OperatorError,
+            Self::AcceleratorError { .. } => Kind::AcceleratorError,
             Self::SubgraphError { error, .. } => error.kind(),
         }
     }
@@ -184,6 +214,7 @@ impl RunErrorImpl {
             Self::PlanningError(_) => [None].into(),
             Self::OperatorError { name, .. } => [Some(name.as_str())].into(),
             Self::OutputMismatch { name, .. } => [Some(name.as_str())].into(),
+            Self::AcceleratorError { name, .. } => [name.as_deref()].into(),
             Self::SubgraphError { name, error } => {
                 let mut path = vec![Some(name.as_str())];
                 path.extend(error.node_path());
@@ -222,6 +253,15 @@ impl Display for RunErrorImpl {
             }
             Self::OutputMismatch { name, error } => {
                 write!(f, "operator \"{}\" output mismatch: {}", name, error)
+            }
+            Self::AcceleratorError {
+                name: Some(name),
+                error,
+            } => {
+                write!(f, "operator \"{}\" failed on accelerator: {}", name, error)
+            }
+            Self::AcceleratorError { name: None, error } => {
+                write!(f, "accelerator error: {}", error)
             }
             Self::SubgraphError { name, error } => {
                 write!(f, "operator \"{}\" subgraph error: {}", name, error)
