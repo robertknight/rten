@@ -1,6 +1,6 @@
 //! Operations which can be combined with the one that follows them.
 
-use rten_gpu::{Encoder, GpuError, Grid, Tensor};
+use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
@@ -259,7 +259,9 @@ impl PendingOp {
                 };
                 // Safety: Each group of threads reads elements of one row before it
                 // overwrites them.
-                unsafe { enc.dispatch_in_place(op, inputs, out, softmax_params, *grid) }
+                unsafe {
+                    enc.dispatch_in_place(&KernelCall::new(op, inputs, softmax_params), out, *grid)
+                }
             }
             Computation::Attention {
                 q,
@@ -295,7 +297,11 @@ impl PendingOp {
                     op: *op,
                     activation: UnaryFn(activation),
                 };
-                enc.dispatch(&binary, BinaryInputs { a, b }, out, &params, *grid)
+                enc.dispatch(
+                    &KernelCall::new(&binary, BinaryInputs { a, b }, &params),
+                    out,
+                    *grid,
+                )
             }
             Computation::Conv {
                 input,
@@ -341,7 +347,7 @@ impl PendingOp {
                     weights,
                     bias: bias.as_ref(),
                 };
-                enc.dispatch(&kernel, inputs, out, &params, *grid)
+                enc.dispatch(&KernelCall::new(&kernel, inputs, &params), out, *grid)
             }
             Computation::MatMul {
                 a,
@@ -384,10 +390,8 @@ impl PendingOp {
                 // Safety: Each thread reads and then writes one element of the output.
                 unsafe {
                     enc.dispatch_in_place(
-                        &add,
-                        BinaryInputs { a: out, b: mask },
+                        &KernelCall::new(&add, BinaryInputs { a: out, b: mask }, &params),
                         out,
-                        &params,
                         grid,
                     )
                 }

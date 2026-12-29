@@ -7,7 +7,9 @@ use std::mem::MaybeUninit;
 
 use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
 
-use crate::{BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, Tensor, TileOp};
+use crate::{
+    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, Tensor, TileOp,
+};
 
 /// Define a test for each function in this module.
 ///
@@ -144,10 +146,8 @@ fn scale(encoder: &mut Encoder, x: &Tensor, scale: f32) -> Result<Tensor, GpuErr
     let out = encoder.alloc(x.shape())?;
     let grid = Grid::Elements([x.len(), 1, 1]);
     encoder.dispatch(
-        &Scale,
-        UnaryInputs { a: x },
+        &KernelCall::new(&Scale, UnaryInputs { a: x }, &ScaleParams { scale }),
         &out,
-        &ScaleParams { scale },
         grid,
     )?;
     Ok(out)
@@ -161,10 +161,8 @@ fn sum_rows(encoder: &mut Encoder, x: &Tensor, out: &Tensor) -> Result<(), GpuEr
         row_len: row_len as u32,
     };
     encoder.dispatch(
-        &Sum,
-        UnaryInputs { a: x },
+        &KernelCall::new(&Sum, UnaryInputs { a: x }, &params),
         out,
-        &params,
         Grid::Rows { count, row_len },
     )
 }
@@ -225,15 +223,17 @@ pub fn test_dispatch_in_place(device: &dyn Device) {
     let params = ScaleParams { scale: 10. };
     let grid = Grid::Elements([3, 1, 1]);
     assert!(is_invalid(encoder.dispatch(
-        &ScaleAdd,
-        BinaryInputs { a: &y, b: &x },
+        &KernelCall::new(&ScaleAdd, BinaryInputs { a: &y, b: &x }, &params),
         &y,
-        &params,
         grid
     )));
     // Safety: Each thread reads and then writes one element.
     unsafe {
-        encoder.dispatch_in_place(&ScaleAdd, BinaryInputs { a: &y, b: &x }, &y, &params, grid)
+        encoder.dispatch_in_place(
+            &KernelCall::new(&ScaleAdd, BinaryInputs { a: &y, b: &x }, &params),
+            &y,
+            grid,
+        )
     }
     .unwrap();
     assert_eq!(read(&mut encoder, &y), [21., 42., 63.]);
@@ -247,7 +247,12 @@ pub fn test_empty_grids(device: &dyn Device) {
     for size in [[0, 1, 1], [2, 0, 1], [2, 1, 0], [0, 0, 0]] {
         let params = ScaleParams { scale: 5. };
         let grid = Grid::Elements(size);
-        (encoder.dispatch(&Scale, UnaryInputs { a: &x }, &out, &params, grid)).unwrap();
+        (encoder.dispatch(
+            &KernelCall::new(&Scale, UnaryInputs { a: &x }, &params),
+            &out,
+            grid,
+        ))
+        .unwrap();
     }
     let no_rows = encoder.tensor::<f32>(&[], &[0, 2]).unwrap();
     sum_rows(&mut encoder, &no_rows, &out).unwrap();
@@ -273,10 +278,8 @@ pub fn test_invalid_launches(device: &dyn Device) {
             row_len: 4,
         };
         encoder.dispatch(
-            &Sum,
-            UnaryInputs { a: input },
+            &KernelCall::new(&Sum, UnaryInputs { a: input }, &SumParams { row_len: 4 }),
             out,
-            &SumParams { row_len: 4 },
             grid,
         )
     };
@@ -304,10 +307,8 @@ pub fn test_invalid_launches(device: &dyn Device) {
     let grid = Grid::Elements([8, 1, 1]);
     let params = ScaleParams { scale: 1. };
     assert!(is_invalid(encoder.dispatch(
-        &Scale,
-        UnaryInputs { a: &input },
+        &KernelCall::new(&Scale, UnaryInputs { a: &input }, &params),
         &out,
-        &params,
         grid
     )));
 }
@@ -474,10 +475,12 @@ pub fn test_concurrent_encoders(device: &dyn Device) {
                         let params = ScaleParams { scale: 1. };
                         encoder
                             .dispatch(
-                                &ScaleAdd,
-                                BinaryInputs { a: &sum, b: &y },
+                                &KernelCall::new(
+                                    &ScaleAdd,
+                                    BinaryInputs { a: &sum, b: &y },
+                                    &params,
+                                ),
                                 &out,
-                                &params,
                                 grid,
                             )
                             .unwrap();

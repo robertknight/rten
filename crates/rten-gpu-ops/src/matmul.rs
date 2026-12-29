@@ -1,6 +1,8 @@
 //! Matrix multiplication.
 
-use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelFormat, Tensor};
+use rten_gpu::{
+    BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelCall, KernelFormat, Tensor,
+};
 use rten_tile::{Language, MatrixLayout};
 
 use crate::elementwise::{UnaryFn, UnaryOp};
@@ -248,7 +250,7 @@ fn finish_matmul(enc: &mut Encoder, op: &MatMul) -> Result<(), GpuError> {
         addend: op.addend,
     };
     // Safety: Each thread reads and then writes one element of the output.
-    unsafe { enc.dispatch_in_place(&kernel, inputs, op.out, &params, grid) }
+    unsafe { enc.dispatch_in_place(&KernelCall::new(&kernel, inputs, &params), op.out, grid) }
 }
 
 /// Return whether the elements of each column, and of each row, are contiguous.
@@ -282,10 +284,8 @@ fn matmul_with_tiles(
         addend: op.addend,
     };
     enc.dispatch(
-        &kernel,
-        inputs,
+        &KernelCall::new(&kernel, inputs, &params),
         op.out,
-        &params,
         matmul_grid(tile, &op.params),
     )
 }
@@ -353,5 +353,5 @@ pub(crate) fn attention(
         v: op.v,
         bias: op.bias,
     };
-    enc.dispatch(&kernel, inputs, op.out, params, grid)
+    enc.dispatch(&KernelCall::new(&kernel, inputs, params), op.out, grid)
 }

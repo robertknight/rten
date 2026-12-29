@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 
 use rten_gpu::{
-    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelFormat, Language, Tensor,
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelCall, KernelFormat,
+    Language, Tensor,
 };
 use rten_tile::NoInputs;
 
@@ -2202,7 +2203,11 @@ fn test_empty_outputs() {
     let out = encoder.alloc(&[4]).unwrap();
     let grid = Grid::Elements([4, 1, 1]);
     encoder
-        .dispatch(&Fill, NoInputs, &out, &FillParams { value: 5. }, grid)
+        .dispatch(
+            &KernelCall::new(&Fill, NoInputs, &FillParams { value: 5. }),
+            &out,
+            grid,
+        )
         .unwrap();
 
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {

@@ -1,7 +1,7 @@
 use rten_gpu::{
-    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, Tensor, TileOp,
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, KernelCall,
+    Tensor, TileOp,
 };
-use rten_tile::InputValues;
 
 use crate::elementwise::UnaryOp;
 use crate::matmul::MatMulOptions;
@@ -76,17 +76,27 @@ impl<'a> OpEncoder<'a> {
     }
 
     /// Record a kernel, after pending operations that it depends on. See [`Encoder::dispatch`].
-    pub(crate) fn dispatch<K: TileOp>(
+    pub(crate) fn dispatch<'t, K: TileOp>(
         &mut self,
-        op: &K,
-        inputs: InputTensors<K>,
+        op: &'t K,
+        inputs: InputTensors<'t, K>,
         output: &Tensor,
-        params: &K::Params,
+        params: &'t K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let tensors: Vec<&Tensor> = inputs.values().flatten().collect();
-        self.record_dependencies(&tensors, output)?;
-        self.encoder.dispatch(op, inputs, output, params, grid)
+        self.dispatch_call(&KernelCall::new(op, inputs, params), output, grid)
+    }
+
+    /// Implements [`dispatch`](Self::dispatch), without depending on the type of the kernel.
+    fn dispatch_call(
+        &mut self,
+        call: &KernelCall,
+        output: &Tensor,
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        let inputs: Vec<&Tensor> = call.inputs().collect();
+        self.record_dependencies(&inputs, output)?;
+        self.encoder.dispatch(call, output, grid)
     }
 
     /// Record an operation, but wait before passing it to the encoder if it could be

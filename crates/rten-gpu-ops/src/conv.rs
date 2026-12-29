@@ -1,6 +1,6 @@
 //! Convolutions.
 
-use rten_gpu::{Encoder, GpuError, Grid, Tensor};
+use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::kernels::to_u32;
@@ -139,7 +139,11 @@ fn conv_direct(enc: &mut Encoder, implementation: TileMatMul, op: &Conv) -> Resu
         bias: op.bias,
         addend: op.addend,
     };
-    enc.dispatch(&kernel, inputs, op.out, &params, matmul_grid(tile, &matmul))
+    enc.dispatch(
+        &KernelCall::new(&kernel, inputs, &params),
+        op.out,
+        matmul_grid(tile, &matmul),
+    )
 }
 
 /// Compute a convolution using a matrix multiplication.
@@ -176,7 +180,11 @@ fn conv_with_im2col(enc: &mut Encoder, options: MatMulOptions, op: &Conv) -> Res
         kernel_len as usize,
         batch as usize * window.in_channels as usize,
     ]);
-    enc.dispatch(&Im2Col, UnaryInputs { a: op.input }, columns, &window, grid)?;
+    enc.dispatch(
+        &KernelCall::new(&Im2Col, UnaryInputs { a: op.input }, &window),
+        columns,
+        grid,
+    )?;
 
     let bias = op.bias.cloned().map(Bias::Rows);
     let product = MatMul {

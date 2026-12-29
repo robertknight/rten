@@ -32,7 +32,7 @@ pub mod util;
 pub use device::{
     BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, KernelFormat,
 };
-pub use encoder::{BufferPool, Encoder, InputTensors};
+pub use encoder::{BufferPool, Encoder, InputTensors, KernelCall};
 pub use kernel::{KernelId, TileKernel, TileOp, tile_kernel};
 pub use rten_tile::Language;
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};

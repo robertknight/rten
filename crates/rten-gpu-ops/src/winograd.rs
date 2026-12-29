@@ -6,7 +6,7 @@
 //! This uses a quarter of the multiplications of a direct convolution, not including the
 //! transforms.
 
-use rten_gpu::{Encoder, GpuError, Grid};
+use rten_gpu::{Encoder, GpuError, Grid, KernelCall};
 
 use crate::conv::Conv;
 use crate::elementwise::{UnaryFn, UnaryOp};
@@ -113,12 +113,14 @@ pub(crate) fn conv_winograd(
     };
     let grid = Grid::Elements([in_channels, out_channels, 1]);
     enc.dispatch(
-        &WinogradWeights,
-        WinogradWeightsInputs {
-            weights: op.weights,
-        },
+        &KernelCall::new(
+            &WinogradWeights,
+            WinogradWeightsInputs {
+                weights: op.weights,
+            },
+            &params,
+        ),
         weights,
-        &params,
         grid,
     )?;
 
@@ -153,10 +155,12 @@ pub(crate) fn conv_winograd(
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
         enc.dispatch(
-            &WinogradInput,
-            WinogradInputInputs { image: op.input },
+            &KernelCall::new(
+                &WinogradInput,
+                WinogradInputInputs { image: op.input },
+                &params,
+            ),
             input,
-            &params,
             input_grid,
         )?;
         matmul(enc, options, &product)?;
@@ -165,7 +169,11 @@ pub(crate) fn conv_winograd(
             bias: op.bias,
             addend: op.addend,
         };
-        enc.dispatch(&transform_output, inputs, op.out, &params, output_grid)?;
+        enc.dispatch(
+            &KernelCall::new(&transform_output, inputs, &params),
+            op.out,
+            output_grid,
+        )?;
     }
     Ok(())
 }
