@@ -673,6 +673,13 @@ impl Kernel {
         self.output.element
     }
 
+    /// Return true if several threads can store to the same element of the output.
+    ///
+    /// Stores must be atomic in this case.
+    pub(crate) fn has_atomic_output(&self) -> bool {
+        matches!(self.output.access, Access::Indexed { .. })
+    }
+
     /// Return the shape of the grid that the kernel computes.
     ///
     /// Panics if it computes something else.

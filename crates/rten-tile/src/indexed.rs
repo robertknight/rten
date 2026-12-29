@@ -63,6 +63,29 @@ impl<'r, const N: usize> Grid<'r, N> {
         }
     }
 
+    /// Declare a contiguous or strided output whose elements are stored at positions that the
+    /// kernel computes.
+    ///
+    /// `outer` and `dims` have the same meaning as for [`indexed_input`](Self::indexed_input).
+    pub fn indexed_output<T: Element>(
+        self,
+        outer: &[(Coord, Size)],
+        dims: &[[Size; 2]],
+    ) -> IndexedOutput<'r, T> {
+        let access = Access::Indexed {
+            outer: known_strides(outer),
+            batch: Vec::new(),
+            dims: dims.iter().map(|dim| dim.map(Size::known)).collect(),
+        };
+        self.recorder.add_output::<T>(access);
+        IndexedOutput {
+            recorder: self.recorder,
+            outer: outer.to_vec(),
+            dims: dims.to_vec(),
+            element: PhantomData,
+        }
+    }
+
     /// Declare an output where each thread stores a block of elements.
     ///
     /// Positions in dimensions which are not in the block are given by coordinates in the grid.
@@ -174,6 +197,17 @@ fn element_index<'r>(
         .unwrap_or_else(|| r.constant(0).to_tile())
 }
 
+/// Return whether positions are inside dimensions with the given sizes and strides, or `None` if
+/// there are no dimensions.
+fn is_inside<'r, 'd>(
+    r: &'r Recorder,
+    dims: impl IntoIterator<Item = (Tile<'r, u32>, &'d [Size; 2])>,
+) -> Option<Tile<'r, bool>> {
+    dims.into_iter()
+        .map(|(position, [size, _])| position.lt(r.size_value(*size)))
+        .reduce(|x, y| x & y)
+}
+
 /// An input whose elements are loaded from positions that the kernel computes.
 ///
 /// Positions can have any value, so each method specifies what happens if one is outside of
@@ -231,9 +265,7 @@ impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
     /// [`Recorder::sum_over`], or to compute an operand of a matrix multiplication.
     pub fn load_or(&self, positions: [Tile<'r, u32>; M], default: T) -> Tile<'r, T> {
         let r = self.input.recorder;
-        let is_inside = std::iter::zip(positions, self.dims)
-            .map(|(position, [size, _])| position.lt(r.size_value(size)))
-            .reduce(|x, y| x & y);
+        let is_inside = is_inside(r, std::iter::zip(positions, &self.dims));
         let strides = self.dims.map(|[_, stride]| stride);
         let dims = std::iter::zip(positions, strides);
         let index = self.element_index(dims).id;
@@ -243,6 +275,51 @@ impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
             index,
             otherwise: is_inside.map(|is_inside| (is_inside.id, default)),
         })
+    }
+}
+
+/// An output whose elements are stored at positions that the kernel computes.
+///
+/// Several threads can store to the same element. The result is one of the values, but which one
+/// is not specified.
+pub struct IndexedOutput<'r, T> {
+    recorder: &'r Recorder,
+    outer: Vec<(Coord, Size)>,
+    dims: Vec<[Size; 2]>,
+    element: PhantomData<T>,
+}
+
+impl<'r, T> IndexedOutput<'r, T> {
+    /// Store an element for each position in the grid.
+    ///
+    /// `f` returns the position in each of the output's `dims`, and the value to store there.
+    /// Values are not stored if a position is outside of the output.
+    ///
+    /// Panics if `f` returns the wrong number of positions.
+    pub fn store<V: IntoTile<'r, T>>(
+        self,
+        f: impl FnOnce(Chunk) -> (Vec<Tile<'r, u32>>, V),
+    ) -> Stored<'r> {
+        let r = self.recorder;
+        r.record_loop(Extent::Grid, |chunk| {
+            let (positions, value) = f(chunk);
+            assert_eq!(
+                positions.len(),
+                self.dims.len(),
+                "wrong number of positions for output"
+            );
+            let value = value.into_tile(r);
+            r.check_scope(value.id);
+            let is_inside = is_inside(r, std::iter::zip(positions.iter().copied(), &self.dims));
+            let strides = self.dims.iter().map(|[_, stride]| *stride);
+            let index = element_index(r, &self.outer, std::iter::zip(positions, strides));
+            LoopBody::Store(vec![StoreValue {
+                index: Some(index.id),
+                condition: is_inside.map(|is_inside| is_inside.id),
+                value: value.id,
+            }])
+        });
+        Stored::new()
     }
 }
 
@@ -394,6 +471,12 @@ mod tests {
             cols: u32,
         }
 
+        struct ScatterParams {
+            rows: u32,
+            cols: u32,
+            row_stride: u32,
+        }
+
         struct TileParams {
             height: u32,
             width: u32,
@@ -520,6 +603,74 @@ mod tests {
         assert_eq!(run(3).unwrap(), [5., 6., 1., 2., 5., 6., 5., 6.]);
         assert!(run(0).unwrap_err().contains("size of zero"));
         assert!(run(4).unwrap_err().contains("too small"));
+    }
+
+    #[test]
+    fn test_indexed_output() {
+        // Store rows at positions given by integers.
+        let kernel = Kernel::record::<SelectInputs, ScatterParams>(|k, inputs, p| {
+            let grid = k.grid([p.cols.into(), Size::LAUNCH, 1.into()]);
+            let [col, _, _] = grid.coords();
+            let a = grid.input::<f32>(inputs.a, [Size::from(1), p.cols.into(), 0.into()]);
+            let indices = grid.input::<i32>(inputs.indices, [0, 1, 0]);
+            let out =
+                grid.indexed_output(&[(col, 1.into())], &[[p.rows.into(), p.row_stride.into()]]);
+            out.store(|c| (vec![indices.load(c).to_u32()], a.load(c)))
+        });
+
+        struct Case {
+            rows: u32,
+            row_stride: u32,
+            expected: Result<[f32; 6], &'static str>,
+        }
+        let cases = [
+            // Rows with an index of -1 or 3 are not stored.
+            Case {
+                rows: 3,
+                row_stride: 2,
+                expected: Ok([3., 4., 0., 0., 1., 2.]),
+            },
+            Case {
+                rows: 1,
+                row_stride: 2,
+                expected: Ok([3., 4., 0., 0., 0., 0.]),
+            },
+            Case {
+                rows: 0,
+                row_stride: 2,
+                expected: Ok([0.; 6]),
+            },
+            Case {
+                rows: 4,
+                row_stride: 2,
+                expected: Err("buffer result is too small"),
+            },
+            Case {
+                rows: 3,
+                row_stride: 3,
+                expected: Err("buffer result is too small"),
+            },
+        ];
+        for case in cases {
+            let params = ScatterParams {
+                rows: case.rows,
+                cols: 2,
+                row_stride: case.row_stride,
+            };
+            let mut out = [0.; 6];
+            let inputs = SelectInputs {
+                a: InputData::F32(&[1., 2., 3., 4., 5., 6., 7., 8.]),
+                indices: InputData::I32(&[2, 0, 3, -1]),
+            };
+            let mut buffers = Buffers::with_types(&kernel, inputs, OutputData::F32(&mut out));
+            let grid = LaunchGrid::Elements([2, 4, 1]);
+            let result = kernel.run(params.as_bytes(), &mut buffers, grid, 4);
+            match (result, case.expected) {
+                (Ok(()), Ok(expected)) => assert_eq!(out, expected),
+                (Err(err), Err(expected)) => assert!(err.contains(expected), "{err}"),
+                (result, expected) => panic!("expected {expected:?}, got {result:?}"),
+            }
+        }
     }
 
     #[test]

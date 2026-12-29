@@ -73,6 +73,7 @@ mod op {
     pub const F_ORD_LESS_THAN: u32 = 184;
     pub const F_ORD_GREATER_THAN: u32 = 186;
     pub const CONTROL_BARRIER: u32 = 224;
+    pub const ATOMIC_STORE: u32 = 228;
     pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
     pub const LABEL: u32 = 248;
@@ -143,6 +144,7 @@ const SELECTION_CONTROL_NONE: u32 = 0;
 const LOOP_CONTROL_NONE: u32 = 0;
 const LOOP_CONTROL_UNROLL: u32 = 1;
 const GROUP_OPERATION_REDUCE: u32 = 0;
+const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
 const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x8;
@@ -530,6 +532,20 @@ impl Builder {
         assert_eq!(array.element, value.ty);
         let pointer = self.element_pointer(array, index);
         emit(&mut self.body, op::STORE, &[pointer, value.id]);
+    }
+
+    /// Store an integer in an element that other threads can store to at the same time.
+    pub fn store_atomic(&mut self, array: Array, index: Value, value: Value) {
+        assert_eq!(array.element, value.ty);
+        let pointer = self.element_pointer(array, index);
+        let scope = self.u32(SCOPE_DEVICE).id;
+        // This doesn't order accesses to other elements.
+        let semantics = self.u32(0).id;
+        emit(
+            &mut self.body,
+            op::ATOMIC_STORE,
+            &[pointer, scope, semantics, value.id],
+        );
     }
 
     /// Write instructions at the start of the function, so that the result can be used in any block.

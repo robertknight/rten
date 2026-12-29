@@ -1010,6 +1010,27 @@ fn indexing_op_cases() -> Vec<Case> {
         cases.add("GatherND", &[output]);
     }
 
+    // Replace slices and separate elements.
+    let slices = transposed.apply(
+        ops::GatherND { batch_dims: 0 },
+        &[indices(&[2, 2], &[0, 3, 1, 1])],
+        &[dynamic_output(DataType::Float, 3)],
+    );
+    for (indices, updates) in [
+        (indices(&[2, 2], &[1, 0, 0, -1]), slices),
+        (
+            indices(&[1, 2, 4], &[0, 5, 0, 7, -1, 2, 0, 3]),
+            constant_floats(&[1, 2]),
+        ),
+    ] {
+        let output = transposed.apply(
+            ops::ScatterND { reduction: None },
+            &[indices, updates],
+            &[dynamic_output(DataType::Float, 4)],
+        );
+        cases.add("ScatterND", &[output]);
+    }
+
     for axis in [-1, 0] {
         let positions = x.unary(ops::ArgMax {
             axis: 1,

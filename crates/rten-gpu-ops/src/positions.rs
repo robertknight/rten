@@ -3,13 +3,14 @@
 use rten_gpu::{GpuError, Grid, Tensor};
 use rten_tile::NoInputs;
 
-use crate::kernels::{elementwise_grid, merge_dims, split_last_dims, to_u32};
+use crate::elementwise::UnaryOp;
+use crate::kernels::{MAX_DIMS, elementwise_grid, merge_dims, split_last_dims, to_u32};
 use crate::op_encoder::OpEncoder;
 use crate::tiles::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, GatherInputs,
     OneHot, OneHotInputs, OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceInputs,
-    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams, Triangle,
-    UnaryInputs, WindowSum, WindowSumParams,
+    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams,
+    ScatterNd, ScatterNdInputs, ScatterNdParams, Triangle, UnaryInputs, WindowSum, WindowSumParams,
 };
 
 impl DiagonalParams {
@@ -239,6 +240,65 @@ impl OpEncoder<'_> {
             ReverseSequenceInputs {
                 a: &a,
                 lengths: &lengths,
+            },
+            &out,
+            &params,
+            grid,
+        )?;
+        Ok(out)
+    }
+
+    /// Copy a tensor, and replace slices of it.
+    ///
+    /// The last dimension of `indices` contains positions in the first dimensions of `a`. The
+    /// shape of `updates` is the other dimensions of `indices`, followed by the dimensions of `a`
+    /// which are not indexed.
+    ///
+    /// Negative indices are relative to the end of the dimension. Slices whose index is out of
+    /// range are ignored. If several slices have the same index, each element of the result is
+    /// from an unspecified one of them.
+    pub fn scatter_nd(
+        &mut self,
+        a: &Tensor,
+        indices: &Tensor,
+        updates: &Tensor,
+    ) -> Result<Tensor, GpuError> {
+        const INVALID: GpuError = GpuError::InvalidArgument("invalid scatter_nd inputs");
+
+        let (&index_len, outer_shape) = indices.shape().split_last().ok_or(INVALID)?;
+        if index_len == 0 || index_len > a.ndim() {
+            return Err(INVALID);
+        }
+        let (indexed_shape, slice_shape) = a.shape().split_at(index_len);
+        if updates.shape() != [outer_shape, slice_shape].concat() {
+            return Err(INVALID);
+        }
+        if index_len > MAX_DIMS {
+            return Err(GpuError::Unsupported("too many dimensions"));
+        }
+
+        let out = self.unary(UnaryOp::Identity, a)?;
+        if out.is_empty() || updates.is_empty() {
+            return Ok(out);
+        }
+        let slice_len = slice_shape.iter().product();
+        let mut params = ScatterNdParams {
+            slice_len: to_u32(slice_len)?,
+            sizes: [0; MAX_DIMS],
+            strides: [0; MAX_DIMS],
+        };
+        for dim in 0..index_len {
+            params.sizes[dim] = to_u32(indexed_shape[dim])?;
+            params.strides[dim] = to_u32(out.strides()[dim])?;
+        }
+        let indices = self.contiguous(indices)?;
+        let updates = self.contiguous(updates)?;
+        let grid = Grid::Elements([slice_len, outer_shape.iter().product(), 1]);
+        self.dispatch(
+            &ScatterNd { index_len },
+            ScatterNdInputs {
+                indices: &indices,
+                updates: &updates,
             },
             &out,
             &params,

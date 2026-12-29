@@ -25,6 +25,16 @@ __device__ bool grid_position(Grid grid, Grid& pos) {
     return pos.z < grid.z;
 }
 
+// Store an element that other threads can store to at the same time.
+//
+// Volatile stores are relaxed atomic operations in PTX.
+__device__ void store_atomic(volatile float* element, float value) {
+    *element = value;
+}
+__device__ void store_atomic(volatile int* element, int value) {
+    *element = value;
+}
+
 // Combine a value from each thread in a warp, and return the result to all threads.
 __device__ float subgroup_add(float value) {
     for (int offset = 16; offset > 0; offset /= 2) {

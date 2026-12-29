@@ -22,6 +22,12 @@ inputs! {
         pub lengths: T,
     }
 
+    /// Inputs of [`ScatterNd`].
+    pub(crate) struct ScatterNdInputs<T> {
+        pub indices: T,
+        pub updates: T,
+    }
+
     /// Inputs of [`RotaryEmbedding`].
     pub(crate) struct RotaryEmbeddingInputs<T> {
         pub a: T,
@@ -90,6 +96,16 @@ params! {
 
         /// Distance from the output's position to the first element to add.
         pub offset: u32,
+    }
+
+    pub(crate) struct ScatterNdParams {
+        /// Number of elements to replace for each index.
+        pub slice_len: u32,
+
+        /// Sizes and strides of the output's indexed dimensions, outermost first. Only the first
+        /// [`ScatterNd::index_len`] entries are used.
+        pub sizes: [u32; MAX_DIMS],
+        pub strides: [u32; MAX_DIMS],
     }
 
     pub(crate) struct RotaryEmbeddingParams {
@@ -385,6 +401,55 @@ impl TileOp for WindowSum {
                 };
                 a.load_or([position], 0.)
             })
+        })
+    }
+}
+
+/// Replace slices of the output, whose positions in the first dimensions are given by a tensor.
+/// Other elements are not changed.
+///
+/// Negative positions are relative to the end of the dimension. Slices whose position is out of
+/// range are ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScatterNd {
+    /// Number of dimensions which are indexed. This is at most [`MAX_DIMS`].
+    pub index_len: usize,
+}
+
+impl TileOp for ScatterNd {
+    const NAME: &'static str = "scatter_nd";
+    type Inputs = ScatterNdInputs;
+    type Params = ScatterNdParams;
+
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
+        let r = k.recorder();
+        let slice_len = p.slice_len;
+        let grid = k.grid([slice_len.into(), Size::LAUNCH, 1.into()]);
+        let [element, update, _] = grid.coords();
+        let index_len = Size::from(self.index_len as u32);
+        let indices: IndexedInput<i32, 1> = grid.indexed_input(
+            inputs.indices,
+            &[(update, index_len)],
+            [[index_len, 1.into()]],
+        );
+        let updates: Input =
+            grid.input(inputs.updates, [Size::from(1), slice_len.into(), 0.into()]);
+        let sizes = &p.sizes[..self.index_len];
+        let dims: Vec<_> = std::iter::zip(sizes, p.strides)
+            .map(|(size, stride)| [(*size).into(), stride.into()])
+            .collect();
+        let out = grid.indexed_output(&[(element, 1.into())], &dims);
+        out.store(|c| {
+            let positions = sizes.iter().enumerate().map(|(i, size)| {
+                let index = indices.load_clamped([r.constant(i as u32).to_tile()]);
+                resolve_index(r, index, *size)
+            });
+            (positions.collect(), updates.load(c))
         })
     }
 }

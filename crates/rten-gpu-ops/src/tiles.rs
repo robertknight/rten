@@ -30,8 +30,8 @@ pub(crate) use matmul::{
 pub(crate) use positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
     OneHotInputs, OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceInputs,
-    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams, Triangle,
-    WindowSum, WindowSumParams,
+    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams,
+    ScatterNd, ScatterNdInputs, ScatterNdParams, Triangle, WindowSum, WindowSumParams,
 };
 pub(crate) use recurrent::{
     GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,

@@ -195,6 +195,9 @@ impl Kernel {
     /// Check that accesses to buffers are in bounds if the kernel is launched with these
     /// arguments, and that elements of the output are only written once.
     ///
+    /// Elements of an [`IndexedOutput`](crate::IndexedOutput) can be written several times. Each
+    /// store checks that its position is in bounds.
+    ///
     /// `params` contains the bytes of the kernel's parameters. `buffer_lens` contains the number of
     /// elements in each input, in the order that the kernel's arguments have, and the output.
     pub fn check_launch(

@@ -23,13 +23,14 @@ const MAX_SUBGROUPS: usize = 32;
 /// and of the names listed here.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Language {
-    /// Requires the `Floats`, `Ints`, `OutFloats` and `OutInts` types, and the `WORKGROUP_SIZE`
-    /// constant. SIMD groups must have 32 threads for kernels which compute matrices.
+    /// Requires the `Floats`, `Ints`, `OutFloats` and `OutInts` types, the `store_atomic` function
+    /// and the `WORKGROUP_SIZE` constant. SIMD groups must have 32 threads for kernels which
+    /// compute matrices.
     Metal,
 
     /// Requires the `Floats`, `Ints`, `OutFloats`, `OutInts`, `uint` and `Grid` types, and the
-    /// `grid_position`, `subgroup_add`, `subgroup_mul`, `subgroup_max` and `subgroup_min`
-    /// functions.
+    /// `grid_position`, `store_atomic`, `subgroup_add`, `subgroup_mul`, `subgroup_max` and
+    /// `subgroup_min` functions.
     Cuda,
 }
 
@@ -408,8 +409,12 @@ impl<'a> Writer<'a> {
                     None => self.element_index(&self.kernel.output.access),
                 };
                 let value = strip_parens(&self.expressions[&store.value]);
-                let mut statement =
-                    format!("{}[{index}] = {value};", buffer_name(&self.kernel.output));
+                let element = format!("{}[{index}]", buffer_name(&self.kernel.output));
+                let mut statement = if self.kernel.has_atomic_output() {
+                    format!("store_atomic(&{element}, {value});")
+                } else {
+                    format!("{element} = {value};")
+                };
                 if let Some(condition) = store.condition {
                     let condition = strip_parens(&self.expressions[&condition]);
                     statement = format!("if ({condition}) {{ {statement} }}");

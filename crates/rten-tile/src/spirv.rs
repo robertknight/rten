@@ -14,7 +14,7 @@ use std::collections::HashMap;
 mod builder;
 mod matrix;
 
-use builder::{Array, Builder, BuiltIn, F32, I32, Type, Value, Variable};
+use builder::{Array, Builder, BuiltIn, F32, I32, Type, U32, Value, Variable};
 use matrix::MatrixState;
 
 use crate::ir::{
@@ -58,6 +58,8 @@ impl Kernel {
         let mut buffers: Vec<_> = (buffers.iter().enumerate())
             .map(|(index, buffer)| {
                 let element = match buffer.element {
+                    // Atomic operations on floats are an optional feature of devices.
+                    _ if is_output(index) && self.has_atomic_output() => U32,
                     ElementType::F32 => F32,
                     ElementType::I32 => I32,
                 };
@@ -333,7 +335,12 @@ impl Writer<'_> {
     fn store_output(&mut self, index: Option<Value>, value: Value) {
         let index = index.unwrap_or_else(|| self.element_index(&self.kernel.output));
         let index = self.code.add(self.output.start, index);
-        self.code.store(self.output.array, index, value);
+        if self.kernel.has_atomic_output() {
+            let bits = self.code.bitcast(value, U32);
+            self.code.store_atomic(self.output.array, index, bits);
+        } else {
+            self.code.store(self.output.array, index, value);
+        }
     }
 
     fn load_input(&mut self, input: usize, index: Value) -> Value {

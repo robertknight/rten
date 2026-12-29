@@ -64,6 +64,9 @@
 //!
 //! - [`IndexedInput`]s, whose elements are loaded from any position. There is no unchecked load.
 //!   Positions outside of the input are either clamped or replaced with a default value.
+//! - [`IndexedOutput`]s, whose elements are stored at any position. Values are not stored if the
+//!   position is outside of the output. If several threads store to an element, any one of the
+//!   values can be the result.
 //! - [`BlockOutput`]s, where each thread stores several elements. The position of the block is
 //!   given by the thread's [`Coord`]s, so that blocks don't overlap.
 //! - Loops within each thread, using [`Recorder::sum_over`] and [`Recorder::max_over`].
@@ -78,12 +81,13 @@
 //!
 //! # Guarantees
 //!
-//! - The result doesn't depend on the number of lanes, except for rounding.
+//! - The result doesn't depend on the number of lanes, except for rounding, and for elements of an
+//!   [`IndexedOutput`] which are stored several times.
 //! - All threads reach the same barriers, because the only operations which use them are
 //!   reductions and matrix multiplications, which can't be used inside loops.
 //! - If [`Kernel::check_launch`] succeeds, accesses are in bounds and each element of the output
-//!   is written at most once. There are no data races, unless the output overlaps an input whose elements
-//!   are in different positions. The caller must check for this.
+//!   is written at most once, or using atomic stores. There are no data races, unless the output
+//!   overlaps an input whose elements are in different positions. The caller must check for this.
 
 mod indexed;
 mod inputs;
@@ -96,7 +100,7 @@ mod size;
 mod source;
 mod spirv;
 
-pub use indexed::{BlockOutput, IndexedInput};
+pub use indexed::{BlockOutput, IndexedInput, IndexedOutput};
 pub use inputs::{InputSlot, InputValues, Inputs, NoInputs, Slots};
 pub use interpreter::{Buffers, InputData, LaunchGrid, OutputData};
 pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Stride};

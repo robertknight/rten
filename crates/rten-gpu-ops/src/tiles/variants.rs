@@ -9,12 +9,12 @@ use super::{
     ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
     Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
     LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear,
-    ReverseSequence, RotaryEmbedding, Select, Softmax, Sort, TileMatMul, TileSize, TiledAttention,
-    TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput, WinogradOutput,
-    WinogradWeights, all_flags,
+    ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul, TileSize,
+    TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput,
+    WinogradOutput, WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryFn, UnaryOp};
-use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
+use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, MAX_DIMS, PoolOp, ReduceOp};
 
 const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
 
@@ -60,6 +60,10 @@ pub(crate) fn tile_kernel_variants(
     add(&mut kernels, [GatherElements]);
     add(&mut kernels, [OneHot]);
     add(&mut kernels, [ReverseSequence]);
+    add(
+        &mut kernels,
+        (1..=MAX_DIMS).map(|index_len| ScatterNd { index_len }),
+    );
     add(
         &mut kernels,
         [false, true].map(|reverse| WindowSum { reverse }),
