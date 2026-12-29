@@ -51,30 +51,95 @@ impl<T> Param<T> {
 /// other structs.
 pub type Fields<P> = <P as Params>::Fields;
 
+/// Describes a type which implements [`Params`].
+#[derive(Copy, Clone, Debug)]
+pub enum ParamType {
+    U32,
+    F32,
+
+    /// An array of elements with a given type and length.
+    Array(&'static ParamType, usize),
+
+    /// A struct with the name and type of each field.
+    Struct {
+        name: &'static str,
+        fields: &'static [(&'static str, ParamType)],
+    },
+}
+
+impl ParamType {
+    /// Append an expression for each 4-byte value in kernels, given one for the value of this type.
+    pub(crate) fn add_names(&self, name: &str, names: &mut Vec<String>) {
+        match *self {
+            ParamType::U32 | ParamType::F32 => names.push(name.to_string()),
+            ParamType::Array(element, len) => {
+                for i in 0..len {
+                    element.add_names(&format!("{name}[{i}]"), names);
+                }
+            }
+            ParamType::Struct { fields, .. } => {
+                for (field, ty) in fields {
+                    ty.add_names(&format!("{name}.{field}"), names);
+                }
+            }
+        }
+    }
+
+    /// Return the declaration of a variable with this type in kernels.
+    fn declare(&self, name: &str) -> String {
+        match *self {
+            ParamType::U32 => format!("uint {name}"),
+            ParamType::F32 => format!("float {name}"),
+            ParamType::Array(element, len) => element.declare(&format!("{name}[{len}]")),
+            ParamType::Struct { name: ty, .. } => format!("{ty} {name}"),
+        }
+    }
+
+    /// Return the definitions of structs that this type uses. Each one follows those it depends
+    /// on.
+    pub fn definitions(&self) -> String {
+        let mut definitions = Vec::new();
+        self.add_definitions(&mut definitions);
+        definitions.concat()
+    }
+
+    /// Append the definitions of structs, unless they are already in `definitions`.
+    fn add_definitions(&self, definitions: &mut Vec<String>) {
+        match *self {
+            ParamType::U32 | ParamType::F32 => {}
+            ParamType::Array(element, _) => element.add_definitions(definitions),
+            ParamType::Struct { name, fields } => {
+                for (_, ty) in fields {
+                    ty.add_definitions(definitions);
+                }
+                let fields: Vec<_> = fields.iter().map(|(name, ty)| ty.declare(name)).collect();
+                let fields = fields.join(";\n    ");
+                let definition = format!("struct {name} {{\n    {fields};\n}};\n");
+                if !definitions.contains(&definition) {
+                    definitions.push(definition);
+                }
+            }
+        }
+    }
+}
+
 /// Types which can be passed to kernels as parameters.
 ///
 /// # Safety
 ///
 /// Types must have the same layout as the type in kernels, and must consist of 4-byte
 /// values without padding.
-/// [`fields`](Self::fields) and [`add_names`](Self::add_names) must use the
-/// positions and types of these values.
+/// [`TYPE`](Self::TYPE) and [`fields`](Self::fields) must use the positions and types of these
+/// values.
 pub unsafe trait Params: Copy {
     /// See [`Fields`].
     type Fields: Copy;
 
+    /// Describes the type in kernels.
+    const TYPE: ParamType;
+
     /// Return the [`Param`]s for a value of this type which starts at `position`.
     fn fields(position: ParamPosition) -> Self::Fields;
-
-    /// Append an expression for each 4-byte value in kernels, given one for the value of this type.
-    fn add_names(name: &str, names: &mut Vec<String>);
-
-    /// Return the declaration of a variable with this type in kernels.
-    fn declare(name: &str) -> String;
-
-    /// Append the definitions of structs that this type uses, unless they are already in
-    /// `definitions`. Each one follows those it depends on.
-    fn add_definitions(_definitions: &mut Vec<String>) {}
 
     fn as_bytes(&self) -> &[u8] {
         // Safety: `self` is valid for this many bytes, which are initialized
@@ -87,16 +152,10 @@ pub unsafe trait Params: Copy {
 unsafe impl Params for u32 {
     type Fields = Param<u32>;
 
+    const TYPE: ParamType = ParamType::U32;
+
     fn fields(position: ParamPosition) -> Param<u32> {
         Param::new(position)
-    }
-
-    fn add_names(name: &str, names: &mut Vec<String>) {
-        names.push(name.to_string());
-    }
-
-    fn declare(name: &str) -> String {
-        format!("uint {name}")
     }
 }
 
@@ -104,16 +163,10 @@ unsafe impl Params for u32 {
 unsafe impl Params for f32 {
     type Fields = Param<f32>;
 
+    const TYPE: ParamType = ParamType::F32;
+
     fn fields(position: ParamPosition) -> Param<f32> {
         Param::new(position)
-    }
-
-    fn add_names(name: &str, names: &mut Vec<String>) {
-        names.push(name.to_string());
-    }
-
-    fn declare(name: &str) -> String {
-        format!("float {name}")
     }
 }
 
@@ -122,22 +175,10 @@ unsafe impl Params for f32 {
 unsafe impl<T: Params, const N: usize> Params for [T; N] {
     type Fields = [T::Fields; N];
 
+    const TYPE: ParamType = ParamType::Array(&T::TYPE, N);
+
     fn fields(position: ParamPosition) -> Self::Fields {
         std::array::from_fn(|i| T::fields(position.add_bytes(i * size_of::<T>())))
-    }
-
-    fn add_names(name: &str, names: &mut Vec<String>) {
-        for i in 0..N {
-            T::add_names(&format!("{name}[{i}]"), names);
-        }
-    }
-
-    fn declare(name: &str) -> String {
-        T::declare(&format!("{name}[{N}]"))
-    }
-
-    fn add_definitions(definitions: &mut Vec<String>) {
-        T::add_definitions(definitions);
     }
 }
 
@@ -179,34 +220,18 @@ macro_rules! params {
             unsafe impl $crate::Params for $name {
                 type Fields = ParamFields;
 
+                const TYPE: $crate::ParamType = $crate::ParamType::Struct {
+                    name: stringify!($name),
+                    fields: &[
+                        $((stringify!($field), <$type as $crate::Params>::TYPE)),*
+                    ],
+                };
+
                 fn fields(position: $crate::ParamPosition) -> ParamFields {
                     ParamFields {
                         $($field: <$type as $crate::Params>::fields(
                             position.add_bytes(std::mem::offset_of!($name, $field))
                         )),*
-                    }
-                }
-
-                fn add_names(name: &str, names: &mut Vec<String>) {
-                    $(<$type as $crate::Params>::add_names(
-                        &format!("{name}.{}", stringify!($field)),
-                        names,
-                    );)*
-                }
-
-                fn declare(name: &str) -> String {
-                    format!("{} {name}", stringify!($name))
-                }
-
-                fn add_definitions(definitions: &mut Vec<String>) {
-                    $(<$type as $crate::Params>::add_definitions(definitions);)*
-                    let fields = [
-                        $(<$type as $crate::Params>::declare(stringify!($field))),*
-                    ];
-                    let fields = fields.join(";\n    ");
-                    let definition = format!("struct {} {{\n    {fields};\n}};\n", stringify!($name));
-                    if !definitions.contains(&definition) {
-                        definitions.push(definition);
                     }
                 }
             }
@@ -240,22 +265,20 @@ mod tests {
 
     #[test]
     fn test_definitions() {
-        let mut definitions = Vec::new();
-        Outer::add_definitions(&mut definitions);
         let expected = [
             "struct Dims {\n    uint dims[5];\n};\n",
             "struct Inner {\n    Dims dims;\n    float scale;\n};\n",
             "struct Outer {\n    Dims strides[2];\n    Inner inner;\n};\n",
         ];
-        assert_eq!(definitions, expected);
-        assert_eq!(Outer::declare("params"), "Outer params");
+        assert_eq!(Outer::TYPE.definitions(), expected.concat());
+        assert_eq!(Outer::TYPE.declare("params"), "Outer params");
     }
 
     #[test]
     fn test_fields() {
         let fields = Outer::fields(ParamPosition::START);
         let mut names = Vec::new();
-        Outer::add_names("params", &mut names);
+        Outer::TYPE.add_names("params", &mut names);
         assert_eq!(names.len(), size_of::<Outer>() / 4);
         for (index, name) in [
             (

@@ -113,7 +113,7 @@ pub use matrix::{
     DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, ScoreMatrix, Scores,
     StepProduct,
 };
-pub use params::{Fields, Param, ParamPosition, ParamStruct, Params};
+pub use params::{Fields, Param, ParamPosition, ParamStruct, ParamType, Params};
 pub use record::{
     Chunk, Element, Grid, Input, InputValue, IntoTile, KernelBuilder, Number, Ordered, Output,
     OutputValue, ParamValue, Recorder, Rows, Scalar, Stored, Tile,

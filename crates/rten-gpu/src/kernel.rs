@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rten_tile::{
-    ElementType, Fields, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct, Params, Slots,
-    Stored,
+    ElementType, Fields, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct, ParamType,
+    Params, Slots, Stored,
 };
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
@@ -92,14 +92,12 @@ impl TileKernel {
         let kernel = rten_tile::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
             op.record(k, inputs, p)
         });
-        let mut definitions = Vec::new();
-        K::Params::add_definitions(&mut definitions);
         TileKernel::new(
             kernel,
             K::NAME,
             op,
             K::Params::NAME,
-            definitions.concat(),
+            K::Params::TYPE,
             K::SPLIT_ROWS,
         )
     }
@@ -112,7 +110,7 @@ impl TileKernel {
         name: &'static str,
         op: &dyn fmt::Debug,
         params_type: &'static str,
-        params_source: String,
+        params: ParamType,
         split_rows: bool,
     ) -> TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -128,7 +126,7 @@ impl TileKernel {
             name,
             description: format!("{op:?}"),
             params_type,
-            params_source,
+            params_source: params.definitions(),
             split_rows,
             dtypes,
             kernel,

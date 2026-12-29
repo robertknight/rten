@@ -9,7 +9,7 @@ use crate::ir::{
     Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loop, LoopBody,
     MatMul, Matrices, Op, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
 };
-use crate::params::{Fields, Param, ParamPosition, Params};
+use crate::params::{Fields, Param, ParamPosition, ParamType, Params};
 use crate::size::Size;
 
 /// Types of elements in tiles.
@@ -134,20 +134,23 @@ impl Kernel {
     pub fn record<I: Inputs, P: Params>(
         f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
     ) -> Kernel {
-        let recorder = Recorder::default();
-        let builder = KernelBuilder {
-            recorder: &recorder,
+        let record = |recorder: &Recorder| {
+            f(
+                KernelBuilder { recorder },
+                I::slots(),
+                P::fields(ParamPosition::START),
+            );
         };
-        f(builder, I::slots(), P::fields(ParamPosition::START));
-        let mut param_names = Vec::new();
-        P::add_names("params", &mut param_names);
-        Self::from_recorder(recorder, param_names)
+        Self::record_dyn(Box::new(record), P::TYPE)
     }
 
-    /// Create a kernel from the recorded operations.
-    ///
-    /// This is separate from [`record`](Self::record) so that it is only compiled once.
-    fn from_recorder(recorder: Recorder, param_names: Vec<String>) -> Kernel {
+    /// Implements [`record`](Self::record), without depending on the type of the kernel. This way
+    /// it is only compiled once.
+    fn record_dyn(record: Box<dyn FnOnce(&Recorder) + '_>, params: ParamType) -> Kernel {
+        let recorder = Recorder::default();
+        record(&recorder);
+        let mut param_names = Vec::new();
+        params.add_names("params", &mut param_names);
         // `f` can only return a value after setting the kind and output.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let output = recorder.output.into_inner().expect("kernel has no output");
@@ -476,12 +479,7 @@ impl Recorder {
         extent: Extent,
         body: impl FnOnce(Chunk) -> LoopBody,
     ) -> usize {
-        // Threads can run different numbers of iterations, so they would not all reach a barrier
-        // which is inside a loop.
-        assert!(
-            self.current_loop.get().is_none(),
-            "loops and reductions can't be used inside loops"
-        );
+        self.check_not_in_loop();
         self.record_nested(extent, |_| body(Chunk { extent }))
     }
 
@@ -491,6 +489,24 @@ impl Recorder {
         extent: Extent,
         body: impl FnOnce(usize) -> LoopBody,
     ) -> usize {
+        let index = self.start_loop(extent);
+        let body = body(index);
+        self.finish_loop(body);
+        index
+    }
+
+    /// Panic if a loop is being recorded.
+    fn check_not_in_loop(&self) {
+        // Threads can run different numbers of iterations, so they would not all reach a barrier
+        // which is inside a loop.
+        assert!(
+            self.current_loop.get().is_none(),
+            "loops and reductions can't be used inside loops"
+        );
+    }
+
+    /// Start recording the body of a loop, and return its index.
+    fn start_loop(&self, extent: Extent) -> usize {
         let parent = self.current_loop.get();
         let index = self.loops.borrow().len();
         self.loops.borrow_mut().push(Loop {
@@ -500,10 +516,32 @@ impl Recorder {
             body: LoopBody::Store(Vec::new()),
         });
         self.current_loop.set(Some(index));
-        let body = body(index);
-        self.current_loop.set(parent);
-        self.loops.borrow_mut()[index].body = body;
         index
+    }
+
+    /// Set the body of the innermost loop which is being recorded, and continue with its parent.
+    fn finish_loop(&self, body: LoopBody) {
+        let index = self.current_loop.get().expect("should be in a loop");
+        let current = &mut self.loops.borrow_mut()[index];
+        current.body = body;
+        self.current_loop.set(current.parent);
+    }
+
+    /// Return the elements that tiles which are stored in the output contain.
+    fn output_extent(&self) -> Extent {
+        (self.output.borrow().as_ref())
+            .and_then(|output| output.access.extent())
+            .expect("output should contain tiles")
+    }
+
+    /// Return the body of a loop which stores a tile in the output.
+    fn store_tile(&self, tile: ValueId) -> LoopBody {
+        self.check_scope(tile);
+        LoopBody::Store(vec![StoreValue {
+            index: None,
+            condition: None,
+            value: tile,
+        }])
     }
 
     /// Return the elements visited by the outermost loop which is being recorded.
@@ -699,17 +737,8 @@ impl<'r, T> Output<'r, T> {
     /// Store the tile that `f` returns for each chunk of the workgroup's row, grid or matrix.
     pub fn store<V: IntoTile<'r, T>>(self, f: impl FnOnce(Chunk) -> V) -> Stored<'r> {
         let recorder = self.recorder;
-        let extent = (recorder.output.borrow().as_ref())
-            .and_then(|output| output.access.extent())
-            .expect("output should contain tiles");
-        recorder.record_loop(extent, |chunk| {
-            let tile = f(chunk).into_tile(recorder);
-            recorder.check_scope(tile.id);
-            LoopBody::Store(vec![StoreValue {
-                index: None,
-                condition: None,
-                value: tile.id,
-            }])
+        recorder.record_loop(recorder.output_extent(), |chunk| {
+            recorder.store_tile(f(chunk).into_tile(recorder).id)
         });
         Stored::new()
     }
