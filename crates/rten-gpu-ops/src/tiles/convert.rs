@@ -1,7 +1,7 @@
 //! Elementwise operations where the inputs or outputs are integers.
 
 use rten_gpu::{DataType, TileOp};
-use rten_tile::{Element, Grid, Input, Ordered, Recorder, Tile};
+use rten_tile::{Element, Grid, Input, KernelBuilder, Ordered, Recorder, Stored, Tile};
 
 use super::ElementwiseParams;
 use crate::elementwise::{CompareOp, LogicalOp};
@@ -53,26 +53,28 @@ impl TileOp for Convert {
     const NAME: &'static str = "convert";
     type Params = ElementwiseParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
         match self {
-            Convert::CopyInts => record_convert::<i32, i32>(r, |x| x),
-            Convert::FloatToInt => record_convert::<f32, i32>(r, |x| x.to_i32()),
-            Convert::IntToFloat => record_convert::<i32, f32>(r, |x| x.to_f32()),
-            Convert::IsNan => record_convert::<f32, i32>(r, |x| x.eq(x).select(0, 1)),
-            Convert::IsInf => {
-                record_convert::<f32, i32>(r, |x| x.abs().gt(f32::MAX).select(1, 0));
-            }
-            Convert::IsZero => record_convert::<i32, i32>(r, |x| x.eq(0).select(1, 0)),
+            Convert::CopyInts => record_convert::<i32, i32>(k, |x| x),
+            Convert::FloatToInt => record_convert::<f32, i32>(k, |x| x.to_i32()),
+            Convert::IntToFloat => record_convert::<i32, f32>(k, |x| x.to_f32()),
+            Convert::IsNan => record_convert::<f32, i32>(k, |x| x.eq(x).select(0, 1)),
+            Convert::IsInf => record_convert::<f32, i32>(k, |x| x.abs().gt(f32::MAX).select(1, 0)),
+            Convert::IsZero => record_convert::<i32, i32>(k, |x| x.eq(0).select(1, 0)),
         }
     }
 }
 
 /// Record a kernel which applies `f` to each element.
-fn record_convert<A: Element, B: Element>(r: &Recorder, f: fn(Tile<A>) -> Tile<B>) {
-    let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+fn record_convert<A: Element, B: Element>(
+    k: KernelBuilder<'_>,
+    f: fn(Tile<A>) -> Tile<B>,
+) -> Stored<'_> {
+    let r = k.recorder();
+    let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
     let a = grid.input("a", r.param_array("a_strides"));
     let out = grid.output("result", r.param_array("out_strides"));
-    out.store(|c| f(a.load(c)));
+    out.store(|c| f(a.load(c)))
 }
 
 /// Compare pairs of elements. The result is one where the comparison is true, and zero otherwise.
@@ -85,7 +87,11 @@ pub(crate) struct Compare {
 }
 
 impl Compare {
-    fn record_with_type<T: Ordered>(&self, r: &Recorder, grid: Grid<MAX_DIMS>) {
+    fn record_with_type<'r, T: Ordered>(
+        &self,
+        r: &'r Recorder,
+        grid: Grid<'r, MAX_DIMS>,
+    ) -> Stored<'r> {
         let a: Input<T> = grid.input("a", r.param_array("a_strides"));
         let b: Input<T> = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
@@ -97,7 +103,7 @@ impl Compare {
                 CompareOp::Less => x.lt(y).select(1, 0),
                 CompareOp::LessOrEqual => x.lt(y).select(1, is_equal()),
             }
-        });
+        })
     }
 }
 
@@ -105,12 +111,13 @@ impl TileOp for Compare {
     const NAME: &'static str = "compare";
     type Params = ElementwiseParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid(r.param_array("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array("shape"));
         if self.ints {
-            self.record_with_type::<i32>(r, grid);
+            self.record_with_type::<i32>(r, grid)
         } else {
-            self.record_with_type::<f32>(r, grid);
+            self.record_with_type::<f32>(r, grid)
         }
     }
 }
@@ -125,8 +132,9 @@ impl TileOp for Logical {
     const NAME: &'static str = "logical";
     type Params = ElementwiseParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
         let a: Input<i32> = grid.input("a", r.param_array("a_strides"));
         let b: Input<i32> = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
@@ -139,6 +147,6 @@ impl TileOp for Logical {
                 LogicalOp::Or => x_is_false.select(y, 1),
                 LogicalOp::Xor => x_is_false.select(y, y_is_false.select::<i32>(1, 0)),
             }
-        });
+        })
     }
 }

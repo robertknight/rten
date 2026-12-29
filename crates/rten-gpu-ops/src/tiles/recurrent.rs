@@ -1,7 +1,7 @@
 //! Recurrent neural networks.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Coord, Grid, IndexedInput, Param, Recorder, Size, Tile};
+use rten_tile::{Coord, Grid, IndexedInput, KernelBuilder, Param, Recorder, Size, Stored, Tile};
 
 use super::elementwise::sigmoid;
 
@@ -129,9 +129,10 @@ impl<'r> Gates<'r> {
 }
 
 /// Return the grid for a kernel that computes a state, and the strides of the state.
-fn state_grid(r: &Recorder) -> (Grid<'_, 3>, [Size; 3]) {
+fn state_grid(k: KernelBuilder<'_>) -> (Grid<'_, 3>, [Size; 3]) {
+    let r = k.recorder();
     let [size, batch] = ["hidden_size", "batch"].map(|name| r.param(name));
-    let grid = r.grid([size.into(), batch.into(), Size::LAUNCH]);
+    let grid = k.grid([size.into(), batch.into(), Size::LAUNCH]);
     (grid, [1.into(), size.into(), batch * size])
 }
 
@@ -147,8 +148,9 @@ impl TileOp for GruStep {
     const NAME: &'static str = "gru_step";
     type Params = RecurrentParams;
 
-    fn record(&self, r: &Recorder) {
-        let (grid, strides) = state_grid(r);
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let (grid, strides) = state_grid(k);
         let gates = Gates::new(r, grid, GRU_GATES, self.has_bias);
         let state = grid.input("state", strides);
         let out = grid.output("result", strides);
@@ -161,7 +163,7 @@ impl TileOp for GruStep {
             let reset = sigmoid(load_input(1) + load_state(1));
             let hidden = (load_input(2) + reset * load_state(2)).tanh();
             (1.0 - update) * hidden + update * state.load(c)
-        });
+        })
     }
 }
 
@@ -182,13 +184,14 @@ impl TileOp for LstmStep {
     const NAME: &'static str = "lstm_step";
     type Params = RecurrentParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         const INPUT: u32 = 0;
         const OUTPUT: u32 = 1;
         const FORGET: u32 = 2;
         const CELL: u32 = 3;
 
-        let (grid, strides) = state_grid(r);
+        let (grid, strides) = state_grid(k);
         let gates = Gates::new(r, grid, LSTM_GATES, self.has_bias);
         let cell = grid.input("cell", strides);
         let out = grid.output("result", strides);
@@ -202,6 +205,6 @@ impl TileOp for LstmStep {
             } else {
                 sigmoid(gate(FORGET)) * cell + sigmoid(gate(INPUT)) * gate(CELL).tanh()
             }
-        });
+        })
     }
 }

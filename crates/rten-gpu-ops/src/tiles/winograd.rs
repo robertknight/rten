@@ -3,7 +3,7 @@
 //! See [`crate::winograd`].
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{BlockDim, Recorder, Size, Tile};
+use rten_tile::{BlockDim, KernelBuilder, Size, Stored, Tile};
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;
@@ -96,9 +96,10 @@ impl TileOp for WinogradWeights {
     const NAME: &'static str = "winograd_weights";
     type Params = WinogradParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| r.param(name));
-        let grid = r.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
+        let grid = k.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
         let [in_channel, out_channel, _] = grid.coords();
         let weights = grid.indexed_input(
             "weights",
@@ -117,7 +118,7 @@ impl TileOp for WinogradWeights {
                 transform_weights,
             );
             move |[y, x]| values[y][x]
-        });
+        })
     }
 }
 
@@ -138,7 +139,8 @@ impl TileOp for WinogradInput {
     const NAME: &'static str = "winograd_input";
     type Params = WinogradParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             "in_channels",
             "in_h",
@@ -148,7 +150,7 @@ impl TileOp for WinogradInput {
             "n_tiles",
         ]
         .map(|name| r.param(name));
-        let grid = r.grid([Size::from(n_tiles), channels.into(), 1.into()]);
+        let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
         let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
         let image_len = height * width;
@@ -172,7 +174,7 @@ impl TileOp for WinogradInput {
                 transform_input,
             );
             move |[y, x]| values[y][x]
-        });
+        })
     }
 }
 
@@ -188,7 +190,8 @@ impl TileOp for WinogradOutput {
     const NAME: &'static str = "winograd_output";
     type Params = WinogradParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             "out_channels",
             "out_h",
@@ -198,7 +201,7 @@ impl TileOp for WinogradOutput {
             "n_tiles",
         ]
         .map(|name| r.param(name));
-        let grid = r.grid([Size::from(n_tiles), channels.into(), 1.into()]);
+        let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
         let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
         let matrix_len = channels * n_tiles;
@@ -240,6 +243,6 @@ impl TileOp for WinogradOutput {
                 }
                 apply_unary(self.activation, value, args)
             }
-        });
+        })
     }
 }

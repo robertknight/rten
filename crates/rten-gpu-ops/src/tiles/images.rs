@@ -1,7 +1,9 @@
 //! Operations on batches of images.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{BlockDim, Coord, Grid, IndexedInput, Output, Recorder, Size, Tile};
+use rten_tile::{
+    BlockDim, Coord, Grid, IndexedInput, KernelBuilder, Output, Recorder, Size, Stored, Tile,
+};
 
 use super::elementwise::{apply_unary, op_args};
 use crate::elementwise::{N_ARGS, UnaryFn};
@@ -100,12 +102,13 @@ impl TileOp for Im2Col {
     const NAME: &'static str = "im2col";
     type Params = WindowParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let in_size = image_size(r, ["in_h", "in_w"]);
         let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
         let [kernel_h, kernel_w] = image_size(r, ["kernel_h", "kernel_w"]);
         let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
-        let grid = r.grid([cols, rows, Size::LAUNCH]);
+        let grid = k.grid([cols, rows, Size::LAUNCH]);
         let [col, row, image] = grid.coords();
         let a = image_input(grid, image, in_size);
         let out = grid.output("result", [1.into(), cols, rows * cols]);
@@ -116,7 +119,7 @@ impl TileOp for Im2Col {
             let y = window_position(r, col / out_w, row / kernel_w, WINDOW_Y);
             let x = window_position(r, col % out_w, row % kernel_w, WINDOW_X);
             a.load_or([y, x], 0.0)
-        });
+        })
     }
 }
 
@@ -131,12 +134,13 @@ impl TileOp for Col2Im {
     const NAME: &'static str = "col2im";
     type Params = WindowParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let [in_h, in_w] = image_size(r, ["in_h", "in_w"]);
         let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
         let [kernel_h, kernel_w] = image_size(r, ["kernel_h", "kernel_w"]);
         let channels = r.param("out_channels");
-        let grid = r.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
+        let grid = k.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
         let kernel_stride = kernel_h * kernel_w * in_h * in_w;
         let a = grid.indexed_input(
@@ -177,7 +181,7 @@ impl TileOp for Col2Im {
                 sum = sum + bias.load(c);
             }
             sum
-        });
+        })
     }
 }
 
@@ -191,11 +195,12 @@ impl TileOp for Pool {
     const NAME: &'static str = "pool";
     type Params = WindowParams;
 
-    fn record<'r>(&self, r: &'r Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let in_size = image_size(r, ["in_h", "in_w"]);
         let out_size = image_size(r, ["out_h", "out_w"]);
         let kernel_size = image_size(r, ["kernel_h", "kernel_w"]);
-        let grid = r.grid([out_size[1], out_size[0], Size::LAUNCH]);
+        let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [out_x, out_y, image] = grid.coords();
         let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
@@ -232,7 +237,7 @@ impl TileOp for Pool {
                 }
                 PoolOp::AverageWithPadding => sum() / (count_y * count_x).to_f32(),
             }
-        });
+        })
     }
 }
 
@@ -250,7 +255,8 @@ impl TileOp for DepthwiseConv {
     const NAME: &'static str = "conv_depthwise";
     type Params = DepthwiseConvParams;
 
-    fn record<'r>(&self, r: &'r Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let in_size = image_size(r, ["window.in_h", "window.in_w"]);
         let [out_h, out_w] = image_size(r, ["window.out_h", "window.out_w"]);
         let [kernel_h, kernel_w] = match self.tiled_kernel {
@@ -263,7 +269,7 @@ impl TileOp for DepthwiseConv {
             Some(_) => [Size::LAUNCH; 2],
             None => [out_w, out_h],
         };
-        let grid = r.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
+        let grid = k.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
 
         let in_len = in_size[0] * in_size[1];
@@ -359,7 +365,7 @@ impl TileOp for DepthwiseConv {
                 row.map(|sum| sum.expect("kernel is empty")).collect()
             });
             finish(sums.collect())
-        });
+        })
     }
 }
 
@@ -376,10 +382,11 @@ impl TileOp for ResizeLinear {
     const NAME: &'static str = "resize_linear";
     type Params = ResizeParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let in_size = image_size(r, ["in_h", "in_w"]);
         let out_size = image_size(r, ["out_h", "out_w"]);
-        let grid = r.grid([out_size[1], out_size[0], Size::LAUNCH]);
+        let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [x, y, image] = grid.coords();
         let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
@@ -398,7 +405,7 @@ impl TileOp for ResizeLinear {
             let ([x0, x1], weight_x) = positions(x, in_size[1], "scale_x", "offset_x");
             let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
             lerp(load_row(y0), load_row(y1), weight_y)
-        });
+        })
     }
 }
 
@@ -410,11 +417,12 @@ impl TileOp for GridSample {
     const NAME: &'static str = "grid_sample";
     type Params = GridSampleParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let in_size = image_size(r, ["in_h", "in_w"]);
         let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
         let channels = r.param("channels");
-        let grid = r.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
+        let grid = k.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
         let in_len = in_size[0] * in_size[1];
         let a = grid.indexed_input(
@@ -450,6 +458,6 @@ impl TileOp for GridSample {
             };
             let [top, bottom] = [y, y + 1].map(load_row);
             top + (bottom - top) * weight_y
-        });
+        })
     }
 }

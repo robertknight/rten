@@ -749,10 +749,11 @@ fn strip_parens(expression: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Language;
-    use crate::{Kernel, Recorder};
+    use crate::{Kernel, KernelBuilder, Stored};
 
-    fn normalize(r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn normalize(k: KernelBuilder<'_>) -> Stored<'_> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let a = rows.input("a");
         let out = rows.output("result");
         // This is not used, so it is not included in the output.
@@ -761,24 +762,25 @@ mod tests {
         out.store(|c| {
             let x = a.load(c);
             (x + x * x) * scale
-        });
+        })
     }
 
-    fn clamp_grid(r: &Recorder) {
-        let grid = r.grid(r.param_array::<4>("shape"));
+    fn clamp_grid(k: KernelBuilder<'_>) -> Stored<'_> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array::<4>("shape"));
         let a = grid.input("a", r.param_array("a_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
         let max = r.float_param(r.param("max"));
         out.store(|c| {
             let x = a.load(c);
             x.lt(0.0).select(0.0, x).min(max)
-        });
+        })
     }
 
     #[test]
     fn test_write() {
         struct Case {
-            kernel: fn(&Recorder),
+            kernel: fn(KernelBuilder<'_>) -> Stored<'_>,
             language: Language,
             expected: &'static str,
         }
@@ -830,10 +832,11 @@ mod tests {
 
     #[test]
     fn test_unsupported_constant() {
-        let kernel = Kernel::record(|r| {
-            let rows = r.rows(r.param("row_len"));
+        let kernel = Kernel::record(|k| {
+            let r = k.recorder();
+            let rows = k.rows(r.param("row_len"));
             let out = rows.output("result");
-            out.store(|_| f32::INFINITY);
+            out.store(|_| f32::INFINITY)
         });
         let err = kernel.write(Language::Cuda, "fill", "Params").unwrap_err();
         assert!(err.contains("constant inf"), "{err}");

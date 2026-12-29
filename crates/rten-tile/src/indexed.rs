@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use crate::ir::{
     Access, BinaryOp, BlockDim, Coord, Extent, LoopBody, Op, Param, ReduceOp, Split, StoreValue,
 };
-use crate::record::{Chunk, Element, Grid, Input, IntoTile, Recorder, Scalar, Tile};
+use crate::record::{Chunk, Element, Grid, Input, IntoTile, Recorder, Scalar, Stored, Tile};
 use crate::size::Size;
 
 impl<'r, const N: usize> Grid<'r, N> {
@@ -257,7 +257,7 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
     ///
     /// `f` returns a function which is called with each position in the block, and returns the
     /// element to store there.
-    pub fn store<B>(self, f: impl FnOnce(Chunk) -> B)
+    pub fn store<B>(self, f: impl FnOnce(Chunk) -> B) -> Stored<'r>
     where
         B: FnMut([usize; M]) -> Tile<'r, f32>,
     {
@@ -278,6 +278,7 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
             });
             LoopBody::Store(stores.collect())
         });
+        Stored::new()
     }
 
     /// Return how to store `value` in the element at `position` in the block.
@@ -365,10 +366,11 @@ mod tests {
 
     /// Return a kernel which computes the sum of each position of a window in an image.
     fn sum_window() -> Kernel {
-        Kernel::record(|r| {
+        Kernel::record(|k| {
+            let r = k.recorder();
             let [height, width, out_h, out_w, kernel, pad] =
                 ["height", "width", "out_h", "out_w", "kernel", "pad"].map(|name| r.param(name));
-            let grid = r.grid([out_w.into(), out_h.into(), Size::LAUNCH]);
+            let grid = k.grid([out_w.into(), out_h.into(), Size::LAUNCH]);
             let [x, y, image] = grid.coords();
             let a = grid.indexed_input(
                 "a",
@@ -382,7 +384,7 @@ mod tests {
                 r.sum_over(kernel, |i| {
                     r.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
                 })
-            });
+            })
         })
     }
 
@@ -449,9 +451,10 @@ mod tests {
     #[test]
     fn test_load_clamped() {
         // Select rows using integers.
-        let kernel = Kernel::record(|r| {
+        let kernel = Kernel::record(|k| {
+            let r = k.recorder();
             let [rows, cols] = ["rows", "cols"].map(|name| r.param(name));
-            let grid = r.grid([cols.into(), Size::LAUNCH, 1.into()]);
+            let grid = k.grid([cols.into(), Size::LAUNCH, 1.into()]);
             let [col, _, _] = grid.coords();
             let a = grid.indexed_input(
                 "a",
@@ -460,7 +463,7 @@ mod tests {
             );
             let indices = grid.input::<i32>("indices", [0, 1, 0]);
             let out = grid.output::<f32>("result", [Size::from(1), cols.into(), 0.into()]);
-            out.store(|c| a.load_clamped([indices.load(c).to_u32()]));
+            out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
         });
         let run = |rows: u32| {
             let params = [("rows", &[rows][..]), ("cols", &[2])];
@@ -479,10 +482,11 @@ mod tests {
     #[test]
     fn test_block_output() {
         // Set the elements of images to the index of the tile that contains them.
-        let kernel = Kernel::record(|r| {
+        let kernel = Kernel::record(|k| {
+            let r = k.recorder();
             let [height, width, tiles_h, tiles_w] =
                 ["height", "width", "tiles_h", "tiles_w"].map(|name| r.param(name));
-            let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+            let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [tile, _, _] = grid.coords();
             let first = r.param("first");
             let ([x, y], image) = grid.split(0, first, [tiles_w, tiles_h]);
@@ -497,7 +501,7 @@ mod tests {
             out.store(|_| {
                 let index = tile.position(r) + r.size_value(first);
                 move |_| index.to_f32()
-            });
+            })
         });
 
         #[derive(Clone)]
@@ -580,25 +584,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "output doesn't use dimension 1 of the grid")]
     fn test_block_output_unused_dimension() {
-        Kernel::record(|r| {
-            let grid = r.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
+        Kernel::record(|k| {
+            let r = k.recorder();
+            let grid = k.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.block_output("result", &[(x, 2.into())], [BlockDim::new(2, 1)]);
-            out.store(|_| |_| r.constant(0.).to_tile());
+            out.store(|_| |_| r.constant(0.).to_tile())
         });
     }
 
     #[test]
     #[should_panic(expected = "integers can only be divided by sizes")]
     fn test_divide_by_position() {
-        Kernel::record(|r| {
-            let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+        Kernel::record(|k| {
+            let r = k.recorder();
+            let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.output("result", [1, 0, 0]);
             out.store(|_| {
                 let x = x.position(r);
                 (r.constant(6).to_tile() / x).to_f32()
-            });
+            })
         });
     }
 }

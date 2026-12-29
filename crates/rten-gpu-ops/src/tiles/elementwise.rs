@@ -4,7 +4,7 @@
 #![allow(clippy::excessive_precision)]
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{IndexedInput, Input, Recorder, Scalar, Size, Tile};
+use rten_tile::{IndexedInput, Input, KernelBuilder, Recorder, Scalar, Size, Stored, Tile};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
@@ -64,12 +64,13 @@ impl TileOp for Unary {
     const NAME: &'static str = "unary";
     type Params = ElementwiseParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
         let a = grid.input("a", r.param_array("a_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
         let args = op_args(r);
-        out.store(|c| apply_unary(self.op, a.load(c), args));
+        out.store(|c| apply_unary(self.op, a.load(c), args))
     }
 }
 
@@ -84,8 +85,9 @@ impl TileOp for Binary {
     const NAME: &'static str = "binary";
     type Params = ElementwiseParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
         let a = grid.input("a", r.param_array("a_strides"));
         let b = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
@@ -93,7 +95,7 @@ impl TileOp for Binary {
         out.store(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
             apply_unary(self.activation, value, args)
-        });
+        })
     }
 }
 
@@ -105,8 +107,9 @@ impl TileOp for Select {
     const NAME: &'static str = "select";
     type Params = SelectParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
         let cond: Input<i32> = grid.input("cond", r.param_array("cond_strides"));
         let a = grid.input("a", r.param_array("a_strides"));
         let b = grid.input("b", r.param_array("b_strides"));
@@ -114,7 +117,7 @@ impl TileOp for Select {
         out.store(|c| {
             let is_zero = cond.load(c).eq(0);
             is_zero.select(b.load(c), a.load(c))
-        });
+        })
     }
 }
 
@@ -126,11 +129,12 @@ impl TileOp for Fill {
     const NAME: &'static str = "fill";
     type Params = FillParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
         let value = r.float_param(r.param("value"));
-        out.store(|_| value);
+        out.store(|_| value)
     }
 }
 
@@ -142,9 +146,10 @@ impl TileOp for BatchNorm {
     const NAME: &'static str = "batch_norm";
     type Params = BatchNormParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let (channels, channel_len) = (r.param("channels"), r.param("channel_len"));
-        let grid = r.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
+        let grid = k.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
         let strides = [1.into(), channel_len.into(), channel_len * channels];
         let a = grid.input("a", strides);
         // These have one element for each channel.
@@ -155,7 +160,7 @@ impl TileOp for BatchNorm {
         out.store(|c| {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
             (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
-        });
+        })
     }
 }
 
@@ -167,10 +172,11 @@ impl TileOp for Gather {
     const NAME: &'static str = "gather";
     type Params = GatherParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let [entry_len, n_indices, axis_size] =
             ["entry_len", "n_indices", "axis_size"].map(|name| r.param(name));
-        let grid = r.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
+        let grid = k.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
         let [element, _, outer] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
             "a",
@@ -182,7 +188,7 @@ impl TileOp for Gather {
             "result",
             [1.into(), entry_len.into(), entry_len * n_indices],
         );
-        out.store(|c| a.load_clamped([indices.load(c).to_u32()]));
+        out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
     }
 }
 
@@ -462,7 +468,7 @@ mod tests {
             op: BinaryOp::Sub,
             activation: UnaryFn(UnaryOp::Neg),
         };
-        let kernel = Kernel::record(|r| op.record(r));
+        let kernel = Kernel::record(|k| op.record(k));
         let mut result = [0.; 6];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel
@@ -498,7 +504,7 @@ mod tests {
             op: BinaryOp::Pow,
             activation: UnaryFn(UnaryOp::Identity),
         };
-        let kernel = Kernel::record(|r| op.record(r));
+        let kernel = Kernel::record(|k| op.record(k));
         let mut result = [0.; 8];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel

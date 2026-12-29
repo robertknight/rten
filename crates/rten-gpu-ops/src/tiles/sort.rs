@@ -1,7 +1,7 @@
 //! Sorting.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{IndexedInput, Recorder, Size};
+use rten_tile::{IndexedInput, KernelBuilder, Size, Stored};
 
 params! {
     pub(crate) struct SortParams {
@@ -46,9 +46,10 @@ impl TileOp for Sort {
     const NAME: &'static str = "sort";
     type Params = SortParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let row_len = r.param("row_len");
-        let grid = r.grid([row_len.into(), Size::LAUNCH, 1.into()]);
+        let grid = k.grid([row_len.into(), Size::LAUNCH, 1.into()]);
         let [col, row, _] = grid.coords();
         let outer = [(row, row_len.into())];
         let dims = [[row_len.into(), 1.into()]];
@@ -99,7 +100,7 @@ impl TileOp for Sort {
             // Elements after the end of the row are last.
             let has_other = other.lt(r.size_value(row_len));
             has_other.select::<u32>(result, index).to_i32()
-        });
+        })
     }
 }
 

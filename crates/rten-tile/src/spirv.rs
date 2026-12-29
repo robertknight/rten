@@ -599,19 +599,21 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Kernel, MatrixLayout, Param, Recorder, Stride};
+    use crate::{Kernel, KernelBuilder, MatrixLayout, Param, Stored, Stride};
 
-    fn scale_rows(r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn scale_rows(k: KernelBuilder<'_>) -> Stored<'_> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let scale = r.float_param(r.param("scale"));
         let a = rows.input("a");
         let out = rows.output("result");
-        out.store(|c| a.load(c) * scale);
+        out.store(|c| a.load(c) * scale)
     }
 
-    fn matmul(r: &Recorder, layout: MatrixLayout) {
+    fn matmul(k: KernelBuilder<'_>, layout: MatrixLayout) -> Stored<'_> {
+        let r = k.recorder();
         let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-        let grid = r.matrices([rows, cols], [], layout);
+        let grid = k.matrices([rows, cols], [], layout);
         let a = grid.left_input("a", depth, [depth, cols].map(Stride::Param), []);
         let b = grid.right_input("b", depth, [cols, depth].map(Stride::Param), []);
         let out = grid.output("result");
@@ -619,7 +621,7 @@ mod tests {
             step.pack_left(|c| a.load(c))
                 .matmul(step.pack_right(|c| b.load(c)))
         });
-        out.store(|c| product.load(c));
+        out.store(|c| product.load(c))
     }
 
     fn param_index(param: Param) -> Option<usize> {
@@ -693,7 +695,7 @@ mod tests {
             is_supported,
         } in cases
         {
-            let kernel = Kernel::record(|r| matmul(r, layout));
+            let kernel = Kernel::record(|k| matmul(k, layout));
             let result = kernel.write_spirv(5, param_index);
             assert_eq!(result.is_ok(), is_supported, "{layout:?}: {result:?}");
         }

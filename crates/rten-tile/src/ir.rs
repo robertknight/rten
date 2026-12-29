@@ -616,17 +616,6 @@ pub(crate) enum Kind {
     Matrices(Matrices),
 }
 
-impl Kind {
-    /// Return the name to use in errors.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Kind::Rows => "Rows",
-            Kind::Grid { .. } => "Grid",
-            Kind::Matrices(_) => "Matrices",
-        }
-    }
-}
-
 /// A recorded kernel.
 ///
 /// Values are stored in the order they were created, so operands precede the values that use

@@ -15,13 +15,14 @@
 //! use rten_tile::{Buffers, Kernel, LaunchGrid};
 //!
 //! // Divide each row by its sum.
-//! let kernel = Kernel::record(|r| {
-//!     let rows = r.rows(r.param("row_len"));
+//! let kernel = Kernel::record(|k| {
+//!     let r = k.recorder();
+//!     let rows = k.rows(r.param("row_len"));
 //!     let a = rows.input("a");
 //!     let out = rows.output("result");
 //!
 //!     let sum = rows.sum(|c| a.load(c));
-//!     out.store(|c| a.load(c) / sum);
+//!     out.store(|c| a.load(c) / sum)
 //! });
 //!
 //! let params = [("row_len", &[4][..])];
@@ -89,8 +90,8 @@ pub use matrix::{
     StepProduct,
 };
 pub use record::{
-    Chunk, Element, Grid, Input, InputValue, IntoTile, Number, Ordered, Output, OutputValue,
-    Recorder, Rows, Scalar, Tile,
+    Chunk, Element, Grid, Input, InputValue, IntoTile, KernelBuilder, Number, Ordered, Output,
+    OutputValue, Recorder, Rows, Scalar, Stored, Tile,
 };
 pub use size::Size;
 pub use source::Language;

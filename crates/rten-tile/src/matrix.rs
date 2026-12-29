@@ -5,21 +5,24 @@ use crate::ir::{
     Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op,
     Param, SUBGROUP_SIZE, Stride, ValueId,
 };
-use crate::record::{Chunk, Element, Input, Output, Recorder, Scalar, Tile, zip_dims};
+use crate::record::{
+    Chunk, Element, Input, KernelBuilder, Output, Recorder, Scalar, Tile, zip_dims,
+};
 use crate::size::Size;
 
-impl Recorder {
+impl<'r> KernelBuilder<'r> {
     /// Declare that the kernel computes a batch of matrices, which are divided into tiles.
     ///
     /// `batch_shape` is the shape of the batch, innermost dimension first.
     ///
     /// Panics if a tile can't be divided between threads as specified by `layout`.
     pub fn matrices<const N: usize>(
-        &self,
+        self,
         [rows, cols]: [Param; 2],
         batch_shape: [Param; N],
         layout: MatrixLayout,
-    ) -> MatrixGrid<'_> {
+    ) -> MatrixGrid<'r> {
+        let recorder = self.recorder();
         match layout {
             MatrixLayout::Threads { tile, thread_tile } => {
                 let is_divisible = |[size, thread_size]: [usize; 2]| {
@@ -54,13 +57,15 @@ impl Recorder {
             scores: None,
         }));
         MatrixGrid {
-            recorder: self,
+            recorder,
             rows,
             cols,
             layout,
         }
     }
+}
 
+impl Recorder {
     /// Return the position of the current element in a dimension of a matrix.
     fn axis_position(&self, chunk: Chunk, axis: Axis) -> Tile<'_, u32> {
         let axes = match chunk.extent {
@@ -481,7 +486,9 @@ impl<'r> Product<'r> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Buffers, Kernel, Language, LaunchGrid, MatrixLayout, Recorder, Stride};
+    use crate::{
+        Buffers, Kernel, KernelBuilder, Language, LaunchGrid, MatrixLayout, Stored, Stride,
+    };
 
     const THREADS: MatrixLayout = MatrixLayout::Threads {
         tile: [8, 16],
@@ -494,9 +501,10 @@ mod tests {
     };
 
     /// Compute `(a + 1) @ b + bias`.
-    fn matmul(r: &Recorder, layout: MatrixLayout) {
+    fn matmul(k: KernelBuilder<'_>, layout: MatrixLayout) -> Stored<'_> {
+        let r = k.recorder();
         let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-        let grid = r.matrices([rows, cols], [r.param("batch")], layout);
+        let grid = k.matrices([rows, cols], [r.param("batch")], layout);
         let strides = |name| r.param_array::<2>(name).map(Stride::Param);
         let a_batch_stride = [r.param("a_batch_stride")];
         let a = grid.left_input("a", depth, strides("a_strides"), a_batch_stride);
@@ -510,7 +518,7 @@ mod tests {
             let b = step.pack_right(|c| b.load(c));
             a.matmul(b)
         });
-        out.store(|c| product.load(c) + bias.load(c));
+        out.store(|c| product.load(c) + bias.load(c))
     }
 
     #[test]
@@ -544,7 +552,7 @@ mod tests {
         }
 
         for layout in [THREADS, BLOCKS] {
-            let kernel = Kernel::record(|r| matmul(r, layout));
+            let kernel = Kernel::record(|k| matmul(k, layout));
             let grid = LaunchGrid::Tiles([2, 2, batch]);
             let run = |a: &[f32], b: &[f32], grid| {
                 let mut result = vec![0.; batch * rows * cols];
@@ -571,9 +579,10 @@ mod tests {
             thread_cols: 4,
             parts: 8,
         };
-        let kernel = Kernel::record(|r| {
+        let kernel = Kernel::record(|k| {
+            let r = k.recorder();
             let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-            let grid = r.matrices([rows, cols], [], layout);
+            let grid = k.matrices([rows, cols], [], layout);
             let strides = |cols| {
                 [
                     Stride::Param(cols),
@@ -587,7 +596,7 @@ mod tests {
                 let a = step.pack_left(|c| a.load(c));
                 a.matmul(step.pack_right(|c| b.load(c)))
             });
-            out.store(|c| product.load(c));
+            out.store(|c| product.load(c))
         });
         assert_eq!(kernel.tile_threads(), Some(32));
         for language in [Language::Metal, Language::Cuda] {
@@ -621,9 +630,15 @@ mod tests {
     }
 
     /// Compute `softmax(q @ k + bias) @ v`, where `k` is loaded from computed positions.
-    fn attention(r: &Recorder, layout: MatrixLayout, key_step: usize, flush_nans: bool) {
+    fn attention(
+        k: KernelBuilder<'_>,
+        layout: MatrixLayout,
+        key_step: usize,
+        flush_nans: bool,
+    ) -> Stored<'_> {
+        let r = k.recorder();
         let [rows, cols, keys, depth] = ["rows", "cols", "keys", "depth"].map(|name| r.param(name));
-        let grid = r.matrices([rows, cols], [], layout);
+        let grid = k.matrices([rows, cols], [], layout);
         let score_matrix = grid.scores(keys, depth);
         let strides = |cols| {
             [
@@ -651,7 +666,7 @@ mod tests {
             let weights = step.softmax(flush_nans, |c| scores.load(c) + bias.load(c));
             weights.matmul(step.pack_right(|c| v.load(c)))
         });
-        out.store(|c| product.load(c));
+        out.store(|c| product.load(c))
     }
 
     #[test]
@@ -662,7 +677,7 @@ mod tests {
             thread_tile: [4, 4],
         };
         let run = |layout, key_step, flush_nans| {
-            let kernel = Kernel::record(|r| attention(r, layout, key_step, flush_nans));
+            let kernel = Kernel::record(|k| attention(k, layout, key_step, flush_nans));
             for language in [Language::Metal, Language::Cuda] {
                 let is_supported = language == Language::Metal || layout == threads;
                 let source = kernel.write(language, "attention", "Params");
@@ -701,7 +716,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_layout() {
-        let kernel = Kernel::record(|r| matmul(r, BLOCKS));
+        let kernel = Kernel::record(|k| matmul(k, BLOCKS));
         let err = kernel
             .write(Language::Cuda, "matmul", "Params")
             .unwrap_err();
@@ -712,13 +727,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "outside of the loop")]
     fn test_mixed_operands() {
-        Kernel::record(|r| {
+        Kernel::record(|k| {
+            let r = k.recorder();
             let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-            let grid = r.matrices([rows, cols], [], THREADS);
+            let grid = k.matrices([rows, cols], [], THREADS);
             let strides = |name| r.param_array::<2>(name).map(Stride::Param);
             let a = grid.left_input("a", depth, strides("a_strides"), []);
             let b = grid.right_input("b", depth, strides("b_strides"), []);
-            grid.depth_steps(depth, 8).sum(|step| {
+            let out = grid.output("result");
+            let product = grid.depth_steps(depth, 8).sum(|step| {
                 let mut leaked = None;
                 let left = step.pack_left(|c| {
                     leaked = Some(a.load(c));
@@ -726,6 +743,7 @@ mod tests {
                 });
                 left.matmul(step.pack_right(|c| b.load(c) + leaked.unwrap()))
             });
+            out.store(|c| product.load(c))
         });
     }
 }

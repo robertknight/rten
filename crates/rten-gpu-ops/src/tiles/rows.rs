@@ -1,7 +1,7 @@
 //! Operations on rows.
 
 use rten_gpu::{TileOp, params};
-use rten_tile::{Chunk, Input, InputValue, Recorder, Tile};
+use rten_tile::{Chunk, Input, InputValue, KernelBuilder, Stored, Tile};
 
 #[cfg(test)]
 use super::all_flags;
@@ -40,9 +40,10 @@ impl TileOp for Reduce {
     const NAME: &'static str = "reduce";
     type Params = ReduceParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let row_len = r.param("row_len");
-        let rows = r.rows(row_len);
+        let rows = k.rows(row_len);
         let a = rows.input("a");
         let out = rows.output_value("result");
 
@@ -68,7 +69,7 @@ impl TileOp for Reduce {
                 let highest = rows.max(|c| a.load(c));
                 rows.sum(|c| (a.load(c) - highest).exp()).ln() + highest
             }
-        });
+        })
     }
 }
 
@@ -87,8 +88,9 @@ impl TileOp for ArgMax {
 
     type Params = ReduceParams;
 
-    fn record(&self, r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let a = rows.input("a");
         let out = rows.output_value("result");
 
@@ -101,7 +103,7 @@ impl TileOp for ArgMax {
             x.max(f32::MIN)
         };
         let highest = rows.max(load);
-        out.store(rows.find(|c| load(c).eq(highest)).to_i32());
+        out.store(rows.find(|c| load(c).eq(highest)).to_i32())
     }
 }
 
@@ -116,8 +118,9 @@ impl TileOp for LpNorm {
     const NAME: &'static str = "lp_norm";
     type Params = ReduceParams;
 
-    fn record(&self, r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let a = rows.input("a");
         let out = rows.output("result");
         let norm = if self.l1 {
@@ -130,7 +133,7 @@ impl TileOp for LpNorm {
             sum_squares.sqrt()
         };
         let scale = norm.gt(0.0).select(1.0 / norm, 0.0);
-        out.store(|c| a.load(c) * scale);
+        out.store(|c| a.load(c) * scale)
     }
 }
 
@@ -182,9 +185,10 @@ impl TileOp for LayerNorm {
     const NAME: &'static str = "layer_norm";
     type Params = LayerNormParams;
 
-    fn record(&self, r: &Recorder) {
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
         let row_len = r.param("row_len");
-        let rows = r.rows(row_len);
+        let rows = k.rows(row_len);
         let a = rows.input("a");
 
         let [scale, bias] = ["scale", "bias"].map(|name| {
@@ -217,7 +221,7 @@ impl TileOp for LayerNorm {
                 x = x + bias.load(c);
             }
             x
-        });
+        })
     }
 }
 
@@ -251,8 +255,9 @@ impl TileOp for Softmax {
 
     type Params = SoftmaxParams;
 
-    fn record(&self, r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let a = rows.input("a");
         let bias = rows.strided_input::<{ MAX_DIMS - 1 }>(
             "bias",
@@ -273,14 +278,14 @@ impl TileOp for Softmax {
 
         if self.log {
             let log_sum = sum.ln();
-            out.store(|c| load(c) - highest - log_sum);
+            out.store(|c| load(c) - highest - log_sum)
         } else {
             let mut scale = 1.0 / sum;
             if self.flush_nans {
                 // The sum is zero if all elements are negative infinity.
                 scale = sum.gt(0.0).select(scale, 0.0);
             }
-            out.store(|c| (load(c) - highest).exp() * scale);
+            out.store(|c| (load(c) - highest).exp() * scale)
         }
     }
 }
@@ -342,7 +347,7 @@ mod tests {
             ("bias_outer_strides", &[0, row_len as u32, 0, 0]),
         ];
         for op in Softmax::all() {
-            let kernel = Kernel::record(|r| op.record(r));
+            let kernel = Kernel::record(|k| op.record(k));
             let expected = reference(&op, &a, &expanded_bias, row_len);
             for lanes in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
@@ -371,7 +376,7 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record(|r| Reduce { op }.record(r));
+            let kernel = Kernel::record(|k| Reduce { op }.record(k));
             let mut result = [0.; 2];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut result));
             let params = [("row_len", &[4][..])];
@@ -390,7 +395,7 @@ mod tests {
             [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
             [NEG_INF; 5],
         ];
-        let kernel = Kernel::record(|r| ArgMax { min: false }.record(r));
+        let kernel = Kernel::record(|k| ArgMax { min: false }.record(k));
         for lanes in [1, 2, 32] {
             let mut result = [-1; 4];
             let mut buffers = Buffers::with_types(
@@ -437,7 +442,7 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record(|r| op.record(r));
+            let kernel = Kernel::record(|k| op.record(k));
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -523,7 +528,7 @@ mod tests {
             flush_nans: false,
             log: false,
         };
-        let kernel = Kernel::record(|r| op.record(r));
+        let kernel = Kernel::record(|k| op.record(k));
         for case in cases {
             let params = [
                 ("row_len", &[case.row_len][..]),

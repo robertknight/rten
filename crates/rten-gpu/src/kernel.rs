@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_tile::{ElementType, Language, LaunchGrid, Param, Recorder};
+use rten_tile::{ElementType, KernelBuilder, Language, LaunchGrid, Param, Stored};
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
 
@@ -41,7 +41,7 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran. This will either be a fixed but
     /// unspecified value, for newly allocated buffers, or the result of some previous operation.
-    fn record(&self, r: &Recorder);
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r>;
 }
 
 /// Identifies a [`TileKernel`].
@@ -80,7 +80,7 @@ impl TileKernel {
     fn record<K: TileOp>(op: &K) -> TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let kernel = rten_tile::Kernel::record(|r| op.record(r));
+        let kernel = rten_tile::Kernel::record(|k| op.record(k));
         let types = kernel.input_types().chain([kernel.output_type()]);
         let dtypes = types.map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
@@ -251,7 +251,7 @@ impl rten_tile::Params for ParamFields<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Param, Params as _, Recorder};
+    use rten_tile::{KernelBuilder, Param, Params as _, Stored};
 
     use super::{ParamFields, TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
@@ -280,11 +280,12 @@ mod tests {
         const NAME: &'static str = "sum";
         type Params = Sizes;
 
-        fn record(&self, r: &Recorder) {
-            let rows = r.rows(r.param("cols"));
+        fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+            let r = k.recorder();
+            let rows = k.rows(r.param("cols"));
             let a = rows.input("a");
             let out = rows.output_value("result");
-            out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)));
+            out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)))
         }
     }
 
@@ -378,8 +379,8 @@ mod tests {
             const NAME: &'static str = "other_sum";
             type Params = Sizes;
 
-            fn record(&self, r: &Recorder) {
-                Sum { scale: self.scale }.record(r);
+            fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+                Sum { scale: self.scale }.record(k)
             }
         }
 

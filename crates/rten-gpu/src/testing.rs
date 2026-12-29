@@ -5,7 +5,7 @@
 
 use std::mem::MaybeUninit;
 
-use rten_tile::{Recorder, Size};
+use rten_tile::{KernelBuilder, Size, Stored};
 
 use crate::{
     BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, Tensor, TileOp, params,
@@ -64,12 +64,13 @@ impl TileOp for Scale {
     const NAME: &'static str = "scale";
     type Params = ScaleParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input("a", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.float_param(r.param("scale"));
-        out.store(|c| a.load(c) * scale);
+        out.store(|c| a.load(c) * scale)
     }
 }
 
@@ -81,13 +82,14 @@ impl TileOp for ScaleAdd {
     const NAME: &'static str = "scale_add";
     type Params = ScaleParams;
 
-    fn record(&self, r: &Recorder) {
-        let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input("a", [1, 0, 0]);
         let b = grid.input("b", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.float_param(r.param("scale"));
-        out.store(|c| a.load(c) * scale + b.load(c));
+        out.store(|c| a.load(c) * scale + b.load(c))
     }
 }
 
@@ -99,11 +101,12 @@ impl TileOp for Sum {
     const NAME: &'static str = "sum_rows";
     type Params = SumParams;
 
-    fn record(&self, r: &Recorder) {
-        let rows = r.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+        let r = k.recorder();
+        let rows = k.rows(r.param("row_len"));
         let a = rows.input("a");
         let out = rows.output_value("result");
-        out.store(rows.sum(|c| a.load(c)));
+        out.store(rows.sum(|c| a.load(c)))
     }
 }
 

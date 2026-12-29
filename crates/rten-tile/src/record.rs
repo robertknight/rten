@@ -57,7 +57,7 @@ impl Ordered for u32 {}
 
 /// Records the operations that a kernel uses.
 ///
-/// This is passed to the function which describes a kernel. See [`Kernel::record`].
+/// Kernels get this from [`KernelBuilder::recorder`].
 #[derive(Default)]
 pub struct Recorder {
     // Values refer to the recorder, so that operators can add to it. Fields are in cells because
@@ -68,40 +68,57 @@ pub struct Recorder {
     loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
 
-    /// What the kernel computes. This is set by `rows`, `grid` or `matrices`.
+    /// What the kernel computes. This is set by the methods of [`KernelBuilder`].
     kind: RefCell<Option<Kind>>,
 
     /// Index in `loops` of the innermost loop which is being recorded, or `None` outside of loops.
     current_loop: Cell<Option<usize>>,
 }
 
+/// Declares what a kernel computes.
+///
+/// This is passed to the function which describes a kernel, which must call one of the methods
+/// that consume it. See [`Kernel::record`].
+pub struct KernelBuilder<'r> {
+    recorder: &'r Recorder,
+}
+
+/// Shows that a kernel stores its output.
+///
+/// This is returned by the `store` methods of outputs.
+pub struct Stored<'r>(PhantomData<&'r Recorder>);
+
+impl Stored<'_> {
+    pub(crate) fn new() -> Self {
+        Stored(PhantomData)
+    }
+}
+
 impl Kernel {
     /// Record the operations used by a kernel.
+    ///
+    /// `f` declares what the kernel computes using the [`KernelBuilder`], and returns the result of
+    /// storing the output.
     ///
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran.
     ///
     /// Panics if the kernel is invalid.
-    pub fn record(f: impl FnOnce(&Recorder)) -> Kernel {
+    pub fn record(f: impl FnOnce(KernelBuilder<'_>) -> Stored<'_>) -> Kernel {
         let recorder = Recorder::default();
-        f(&recorder);
-        let output = recorder.output.into_inner().expect("kernel has no output");
-        let row_value = recorder.row_value.get();
-        let loops = recorder.loops.into_inner();
-        let mut bodies = loops.iter().map(|info| &info.body);
-        assert!(
-            row_value.is_some() || bodies.any(|body| matches!(body, LoopBody::Store(_))),
-            "kernel doesn't store anything"
-        );
-        // Outputs are declared using types that are returned by methods which set this.
+        f(KernelBuilder {
+            recorder: &recorder,
+        });
+        // `f` can only return a value after setting the kind and output.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
+        let output = recorder.output.into_inner().expect("kernel has no output");
         let mut kernel = Kernel {
             kind,
             values: recorder.values.into_inner(),
             inputs: recorder.inputs.into_inner(),
             output,
-            loops,
-            row_value,
+            loops: recorder.loops.into_inner(),
+            row_value: recorder.row_value.get(),
             divisors: Vec::new(),
         };
         let uses = kernel.find_uses();
@@ -127,30 +144,6 @@ impl Kernel {
 }
 
 impl Recorder {
-    /// Record what the kernel computes.
-    ///
-    /// Panics if this has already been set.
-    pub(crate) fn set_kind(&self, kind: Kind) {
-        let mut current = self.kind.borrow_mut();
-        match (&*current, &kind) {
-            (None, _) => *current = Some(kind),
-            (Some(Kind::Rows), Kind::Rows) => {
-                panic!("kernels can only have one length of row")
-            }
-            (Some(Kind::Grid { .. }), Kind::Grid { .. }) => {
-                panic!("kernels can only have one grid")
-            }
-            (Some(Kind::Matrices(_)), Kind::Matrices(_)) => {
-                panic!("kernels can only compute one matrix")
-            }
-            (Some(previous), _) => panic!(
-                "kernels can't compute both {} and {}",
-                previous.name(),
-                kind.name()
-            ),
-        }
-    }
-
     /// Return the matrices that the kernel computes.
     ///
     /// Panics if it computes something else.
@@ -387,20 +380,31 @@ impl Recorder {
             element: PhantomData,
         }
     }
+}
+
+impl<'r> KernelBuilder<'r> {
+    /// Return the recorder, which has methods for creating values.
+    pub fn recorder(&self) -> &'r Recorder {
+        self.recorder
+    }
+
+    /// Set what the kernel computes.
+    pub(crate) fn set_kind(self, kind: Kind) {
+        self.recorder.kind.replace(Some(kind));
+    }
 
     /// Declare that the kernel computes rows of a given length. Each workgroup computes one row.
-    pub fn rows(&self, row_len: Param) -> Rows<'_> {
+    pub fn rows(self, row_len: Param) -> Rows<'r> {
+        let recorder = self.recorder;
         self.set_kind(Kind::Rows);
-        Rows {
-            recorder: self,
-            row_len,
-        }
+        Rows { recorder, row_len }
     }
 
     /// Declare that the kernel computes each element of a grid independently.
     ///
     /// `shape` contains the size of each dimension, innermost first.
-    pub fn grid<const N: usize>(&self, shape: [impl Into<Size>; N]) -> Grid<'_, N> {
+    pub fn grid<const N: usize>(self, shape: [impl Into<Size>; N]) -> Grid<'r, N> {
+        let recorder = self.recorder;
         assert!(N >= 3, "grids must have at least 3 dimensions");
         let shape = shape.map(|size| size.into());
         let shape = Vec::from_iter((0..N).map(|dim| shape[dim].for_dim(dim)));
@@ -413,7 +417,7 @@ impl Recorder {
             shape,
             splits: Vec::new(),
         });
-        Grid { recorder: self }
+        Grid { recorder }
     }
 }
 
@@ -673,7 +677,7 @@ pub struct Output<'r, T = f32> {
 
 impl<'r, T> Output<'r, T> {
     /// Store the tile that `f` returns for each chunk of the workgroup's row, grid or matrix.
-    pub fn store<V: IntoTile<'r, T>>(self, f: impl FnOnce(Chunk) -> V) {
+    pub fn store<V: IntoTile<'r, T>>(self, f: impl FnOnce(Chunk) -> V) -> Stored<'r> {
         let recorder = self.recorder;
         let extent = (recorder.output.borrow().as_ref())
             .and_then(|output| output.access.extent())
@@ -687,6 +691,7 @@ impl<'r, T> Output<'r, T> {
                 value: tile.id,
             }])
         });
+        Stored::new()
     }
 }
 
@@ -695,7 +700,7 @@ pub struct OutputValue<'r, T = f32>(Output<'r, T>);
 
 impl<'r, T> OutputValue<'r, T> {
     /// Store the element for the workgroup's row.
-    pub fn store(self, value: Scalar<'r, T>) {
+    pub fn store(self, value: Scalar<'r, T>) -> Stored<'r> {
         let recorder = self.0.recorder;
         assert!(
             recorder.current_loop.get().is_none(),
@@ -703,6 +708,7 @@ impl<'r, T> OutputValue<'r, T> {
         );
         recorder.check_scope(value.id);
         recorder.row_value.set(Some(value.id));
+        Stored::new()
     }
 }
 
@@ -1023,87 +1029,69 @@ mod tests {
     use std::cell::Cell;
     use std::panic::catch_unwind;
 
-    use super::Recorder;
+    use super::{KernelBuilder, Stored};
     use crate::{Kernel, MatrixLayout, Stride};
 
     #[test]
     fn test_invalid_kernels() {
         struct Case {
-            kernel: fn(&Recorder),
+            kernel: fn(KernelBuilder<'_>) -> Stored<'_>,
             expected: &'static str,
         }
         let cases = [
-            Case {
-                kernel: |_| {},
-                expected: "no output",
-            },
             // Threads could reach the barriers in the inner reduction a different number of times.
             Case {
-                kernel: |r| {
-                    let rows = r.rows(r.param("row_len"));
+                kernel: |k| {
+                    let r = k.recorder();
+                    let rows = k.rows(r.param("row_len"));
                     let a = rows.input("a");
-                    rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c)));
+                    let out = rows.output_value("result");
+                    out.store(rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c))))
                 },
                 expected: "can't be used inside loops",
             },
             // The tile would only contain part of the row.
             Case {
-                kernel: |r| {
-                    let rows = r.rows(r.param("row_len"));
+                kernel: |k| {
+                    let r = k.recorder();
+                    let rows = k.rows(r.param("row_len"));
                     let a = rows.input("a");
+                    let out = rows.output_value("result");
                     let leaked = Cell::new(None);
                     rows.sum(|c| {
                         leaked.set(Some(a.load(c)));
                         a.load(c)
                     });
-                    rows.sum(|_| leaked.get().unwrap().exp());
+                    out.store(rows.sum(|_| leaked.get().unwrap().exp()))
                 },
                 expected: "outside of the loop",
             },
             Case {
-                kernel: |r| {
+                kernel: |k| {
+                    let r = k.recorder();
                     let layout = MatrixLayout::Threads {
                         tile: [4, 4],
                         thread_tile: [4, 4],
                     };
                     let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-                    let grid = r.matrices([rows, cols], [], layout);
+                    let grid = k.matrices([rows, cols], [], layout);
                     let strides =
                         ["row_stride", "col_stride"].map(|name| Stride::Param(r.param(name)));
                     let a = grid.left_input("a", depth, strides, []);
                     let out = grid.output("result");
-                    out.store(|c| a.load(c));
+                    out.store(|c| a.load(c))
                 },
                 expected: "different shapes",
             },
             Case {
-                kernel: |r| {
-                    let grid = r.grid(r.param_array::<3>("shape"));
-                    grid.output::<f32>("result", r.param_array("strides"));
-                    r.rows(r.param("row_len"));
+                kernel: |k| {
+                    let r = k.recorder();
+                    let rows = k.rows(r.param("row_len"));
+                    rows.output::<f32>("values");
+                    let out = rows.output("result");
+                    out.store(|_| 0.0)
                 },
-                expected: "both Grid and Rows",
-            },
-            Case {
-                kernel: |r| {
-                    r.rows(r.param("a_len"));
-                    r.rows(r.param("b_len"));
-                },
-                expected: "one length of row",
-            },
-            Case {
-                kernel: |r| {
-                    let rows = r.rows(r.param("row_len"));
-                    rows.output_value::<f32>("result");
-                },
-                expected: "doesn't store anything",
-            },
-            Case {
-                kernel: |r| {
-                    let grid = r.grid(r.param_array::<3>("shape"));
-                    grid.output::<f32>("result", r.param_array("strides"));
-                },
-                expected: "doesn't store anything",
+                expected: "only have one output",
             },
         ];
         for Case { kernel, expected } in cases {
