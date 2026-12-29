@@ -24,7 +24,6 @@ use std::fmt;
 mod device;
 mod encoder;
 mod kernel;
-mod params;
 mod tensor;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -35,7 +34,6 @@ pub use device::{
 };
 pub use encoder::{BufferPool, Encoder};
 pub use kernel::{KernelId, TileKernel, TileOp, tile_kernel};
-pub use params::{ParamStruct, Params};
 pub use rten_tile::Language;
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
 

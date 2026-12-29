@@ -2,8 +2,8 @@
 //!
 //! See [`crate::winograd`].
 
-use rten_gpu::{TileOp, params};
-use rten_tile::{BlockDim, KernelBuilder, Size, Stored, Tile};
+use rten_gpu::TileOp;
+use rten_tile::{BlockDim, Fields, KernelBuilder, Size, Stored, Tile, params};
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;
@@ -96,9 +96,9 @@ impl TileOp for WinogradWeights {
     const NAME: &'static str = "winograd_weights";
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let [in_channels, out_channels] = ["in_channels", "out_channels"].map(|name| r.param(name));
+        let [in_channels, out_channels] = [p.in_channels, p.out_channels];
         let grid = k.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
         let [in_channel, out_channel, _] = grid.coords();
         let weights = grid.indexed_input(
@@ -139,20 +139,19 @@ impl TileOp for WinogradInput {
     const NAME: &'static str = "winograd_input";
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
-            "in_channels",
-            "in_h",
-            "in_w",
-            "tiles_h",
-            "tiles_w",
-            "n_tiles",
-        ]
-        .map(|name| r.param(name));
+            p.in_channels,
+            p.in_h,
+            p.in_w,
+            p.tiles_h,
+            p.tiles_w,
+            p.n_tiles,
+        ];
         let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
+        let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
         let image_len = height * width;
         let image = grid.indexed_input(
             "image",
@@ -166,8 +165,8 @@ impl TileOp for WinogradInput {
         );
         out.store(|_| {
             let [first_y, first_x] =
-                [(tile_y, "pad_top"), (tile_x, "pad_left")].map(|(tile, pad)| {
-                    tile.position(r) * r.constant(OUT_SIZE as u32) - r.size_value(r.param(pad))
+                [(tile_y, p.pad_top), (tile_x, p.pad_left)].map(|(tile, pad)| {
+                    tile.position(r) * r.constant(OUT_SIZE as u32) - r.size_value(pad)
                 });
             let values = transform_2d(
                 |[y, x]| image.load_or([first_y + y as u32, first_x + x as u32], 0.0),
@@ -190,20 +189,19 @@ impl TileOp for WinogradOutput {
     const NAME: &'static str = "winograd_output";
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
-            "out_channels",
-            "out_h",
-            "out_w",
-            "tiles_h",
-            "tiles_w",
-            "n_tiles",
-        ]
-        .map(|name| r.param(name));
+            p.out_channels,
+            p.out_h,
+            p.out_w,
+            p.tiles_h,
+            p.tiles_w,
+            p.n_tiles,
+        ];
         let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
         let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, r.param("first_tile"), [tiles_w, tiles_h]);
+        let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
         let matrix_len = channels * n_tiles;
         let products = grid.indexed_input(
             "products",
@@ -226,7 +224,7 @@ impl TileOp for WinogradOutput {
             ],
         );
 
-        let args = op_args(r);
+        let args = op_args(r, p.args);
         out.store(|c| {
             let values = transform_2d(
                 |position| products.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),

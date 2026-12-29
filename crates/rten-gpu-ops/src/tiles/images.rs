@@ -1,8 +1,9 @@
 //! Operations on batches of images.
 
-use rten_gpu::{TileOp, params};
+use rten_gpu::TileOp;
 use rten_tile::{
-    BlockDim, Coord, Grid, IndexedInput, KernelBuilder, Output, Recorder, Size, Stored, Tile,
+    BlockDim, Coord, Fields, Grid, IndexedInput, KernelBuilder, Output, Param, Recorder, Size,
+    Stored, Tile, params,
 };
 
 use super::elementwise::{apply_unary, op_args};
@@ -48,11 +49,6 @@ params! {
 /// The height and width of images.
 type ImageSize = [Size; 2];
 
-/// Return the parameters that contain a height and width.
-pub(super) fn image_size(r: &Recorder, names: [&'static str; 2]) -> ImageSize {
-    names.map(|name| r.param(name).into())
-}
-
 /// Return the sizes and strides of the rows and columns of an image.
 pub(super) fn image_dims([height, width]: ImageSize) -> [[Size; 2]; 2] {
     [[height, width], [width, 1.into()]]
@@ -72,27 +68,27 @@ fn image_output<'r>(grid: Grid<'r, 3>, [height, width]: ImageSize) -> Output<'r>
 
 /// Return the position of an element of a window in an input image.
 ///
-/// This wraps if the position is less than zero.
+/// `params` contains the stride, dilation and padding. See [`window_y`] and [`window_x`]. This wraps
+/// if the position is less than zero.
 pub(super) fn window_position<'r>(
     r: &'r Recorder,
     out: Tile<'r, u32>,
     kernel: Tile<'r, u32>,
-    [stride, dilation, padding]: [&'static str; 3],
+    params: [Param<u32>; 3],
 ) -> Tile<'r, u32> {
-    let [stride, dilation, padding] =
-        [stride, dilation, padding].map(|name| r.size_value(r.param(name)));
+    let [stride, dilation, padding] = params.map(|param| r.size_value(param));
     out * stride + kernel * dilation - padding
 }
 
-/// Names of parameters in [`WindowParams`] for [`window_position`].
-const WINDOW_Y: [&str; 3] = ["stride_y", "dilation_y", "pad_top"];
-const WINDOW_X: [&str; 3] = ["stride_x", "dilation_x", "pad_left"];
+/// Return the parameters for [`window_position`] in the Y dimension.
+pub(super) fn window_y(p: Fields<WindowParams>) -> [Param<u32>; 3] {
+    [p.stride_y, p.dilation_y, p.pad_top]
+}
 
-/// Names of the same parameters for kernels where the [`WindowParams`] field is named `window`.
-pub(super) const NESTED_WINDOW_Y: [&str; 3] =
-    ["window.stride_y", "window.dilation_y", "window.pad_top"];
-pub(super) const NESTED_WINDOW_X: [&str; 3] =
-    ["window.stride_x", "window.dilation_x", "window.pad_left"];
+/// Return the parameters for [`window_position`] in the X dimension.
+pub(super) fn window_x(p: Fields<WindowParams>) -> [Param<u32>; 3] {
+    [p.stride_x, p.dilation_x, p.pad_left]
+}
 
 /// Copy the elements in each position of a window to the columns of a matrix.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -102,11 +98,11 @@ impl TileOp for Im2Col {
     const NAME: &'static str = "im2col";
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let in_size = image_size(r, ["in_h", "in_w"]);
-        let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
-        let [kernel_h, kernel_w] = image_size(r, ["kernel_h", "kernel_w"]);
+        let in_size = [p.in_h, p.in_w].map(Size::from);
+        let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
+        let [kernel_h, kernel_w] = [p.kernel_h, p.kernel_w].map(Size::from);
         let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
         let grid = k.grid([cols, rows, Size::LAUNCH]);
         let [col, row, image] = grid.coords();
@@ -116,8 +112,8 @@ impl TileOp for Im2Col {
         out.store(|_| {
             let [row, col] = [row, col].map(|coord| coord.position(r));
             let [out_w, kernel_w] = [out_w, kernel_w].map(|size| r.size_value(size));
-            let y = window_position(r, col / out_w, row / kernel_w, WINDOW_Y);
-            let x = window_position(r, col % out_w, row % kernel_w, WINDOW_X);
+            let y = window_position(r, col / out_w, row / kernel_w, window_y(p));
+            let x = window_position(r, col % out_w, row % kernel_w, window_x(p));
             a.load_or([y, x], 0.0)
         })
     }
@@ -134,12 +130,12 @@ impl TileOp for Col2Im {
     const NAME: &'static str = "col2im";
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let [in_h, in_w] = image_size(r, ["in_h", "in_w"]);
-        let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
-        let [kernel_h, kernel_w] = image_size(r, ["kernel_h", "kernel_w"]);
-        let channels = r.param("out_channels");
+        let [in_h, in_w] = [p.in_h, p.in_w].map(Size::from);
+        let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
+        let [kernel_h, kernel_w] = [p.kernel_h, p.kernel_w].map(Size::from);
+        let channels = p.out_channels;
         let grid = k.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
         let kernel_stride = kernel_h * kernel_w * in_h * in_w;
@@ -161,16 +157,16 @@ impl TileOp for Col2Im {
             // Return the last input which contributes to the output, the position in the kernel where
             // it does, and an upper bound for the number of inputs.
             let find_inputs = |out: Coord, pad, stride, kernel_len| {
-                let [pad, stride] = [pad, stride].map(|name| r.size_value(r.param(name)));
+                let [pad, stride] = [pad, stride].map(|param| r.size_value(param));
                 let position = out.position(r) + pad;
                 let count = (r.size_value(kernel_len) + stride - r.constant(1)) / stride;
                 let last = position / stride;
                 (last, position - last * stride, stride, count)
             };
             let (last_y, first_ky, stride_y, count_y) =
-                find_inputs(y, "pad_top", "stride_y", kernel_h);
+                find_inputs(y, p.pad_top, p.stride_y, kernel_h);
             let (last_x, first_kx, stride_x, count_x) =
-                find_inputs(x, "pad_left", "stride_x", kernel_w);
+                find_inputs(x, p.pad_left, p.stride_x, kernel_w);
             let mut sum = r.sum_over(count_y, |i| {
                 let [kernel_y, in_y] = [first_ky + i * stride_y, last_y - i];
                 r.sum_over(count_x, |j| {
@@ -195,11 +191,11 @@ impl TileOp for Pool {
     const NAME: &'static str = "pool";
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let in_size = image_size(r, ["in_h", "in_w"]);
-        let out_size = image_size(r, ["out_h", "out_w"]);
-        let kernel_size = image_size(r, ["kernel_h", "kernel_w"]);
+        let in_size = [p.in_h, p.in_w].map(Size::from);
+        let out_size = [p.out_h, p.out_w].map(Size::from);
+        let kernel_size = [p.kernel_h, p.kernel_w].map(Size::from);
         let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [out_x, out_y, image] = grid.coords();
         let a = image_input(grid, image, in_size);
@@ -207,10 +203,10 @@ impl TileOp for Pool {
 
         out.store(|_| {
             // Return the first position in a dimension, starting from the padding.
-            let start = |out: Coord, stride| out.position(r) * r.size_value(r.param(stride));
-            let start_y = start(out_y, "stride_y");
-            let start_x = start(out_x, "stride_x");
-            let [pad_y, pad_x] = ["pad_top", "pad_left"].map(|name| r.size_value(r.param(name)));
+            let start = |out: Coord, stride| out.position(r) * r.size_value(stride);
+            let start_y = start(out_y, p.stride_y);
+            let start_x = start(out_x, p.stride_x);
+            let [pad_y, pad_x] = [p.pad_top, p.pad_left].map(|param| r.size_value(param));
             let (first_y, first_x) = (start_y - pad_y, start_x - pad_x);
             let [count_y, count_x] = kernel_size.map(|size| r.size_value(size));
             let sum = || {
@@ -255,16 +251,15 @@ impl TileOp for DepthwiseConv {
     const NAME: &'static str = "conv_depthwise";
     type Params = DepthwiseConvParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let in_size = image_size(r, ["window.in_h", "window.in_w"]);
-        let [out_h, out_w] = image_size(r, ["window.out_h", "window.out_w"]);
+        let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
+        let [out_h, out_w] = [p.window.out_h, p.window.out_w].map(Size::from);
         let [kernel_h, kernel_w] = match self.tiled_kernel {
             Some(size) => [Size::from(size as u32); 2],
-            None => image_size(r, ["window.kernel_h", "window.kernel_w"]),
+            None => [p.window.kernel_h, p.window.kernel_w].map(Size::from),
         };
-        let [in_channels, out_channels] =
-            ["window.in_channels", "window.out_channels"].map(|name| r.param(name));
+        let [in_channels, out_channels] = [p.window.in_channels, p.window.out_channels];
         let [grid_w, grid_h] = match self.tiled_kernel {
             Some(_) => [Size::LAUNCH; 2],
             None => [out_w, out_h],
@@ -300,7 +295,7 @@ impl TileOp for DepthwiseConv {
             ],
         );
 
-        let args = op_args(r);
+        let args = op_args(r, p.args);
         out.store(|c| {
             // The number of output channels is a multiple of the number of input channels.
             let in_channel =
@@ -319,9 +314,9 @@ impl TileOp for DepthwiseConv {
 
             let Some(size) = self.tiled_kernel else {
                 let sum = r.sum_over(r.size_value(kernel_h), |ky| {
-                    let in_y = window_position(r, y.position(r), ky, NESTED_WINDOW_Y);
+                    let in_y = window_position(r, y.position(r), ky, window_y(p.window));
                     r.sum_over(r.size_value(kernel_w), |kx| {
-                        let in_x = window_position(r, x.position(r), kx, NESTED_WINDOW_X);
+                        let in_x = window_position(r, x.position(r), kx, window_x(p.window));
                         load(in_y, in_x) * weights.load_clamped([ky, kx])
                     })
                 });
@@ -329,11 +324,10 @@ impl TileOp for DepthwiseConv {
             };
 
             let index = |i: usize| r.constant(i as u32).to_tile();
-            let first = |coord: Coord, len: usize, pad| {
-                coord.position(r) * index(len) - r.size_value(r.param(pad))
-            };
-            let first_y = first(y, tile_h, "window.pad_top");
-            let first_x = first(x, tile_w, "window.pad_left");
+            let first =
+                |coord: Coord, len: usize, pad| coord.position(r) * index(len) - r.size_value(pad);
+            let first_y = first(y, tile_h, p.window.pad_top);
+            let first_x = first(x, tile_w, p.window.pad_left);
 
             // Process one row of the input at a time, to limit how many values are used at once.
             let mut kernel_rows: Vec<Vec<_>> = Vec::new();
@@ -382,10 +376,10 @@ impl TileOp for ResizeLinear {
     const NAME: &'static str = "resize_linear";
     type Params = ResizeParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let in_size = image_size(r, ["in_h", "in_w"]);
-        let out_size = image_size(r, ["out_h", "out_w"]);
+        let in_size = [p.in_h, p.in_w].map(Size::from);
+        let out_size = [p.out_h, p.out_w].map(Size::from);
         let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [x, y, image] = grid.coords();
         let a = image_input(grid, image, in_size);
@@ -394,15 +388,15 @@ impl TileOp for ResizeLinear {
         out.store(|_| {
             // Return the input positions to interpolate between, and the weight of the second one.
             let positions = |out: Coord, size: Size, scale, offset| {
-                let [scale, offset] = [scale, offset].map(|name| r.float_param(r.param(name)));
+                let [scale, offset] = [scale, offset].map(|param| r.float_param(param));
                 let max = (r.size_value(size) - r.constant(1)).to_f32();
                 let position = out.position(r).to_f32() * scale + offset;
                 let position = position.max(0.0).min(max);
                 let start = position.to_u32();
                 ([start, start + 1], position - start.to_f32())
             };
-            let ([y0, y1], weight_y) = positions(y, in_size[0], "scale_y", "offset_y");
-            let ([x0, x1], weight_x) = positions(x, in_size[1], "scale_x", "offset_x");
+            let ([y0, y1], weight_y) = positions(y, in_size[0], p.scale_y, p.offset_y);
+            let ([x0, x1], weight_x) = positions(x, in_size[1], p.scale_x, p.offset_x);
             let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
             lerp(load_row(y0), load_row(y1), weight_y)
         })
@@ -417,11 +411,11 @@ impl TileOp for GridSample {
     const NAME: &'static str = "grid_sample";
     type Params = GridSampleParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let in_size = image_size(r, ["in_h", "in_w"]);
-        let [out_h, out_w] = image_size(r, ["out_h", "out_w"]);
-        let channels = r.param("channels");
+        let in_size = [p.in_h, p.in_w].map(Size::from);
+        let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
+        let channels = p.channels;
         let grid = k.grid([out_w, out_h, channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
         let in_len = in_size[0] * in_size[1];
@@ -442,7 +436,7 @@ impl TileOp for GridSample {
             // Return the position and weight of the pixel before a coordinate.
             let position = |index: u32, scale, size: Size| {
                 let coord = coords.load_clamped([r.constant(index).to_tile()]);
-                let [scale, offset] = [scale, "offset"].map(|name| r.float_param(r.param(name)));
+                let [scale, offset] = [scale, p.offset].map(|param| r.float_param(param));
                 let position = (coord + 1.0) * 0.5 * scale + offset;
                 // Limit this to a range that includes positions where all pixels are outside.
                 let end = r.size_value(size).to_f32() + r.constant(1.0);
@@ -450,8 +444,8 @@ impl TileOp for GridSample {
                 let start = position.floor();
                 (start.to_u32(), position - start)
             };
-            let (x, weight_x) = position(0, "scale_x", in_size[1]);
-            let (y, weight_y) = position(1, "scale_y", in_size[0]);
+            let (x, weight_x) = position(0, p.scale_x, in_size[1]);
+            let (y, weight_y) = position(1, p.scale_y, in_size[0]);
             let load_row = |y| {
                 let [left, right] = [x, x + 1].map(|x| a.load_or([y, x], 0.0));
                 left + (right - left) * weight_x

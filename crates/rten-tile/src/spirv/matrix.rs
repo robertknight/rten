@@ -146,7 +146,7 @@ impl Writer<'_> {
             }
         }
         self.write_store_loops();
-        self.finish()
+        Ok(self.code.finish())
     }
 
     fn matrix(&self) -> &MatrixState {

@@ -1,15 +1,14 @@
 //! Matrix multiplication.
 
-use rten_gpu::{TileOp, params};
+use rten_gpu::TileOp;
 use rten_tile::{
-    Chunk, Input, KernelBuilder, MatrixGrid, MatrixLayout, Param, Recorder, Scalar, Size, Stored,
-    Stride, Tile,
+    Chunk, Fields, Input, KernelBuilder, MatrixGrid, MatrixLayout, Param, Recorder, Scalar, Size,
+    Stored, Stride, Tile, params,
 };
 
 use super::elementwise::{apply_unary, op_args};
-use super::images::{NESTED_WINDOW_X, NESTED_WINDOW_Y, image_dims, image_size, window_position};
+use super::images::{image_dims, window_position, window_x, window_y};
 use crate::elementwise::{N_ARGS, UnaryFn};
-use crate::kernels::MAX_DIMS;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 params! {
@@ -393,6 +392,7 @@ impl OutputOps {
     fn record<'r>(
         &self,
         r: &'r Recorder,
+        args: [Param<f32>; N_ARGS],
         grid: MatrixGrid<'r>,
     ) -> impl Fn(Chunk, Tile<'r, f32>) -> Tile<'r, f32> {
         let bias = match self.bias {
@@ -400,7 +400,7 @@ impl OutputOps {
             BiasType::None | BiasType::Columns => grid.column_input("bias"),
         };
         let addend = grid.input("addend");
-        let args = op_args(r);
+        let args = op_args(r, args);
         move |c, x| self.apply(c, x, bias, addend, args)
     }
 
@@ -423,25 +423,18 @@ impl OutputOps {
     }
 }
 
-const BATCH_DIMS: usize = MAX_DIMS - 2;
-
 /// Return the strides of a matrix, given whether elements in each column, and in each row, are
 /// contiguous.
-fn matrix_strides(r: &Recorder, name: &'static str, contiguous: [bool; 2]) -> [Stride; 2] {
-    let params = r.param_array::<2>(name);
+fn matrix_strides(params: [Param<u32>; 2], contiguous: [bool; 2]) -> [Stride; 2] {
     [0, 1].map(|dim| match contiguous[dim] {
         true => Stride::Contiguous(params[dim]),
         false => Stride::Param(params[dim]),
     })
 }
 
-/// Return the grid for a matrix multiplication which has [`MatMulParams`], and the depth.
-fn matmul_grid(k: KernelBuilder<'_>, tile: TileSize) -> (MatrixGrid<'_>, Param) {
-    let r = k.recorder();
-    let [rows, cols, depth] =
-        ["matmul.rows", "matmul.cols", "matmul.depth"].map(|name| r.param(name));
-    let batch_shape = r.param_array::<BATCH_DIMS>("matmul.batch_shape");
-    (k.matrices([rows, cols], batch_shape, tile.layout()), depth)
+/// Return the grid for a matrix multiplication.
+fn matmul_grid(k: KernelBuilder<'_>, p: Fields<MatMulParams>, tile: TileSize) -> MatrixGrid<'_> {
+    k.matrices([p.rows, p.cols], p.batch_shape, tile.layout())
 }
 
 /// Compute `activation(a @ b * alpha + bias + addend)`.
@@ -459,16 +452,15 @@ impl TileOp for TiledMatMul {
     const NAME: &'static str = "matmul";
     type Params = TileMatMulParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let (grid, depth) = matmul_grid(k, self.tile);
-        let a_strides = matrix_strides(r, "matmul.a_strides", self.a_contiguous);
-        let a_batch_strides = r.param_array::<BATCH_DIMS>("matmul.a_batch_strides");
-        let a = grid.left_input("a", depth, a_strides, a_batch_strides);
-        let b_strides = matrix_strides(r, "matmul.b_strides", self.b_contiguous);
-        let b_batch_strides = r.param_array::<BATCH_DIMS>("matmul.b_batch_strides");
-        let b = grid.right_input("b", depth, b_strides, b_batch_strides);
-        let apply_output_ops = self.output.record(r, grid);
+        let depth = p.matmul.depth;
+        let grid = matmul_grid(k, p.matmul, self.tile);
+        let a_strides = matrix_strides(p.matmul.a_strides, self.a_contiguous);
+        let a = grid.left_input("a", depth, a_strides, p.matmul.a_batch_strides);
+        let b_strides = matrix_strides(p.matmul.b_strides, self.b_contiguous);
+        let b = grid.right_input("b", depth, b_strides, p.matmul.b_batch_strides);
+        let apply_output_ops = self.output.record(r, p.args, grid);
         let out = grid.output("result");
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
@@ -476,7 +468,7 @@ impl TileOp for TiledMatMul {
             let b = step.pack_right(|c| b.load(c));
             a.matmul(b)
         });
-        let alpha = r.float_param(r.param("matmul.alpha"));
+        let alpha = r.float_param(p.matmul.alpha);
         out.store(|c| apply_output_ops(c, product.load(c) * alpha))
     }
 }
@@ -499,31 +491,30 @@ impl TileOp for TiledConv {
     const NAME: &'static str = "conv";
     type Params = TileConvParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let (grid, depth) = matmul_grid(k, self.tile);
-        let a_strides = matrix_strides(r, "matmul.a_strides", [false, true]);
-        let a_batch_strides = r.param_array::<BATCH_DIMS>("matmul.a_batch_strides");
-        let a = grid.left_input("a", depth, a_strides, a_batch_strides);
-        let in_size = image_size(r, ["window.in_h", "window.in_w"]);
-        let in_channels = r.param("window.in_channels").into();
+        let depth = p.matmul.depth;
+        let grid = matmul_grid(k, p.matmul, self.tile);
+        let a_strides = matrix_strides(p.matmul.a_strides, [false, true]);
+        let a = grid.left_input("a", depth, a_strides, p.matmul.a_batch_strides);
+        let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
+        let in_channels = p.window.in_channels.into();
         let [y_dim, x_dim] = image_dims(in_size);
         let channel_dim = [in_channels, in_size[0] * in_size[1]];
-        let b_batch_strides = r.param_array::<BATCH_DIMS>("matmul.b_batch_strides");
-        let b = grid.indexed_input("b", b_batch_strides, [channel_dim, y_dim, x_dim]);
-        let apply_output_ops = self.output.record(r, grid);
+        let b = grid.indexed_input("b", p.matmul.b_batch_strides, [channel_dim, y_dim, x_dim]);
+        let apply_output_ops = self.output.record(r, p.args, grid);
         let out = grid.output("result");
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
             let a = step.pack_left(|c| a.load(c));
             let b = step.pack_right(|c| {
-                let out_w = r.size_value(r.param("window.out_w"));
+                let out_w = r.size_value(p.window.out_w);
                 let [kernel_h, kernel_w] = self.kernel;
                 let (row, col) = (step.position(c), grid.column(c));
                 let channel = row / (kernel_h * kernel_w);
                 let row = row % (kernel_h * kernel_w);
-                let y = window_position(r, col / out_w, row / kernel_w, NESTED_WINDOW_Y);
-                let x = window_position(r, col % out_w, row % kernel_w, NESTED_WINDOW_X);
+                let y = window_position(r, col / out_w, row / kernel_w, window_y(p.window));
+                let x = window_position(r, col % out_w, row % kernel_w, window_x(p.window));
                 b.load_or([channel, y, x], 0.0)
             });
             a.matmul(b)
@@ -551,25 +542,20 @@ impl TileOp for TiledAttention {
     const NAME: &'static str = "attention";
     type Params = AttentionParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let [rows, keys, depth] = ["rows", "keys", "depth"].map(|name| r.param(name));
-        let batch_shape = r.param_array::<BATCH_DIMS>("batch_shape");
-        let grid = k.matrices([rows, depth], batch_shape, self.tile.layout());
+        let [rows, keys, depth] = [p.rows, p.keys, p.depth];
+        let grid = k.matrices([rows, depth], p.batch_shape, self.tile.layout());
 
         let score_matrix = grid.scores(keys, depth);
-        let q_strides = matrix_strides(r, "q_strides", self.q_contiguous);
-        let q_batch_strides = r.param_array::<BATCH_DIMS>("q_batch_strides");
-        let q = score_matrix.left_input("q", q_strides, q_batch_strides);
-        let k_strides = matrix_strides(r, "k_strides", self.k_contiguous);
-        let k_batch_strides = r.param_array::<BATCH_DIMS>("k_batch_strides");
-        let k = score_matrix.right_input("k", k_strides, k_batch_strides);
-        let v_strides = matrix_strides(r, "v_strides", self.v_contiguous);
-        let v_batch_strides = r.param_array::<BATCH_DIMS>("v_batch_strides");
-        let v = grid.right_input("v", keys, v_strides, v_batch_strides);
-        let bias_strides = matrix_strides(r, "bias_strides", [false, false]);
-        let bias_batch_strides = r.param_array::<BATCH_DIMS>("bias_batch_strides");
-        let bias = grid.left_input("bias", keys, bias_strides, bias_batch_strides);
+        let q_strides = matrix_strides(p.q_strides, self.q_contiguous);
+        let q = score_matrix.left_input("q", q_strides, p.q_batch_strides);
+        let k_strides = matrix_strides(p.k_strides, self.k_contiguous);
+        let k = score_matrix.right_input("k", k_strides, p.k_batch_strides);
+        let v_strides = matrix_strides(p.v_strides, self.v_contiguous);
+        let v = grid.right_input("v", keys, v_strides, p.v_batch_strides);
+        let bias_strides = matrix_strides(p.bias_strides, [false, false]);
+        let bias = grid.left_input("bias", keys, bias_strides, p.bias_batch_strides);
         let out = grid.output("result");
 
         let product = grid.depth_steps(keys, self.tile.key_step()).sum(|step| {
@@ -579,7 +565,7 @@ impl TileOp for TiledAttention {
                 q.matmul(k)
             });
             let weights = step.softmax(self.flush_nans, |c| {
-                let score = scores.load(c) * r.float_param(r.param("scale"));
+                let score = scores.load(c) * r.float_param(p.scale);
                 if self.has_bias {
                     score + bias.load(c)
                 } else {
@@ -588,7 +574,7 @@ impl TileOp for TiledAttention {
             });
             weights.matmul(step.pack_right(|c| v.load(c)))
         });
-        let out_scale = r.float_param(r.param("out_scale"));
+        let out_scale = r.float_param(p.out_scale);
         out.store(|c| product.load(c) * out_scale)
     }
 }
@@ -603,9 +589,9 @@ impl TileOp for MatMulOutput {
     const NAME: &'static str = "matmul_output";
     type Params = MatMulOutputParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let [rows, cols] = ["rows", "cols"].map(|name| r.param(name));
+        let [rows, cols] = [p.rows, p.cols];
         let grid = k.grid([cols.into(), rows.into(), Size::LAUNCH]);
         let strides = [1.into(), cols.into(), rows * cols];
         let products = grid.input("products", strides);
@@ -616,7 +602,7 @@ impl TileOp for MatMulOutput {
         let bias = grid.input("bias", bias_strides);
         let addend = grid.input("addend", strides);
         let out = grid.output("result", strides);
-        let args = op_args(r);
+        let args = op_args(r, p.args);
         out.store(|c| {
             let x = products.load(c);
             self.output.apply(c, x, bias, addend, args)

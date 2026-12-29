@@ -1,6 +1,6 @@
 //! Parameters which are used by several kernels.
 
-use rten_gpu::params;
+use rten_tile::params;
 
 use crate::kernels::MAX_DIMS;
 

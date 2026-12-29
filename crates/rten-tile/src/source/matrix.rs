@@ -3,7 +3,7 @@
 //! The position of an element in each dimension is in the variable given by [`axis_name`], and
 //! the start of the current tile or step is in the variable `first_{name}`.
 
-use super::{Language, Writer, buffer_name, write_param, write_unary};
+use super::{Language, Writer, buffer_name, write_unary};
 use crate::ir::{
     Access, Axis, BLOCK, Kernel, Kind, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
     UnaryOp, Value, ValueType,
@@ -133,7 +133,7 @@ impl Writer<'_> {
     }
 
     fn axis_size(&self, axis: Axis) -> String {
-        write_param(self.kernel.axis_size(axis))
+        self.write_param(self.kernel.axis_size(axis))
     }
 
     /// Return the parameters that contain the size of the output.
@@ -336,7 +336,7 @@ impl Writer<'_> {
         self.open_for(
             "first_k",
             "0u",
-            &write_param(matmul.depth),
+            &self.write_param(matmul.depth),
             matmul.depth_step,
         );
         if is_softmax {
@@ -540,7 +540,7 @@ impl Writer<'_> {
         let [thread_rows, thread_cols] = thread_tile;
         if let Some(scores) = self.kernel.scores() {
             self.declare_vecs("scores", thread_tile);
-            let depth = write_param(scores.depth);
+            let depth = self.write_param(scores.depth);
             self.open_for("first_score_k", "0u", &depth, scores.depth_step);
             // Wait for threads to finish reading the previous operands.
             self.barrier();
@@ -904,7 +904,7 @@ impl Writer<'_> {
         self.declare_load_array(&[matmul], block_rows.max(block_cols), subgroups);
         self.declare_blocks("blocks", blocks);
 
-        let depth = write_param(matmul.depth);
+        let depth = self.write_param(matmul.depth);
         let mut range = ["0u", depth.as_str()];
         if subgroups > 1 {
             let size = subgroups * BLOCK;
@@ -933,7 +933,7 @@ impl Writer<'_> {
         let [tile_rows, tile_cols] = blocks.map(|n| n * BLOCK);
         let step = matmul.depth_step;
         let step_blocks = step / BLOCK;
-        let keys = write_param(matmul.depth);
+        let keys = self.write_param(matmul.depth);
         let infinity = self.negative_infinity();
 
         let matmuls: Vec<_> = [matmul].into_iter().chain(self.kernel.scores()).collect();
@@ -971,7 +971,7 @@ impl Writer<'_> {
         if let Some(scores) = self.kernel.scores() {
             let score_blocks = [block_rows, step_blocks];
             self.declare_blocks("scores", score_blocks);
-            let depth = write_param(scores.depth);
+            let depth = self.write_param(scores.depth);
             self.write_block_product(scores, "scores", score_blocks, "first_k", ["0u", &depth])?;
             self.write_store_blocks("scores", "weights", score_blocks);
             self.subgroup_barrier();
@@ -1143,7 +1143,7 @@ impl Writer<'_> {
         };
         let stride = match stride {
             Stride::Contiguous(_) => "1".to_string(),
-            Stride::Param(param) => write_param(*param),
+            Stride::Param(param) => self.write_param(*param),
         };
         Some(DirectLoad {
             input,
@@ -1193,7 +1193,7 @@ impl Writer<'_> {
         self.line("product[c] = 0.0f;");
         self.close_blocks(1);
 
-        let depth = write_param(matmul.depth);
+        let depth = self.write_param(matmul.depth);
         let [_, cols] = self.matrix_size();
         self.declare("row", "first_row");
         self.open_block(&format!("if (first_col + thread_col < {cols})"));

@@ -7,17 +7,17 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_tile::{ElementType, KernelBuilder, Language, LaunchGrid, Param, Stored};
+use rten_tile::{
+    ElementType, Fields, KernelBuilder, Language, LaunchGrid, ParamStruct, Params, Stored,
+};
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
-use crate::params::{ParamStruct, Params};
 use crate::tensor::DataType;
 
 /// A kernel which is written using rten-tile.
@@ -28,6 +28,7 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// Name of the function in the kernel's source.
     const NAME: &'static str;
 
+    /// Parameters of the kernel. Define these using [`rten_tile::params!`].
     type Params: ParamStruct;
 
     /// Whether to use more threads for long rows, if the kernel processes rows.
@@ -36,12 +37,12 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// in the cache if the kernel reads them several times. Backends can ignore this.
     const SPLIT_ROWS: bool = false;
 
-    /// Record the operations in the kernel.
+    /// Record the operations in the kernel. `p` contains the kernel's parameters.
     ///
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran. This will either be a fixed but
     /// unspecified value, for newly allocated buffers, or the result of some previous operation.
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r>;
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r>;
 }
 
 /// Identifies a [`TileKernel`].
@@ -62,9 +63,6 @@ pub struct TileKernel {
     params_source: String,
     split_rows: bool,
 
-    /// Returns the position of a parameter. See [`Params::field_words`].
-    field_words: fn(&str) -> Option<Range<usize>>,
-
     /// Types of elements in each input and the output.
     dtypes: Vec<DataType>,
     kernel: rten_tile::Kernel,
@@ -80,7 +78,7 @@ impl TileKernel {
     fn record<K: TileOp>(op: &K) -> TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let kernel = rten_tile::Kernel::record(|k| op.record(k));
+        let kernel = rten_tile::Kernel::record::<K::Params>(|k, p| op.record(k, p));
         let types = kernel.input_types().chain([kernel.output_type()]);
         let dtypes = types.map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
@@ -96,7 +94,6 @@ impl TileKernel {
             params_type: K::Params::NAME,
             params_source: definitions.concat(),
             split_rows: K::SPLIT_ROWS,
-            field_words: K::Params::field_words,
             dtypes,
             kernel,
         }
@@ -138,9 +135,8 @@ impl TileKernel {
     /// See [`rten_tile::Kernel::write_spirv`] for how to use this. The push constants for the
     /// parameters are the bytes of the kernel's parameter struct.
     pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
-        let params_len = (self.field_words)("").map_or(0, |words| words.len());
         self.kernel
-            .write_spirv(params_len, |param| param_index(self.field_words, param))
+            .write_spirv()
             .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))
     }
 
@@ -160,7 +156,7 @@ impl TileKernel {
     ) -> Result<(), GpuError> {
         let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
         self.kernel
-            .check_launch(&self.param_fields(params), buffer_lens, launch_grid(grid))
+            .check_launch(params, buffer_lens, launch_grid(grid))
             .map_err(|err| self.launch_error(err))
     }
 
@@ -181,20 +177,8 @@ impl TileKernel {
         let inputs = self.kernel.input_names().zip(inputs.iter().copied());
         let mut buffers = rten_tile::Buffers::with_types(inputs, ("result", output));
         self.kernel
-            .run(
-                &self.param_fields(params),
-                &mut buffers,
-                launch_grid(grid),
-                LANES,
-            )
+            .run(params, &mut buffers, launch_grid(grid), LANES)
             .map_err(|err| self.launch_error(err))
-    }
-
-    fn param_fields<'a>(&self, params: &'a [u8]) -> ParamFields<'a> {
-        ParamFields {
-            field_words: self.field_words,
-            bytes: params,
-        }
     }
 
     fn launch_error(&self, details: String) -> GpuError {
@@ -230,43 +214,17 @@ pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
     kernel
 }
 
-/// Return the position of a parameter, in units of 4 bytes.
-fn param_index(field_words: fn(&str) -> Option<Range<usize>>, param: Param) -> Option<usize> {
-    field_words(param.name)?.nth(param.index.unwrap_or(0))
-}
-
-/// Looks up fields of a kernel's parameters.
-struct ParamFields<'a> {
-    field_words: fn(&str) -> Option<Range<usize>>,
-    bytes: &'a [u8],
-}
-
-impl rten_tile::Params for ParamFields<'_> {
-    fn get(&self, param: Param) -> Option<u32> {
-        let word = param_index(self.field_words, param)?;
-        let bytes = self.bytes.get(word * 4..)?.first_chunk()?;
-        Some(u32::from_ne_bytes(*bytes))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use rten_tile::{KernelBuilder, Param, Params as _, Stored};
+    use rten_tile::{Fields, KernelBuilder, Params, Stored, params};
 
-    use super::{ParamFields, TileKernel, TileOp, tile_kernel};
+    use super::{TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
-    use crate::params;
-    use crate::params::Params;
 
     params! {
         struct Sizes {
             rows: u32,
             cols: u32,
-        }
-
-        struct TestParams {
-            sizes: Sizes,
-            scale: [f32; 2],
         }
     }
 
@@ -280,9 +238,8 @@ mod tests {
         const NAME: &'static str = "sum";
         type Params = Sizes;
 
-        fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-            let r = k.recorder();
-            let rows = k.rows(r.param("cols"));
+        fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+            let rows = k.rows(p.cols);
             let a = rows.input("a");
             let out = rows.output_value("result");
             out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)))
@@ -304,24 +261,6 @@ mod tests {
             byte_offset: 0,
             byte_len,
         }
-    }
-
-    #[test]
-    fn test_param_fields() {
-        let params = TestParams {
-            sizes: Sizes { rows: 3, cols: 4 },
-            scale: [0.5, 1.5],
-        };
-        let fields = ParamFields {
-            field_words: TestParams::field_words,
-            bytes: params.as_bytes(),
-        };
-        let get = |name, index| fields.get(Param { name, index });
-        assert_eq!(get("sizes.cols", None), Some(4));
-        assert_eq!(get("scale", Some(1)), Some(1.5f32.to_bits()));
-        assert_eq!(get("scale", Some(2)), None);
-        assert_eq!(get("sizes.other", None), None);
-        assert_eq!(get("other", None), None);
     }
 
     #[test]
@@ -379,8 +318,8 @@ mod tests {
             const NAME: &'static str = "other_sum";
             type Params = Sizes;
 
-            fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-                Sum { scale: self.scale }.record(k)
+            fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+                Sum { scale: self.scale }.record(k, p)
             }
         }
 

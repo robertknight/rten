@@ -1,21 +1,12 @@
 //! Representation of recorded kernels.
 
+use crate::params::Param;
 use crate::size::Size;
 
 /// The maximum number of threads in a workgroup.
 pub(crate) const MAX_LANES: usize = 1024;
 
 pub(crate) type ValueId = usize;
-
-/// A 32-bit value that is passed to the kernel when it is launched.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Param {
-    /// Path of the field in the kernel's parameters, such as `shape` or `shape.dims`.
-    pub name: &'static str,
-
-    /// Position in the parameter, if it is an array.
-    pub index: Option<usize>,
-}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Literal {
@@ -122,7 +113,7 @@ pub(crate) enum Op {
     Literal(Literal),
     /// This is boxed because it is much larger than other operations.
     Size(Box<Size>),
-    FloatParam(Param),
+    FloatParam(Param<f32>),
 
     /// The row that the workgroup processes.
     Row,
@@ -226,7 +217,7 @@ pub(crate) struct Value {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Extent {
     /// Part of the workgroup's row, which has this length.
-    Row(Param),
+    Row(Param<u32>),
 
     /// Part of [`Kind::Grid`].
     Grid,
@@ -251,10 +242,10 @@ pub(crate) enum Axis {
     Column,
 
     /// The depth of [`Matrices::matmul`], which has this size.
-    Depth(Param),
+    Depth(Param<u32>),
 
     /// The depth of [`Matrices::scores`], which has this size.
-    ScoreDepth(Param),
+    ScoreDepth(Param<u32>),
 }
 
 /// Distance between elements in a dimension.
@@ -262,8 +253,8 @@ pub(crate) enum Axis {
 pub enum Stride {
     /// Elements are contiguous. This allows faster loads than [`Stride::Param`]. Launches fail if
     /// the parameter is not one.
-    Contiguous(Param),
-    Param(Param),
+    Contiguous(Param<u32>),
+    Param(Param<u32>),
 }
 
 impl Stride {
@@ -349,11 +340,11 @@ impl MatrixLayout {
 /// A batch of output matrices, which are divided into tiles.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Matrices {
-    pub rows: Param,
-    pub cols: Param,
+    pub rows: Param<u32>,
+    pub cols: Param<u32>,
 
     /// Shape of the batch, innermost dimension first.
-    pub batch_shape: Vec<Param>,
+    pub batch_shape: Vec<Param<u32>>,
     pub layout: MatrixLayout,
 
     /// Computes a tile of the output matrix.
@@ -366,7 +357,7 @@ pub(crate) struct Matrices {
 /// A matrix multiplication.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MatMul {
-    pub depth: Param,
+    pub depth: Param<u32>,
 
     /// Number of columns of the left operand to process at a time.
     pub depth_step: usize,
@@ -393,10 +384,10 @@ pub enum Coord {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Split {
     pub dim: usize,
-    pub first: Param,
+    pub first: Param<u32>,
 
     /// Sizes of all dimensions except the last one, innermost first.
-    pub shape: Vec<Param>,
+    pub shape: Vec<Param<u32>>,
 }
 
 /// A dimension of the blocks in a [`BlockOutput`](crate::BlockOutput).
@@ -418,7 +409,7 @@ pub struct BlockDim {
 pub(crate) enum Access {
     /// Rows without gaps between elements.
     Rows {
-        row_len: Param,
+        row_len: Param<u32>,
 
         /// Index of the first element in the workgroup's row.
         start: ValueId,
@@ -426,18 +417,18 @@ pub(crate) enum Access {
 
     /// Rows which are broadcast or have gaps between elements.
     StridedRows {
-        row_len: Param,
+        row_len: Param<u32>,
         start: ValueId,
 
         /// Distance between elements in a row.
-        stride: Param,
+        stride: Param<u32>,
 
         /// Sizes and strides of the dimensions before the last one, innermost first.
-        outer: Vec<[Param; 2]>,
+        outer: Vec<[Param<u32>; 2]>,
     },
 
     /// One contiguous row that every workgroup uses.
-    SharedRow { row_len: Param },
+    SharedRow { row_len: Param<u32> },
 
     /// Elements of [`Kind::Grid`], with the stride of each dimension.
     Grid { strides: Vec<Size> },
@@ -449,7 +440,7 @@ pub(crate) enum Access {
 
         /// Sizes and strides of batch dimensions, innermost first, if the kernel computes
         /// matrices.
-        batch: Vec<[Param; 2]>,
+        batch: Vec<[Param<u32>; 2]>,
 
         /// Sizes and strides of the dimensions that the kernel computes positions in.
         dims: Vec<[Size; 2]>,
@@ -474,7 +465,7 @@ pub(crate) enum Access {
         strides: [Stride; 2],
 
         /// Sizes and strides of batch dimensions, innermost first.
-        batch: Vec<[Param; 2]>,
+        batch: Vec<[Param<u32>; 2]>,
     },
 
     /// A contiguous batch of matrices with the same shape as the output.
@@ -487,7 +478,7 @@ pub(crate) enum Access {
     RowValue,
 
     /// One element for each row, from a buffer with `count` elements which are repeated.
-    RepeatedValue { count: Param, index: ValueId },
+    RepeatedValue { count: Param<u32>, index: ValueId },
 }
 
 impl Access {
@@ -633,6 +624,9 @@ pub struct Kernel {
 
     /// Sizes that the kernel divides by.
     pub(crate) divisors: Vec<Size>,
+
+    /// The expression for each 4-byte value of the parameters in the kernel's source.
+    pub(crate) param_names: Vec<String>,
 }
 
 /// Types of values in kernels.

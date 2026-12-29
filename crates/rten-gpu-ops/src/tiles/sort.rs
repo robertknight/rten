@@ -1,7 +1,7 @@
 //! Sorting.
 
-use rten_gpu::{TileOp, params};
-use rten_tile::{IndexedInput, KernelBuilder, Size, Stored};
+use rten_gpu::TileOp;
+use rten_tile::{Fields, IndexedInput, KernelBuilder, Size, Stored, params};
 
 params! {
     pub(crate) struct SortParams {
@@ -46,9 +46,9 @@ impl TileOp for Sort {
     const NAME: &'static str = "sort";
     type Params = SortParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let row_len = r.param("row_len");
+        let row_len = p.row_len;
         let grid = k.grid([row_len.into(), Size::LAUNCH, 1.into()]);
         let [col, row, _] = grid.coords();
         let outer = [(row, row_len.into())];
@@ -60,7 +60,7 @@ impl TileOp for Sort {
 
         out.store(|_| {
             let position = col.position(r);
-            let size = r.size_value(r.param("size")).to_tile();
+            let size = r.size_value(p.size).to_tile();
             let (is_lower, other) = match self.step {
                 SortStep::First | SortStep::Compare => {
                     let is_lower = (position / size % 2).eq(0);

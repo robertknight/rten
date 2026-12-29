@@ -6,8 +6,9 @@ use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
 use crate::ir::{
     Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads, Loop,
-    LoopBody, MatMul, Matrices, Op, Param, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
+    LoopBody, MatMul, Matrices, Op, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
 };
+use crate::params::{Fields, Param, ParamPosition, Params};
 use crate::size::Size;
 
 /// Types of elements in tiles.
@@ -98,17 +99,21 @@ impl Kernel {
     /// Record the operations used by a kernel.
     ///
     /// `f` declares what the kernel computes using the [`KernelBuilder`], and returns the result of
-    /// storing the output.
+    /// storing the output. `P` is the type of the kernel's parameters, whose fields are passed to
+    /// `f`.
     ///
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran.
     ///
     /// Panics if the kernel is invalid.
-    pub fn record(f: impl FnOnce(KernelBuilder<'_>) -> Stored<'_>) -> Kernel {
+    pub fn record<P: Params>(f: impl FnOnce(KernelBuilder<'_>, Fields<P>) -> Stored<'_>) -> Kernel {
         let recorder = Recorder::default();
-        f(KernelBuilder {
+        let builder = KernelBuilder {
             recorder: &recorder,
-        });
+        };
+        f(builder, P::fields(ParamPosition::START));
+        let mut param_names = Vec::new();
+        P::add_names("params", &mut param_names);
         // `f` can only return a value after setting the kind and output.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let output = recorder.output.into_inner().expect("kernel has no output");
@@ -120,6 +125,7 @@ impl Kernel {
             loops: recorder.loops.into_inner(),
             row_value: recorder.row_value.get(),
             divisors: Vec::new(),
+            param_names,
         };
         let uses = kernel.find_uses();
         let mut divisors = Vec::new();
@@ -158,7 +164,7 @@ impl Recorder {
     /// first.
     ///
     /// Panics if the kernel doesn't compute matrices.
-    pub(crate) fn batch_shape(&self) -> Vec<Param> {
+    pub(crate) fn batch_shape(&self) -> Vec<Param<u32>> {
         self.matrices_mut().batch_shape.clone()
     }
 
@@ -294,26 +300,13 @@ impl Recorder {
         }
     }
 
-    /// Return a parameter with a given name.
-    pub fn param(&self, name: &'static str) -> Param {
-        Param { name, index: None }
-    }
-
-    /// Return the elements of a parameter which is an array.
-    pub fn param_array<const N: usize>(&self, name: &'static str) -> [Param; N] {
-        std::array::from_fn(|i| Param {
-            name,
-            index: Some(i),
-        })
-    }
-
     /// Return the value of a parameter, or a size which is calculated from parameters.
     pub fn size_value(&self, size: impl Into<Size>) -> Scalar<'_, u32> {
         self.scalar(Op::Size(Box::new(size.into().known())))
     }
 
     /// Return the value of a parameter which is a float.
-    pub fn float_param(&self, param: Param) -> Scalar<'_, f32> {
+    pub fn float_param(&self, param: Param<f32>) -> Scalar<'_, f32> {
         self.scalar(Op::FloatParam(param))
     }
 
@@ -326,7 +319,7 @@ impl Recorder {
     pub(crate) fn outer_start<'r>(
         &'r self,
         mut index: Scalar<'r, u32>,
-        dims: &[[Param; 2]],
+        dims: &[[Param<u32>; 2]],
     ) -> Scalar<'r, u32> {
         let mut start = None;
         for [size, stride] in dims {
@@ -394,7 +387,7 @@ impl<'r> KernelBuilder<'r> {
     }
 
     /// Declare that the kernel computes rows of a given length. Each workgroup computes one row.
-    pub fn rows(self, row_len: Param) -> Rows<'r> {
+    pub fn rows(self, row_len: Param<u32>) -> Rows<'r> {
         let recorder = self.recorder;
         self.set_kind(Kind::Rows);
         Rows { recorder, row_len }
@@ -422,7 +415,7 @@ impl<'r> KernelBuilder<'r> {
 }
 
 /// Return pairs of the size and stride of each dimension.
-pub(crate) fn zip_dims(shape: &[Param], strides: &[Param]) -> Vec<[Param; 2]> {
+pub(crate) fn zip_dims(shape: &[Param<u32>], strides: &[Param<u32>]) -> Vec<[Param<u32>; 2]> {
     std::iter::zip(shape, strides)
         .map(|(size, stride)| [*size, *stride])
         .collect()
@@ -432,7 +425,7 @@ pub(crate) fn zip_dims(shape: &[Param], strides: &[Param]) -> Vec<[Param; 2]> {
 #[derive(Copy, Clone)]
 pub struct Rows<'r> {
     recorder: &'r Recorder,
-    row_len: Param,
+    row_len: Param<u32>,
 }
 
 /// Part of a row, grid or matrix which is processed by one tile. The last chunk can be shorter
@@ -516,9 +509,9 @@ impl<'r> Rows<'r> {
     pub fn strided_input<const N: usize>(
         self,
         name: &'static str,
-        outer_shape: [Param; N],
-        outer_strides: [Param; N],
-        stride: Param,
+        outer_shape: [Param<u32>; N],
+        outer_strides: [Param<u32>; N],
+        stride: Param<u32>,
     ) -> Input<'r> {
         let outer = zip_dims(&outer_shape, &outer_strides);
         let access = Access::StridedRows {
@@ -539,7 +532,7 @@ impl<'r> Rows<'r> {
     /// Declare an input that contains one element for each row.
     ///
     /// The input has `count` elements. If there are more rows than this, elements are repeated.
-    pub fn repeated_input_values(self, name: &'static str, count: Param) -> InputValue<'r> {
+    pub fn repeated_input_values(self, name: &'static str, count: Param<u32>) -> InputValue<'r> {
         let index = (self.index() % self.recorder.size_value(count)).id;
         let access = Access::RepeatedValue { count, index };
         InputValue(self.recorder.add_input(name, access))
@@ -1030,20 +1023,29 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::{KernelBuilder, Stored};
-    use crate::{Kernel, MatrixLayout, Stride};
+    use crate::{Fields, Kernel, MatrixLayout, Stride, params};
+
+    params! {
+        struct TestParams {
+            row_len: u32,
+            rows: u32,
+            cols: u32,
+            depth: u32,
+            strides: [u32; 2],
+        }
+    }
 
     #[test]
     fn test_invalid_kernels() {
         struct Case {
-            kernel: fn(KernelBuilder<'_>) -> Stored<'_>,
+            kernel: fn(KernelBuilder<'_>, Fields<TestParams>) -> Stored<'_>,
             expected: &'static str,
         }
         let cases = [
             // Threads could reach the barriers in the inner reduction a different number of times.
             Case {
-                kernel: |k| {
-                    let r = k.recorder();
-                    let rows = k.rows(r.param("row_len"));
+                kernel: |k, p| {
+                    let rows = k.rows(p.row_len);
                     let a = rows.input("a");
                     let out = rows.output_value("result");
                     out.store(rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c))))
@@ -1052,9 +1054,8 @@ mod tests {
             },
             // The tile would only contain part of the row.
             Case {
-                kernel: |k| {
-                    let r = k.recorder();
-                    let rows = k.rows(r.param("row_len"));
+                kernel: |k, p| {
+                    let rows = k.rows(p.row_len);
                     let a = rows.input("a");
                     let out = rows.output_value("result");
                     let leaked = Cell::new(None);
@@ -1067,26 +1068,21 @@ mod tests {
                 expected: "outside of the loop",
             },
             Case {
-                kernel: |k| {
-                    let r = k.recorder();
+                kernel: |k, p| {
                     let layout = MatrixLayout::Threads {
                         tile: [4, 4],
                         thread_tile: [4, 4],
                     };
-                    let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
-                    let grid = k.matrices([rows, cols], [], layout);
-                    let strides =
-                        ["row_stride", "col_stride"].map(|name| Stride::Param(r.param(name)));
-                    let a = grid.left_input("a", depth, strides, []);
+                    let grid = k.matrices([p.rows, p.cols], [], layout);
+                    let a = grid.left_input("a", p.depth, p.strides.map(Stride::Param), []);
                     let out = grid.output("result");
                     out.store(|c| a.load(c))
                 },
                 expected: "different shapes",
             },
             Case {
-                kernel: |k| {
-                    let r = k.recorder();
-                    let rows = k.rows(r.param("row_len"));
+                kernel: |k, p| {
+                    let rows = k.rows(p.row_len);
                     rows.output::<f32>("values");
                     let out = rows.output("result");
                     out.store(|_| 0.0)
@@ -1095,7 +1091,7 @@ mod tests {
             },
         ];
         for Case { kernel, expected } in cases {
-            let err = catch_unwind(|| Kernel::record(kernel)).unwrap_err();
+            let err = catch_unwind(|| Kernel::record::<TestParams>(kernel)).unwrap_err();
             let message = (err.downcast_ref::<String>().cloned())
                 .or_else(|| err.downcast_ref::<&str>().map(|msg| msg.to_string()))
                 .unwrap();

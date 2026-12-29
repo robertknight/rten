@@ -1,7 +1,7 @@
 //! Elementwise operations where the inputs or outputs are integers.
 
 use rten_gpu::{DataType, TileOp};
-use rten_tile::{Element, Grid, Input, KernelBuilder, Ordered, Recorder, Stored, Tile};
+use rten_tile::{Element, Fields, Grid, Input, KernelBuilder, Ordered, Stored, Tile};
 
 use super::ElementwiseParams;
 use crate::elementwise::{CompareOp, LogicalOp};
@@ -53,14 +53,16 @@ impl TileOp for Convert {
     const NAME: &'static str = "convert";
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         match self {
-            Convert::CopyInts => record_convert::<i32, i32>(k, |x| x),
-            Convert::FloatToInt => record_convert::<f32, i32>(k, |x| x.to_i32()),
-            Convert::IntToFloat => record_convert::<i32, f32>(k, |x| x.to_f32()),
-            Convert::IsNan => record_convert::<f32, i32>(k, |x| x.eq(x).select(0, 1)),
-            Convert::IsInf => record_convert::<f32, i32>(k, |x| x.abs().gt(f32::MAX).select(1, 0)),
-            Convert::IsZero => record_convert::<i32, i32>(k, |x| x.eq(0).select(1, 0)),
+            Convert::CopyInts => record_convert::<i32, i32>(k, p, |x| x),
+            Convert::FloatToInt => record_convert::<f32, i32>(k, p, |x| x.to_i32()),
+            Convert::IntToFloat => record_convert::<i32, f32>(k, p, |x| x.to_f32()),
+            Convert::IsNan => record_convert::<f32, i32>(k, p, |x| x.eq(x).select(0, 1)),
+            Convert::IsInf => {
+                record_convert::<f32, i32>(k, p, |x| x.abs().gt(f32::MAX).select(1, 0))
+            }
+            Convert::IsZero => record_convert::<i32, i32>(k, p, |x| x.eq(0).select(1, 0)),
         }
     }
 }
@@ -68,12 +70,12 @@ impl TileOp for Convert {
 /// Record a kernel which applies `f` to each element.
 fn record_convert<A: Element, B: Element>(
     k: KernelBuilder<'_>,
+    p: Fields<ElementwiseParams>,
     f: fn(Tile<A>) -> Tile<B>,
 ) -> Stored<'_> {
-    let r = k.recorder();
-    let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
-    let a = grid.input("a", r.param_array("a_strides"));
-    let out = grid.output("result", r.param_array("out_strides"));
+    let grid = k.grid(p.shape);
+    let a = grid.input("a", p.a_strides);
+    let out = grid.output("result", p.out_strides);
     out.store(|c| f(a.load(c)))
 }
 
@@ -89,12 +91,12 @@ pub(crate) struct Compare {
 impl Compare {
     fn record_with_type<'r, T: Ordered>(
         &self,
-        r: &'r Recorder,
+        p: Fields<ElementwiseParams>,
         grid: Grid<'r, MAX_DIMS>,
     ) -> Stored<'r> {
-        let a: Input<T> = grid.input("a", r.param_array("a_strides"));
-        let b: Input<T> = grid.input("b", r.param_array("b_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
+        let a: Input<T> = grid.input("a", p.a_strides);
+        let b: Input<T> = grid.input("b", p.b_strides);
+        let out = grid.output("result", p.out_strides);
         out.store(|c| {
             let (x, y) = (a.load(c), b.load(c));
             let is_equal = || x.eq(y).select::<i32>(1, 0);
@@ -111,13 +113,12 @@ impl TileOp for Compare {
     const NAME: &'static str = "compare";
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(r.param_array("shape"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let grid = k.grid(p.shape);
         if self.ints {
-            self.record_with_type::<i32>(r, grid)
+            self.record_with_type::<i32>(p, grid)
         } else {
-            self.record_with_type::<f32>(r, grid)
+            self.record_with_type::<f32>(p, grid)
         }
     }
 }
@@ -132,12 +133,11 @@ impl TileOp for Logical {
     const NAME: &'static str = "logical";
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
-        let a: Input<i32> = grid.input("a", r.param_array("a_strides"));
-        let b: Input<i32> = grid.input("b", r.param_array("b_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let grid = k.grid(p.shape);
+        let a: Input<i32> = grid.input("a", p.a_strides);
+        let b: Input<i32> = grid.input("b", p.b_strides);
+        let out = grid.output("result", p.out_strides);
         out.store(|c| {
             let x_is_false = a.load(c).eq(0);
             let y_is_false = b.load(c).eq(0);

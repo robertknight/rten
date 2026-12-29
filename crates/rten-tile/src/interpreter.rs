@@ -2,26 +2,11 @@
 
 use crate::ir::{
     Access, Axis, BLOCK, BinaryOp, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads,
-    LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, Param, ReduceOp, Split, StoreValue,
-    Stride, UnaryOp, ValueId,
+    LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, ReduceOp, Split, StoreValue, Stride,
+    UnaryOp, ValueId,
 };
-use crate::size::{Size, launch_param};
-
-/// Values of a kernel's parameters.
-pub trait Params {
-    /// Return the bits of a parameter, or `None` if it doesn't exist.
-    fn get(&self, param: Param) -> Option<u32>;
-}
-
-/// Pairs of names and values.
-impl<const N: usize> Params for [(&str, &[u32]); N] {
-    fn get(&self, param: Param) -> Option<u32> {
-        self.iter()
-            .find(|(name, _)| *name == param.name)
-            .and_then(|(_, values)| values.get(param.index.unwrap_or(0)))
-            .copied()
-    }
-}
+use crate::params::Param;
+use crate::size::{Factor, Size};
 
 /// How the work done by a kernel is divided when it is launched.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -85,38 +70,43 @@ impl Position {
 
 /// Parameters of a kernel, and the size of the grid it is launched with.
 struct LaunchParams<'a> {
-    params: &'a dyn Params,
+    kernel: &'a Kernel,
+
+    /// The bytes of the parameters.
+    params: &'a [u8],
 
     /// Size of each dimension which can be [`Size::LAUNCH`].
     sizes: Vec<(usize, u32)>,
 }
 
-impl Params for LaunchParams<'_> {
-    fn get(&self, param: Param) -> Option<u32> {
-        let size = (self.sizes.iter()).find(|(dim, _)| param == launch_param(*dim));
-        size.map(|(_, size)| *size)
-            .or_else(|| self.params.get(param))
-    }
-}
-
-fn get_stride(params: &dyn Params, stride: Stride) -> Result<u32, String> {
+fn get_stride(params: &LaunchParams, stride: Stride) -> Result<u32, String> {
     match stride {
         Stride::Contiguous(param) => match get_param(params, param)? {
             1 => Ok(1),
-            value => Err(format!("stride {param:?} should be one, but is {value}")),
+            value => {
+                let name = &params.kernel.param_names[param.index()];
+                Err(format!("stride {name} should be one, but is {value}"))
+            }
         },
         Stride::Param(param) => get_param(params, param),
     }
 }
 
-fn get_param(params: &dyn Params, param: Param) -> Result<u32, String> {
-    params
-        .get(param)
-        .ok_or_else(|| format!("missing parameter {param:?}"))
+/// Return the bits of a parameter.
+fn get_param<T>(params: &LaunchParams, param: Param<T>) -> Result<u32, String> {
+    let (values, _) = params.params.as_chunks();
+    let bytes = values.get(param.index()).ok_or("missing parameters")?;
+    Ok(u32::from_ne_bytes(*bytes))
 }
 
-fn get_size(params: &dyn Params, size: Size) -> Result<u32, String> {
-    size.eval(|param| get_param(params, param))
+fn get_size(params: &LaunchParams, size: Size) -> Result<u32, String> {
+    size.eval(|factor| match factor {
+        Factor::Param(param) => get_param(params, param),
+        Factor::Launch(dim) => (params.sizes.iter())
+            .find(|(launch_dim, _)| Some(*launch_dim) == dim)
+            .map(|(_, size)| *size)
+            .ok_or_else(|| "size of the launch is unknown".to_string()),
+    })
 }
 
 /// The elements of an input.
@@ -213,11 +203,11 @@ impl Kernel {
     /// Check that accesses to buffers are in bounds if the kernel is launched with these
     /// arguments, and that elements of the output are only written once.
     ///
-    /// `buffer_lens` contains the number of elements in each input, in the order they were
-    /// declared, and the output.
+    /// `params` contains the bytes of the kernel's parameters. `buffer_lens` contains the number of
+    /// elements in each input, in the order they were declared, and the output.
     pub fn check_launch(
         &self,
-        params: &dyn Params,
+        params: &[u8],
         buffer_lens: impl IntoIterator<Item = usize>,
         grid: LaunchGrid,
     ) -> Result<(), String> {
@@ -284,7 +274,7 @@ impl Kernel {
     }
 
     /// Check that the sizes of matrices are supported.
-    fn check_matrices(&self, params: &dyn Params, matrices: &Matrices) -> Result<(), String> {
+    fn check_matrices(&self, params: &LaunchParams, matrices: &Matrices) -> Result<(), String> {
         let matmuls = matrices.matmul.iter().chain(&matrices.scores);
         let depth = matmuls.map(|matmul| matmul.depth);
         for size in [matrices.rows, matrices.cols].into_iter().chain(depth) {
@@ -300,7 +290,7 @@ impl Kernel {
     }
 
     /// Check that matrices can be divided into whole blocks.
-    fn check_whole_blocks(&self, params: &dyn Params, matrices: &Matrices) -> Result<(), String> {
+    fn check_whole_blocks(&self, params: &LaunchParams, matrices: &Matrices) -> Result<(), String> {
         let size = self.matrix_size(params)?;
         let mut is_whole =
             (size.iter().zip(matrices.layout.tile())).all(|(size, tile)| *size as usize >= tile);
@@ -321,29 +311,36 @@ impl Kernel {
 
     /// Return parameters which include the size of the launch.
     fn launch_params<'a>(
-        &self,
-        params: &'a dyn Params,
+        &'a self,
+        params: &'a [u8],
         grid: LaunchGrid,
     ) -> Result<LaunchParams<'a>, String> {
-        let mut sizes = Vec::new();
+        let mut params = LaunchParams {
+            kernel: self,
+            params,
+            sizes: Vec::new(),
+        };
         if let (Kind::Grid { shape, .. }, LaunchGrid::Elements(size)) = (&self.kind, grid) {
             let to_u32 = |size: usize| u32::try_from(size).map_err(|_| "grid is too large");
             let [width, height, depth] = size;
-            sizes = vec![(0, to_u32(width)?), (1, to_u32(height)?)];
             // Divide the depth by the size of the other dimensions that it contains.
             let last = shape.len() - 1;
             let mut other_size = 1usize;
             for size in &shape[2..last] {
-                other_size = other_size.saturating_mul(get_size(params, *size)? as usize);
+                other_size = other_size.saturating_mul(get_size(&params, *size)? as usize);
             }
             let last_size = depth.checked_div(other_size).unwrap_or(0);
-            sizes.push((last, to_u32(last_size)?));
+            params.sizes = vec![
+                (0, to_u32(width)?),
+                (1, to_u32(height)?),
+                (last, to_u32(last_size)?),
+            ];
         }
-        Ok(LaunchParams { params, sizes })
+        Ok(params)
     }
 
     /// Return the end of the range of positions that a grid dimension contains.
-    fn split_end(&self, params: &dyn Params, split: &Split) -> Result<u32, String> {
+    fn split_end(&self, params: &LaunchParams, split: &Split) -> Result<u32, String> {
         let len = get_size(params, self.grid_shape()[split.dim])?;
         get_param(params, split.first)?
             .checked_add(len)
@@ -351,7 +348,7 @@ impl Kernel {
     }
 
     /// Return the number of values that a coordinate can have.
-    fn coord_len(&self, params: &dyn Params, coord: Coord) -> Result<u64, String> {
+    fn coord_len(&self, params: &LaunchParams, coord: Coord) -> Result<u64, String> {
         match coord {
             Coord::Grid(dim) => get_size(params, self.grid_shape()[dim]).map(u64::from),
             Coord::Part { split, part } => {
@@ -378,7 +375,7 @@ impl Kernel {
     /// Fails if the threads don't store every element of a block output.
     fn strided_dims(
         &self,
-        params: &dyn Params,
+        params: &LaunchParams,
         access: &Access,
     ) -> Result<Vec<(u64, u64)>, String> {
         let outer_dims = |outer: &[(Coord, Size)]| {
@@ -427,7 +424,7 @@ impl Kernel {
     }
 
     /// Check that a grid matches the parameters, and return the number of rows or matrices.
-    fn check_grid(&self, params: &dyn Params, grid: LaunchGrid) -> Result<u32, String> {
+    fn check_grid(&self, params: &LaunchParams, grid: LaunchGrid) -> Result<u32, String> {
         match (&self.kind, grid) {
             (Kind::Rows, LaunchGrid::Rows(count)) => {
                 u32::try_from(count).map_err(|_| "too many rows".to_string())
@@ -474,11 +471,11 @@ impl Kernel {
     /// `None` if it is too large to represent.
     fn access_len(
         &self,
-        params: &dyn Params,
+        params: &LaunchParams,
         access: &Access,
         n_rows: u32,
     ) -> Result<Option<u64>, String> {
-        let to_dims = |dims: &mut dyn Iterator<Item = (Param, Param)>| {
+        let to_dims = |dims: &mut dyn Iterator<Item = (Param<u32>, Param<u32>)>| {
             dims.map(|(size, stride)| {
                 let [size, stride] = [size, stride].map(|x| get_param(params, x));
                 Ok((u64::from(size?), u64::from(stride?)))
@@ -539,7 +536,7 @@ impl Kernel {
     }
 
     /// Return the size of a dimension of a matrix.
-    pub(crate) fn axis_size(&self, axis: Axis) -> Param {
+    pub(crate) fn axis_size(&self, axis: Axis) -> Param<u32> {
         let matrices = self.matrices();
         match axis {
             Axis::Row => matrices.rows,
@@ -549,7 +546,7 @@ impl Kernel {
     }
 
     /// Return the number of rows and columns in each output matrix.
-    fn matrix_size(&self, params: &dyn Params) -> Result<[u32; 2], String> {
+    fn matrix_size(&self, params: &LaunchParams) -> Result<[u32; 2], String> {
         let matrices = self.matrices();
         Ok([
             get_param(params, matrices.rows)?,
@@ -559,9 +556,11 @@ impl Kernel {
 
     /// Run the kernel on the CPU, using tiles with a given number of lanes. This does nothing if
     /// the grid is empty.
+    ///
+    /// `params` contains the bytes of the kernel's parameters.
     pub fn run(
         &self,
-        params: &dyn Params,
+        params: &[u8],
         buffers: &mut Buffers,
         grid: LaunchGrid,
         lanes: usize,
@@ -601,7 +600,7 @@ impl Kernel {
     }
 
     /// Return the strides that are used to compute the indices of elements, given their position.
-    fn access_strides(&self, params: &dyn Params, access: &Access) -> Result<Vec<u32>, String> {
+    fn access_strides(&self, params: &LaunchParams, access: &Access) -> Result<Vec<u32>, String> {
         match access {
             Access::StridedRows { stride, .. } => Ok(vec![get_param(params, *stride)?]),
             Access::Grid { strides } => (strides.iter())
@@ -617,8 +616,8 @@ impl Kernel {
 
 /// Runs a kernel with specific arguments.
 ///
-/// Everything that depends on parameters is evaluated when this is created, because the names of
-/// parameters are slow to look up.
+/// Everything that depends on parameters is evaluated when this is created, so that running the
+/// kernel can't fail.
 struct Interpreter<'a> {
     kernel: &'a Kernel,
     inputs: Vec<InputData<'a>>,
@@ -658,7 +657,7 @@ struct Interpreter<'a> {
 impl<'a> Interpreter<'a> {
     fn new(
         kernel: &'a Kernel,
-        params: &dyn Params,
+        params: &LaunchParams,
         inputs: Vec<InputData<'a>>,
         lanes: usize,
     ) -> Result<Interpreter<'a>, String> {
@@ -1113,11 +1112,11 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Buffers, InputData, LaunchGrid, OutputData};
-    use crate::{Kernel, Size};
+    use crate::{Kernel, Params, Size, params};
 
     #[test]
     fn test_int_output() {
-        let kernel = Kernel::record(|k| {
+        let kernel = Kernel::record::<[u32; 0]>(|k, _| {
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let a = grid.input("a", [1, 0, 0]);
             let out = grid.output("result", [1, 0, 0]);
@@ -1127,7 +1126,7 @@ mod tests {
             let inputs = [("a", InputData::F32(&[1., -2., 3.]))];
             let mut buffers = Buffers::with_types(inputs, ("result", output));
             let grid = LaunchGrid::Elements([3, 1, 1]);
-            kernel.run(&[("", &[][..])], &mut buffers, grid, 2)
+            kernel.run(&[], &mut buffers, grid, 2)
         };
 
         let mut ints = [0; 3];
@@ -1140,6 +1139,14 @@ mod tests {
 
     #[test]
     fn test_check_grid_launch() {
+        params! {
+            struct GridParams {
+                shape: [u32; 4],
+                a_strides: [u32; 4],
+                out_strides: [u32; 4],
+            }
+        }
+
         struct Case {
             shape: [u32; 4],
             a_strides: [u32; 4],
@@ -1203,20 +1210,20 @@ mod tests {
             },
             valid,
         ];
-        let kernel = Kernel::record(|k| {
-            let r = k.recorder();
-            let grid = k.grid(r.param_array::<4>("shape"));
-            let a = grid.input::<f32>("a", r.param_array("a_strides"));
-            let out = grid.output("result", r.param_array("out_strides"));
+        let kernel = Kernel::record::<GridParams>(|k, p| {
+            let grid = k.grid(p.shape);
+            let a = grid.input::<f32>("a", p.a_strides);
+            let out = grid.output("result", p.out_strides);
             out.store(|c| a.load(c))
         });
         for case in cases {
-            let params = [
-                ("shape", &case.shape[..]),
-                ("a_strides", &case.a_strides),
-                ("out_strides", &case.out_strides),
-            ];
-            let err = kernel.check_launch(&params, [4, 12], case.grid).err();
+            let params = GridParams {
+                shape: case.shape,
+                a_strides: case.a_strides,
+                out_strides: case.out_strides,
+            };
+            let result = kernel.check_launch(params.as_bytes(), [4, 12], case.grid);
+            let err = result.err();
             match (&err, case.error) {
                 (Some(err), Some(expected)) => assert!(err.contains(expected), "{err}"),
                 _ => assert_eq!(err.is_some(), case.error.is_some(), "{err:?}"),

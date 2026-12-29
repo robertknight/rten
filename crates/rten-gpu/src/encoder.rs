@@ -2,12 +2,12 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
+use rten_tile::Params;
 use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
 use crate::kernel::{TileOp, tile_kernel};
-use crate::params::Params;
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// Buffers for temporary values which can be reused by later operations.

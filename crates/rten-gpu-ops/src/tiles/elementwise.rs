@@ -3,8 +3,10 @@
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_gpu::{TileOp, params};
-use rten_tile::{IndexedInput, Input, KernelBuilder, Recorder, Scalar, Size, Stored, Tile};
+use rten_gpu::TileOp;
+use rten_tile::{
+    Fields, IndexedInput, Input, KernelBuilder, Param, Recorder, Scalar, Size, Stored, Tile, params,
+};
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
@@ -64,12 +66,12 @@ impl TileOp for Unary {
     const NAME: &'static str = "unary";
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
-        let a = grid.input("a", r.param_array("a_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
-        let args = op_args(r);
+        let grid = k.grid(p.shape);
+        let a = grid.input("a", p.a_strides);
+        let out = grid.output("result", p.out_strides);
+        let args = op_args(r, p.args);
         out.store(|c| apply_unary(self.op, a.load(c), args))
     }
 }
@@ -85,13 +87,13 @@ impl TileOp for Binary {
     const NAME: &'static str = "binary";
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
-        let a = grid.input("a", r.param_array("a_strides"));
-        let b = grid.input("b", r.param_array("b_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
-        let args = op_args(r);
+        let grid = k.grid(p.shape);
+        let a = grid.input("a", p.a_strides);
+        let b = grid.input("b", p.b_strides);
+        let out = grid.output("result", p.out_strides);
+        let args = op_args(r, p.args);
         out.store(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
             apply_unary(self.activation, value, args)
@@ -107,13 +109,12 @@ impl TileOp for Select {
     const NAME: &'static str = "select";
     type Params = SelectParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(r.param_array::<MAX_DIMS>("shape"));
-        let cond: Input<i32> = grid.input("cond", r.param_array("cond_strides"));
-        let a = grid.input("a", r.param_array("a_strides"));
-        let b = grid.input("b", r.param_array("b_strides"));
-        let out = grid.output::<f32>("result", r.param_array("out_strides"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let grid = k.grid(p.shape);
+        let cond: Input<i32> = grid.input("cond", p.cond_strides);
+        let a = grid.input("a", p.a_strides);
+        let b = grid.input("b", p.b_strides);
+        let out = grid.output::<f32>("result", p.out_strides);
         out.store(|c| {
             let is_zero = cond.load(c).eq(0);
             is_zero.select(b.load(c), a.load(c))
@@ -129,11 +130,11 @@ impl TileOp for Fill {
     const NAME: &'static str = "fill";
     type Params = FillParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
-        let value = r.float_param(r.param("value"));
+        let value = r.float_param(p.value);
         out.store(|_| value)
     }
 }
@@ -146,9 +147,9 @@ impl TileOp for BatchNorm {
     const NAME: &'static str = "batch_norm";
     type Params = BatchNormParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let (channels, channel_len) = (r.param("channels"), r.param("channel_len"));
+        let (channels, channel_len) = (p.channels, p.channel_len);
         let grid = k.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
         let strides = [1.into(), channel_len.into(), channel_len * channels];
         let a = grid.input("a", strides);
@@ -156,7 +157,7 @@ impl TileOp for BatchNorm {
         let [scale, bias, mean, variance] =
             ["scale", "bias", "mean", "variance"].map(|name| grid.input(name, [0, 1, 0]));
         let out = grid.output("result", strides);
-        let epsilon = r.float_param(r.param("epsilon"));
+        let epsilon = r.float_param(p.epsilon);
         out.store(|c| {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
             (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
@@ -172,10 +173,8 @@ impl TileOp for Gather {
     const NAME: &'static str = "gather";
     type Params = GatherParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let [entry_len, n_indices, axis_size] =
-            ["entry_len", "n_indices", "axis_size"].map(|name| r.param(name));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let [entry_len, n_indices, axis_size] = [p.entry_len, p.n_indices, p.axis_size];
         let grid = k.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
         let [element, _, outer] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
@@ -194,8 +193,8 @@ impl TileOp for Gather {
 
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
 /// don't need to be compiled for each value.
-pub(super) fn op_args(r: &Recorder) -> [Scalar<'_, f32>; N_ARGS] {
-    r.param_array("args").map(|arg| r.float_param(arg))
+pub(super) fn op_args(r: &Recorder, args: [Param<f32>; N_ARGS]) -> [Scalar<'_, f32>; N_ARGS] {
+    args.map(|arg| r.float_param(arg))
 }
 
 fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
@@ -447,9 +446,9 @@ fn sin_cos(x: Floats, quadrant: f32) -> Floats {
 #[cfg(test)]
 mod tests {
     use rten_gpu::TileOp;
-    use rten_tile::{Buffers, Kernel, LaunchGrid};
+    use rten_tile::{Buffers, Kernel, LaunchGrid, Params};
 
-    use super::Binary;
+    use super::{Binary, ElementwiseParams};
     use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 
     #[test]
@@ -457,22 +456,27 @@ mod tests {
         // `a` is transposed and `b` is broadcast.
         let a = [1., 2., 3., 4., 5., 6.];
         let b = [10., 20.];
-        let params = [
-            ("shape", &[3, 2, 1, 1, 1][..]),
-            ("a_strides", &[2, 1, 0, 0, 0]),
-            ("b_strides", &[0, 1, 0, 0, 0]),
-            ("out_strides", &[1, 3, 0, 0, 0]),
-            ("args", &[0; 2]),
-        ];
+        let params = ElementwiseParams {
+            shape: [3, 2, 1, 1, 1],
+            a_strides: [2, 1, 0, 0, 0],
+            b_strides: [0, 1, 0, 0, 0],
+            out_strides: [1, 3, 0, 0, 0],
+            args: [0.; 2],
+        };
         let op = Binary {
             op: BinaryOp::Sub,
             activation: UnaryFn(UnaryOp::Neg),
         };
-        let kernel = Kernel::record(|k| op.record(k));
+        let kernel = Kernel::record::<ElementwiseParams>(|k, p| op.record(k, p));
         let mut result = [0.; 6];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel
-            .run(&params, &mut buffers, LaunchGrid::Elements([3, 2, 1]), 4)
+            .run(
+                params.as_bytes(),
+                &mut buffers,
+                LaunchGrid::Elements([3, 2, 1]),
+                4,
+            )
             .unwrap();
         assert_eq!(result, [9., 7., 5., 18., 16., 14.]);
     }
@@ -492,23 +496,28 @@ mod tests {
         ];
         let a = cases.map(|(x, _, _)| x);
         let b = cases.map(|(_, y, _)| y);
-        let strides = &[1, 0, 0, 0, 0][..];
-        let params = [
-            ("shape", &[8, 1, 1, 1, 1][..]),
-            ("a_strides", strides),
-            ("b_strides", strides),
-            ("out_strides", strides),
-            ("args", &[0; 2]),
-        ];
+        let strides = [1, 0, 0, 0, 0];
+        let params = ElementwiseParams {
+            shape: [8, 1, 1, 1, 1],
+            a_strides: strides,
+            b_strides: strides,
+            out_strides: strides,
+            args: [0.; 2],
+        };
         let op = Binary {
             op: BinaryOp::Pow,
             activation: UnaryFn(UnaryOp::Identity),
         };
-        let kernel = Kernel::record(|k| op.record(k));
+        let kernel = Kernel::record::<ElementwiseParams>(|k, p| op.record(k, p));
         let mut result = [0.; 8];
         let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
         kernel
-            .run(&params, &mut buffers, LaunchGrid::Elements([8, 1, 1]), 4)
+            .run(
+                params.as_bytes(),
+                &mut buffers,
+                LaunchGrid::Elements([8, 1, 1]),
+                4,
+            )
             .unwrap();
         for ((x, y, expected), actual) in cases.into_iter().zip(result) {
             let is_equal = (actual - expected).abs() < 1e-5 || expected.is_nan() && actual.is_nan();

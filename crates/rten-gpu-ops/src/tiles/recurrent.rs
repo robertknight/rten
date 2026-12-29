@@ -1,7 +1,9 @@
 //! Recurrent neural networks.
 
-use rten_gpu::{TileOp, params};
-use rten_tile::{Coord, Grid, IndexedInput, KernelBuilder, Param, Recorder, Size, Stored, Tile};
+use rten_gpu::TileOp;
+use rten_tile::{
+    Coord, Fields, Grid, IndexedInput, KernelBuilder, Recorder, Size, Stored, Tile, params,
+};
 
 use super::elementwise::sigmoid;
 
@@ -29,12 +31,11 @@ pub(crate) const LSTM_GATES: u32 = 4;
 /// Products of the inputs and state with the weights, for each gate.
 struct Gates<'r> {
     r: &'r Recorder,
+    p: Fields<RecurrentParams>,
     from_input: IndexedInput<'r, f32, 2>,
     from_state: IndexedInput<'r, f32, 1>,
     has_bias: bool,
 
-    seq_len: Param,
-    batch: Param,
     item: Coord,
     direction: Coord,
 }
@@ -44,8 +45,14 @@ impl<'r> Gates<'r> {
     /// directions.
     ///
     /// Each row of these inputs contains the values for all gates.
-    fn new(r: &'r Recorder, grid: Grid<'r, 3>, n_gates: u32, has_bias: bool) -> Gates<'r> {
-        let [size, batch, seq_len] = ["hidden_size", "batch", "seq_len"].map(|name| r.param(name));
+    fn new(
+        r: &'r Recorder,
+        p: Fields<RecurrentParams>,
+        grid: Grid<'r, 3>,
+        n_gates: u32,
+        has_bias: bool,
+    ) -> Gates<'r> {
+        let [size, batch, seq_len] = [p.hidden_size, p.batch, p.seq_len];
         let [unit, item, direction] = grid.coords();
 
         // The rows for the bias follow those for the sequence.
@@ -69,11 +76,10 @@ impl<'r> Gates<'r> {
         );
         Gates {
             r,
+            p,
             from_input,
             from_state,
             has_bias,
-            seq_len,
-            batch,
             item,
             direction,
         }
@@ -81,17 +87,17 @@ impl<'r> Gates<'r> {
 
     /// Return the row of `from_input` for the current time step.
     fn row(&self) -> Tile<'r, u32> {
-        let r = self.r;
-        let step = r.size_value(r.param("step")).to_tile();
+        let Gates { r, p, .. } = *self;
+        let step = r.size_value(p.step).to_tile();
         // Bit `i` is set if direction `i` is reversed. There are at most two directions.
-        let reverse_dirs = r.size_value(r.param("reverse_dirs")).to_tile();
+        let reverse_dirs = r.size_value(p.reverse_dirs).to_tile();
         let is_first = self.direction.position(r).eq(0);
         let is_reversed = is_first
             .select::<u32>(reverse_dirs % 2, reverse_dirs / 2 % 2)
             .eq(1);
-        let reversed_step = r.size_value(self.seq_len) - r.constant(1) - step;
+        let reversed_step = r.size_value(p.seq_len) - r.constant(1) - step;
         let time = is_reversed.select::<u32>(reversed_step, step);
-        time * r.size_value(self.batch) + self.item.position(r)
+        time * r.size_value(p.batch) + self.item.position(r)
     }
 
     fn load(&self, row: Tile<'r, u32>, gate: u32) -> Tile<'r, f32> {
@@ -100,7 +106,8 @@ impl<'r> Gates<'r> {
     }
 
     fn bias(&self, index: u32, gate: u32) -> Tile<'r, f32> {
-        let row = self.r.size_value(self.seq_len * self.batch) + self.r.constant(index).to_tile();
+        let row =
+            self.r.size_value(self.p.seq_len * self.p.batch) + self.r.constant(index).to_tile();
         self.load(row, gate)
     }
 
@@ -129,9 +136,8 @@ impl<'r> Gates<'r> {
 }
 
 /// Return the grid for a kernel that computes a state, and the strides of the state.
-fn state_grid(k: KernelBuilder<'_>) -> (Grid<'_, 3>, [Size; 3]) {
-    let r = k.recorder();
-    let [size, batch] = ["hidden_size", "batch"].map(|name| r.param(name));
+fn state_grid(k: KernelBuilder<'_>, p: Fields<RecurrentParams>) -> (Grid<'_, 3>, [Size; 3]) {
+    let [size, batch] = [p.hidden_size, p.batch];
     let grid = k.grid([size.into(), batch.into(), Size::LAUNCH]);
     (grid, [1.into(), size.into(), batch * size])
 }
@@ -148,10 +154,10 @@ impl TileOp for GruStep {
     const NAME: &'static str = "gru_step";
     type Params = RecurrentParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let (grid, strides) = state_grid(k);
-        let gates = Gates::new(r, grid, GRU_GATES, self.has_bias);
+        let (grid, strides) = state_grid(k, p);
+        let gates = Gates::new(r, p, grid, GRU_GATES, self.has_bias);
         let state = grid.input("state", strides);
         let out = grid.output("result", strides);
 
@@ -184,15 +190,15 @@ impl TileOp for LstmStep {
     const NAME: &'static str = "lstm_step";
     type Params = RecurrentParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
         const INPUT: u32 = 0;
         const OUTPUT: u32 = 1;
         const FORGET: u32 = 2;
         const CELL: u32 = 3;
 
-        let (grid, strides) = state_grid(k);
-        let gates = Gates::new(r, grid, LSTM_GATES, self.has_bias);
+        let (grid, strides) = state_grid(k, p);
+        let gates = Gates::new(r, p, grid, LSTM_GATES, self.has_bias);
         let cell = grid.input("cell", strides);
         let out = grid.output("result", strides);
 

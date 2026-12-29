@@ -18,9 +18,10 @@ use builder::{Array, Builder, BuiltIn, F32, I32, Type, Value, Variable};
 use matrix::MatrixState;
 
 use crate::ir::{
-    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, LoopBody, Op, Param,
-    ReduceOp, StoreValue, Stride, ValueId,
+    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, LoopBody, Op, ReduceOp,
+    StoreValue, Stride, ValueId,
 };
+use crate::params::Param;
 use crate::size::Size;
 
 /// Number of dimensions in the size of a launch.
@@ -28,9 +29,6 @@ const GRID_DIMS: usize = 3;
 
 impl Kernel {
     /// Return the code of a SPIR-V 1.6 shader which runs this kernel.
-    ///
-    /// `param_index` returns the position of a parameter, in units of 4 bytes. `params_len` is the
-    /// size of all parameters in the same units.
     ///
     /// The shader uses:
     ///
@@ -46,18 +44,14 @@ impl Kernel {
     /// Kernels which compute tiles need a workgroup for each one. Others need enough workgroups to
     /// have a thread for each element or one for each row. These are numbered along the first
     /// dimension and then the second, and those which aren't needed do nothing.
-    pub fn write_spirv(
-        &self,
-        params_len: usize,
-        param_index: impl Fn(Param) -> Option<usize>,
-    ) -> Result<Vec<u32>, String> {
+    pub fn write_spirv(&self) -> Result<Vec<u32>, String> {
         // Kernels which use this expect a specific rounding of each operation.
         let exact = (self.values.iter()).any(|value| matches!(value.op, Op::MulAdd(..)));
         let mut code = Builder::new(exact);
 
         let buffers: Vec<_> = self.inputs.iter().chain([&self.output]).collect();
         let params_start = buffers.len() + GRID_DIMS;
-        let push_constants = code.push_constants((params_start + params_len) as u32);
+        let push_constants = code.push_constants((params_start + self.param_names.len()) as u32);
         let grid =
             [0, 1, 2].map(|dim| load_constant(&mut code, push_constants, buffers.len() + dim));
         let is_output = |index| index == buffers.len() - 1;
@@ -81,12 +75,9 @@ impl Kernel {
             output: buffers.pop().unwrap(),
             inputs: buffers,
             params: Params {
-                index: &param_index,
                 push_constants,
                 start: params_start,
-                len: params_len,
                 loaded: Vec::new(),
-                missing: None,
             },
             used: uses.iter().map(|uses| !uses.is_empty()).collect(),
             values: vec![None; self.values.len()],
@@ -100,8 +91,8 @@ impl Kernel {
             code,
         };
         match self.kind {
-            Kind::Rows => writer.write_row_kernel(grid[0]),
-            Kind::Grid { .. } => writer.write_grid_kernel(grid),
+            Kind::Rows => Ok(writer.write_row_kernel(grid[0])),
+            Kind::Grid { .. } => Ok(writer.write_grid_kernel(grid)),
             Kind::Matrices(_) => writer.write_matrix_kernel(),
         }
     }
@@ -114,20 +105,14 @@ fn load_constant(code: &mut Builder, push_constants: Array, index: usize) -> Val
 }
 
 /// Looks up the kernel's parameters.
-struct Params<'a> {
-    /// Returns the position of a parameter.
-    index: &'a dyn Fn(Param) -> Option<usize>,
+struct Params {
     push_constants: Array,
 
     /// Position of the first parameter in `push_constants`.
     start: usize,
-    len: usize,
 
-    /// Parameters which have been used.
-    loaded: Vec<(Param, Value)>,
-
-    /// A parameter which doesn't exist, if the kernel uses one.
-    missing: Option<Param>,
+    /// Positions of parameters which have been used, relative to `start`, and their values.
+    loaded: Vec<(usize, Value)>,
 }
 
 /// A buffer which is used by a shader.
@@ -143,7 +128,7 @@ struct BoundBuffer {
 struct Writer<'a> {
     kernel: &'a Kernel,
     code: Builder,
-    params: Params<'a>,
+    params: Params,
     inputs: Vec<BoundBuffer>,
     output: BoundBuffer,
 
@@ -178,26 +163,20 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn param(&mut self, param: Param) -> Value {
+    /// Return the bits of a parameter.
+    fn param<T>(&mut self, param: Param<T>) -> Value {
+        let index = param.index();
         let params = &mut self.params;
-        if let Some((_, value)) = params.loaded.iter().find(|(other, _)| *other == param) {
+        if let Some((_, value)) = params.loaded.iter().find(|(other, _)| *other == index) {
             return *value;
         }
-        let Some(index) = (params.index)(param).filter(|index| *index < params.len) else {
-            params.missing = Some(param);
-            return self.code.u32(0);
-        };
-        let index = params.start + index;
-        let value = load_constant(&mut self.code, params.push_constants, index);
-        params.loaded.push((param, value));
+        assert!(
+            index < self.kernel.param_names.len(),
+            "parameter belongs to a different kernel"
+        );
+        let value = load_constant(&mut self.code, params.push_constants, params.start + index);
+        params.loaded.push((index, value));
         value
-    }
-
-    fn finish(self) -> Result<Vec<u32>, String> {
-        match self.params.missing {
-            Some(param) => Err(format!("unknown parameter {param:?}")),
-            None => Ok(self.code.finish()),
-        }
     }
 
     fn size(&mut self, size: Size) -> Value {
@@ -268,7 +247,7 @@ impl Writer<'_> {
         self.code.add(start, x)
     }
 
-    fn write_grid_kernel(mut self, grid: [Value; GRID_DIMS]) -> Result<Vec<u32>, String> {
+    fn write_grid_kernel(mut self, grid: [Value; GRID_DIMS]) -> Vec<u32> {
         let workgroup = self.workgroup_index();
         let workgroup_size = self.code.workgroup_size();
         let first = self.code.mul(workgroup, workgroup_size);
@@ -297,10 +276,10 @@ impl Writer<'_> {
             w.write_values(None);
             w.write_store_loops();
         });
-        self.finish()
+        self.code.finish()
     }
 
-    fn write_row_kernel(mut self, count: Value) -> Result<Vec<u32>, String> {
+    fn write_row_kernel(mut self, count: Value) -> Vec<u32> {
         let row = self.workgroup_index();
         self.row = Some(row);
         // All threads in the workgroup have the same row, so this block can contain barriers.
@@ -314,7 +293,7 @@ impl Writer<'_> {
                 w.write_if(is_first, |w| w.store_output(None, w.value(id)));
             }
         });
-        self.finish()
+        self.code.finish()
     }
 
     /// Write the loops which store the output.
@@ -364,7 +343,7 @@ impl Writer<'_> {
     }
 
     /// Write a loop over the thread's part of a row.
-    fn write_row_loop(&mut self, row_len: Param, body: impl FnOnce(&mut Self)) {
+    fn write_row_loop(&mut self, row_len: Param<u32>, body: impl FnOnce(&mut Self)) {
         let range = [
             self.thread_index,
             self.param(row_len),
@@ -599,20 +578,32 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Kernel, KernelBuilder, MatrixLayout, Param, Stored, Stride};
+    use crate::{Fields, Kernel, KernelBuilder, MatrixLayout, Stored, Stride, params};
 
-    fn scale_rows(k: KernelBuilder<'_>) -> Stored<'_> {
+    params! {
+        struct ScaleParams {
+            row_len: u32,
+            scale: f32,
+        }
+
+        struct MatMulParams {
+            rows: u32,
+            cols: u32,
+            depth: u32,
+        }
+    }
+
+    fn scale_rows(k: KernelBuilder<'_>, p: Fields<ScaleParams>) -> Stored<'_> {
         let r = k.recorder();
-        let rows = k.rows(r.param("row_len"));
-        let scale = r.float_param(r.param("scale"));
+        let rows = k.rows(p.row_len);
+        let scale = r.float_param(p.scale);
         let a = rows.input("a");
         let out = rows.output("result");
         out.store(|c| a.load(c) * scale)
     }
 
-    fn matmul(k: KernelBuilder<'_>, layout: MatrixLayout) -> Stored<'_> {
-        let r = k.recorder();
-        let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| r.param(name));
+    fn matmul(k: KernelBuilder<'_>, p: Fields<MatMulParams>, layout: MatrixLayout) -> Stored<'_> {
+        let [rows, cols, depth] = [p.rows, p.cols, p.depth];
         let grid = k.matrices([rows, cols], [], layout);
         let a = grid.left_input("a", depth, [depth, cols].map(Stride::Param), []);
         let b = grid.right_input("b", depth, [cols, depth].map(Stride::Param), []);
@@ -622,12 +613,6 @@ mod tests {
                 .matmul(step.pack_right(|c| b.load(c)))
         });
         out.store(|c| product.load(c))
-    }
-
-    fn param_index(param: Param) -> Option<usize> {
-        ["row_len", "scale", "rows", "cols", "depth"]
-            .iter()
-            .position(|name| *name == param.name)
     }
 
     /// Return the opcode of each instruction in a shader.
@@ -648,23 +633,12 @@ mod tests {
         const OP_CAPABILITY: u32 = 17;
         const OP_FUNCTION_END: u32 = 56;
 
-        let kernel = Kernel::record(scale_rows);
-        let code = kernel.write_spirv(2, param_index).unwrap();
+        let kernel = Kernel::record::<ScaleParams>(scale_rows);
+        let code = kernel.write_spirv().unwrap();
         assert_eq!(code[..2], [0x0723_0203, 0x0001_0600]);
         let opcodes = opcodes(&code);
         assert_eq!(opcodes.first(), Some(&OP_CAPABILITY));
         assert_eq!(opcodes.last(), Some(&OP_FUNCTION_END));
-    }
-
-    #[test]
-    fn test_unknown_params() {
-        let kernel = Kernel::record(scale_rows);
-        let err = kernel.write_spirv(2, |_| None).unwrap_err();
-        assert!(err.contains("unknown parameter"), "{err}");
-
-        // The second parameter is outside of the struct.
-        let err = kernel.write_spirv(1, param_index).unwrap_err();
-        assert!(err.contains("scale"), "{err}");
     }
 
     #[test]
@@ -695,8 +669,8 @@ mod tests {
             is_supported,
         } in cases
         {
-            let kernel = Kernel::record(|k| matmul(k, layout));
-            let result = kernel.write_spirv(5, param_index);
+            let kernel = Kernel::record::<MatMulParams>(|k, p| matmul(k, p, layout));
+            let result = kernel.write_spirv();
             assert_eq!(result.is_ok(), is_supported, "{layout:?}: {result:?}");
         }
     }

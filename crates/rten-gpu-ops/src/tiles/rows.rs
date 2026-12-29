@@ -1,7 +1,7 @@
 //! Operations on rows.
 
-use rten_gpu::{TileOp, params};
-use rten_tile::{Chunk, Input, InputValue, KernelBuilder, Stored, Tile};
+use rten_gpu::TileOp;
+use rten_tile::{Chunk, Fields, Input, InputValue, KernelBuilder, Stored, Tile, params};
 
 #[cfg(test)]
 use super::all_flags;
@@ -40,9 +40,9 @@ impl TileOp for Reduce {
     const NAME: &'static str = "reduce";
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let row_len = r.param("row_len");
+        let row_len = p.row_len;
         let rows = k.rows(row_len);
         let a = rows.input("a");
         let out = rows.output_value("result");
@@ -88,9 +88,8 @@ impl TileOp for ArgMax {
 
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let rows = k.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let rows = k.rows(p.row_len);
         let a = rows.input("a");
         let out = rows.output_value("result");
 
@@ -118,9 +117,8 @@ impl TileOp for LpNorm {
     const NAME: &'static str = "lp_norm";
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let rows = k.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let rows = k.rows(p.row_len);
         let a = rows.input("a");
         let out = rows.output("result");
         let norm = if self.l1 {
@@ -185,15 +183,15 @@ impl TileOp for LayerNorm {
     const NAME: &'static str = "layer_norm";
     type Params = LayerNormParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
         let r = k.recorder();
-        let row_len = r.param("row_len");
+        let row_len = p.row_len;
         let rows = k.rows(row_len);
         let a = rows.input("a");
 
         let [scale, bias] = ["scale", "bias"].map(|name| {
             if self.is_instance_norm {
-                Weights::Channels(rows.repeated_input_values(name, r.param("channels")))
+                Weights::Channels(rows.repeated_input_values(name, p.channels))
             } else {
                 Weights::Elements(rows.shared_input(name))
             }
@@ -211,7 +209,7 @@ impl TileOp for LayerNorm {
             x * x
         });
         let variance = sum_squares / float_len;
-        let multiplier = 1.0 / (variance + r.float_param(r.param("epsilon"))).sqrt();
+        let multiplier = 1.0 / (variance + r.float_param(p.epsilon)).sqrt();
         out.store(|c| {
             let mut x = centered(c) * multiplier;
             if self.has_scale {
@@ -255,15 +253,14 @@ impl TileOp for Softmax {
 
     type Params = SoftmaxParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>) -> Stored<'r> {
-        let r = k.recorder();
-        let rows = k.rows(r.param("row_len"));
+    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        let rows = k.rows(p.row_len);
         let a = rows.input("a");
         let bias = rows.strided_input::<{ MAX_DIMS - 1 }>(
             "bias",
-            r.param_array("outer_shape"),
-            r.param_array("bias_outer_strides"),
-            r.param("bias_stride"),
+            p.outer_shape,
+            p.bias_outer_strides,
+            p.bias_stride,
         );
         let out = rows.output("result");
 
@@ -293,9 +290,9 @@ impl TileOp for Softmax {
 #[cfg(test)]
 mod tests {
     use rten_gpu::TileOp;
-    use rten_tile::{Buffers, InputData, Kernel, LaunchGrid, OutputData};
+    use rten_tile::{Buffers, InputData, Kernel, LaunchGrid, OutputData, Params};
 
-    use super::{ArgMax, LayerNorm, Reduce, Softmax};
+    use super::{ArgMax, LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
     use crate::kernels::ReduceOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
@@ -340,21 +337,26 @@ mod tests {
             .flat_map(|matrix| matrix.repeat(rows))
             .collect();
 
-        let params = [
-            ("row_len", &[row_len as u32][..]),
-            ("bias_stride", &[1]),
-            ("outer_shape", &[rows as u32, matrices as u32, 1, 1]),
-            ("bias_outer_strides", &[0, row_len as u32, 0, 0]),
-        ];
+        let params = SoftmaxParams {
+            row_len: row_len as u32,
+            bias_stride: 1,
+            outer_shape: [rows as u32, matrices as u32, 1, 1],
+            bias_outer_strides: [0, row_len as u32, 0, 0],
+        };
         for op in Softmax::all() {
-            let kernel = Kernel::record(|k| op.record(k));
+            let kernel = Kernel::record::<SoftmaxParams>(|k, p| op.record(k, p));
             let expected = reference(&op, &a, &expanded_bias, row_len);
             for lanes in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
                 let mut buffers =
                     Buffers::new([("a", &a[..]), ("bias", &bias)], ("result", &mut result));
                 kernel
-                    .run(&params, &mut buffers, LaunchGrid::Rows(n_rows), lanes)
+                    .run(
+                        params.as_bytes(),
+                        &mut buffers,
+                        LaunchGrid::Rows(n_rows),
+                        lanes,
+                    )
                     .unwrap();
                 for (i, (x, y)) in result.iter().zip(&expected).enumerate() {
                     let is_equal = x == y || (x - y).abs() < 1e-5 || (x.is_nan() && y.is_nan());
@@ -376,12 +378,12 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record(|k| Reduce { op }.record(k));
+            let kernel = Kernel::record::<ReduceParams>(|k, p| Reduce { op }.record(k, p));
             let mut result = [0.; 2];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut result));
-            let params = [("row_len", &[4][..])];
+            let params = ReduceParams { row_len: 4 };
             kernel
-                .run(&params, &mut buffers, LaunchGrid::Rows(2), 3)
+                .run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 3)
                 .unwrap();
             assert_eq!(result, expected, "{op:?}");
         }
@@ -395,16 +397,16 @@ mod tests {
             [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
             [NEG_INF; 5],
         ];
-        let kernel = Kernel::record(|k| ArgMax { min: false }.record(k));
+        let kernel = Kernel::record::<ReduceParams>(|k, p| ArgMax { min: false }.record(k, p));
         for lanes in [1, 2, 32] {
             let mut result = [-1; 4];
             let mut buffers = Buffers::with_types(
                 [("a", InputData::F32(a.as_flattened()))],
                 ("result", OutputData::I32(&mut result)),
             );
-            let params = [("row_len", &[5][..])];
+            let params = ReduceParams { row_len: 5 };
             kernel
-                .run(&params, &mut buffers, LaunchGrid::Rows(4), lanes)
+                .run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(4), lanes)
                 .unwrap();
             assert_eq!(result, [1, 2, 2, 0], "{lanes} lanes");
         }
@@ -417,11 +419,11 @@ mod tests {
         let scale = [2., 3., 4., 5., 6.];
         let bias = [1., -1., 2., -2., 3.];
         let epsilon = 0.5f32;
-        let params = [
-            ("row_len", &[row_len as u32][..]),
-            ("channels", &[channels as u32]),
-            ("epsilon", &[epsilon.to_bits()]),
-        ];
+        let params = LayerNormParams {
+            row_len: row_len as u32,
+            channels: channels as u32,
+            epsilon,
+        };
 
         for op in LayerNorm::all() {
             let mut expected = Vec::new();
@@ -442,7 +444,7 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record(|k| op.record(k));
+            let kernel = Kernel::record::<LayerNormParams>(|k, p| op.record(k, p));
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -456,7 +458,7 @@ mod tests {
                     ("bias", &bias[..param_len]),
                 ];
                 let mut buffers = Buffers::new(inputs, ("result", &mut result));
-                kernel.run(&params, &mut buffers, LaunchGrid::Rows(n_rows), 4)?;
+                kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(n_rows), 4)?;
                 Ok::<_, String>(result)
             };
             for (actual, expected) in run(param_len).unwrap().iter().zip(&expected) {
@@ -528,19 +530,24 @@ mod tests {
             flush_nans: false,
             log: false,
         };
-        let kernel = Kernel::record(|k| op.record(k));
+        let kernel = Kernel::record::<SoftmaxParams>(|k, p| op.record(k, p));
         for case in cases {
-            let params = [
-                ("row_len", &[case.row_len][..]),
-                ("bias_stride", &[case.bias_stride]),
-                ("outer_shape", &case.outer_shape),
-                ("bias_outer_strides", &[0; 4]),
-            ];
+            let params = SoftmaxParams {
+                row_len: case.row_len,
+                bias_stride: case.bias_stride,
+                outer_shape: case.outer_shape,
+                bias_outer_strides: [0; 4],
+            };
             let mut result = [0.; 10];
             let inputs = [("a", &[1.; 10][..]), ("bias", &[1.; 5])];
             let mut buffers = Buffers::new(inputs, ("result", &mut result));
             let err = kernel
-                .run(&params, &mut buffers, LaunchGrid::Rows(case.n_rows), 4)
+                .run(
+                    params.as_bytes(),
+                    &mut buffers,
+                    LaunchGrid::Rows(case.n_rows),
+                    4,
+                )
                 .err();
             match (&err, case.error) {
                 (Some(err), Some(expected)) => assert!(err.contains(expected), "{err}"),

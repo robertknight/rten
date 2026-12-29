@@ -3,8 +3,9 @@
 use std::marker::PhantomData;
 
 use crate::ir::{
-    Access, BinaryOp, BlockDim, Coord, Extent, LoopBody, Op, Param, ReduceOp, Split, StoreValue,
+    Access, BinaryOp, BlockDim, Coord, Extent, LoopBody, Op, ReduceOp, Split, StoreValue,
 };
+use crate::params::Param;
 use crate::record::{Chunk, Element, Grid, Input, IntoTile, Recorder, Scalar, Stored, Tile};
 use crate::size::Size;
 
@@ -23,8 +24,8 @@ impl<'r, const N: usize> Grid<'r, N> {
     pub fn split<const M: usize>(
         self,
         dim: usize,
-        first: Param,
-        shape: [Param; M],
+        first: Param<u32>,
+        shape: [Param<u32>; M],
     ) -> ([Coord; M], Coord) {
         assert!(dim < N, "grid doesn't have dimension {dim}");
         let split = self.recorder.add_split(Split {
@@ -362,14 +363,37 @@ impl<'r> Tile<'r, u32> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{BlockDim, Buffers, Kernel, LaunchGrid, Size};
+    use crate::{BlockDim, Buffers, Kernel, LaunchGrid, Params, Size, params};
+
+    params! {
+        struct WindowParams {
+            height: u32,
+            width: u32,
+            out_h: u32,
+            out_w: u32,
+            kernel: u32,
+            pad: u32,
+        }
+
+        struct SelectParams {
+            rows: u32,
+            cols: u32,
+        }
+
+        struct TileParams {
+            height: u32,
+            width: u32,
+            tiles: [u32; 2],
+            stride: u32,
+            first: u32,
+        }
+    }
 
     /// Return a kernel which computes the sum of each position of a window in an image.
     fn sum_window() -> Kernel {
-        Kernel::record(|k| {
+        Kernel::record::<WindowParams>(|k, p| {
             let r = k.recorder();
-            let [height, width, out_h, out_w, kernel, pad] =
-                ["height", "width", "out_h", "out_w", "kernel", "pad"].map(|name| r.param(name));
+            let [height, width, out_h, out_w] = [p.height, p.width, p.out_h, p.out_w];
             let grid = k.grid([out_w.into(), out_h.into(), Size::LAUNCH]);
             let [x, y, image] = grid.coords();
             let a = grid.indexed_input(
@@ -379,8 +403,8 @@ mod tests {
             );
             let out = grid.output("result", [1.into(), out_w.into(), out_h * out_w]);
             out.store(|_| {
-                let [x, y] = [x, y].map(|coord| coord.position(r) - r.size_value(pad));
-                let kernel = r.size_value(kernel);
+                let [x, y] = [x, y].map(|coord| coord.position(r) - r.size_value(p.pad));
+                let kernel = r.size_value(p.kernel);
                 r.sum_over(kernel, |i| {
                     r.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
                 })
@@ -427,19 +451,20 @@ mod tests {
         ];
         let kernel = sum_window();
         for case in cases {
-            let params = [
-                ("height", &case.in_size[..1]),
-                ("width", &case.in_size[1..]),
-                ("out_h", &[3]),
-                ("out_w", &[3]),
-                ("kernel", &[2]),
-                ("pad", &[1]),
-            ];
+            let [height, width] = case.in_size;
+            let params = WindowParams {
+                height,
+                width,
+                out_h: 3,
+                out_w: 3,
+                kernel: 2,
+                pad: 1,
+            };
             let mut out = [f32::NAN; 27];
             let a = [1., 2., 3., 4., 5., 6., 7., 8.];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut out));
             let grid = LaunchGrid::Elements(case.grid);
-            let result = kernel.run(&params, &mut buffers, grid, 4);
+            let result = kernel.run(params.as_bytes(), &mut buffers, grid, 4);
             match (result, case.expected) {
                 (Ok(()), Ok(expected)) => assert_eq!(out[..expected.len()], expected),
                 (Err(err), Err(expected)) => assert!(err.contains(expected), "{err}"),
@@ -451,9 +476,8 @@ mod tests {
     #[test]
     fn test_load_clamped() {
         // Select rows using integers.
-        let kernel = Kernel::record(|k| {
-            let r = k.recorder();
-            let [rows, cols] = ["rows", "cols"].map(|name| r.param(name));
+        let kernel = Kernel::record::<SelectParams>(|k, p| {
+            let [rows, cols] = [p.rows, p.cols];
             let grid = k.grid([cols.into(), Size::LAUNCH, 1.into()]);
             let [col, _, _] = grid.coords();
             let a = grid.indexed_input(
@@ -466,13 +490,15 @@ mod tests {
             out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
         });
         let run = |rows: u32| {
-            let params = [("rows", &[rows][..]), ("cols", &[2])];
+            let params = SelectParams { rows, cols: 2 };
             let mut out = [0.; 8];
             let a = [1., 2., 3., 4., 5., 6.];
             let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut out))
                 .with_ints("indices", &[2, 0, 3, -1]);
             let grid = LaunchGrid::Elements([2, 4, 1]);
-            kernel.run(&params, &mut buffers, grid, 4).map(|_| out)
+            kernel
+                .run(params.as_bytes(), &mut buffers, grid, 4)
+                .map(|_| out)
         };
         assert_eq!(run(3).unwrap(), [5., 6., 1., 2., 5., 6., 5., 6.]);
         assert!(run(0).unwrap_err().contains("size of zero"));
@@ -482,24 +508,23 @@ mod tests {
     #[test]
     fn test_block_output() {
         // Set the elements of images to the index of the tile that contains them.
-        let kernel = Kernel::record(|k| {
+        let kernel = Kernel::record::<TileParams>(|k, p| {
             let r = k.recorder();
-            let [height, width, tiles_h, tiles_w] =
-                ["height", "width", "tiles_h", "tiles_w"].map(|name| r.param(name));
+            let [height, width] = [p.height, p.width];
+            let [tiles_h, tiles_w] = p.tiles;
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [tile, _, _] = grid.coords();
-            let first = r.param("first");
-            let ([x, y], image) = grid.split(0, first, [tiles_w, tiles_h]);
+            let ([x, y], image) = grid.split(0, p.first, [tiles_w, tiles_h]);
             let out = grid.block_output(
                 "result",
                 &[(image, height * width)],
                 [
-                    BlockDim::tiled(y, 2, height, r.param("stride")),
+                    BlockDim::tiled(y, 2, height, p.stride),
                     BlockDim::tiled(x, 2, width, 1),
                 ],
             );
             out.store(|_| {
-                let index = tile.position(r) + r.size_value(first);
+                let index = tile.position(r) + r.size_value(p.first);
                 move |_| index.to_f32()
             })
         });
@@ -561,18 +586,17 @@ mod tests {
             valid,
         ];
         for case in cases {
-            let params = [
-                ("height", &[3][..]),
-                ("width", &[3]),
-                ("tiles_h", &case.tiles[..1]),
-                ("tiles_w", &case.tiles[1..]),
-                ("stride", &[case.stride]),
-                ("first", &[case.first]),
-            ];
+            let params = TileParams {
+                height: 3,
+                width: 3,
+                tiles: case.tiles,
+                stride: case.stride,
+                first: case.first,
+            };
             let mut out = [-1.; 18];
             let mut buffers = Buffers::new([], ("result", &mut out));
             let grid = LaunchGrid::Elements([case.count, 1, 1]);
-            let result = kernel.run(&params, &mut buffers, grid, 4);
+            let result = kernel.run(params.as_bytes(), &mut buffers, grid, 4);
             match (result, case.expected) {
                 (Ok(()), Ok(expected)) => assert_eq!(out[..], expected),
                 (Err(err), Err(expected)) => assert!(err.contains(expected), "{err}"),
@@ -584,7 +608,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "output doesn't use dimension 1 of the grid")]
     fn test_block_output_unused_dimension() {
-        Kernel::record(|k| {
+        Kernel::record::<[u32; 0]>(|k, _| {
             let r = k.recorder();
             let grid = k.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
             let [x, _, _] = grid.coords();
@@ -596,7 +620,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "integers can only be divided by sizes")]
     fn test_divide_by_position() {
-        Kernel::record(|k| {
+        Kernel::record::<[u32; 0]>(|k, _| {
             let r = k.recorder();
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [x, _, _] = grid.coords();

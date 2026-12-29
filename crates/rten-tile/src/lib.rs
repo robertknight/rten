@@ -12,12 +12,17 @@
 //! # Example
 //!
 //! ```
-//! use rten_tile::{Buffers, Kernel, LaunchGrid};
+//! use rten_tile::{Buffers, Kernel, LaunchGrid, Params, params};
+//!
+//! params! {
+//!     struct NormalizeParams {
+//!         row_len: u32,
+//!     }
+//! }
 //!
 //! // Divide each row by its sum.
-//! let kernel = Kernel::record(|k| {
-//!     let r = k.recorder();
-//!     let rows = k.rows(r.param("row_len"));
+//! let kernel = Kernel::record::<NormalizeParams>(|k, p| {
+//!     let rows = k.rows(p.row_len);
 //!     let a = rows.input("a");
 //!     let out = rows.output("result");
 //!
@@ -25,10 +30,10 @@
 //!     out.store(|c| a.load(c) / sum)
 //! });
 //!
-//! let params = [("row_len", &[4][..])];
+//! let params = NormalizeParams { row_len: 4 };
 //! let mut out = [0.; 8];
 //! let mut buffers = Buffers::new([("a", &[1., 2., 3., 4., 1., 1., 1., 1.][..])], ("result", &mut out));
-//! kernel.run(&params, &mut buffers, LaunchGrid::Rows(2), 32 /* lanes */).unwrap();
+//! kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 32 /* lanes */).unwrap();
 //! assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
 //! ```
 //!
@@ -77,18 +82,20 @@ mod indexed;
 mod interpreter;
 mod ir;
 mod matrix;
+mod params;
 mod record;
 mod size;
 mod source;
 mod spirv;
 
 pub use indexed::{BlockOutput, IndexedInput};
-pub use interpreter::{Buffers, InputData, LaunchGrid, OutputData, Params};
-pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Param, Stride};
+pub use interpreter::{Buffers, InputData, LaunchGrid, OutputData};
+pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Stride};
 pub use matrix::{
     DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, ScoreMatrix, Scores,
     StepProduct,
 };
+pub use params::{Fields, Param, ParamPosition, ParamStruct, Params};
 pub use record::{
     Chunk, Element, Grid, Input, InputValue, IntoTile, KernelBuilder, Number, Ordered, Output,
     OutputValue, Recorder, Rows, Scalar, Stored, Tile,

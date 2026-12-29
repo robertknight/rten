@@ -8,9 +8,10 @@ use std::fmt::Write;
 mod matrix;
 
 use crate::ir::{
-    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, Literal, LoopBody, Op, Param,
-    ReduceOp, SUBGROUP_SIZE, Stride, UnaryOp, ValueId, ValueType,
+    Access, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, Literal, LoopBody, Op, ReduceOp,
+    SUBGROUP_SIZE, Stride, UnaryOp, ValueId, ValueType,
 };
+use crate::params::Param;
 use crate::size::Size;
 
 /// Maximum number of subgroups in a workgroup, for kernels which process rows.
@@ -270,21 +271,10 @@ fn write_literal(literal: Literal) -> Result<String, String> {
     }
 }
 
-fn write_param(param: Param) -> String {
-    match param.index {
-        Some(index) => format!("params.{}[{index}]", param.name),
-        None => format!("params.{}", param.name),
-    }
-}
-
 /// Return the name of the argument that contains a buffer. This is different from the names of all
 /// variables.
 fn buffer_name(buffer: &Buffer) -> String {
     format!("{}_data", buffer.name)
-}
-
-fn write_size(size: Size) -> String {
-    size.write(write_param)
 }
 
 fn write_unary(op: UnaryOp, x: &str, language: Language) -> String {
@@ -460,7 +450,7 @@ impl<'a> Writer<'a> {
     fn start_loop(&mut self, index: usize) -> Result<(), String> {
         match self.kernel.loops[index].extent {
             Extent::Row(row_len) => {
-                let row_len = write_param(row_len);
+                let row_len = self.write_param(row_len);
                 self.line(&format!(
                     "for (uint i = thread_index; i < {row_len}; i += WORKGROUP_SIZE) {{"
                 ));
@@ -481,7 +471,7 @@ impl<'a> Writer<'a> {
                     if dim == shape.len() - 1 {
                         self.declare(&format!("pos{dim}"), &rest);
                     } else {
-                        let size = write_size(*size);
+                        let size = self.write_size(*size);
                         self.declare(&format!("pos{dim}"), &format!("{rest} % {size}"));
                         self.declare(&format!("rest{dim}"), &format!("{rest} / {size}"));
                         rest = format!("rest{dim}");
@@ -513,12 +503,24 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn write_param<T>(&self, param: Param<T>) -> String {
+        self.kernel.param_names[param.index()].clone()
+    }
+
+    fn write_size(&self, size: Size) -> String {
+        size.write(|param| self.write_param(param))
+    }
+
     /// Return the index in a buffer of the current element of a row, grid or matrix.
     fn element_index(&self, access: &Access) -> String {
         match access {
             Access::Rows { start, .. } => format!("{} + i", self.expressions[start]),
             Access::StridedRows { start, stride, .. } => {
-                format!("{} + i * {}", self.expressions[start], write_param(*stride))
+                format!(
+                    "{} + i * {}",
+                    self.expressions[start],
+                    self.write_param(*stride)
+                )
             }
             Access::Grid { strides } => {
                 let terms: Vec<_> = (strides.iter().enumerate())
@@ -527,7 +529,7 @@ impl<'a> Writer<'a> {
                         let pos = grid_position(dim);
                         match stride.as_constant() {
                             Some(1) => pos,
-                            _ => format!("{pos} * {}", write_size(*stride)),
+                            _ => format!("{pos} * {}", self.write_size(*stride)),
                         }
                     })
                     .collect();
@@ -548,7 +550,9 @@ impl<'a> Writer<'a> {
                     let position = matrix::axis_name(*axis);
                     index += &match stride {
                         Stride::Contiguous(_) => format!(" + {position}"),
-                        Stride::Param(param) => format!(" + {position} * {}", write_param(*param)),
+                        Stride::Param(param) => {
+                            format!(" + {position} * {}", self.write_param(*param))
+                        }
                     };
                 }
                 index
@@ -556,7 +560,7 @@ impl<'a> Writer<'a> {
             Access::Matrix { start } => {
                 let start = &self.expressions[start];
                 let matrices = self.kernel.matrices();
-                format!("{start} + row * {} + col", write_param(matrices.cols))
+                format!("{start} + row * {} + col", self.write_param(matrices.cols))
             }
             Access::Vector(axis) => matrix::axis_name(*axis).to_string(),
             Access::SharedRow { .. } => "i".to_string(),
@@ -588,8 +592,8 @@ impl<'a> Writer<'a> {
         let operand = |id: ValueId| self.expressions[&id].as_str();
         let expression = match &self.kernel.values[id].op {
             Op::Literal(literal) => write_literal(*literal)?,
-            Op::Size(size) => write_size(**size),
-            Op::FloatParam(param) => write_param(*param),
+            Op::Size(size) => self.write_size(**size),
+            Op::FloatParam(param) => self.write_param(*param),
             Op::Position(dim) => grid_position(*dim),
             Op::RangeIndex(index) => format!("n{index}"),
             Op::Row => "row".to_string(),
@@ -749,11 +753,20 @@ fn strip_parens(expression: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Language;
-    use crate::{Kernel, KernelBuilder, Stored};
+    use crate::{Fields, Kernel, KernelBuilder, Stored, params};
 
-    fn normalize(k: KernelBuilder<'_>) -> Stored<'_> {
-        let r = k.recorder();
-        let rows = k.rows(r.param("row_len"));
+    params! {
+        struct TestParams {
+            row_len: u32,
+            shape: [u32; 4],
+            a_strides: [u32; 4],
+            out_strides: [u32; 4],
+            max: f32,
+        }
+    }
+
+    fn normalize(k: KernelBuilder<'_>, p: Fields<TestParams>) -> Stored<'_> {
+        let rows = k.rows(p.row_len);
         let a = rows.input("a");
         let out = rows.output("result");
         // This is not used, so it is not included in the output.
@@ -765,12 +778,12 @@ mod tests {
         })
     }
 
-    fn clamp_grid(k: KernelBuilder<'_>) -> Stored<'_> {
+    fn clamp_grid(k: KernelBuilder<'_>, p: Fields<TestParams>) -> Stored<'_> {
         let r = k.recorder();
-        let grid = k.grid(r.param_array::<4>("shape"));
-        let a = grid.input("a", r.param_array("a_strides"));
-        let out = grid.output("result", r.param_array("out_strides"));
-        let max = r.float_param(r.param("max"));
+        let grid = k.grid(p.shape);
+        let a = grid.input("a", p.a_strides);
+        let out = grid.output("result", p.out_strides);
+        let max = r.float_param(p.max);
         out.store(|c| {
             let x = a.load(c);
             x.lt(0.0).select(0.0, x).min(max)
@@ -780,7 +793,7 @@ mod tests {
     #[test]
     fn test_write() {
         struct Case {
-            kernel: fn(KernelBuilder<'_>) -> Stored<'_>,
+            kernel: fn(KernelBuilder<'_>, Fields<TestParams>) -> Stored<'_>,
             language: Language,
             expected: &'static str,
         }
@@ -824,7 +837,7 @@ mod tests {
             expected,
         } in cases
         {
-            let source = Kernel::record(kernel).write(language, "kernel", "Params");
+            let source = Kernel::record::<TestParams>(kernel).write(language, "kernel", "Params");
             let source = source.unwrap();
             assert!(source.ends_with(expected), "{source}");
         }
@@ -832,9 +845,8 @@ mod tests {
 
     #[test]
     fn test_unsupported_constant() {
-        let kernel = Kernel::record(|k| {
-            let r = k.recorder();
-            let rows = k.rows(r.param("row_len"));
+        let kernel = Kernel::record::<TestParams>(|k, p| {
+            let rows = k.rows(p.row_len);
             let out = rows.output("result");
             out.store(|_| f32::INFINITY)
         });
