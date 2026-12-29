@@ -88,16 +88,16 @@ impl<'r> Gates<'r> {
     /// Return the row of `from_input` for the current time step.
     fn row(&self) -> Tile<'r, u32> {
         let Gates { r, p, .. } = *self;
-        let step = r.size_value(p.step).to_tile();
+        let step = r.param(p.step).to_tile();
         // Bit `i` is set if direction `i` is reversed. There are at most two directions.
-        let reverse_dirs = r.size_value(p.reverse_dirs).to_tile();
+        let reverse_dirs = r.param(p.reverse_dirs).to_tile();
         let is_first = self.direction.position(r).eq(0);
         let is_reversed = is_first
             .select::<u32>(reverse_dirs % 2, reverse_dirs / 2 % 2)
             .eq(1);
-        let reversed_step = r.size_value(p.seq_len) - r.constant(1) - step;
+        let reversed_step = r.param(p.seq_len) - r.constant(1) - step;
         let time = is_reversed.select::<u32>(reversed_step, step);
-        time * r.size_value(p.batch) + self.item.position(r)
+        time * r.param(p.batch) + self.item.position(r)
     }
 
     fn load(&self, row: Tile<'r, u32>, gate: u32) -> Tile<'r, f32> {

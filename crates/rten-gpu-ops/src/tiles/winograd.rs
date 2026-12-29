@@ -164,10 +164,8 @@ impl TileOp for WinogradInput {
             matrix_block(channels * n_tiles),
         );
         out.store(|_| {
-            let [first_y, first_x] =
-                [(tile_y, p.pad_top), (tile_x, p.pad_left)].map(|(tile, pad)| {
-                    tile.position(r) * r.constant(OUT_SIZE as u32) - r.size_value(pad)
-                });
+            let [first_y, first_x] = [(tile_y, p.pad_top), (tile_x, p.pad_left)]
+                .map(|(tile, pad)| tile.position(r) * r.constant(OUT_SIZE as u32) - r.param(pad));
             let values = transform_2d(
                 |[y, x]| image.load_or([first_y + y as u32, first_x + x as u32], 0.0),
                 transform_input,

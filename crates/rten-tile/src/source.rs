@@ -783,7 +783,7 @@ mod tests {
         let grid = k.grid(p.shape);
         let a = grid.input("a", p.a_strides);
         let out = grid.output("result", p.out_strides);
-        let max = r.float_param(p.max);
+        let max = r.param(p.max);
         out.store(|c| {
             let x = a.load(c);
             x.lt(0.0).select(0.0, x).min(max)

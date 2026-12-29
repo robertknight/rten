@@ -95,8 +95,8 @@ fn diagonal_positions<'r>(
 ) -> [Tile<'r, u32>; 2] {
     // Add the number of rows to both, so that they aren't negative.
     [
-        col.position(r) + r.size_value(p.rows),
-        row.position(r) + r.size_value(p.offset),
+        col.position(r) + r.param(p.rows),
+        row.position(r) + r.param(p.offset),
     ]
 }
 
@@ -104,7 +104,7 @@ fn diagonal_positions<'r>(
 fn resolve_index<'r>(r: &'r Recorder, index: Tile<'r, i32>, size: Param<u32>) -> Tile<'r, u32> {
     let position = index.to_u32();
     // Adding the size to a negative value which was converted wraps to the position.
-    let from_end = position + r.size_value(size);
+    let from_end = position + r.param(size);
     index.lt(0).select::<u32>(from_end, position)
 }
 
@@ -127,7 +127,7 @@ impl TileOp for Triangle {
         let a = grid.input::<f32>("a", strides);
         let out = grid.output("result", strides);
         let [col, row, _] = grid.coords();
-        let value = r.float_param(p.value);
+        let value = r.param(p.value);
         out.store(|c| {
             let [position, diagonal] = diagonal_positions(r, p, col, row);
             let is_outside = if self.upper {
@@ -170,7 +170,7 @@ impl TileOp for FillDiagonal {
         let grid = k.grid([cols.into(), rows.into(), Size::from(1)]);
         let out = grid.output("result", [Size::from(1), cols.into(), 0.into()]);
         let [col, row, _] = grid.coords();
-        let value = r.float_param(p.value);
+        let value = r.param(p.value);
         out.store(|_| {
             let [position, diagonal] = diagonal_positions(r, p, col, row);
             match self.part {
@@ -195,7 +195,7 @@ impl TileOp for Range {
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
         let [index, _, _] = grid.coords();
-        let [start, step] = [p.start, p.step].map(|param| r.float_param(param));
+        let [start, step] = [p.start, p.step].map(|param| r.param(param));
         out.store(|_| index.position(r).to_f32().mul_add(step, start))
     }
 }
@@ -244,7 +244,7 @@ impl TileOp for OneHot {
         let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
         let out = grid.output("result", [Size::from(1), depth.into(), 0.into()]);
         let [col, _, _] = grid.coords();
-        let [on, off] = [p.on_value, p.off_value].map(|param| r.float_param(param));
+        let [on, off] = [p.on_value, p.off_value].map(|param| r.param(param));
         out.store(|c| {
             let position = resolve_index(r, indices.load(c), depth);
             col.position(r).eq(position).select::<f32>(on, off)
@@ -308,7 +308,7 @@ impl TileOp for WindowSum {
             [[len.into(), item_len.into()]],
         );
         let out = grid.output("result", [1.into(), item_len.into(), item_len * len]);
-        let [count, step, offset] = [p.count, p.step, p.offset].map(|param| r.size_value(param));
+        let [count, step, offset] = [p.count, p.step, p.offset].map(|param| r.param(param));
         out.store(|_| {
             let position = position.position(r);
             r.sum_over(count, |k| {
@@ -368,7 +368,7 @@ impl TileOp for RotaryEmbedding {
 
         out.store(|_| {
             let position = element.position(r);
-            let pairs = r.size_value(pairs);
+            let pairs = r.param(pairs);
             // Find the pair, and the other element in it.
             let (pair, is_first, other) = if self.interleaved {
                 let is_first = (position % 2).eq(0);

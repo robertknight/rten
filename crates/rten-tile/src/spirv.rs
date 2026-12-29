@@ -596,7 +596,7 @@ mod tests {
     fn scale_rows(k: KernelBuilder<'_>, p: Fields<ScaleParams>) -> Stored<'_> {
         let r = k.recorder();
         let rows = k.rows(p.row_len);
-        let scale = r.float_param(p.scale);
+        let scale = r.param(p.scale);
         let a = rows.input("a");
         let out = rows.output("result");
         out.store(|c| a.load(c) * scale)

@@ -76,7 +76,7 @@ pub(super) fn window_position<'r>(
     kernel: Tile<'r, u32>,
     params: [Param<u32>; 3],
 ) -> Tile<'r, u32> {
-    let [stride, dilation, padding] = params.map(|param| r.size_value(param));
+    let [stride, dilation, padding] = params.map(|param| r.param(param));
     out * stride + kernel * dilation - padding
 }
 
@@ -157,7 +157,7 @@ impl TileOp for Col2Im {
             // Return the last input which contributes to the output, the position in the kernel where
             // it does, and an upper bound for the number of inputs.
             let find_inputs = |out: Coord, pad, stride, kernel_len| {
-                let [pad, stride] = [pad, stride].map(|param| r.size_value(param));
+                let [pad, stride] = [pad, stride].map(|param| r.param(param));
                 let position = out.position(r) + pad;
                 let count = (r.size_value(kernel_len) + stride - r.constant(1)) / stride;
                 let last = position / stride;
@@ -203,10 +203,10 @@ impl TileOp for Pool {
 
         out.store(|_| {
             // Return the first position in a dimension, starting from the padding.
-            let start = |out: Coord, stride| out.position(r) * r.size_value(stride);
+            let start = |out: Coord, stride| out.position(r) * r.param(stride);
             let start_y = start(out_y, p.stride_y);
             let start_x = start(out_x, p.stride_x);
-            let [pad_y, pad_x] = [p.pad_top, p.pad_left].map(|param| r.size_value(param));
+            let [pad_y, pad_x] = [p.pad_top, p.pad_left].map(|param| r.param(param));
             let (first_y, first_x) = (start_y - pad_y, start_x - pad_x);
             let [count_y, count_x] = kernel_size.map(|size| r.size_value(size));
             let sum = || {
@@ -298,8 +298,7 @@ impl TileOp for DepthwiseConv {
         let args = op_args(r, p.args);
         out.store(|c| {
             // The number of output channels is a multiple of the number of input channels.
-            let in_channel =
-                channel.position(r) * r.size_value(in_channels) / r.size_value(out_channels);
+            let in_channel = channel.position(r) * r.param(in_channels) / r.param(out_channels);
             let load = |y, x| a.load_or([in_channel, y, x], 0.0);
             // Return a function which finishes computing the elements of a block.
             let finish = |sums: Vec<Vec<Tile<'r, f32>>>| {
@@ -325,7 +324,7 @@ impl TileOp for DepthwiseConv {
 
             let index = |i: usize| r.constant(i as u32).to_tile();
             let first =
-                |coord: Coord, len: usize, pad| coord.position(r) * index(len) - r.size_value(pad);
+                |coord: Coord, len: usize, pad| coord.position(r) * index(len) - r.param(pad);
             let first_y = first(y, tile_h, p.window.pad_top);
             let first_x = first(x, tile_w, p.window.pad_left);
 
@@ -388,7 +387,7 @@ impl TileOp for ResizeLinear {
         out.store(|_| {
             // Return the input positions to interpolate between, and the weight of the second one.
             let positions = |out: Coord, size: Size, scale, offset| {
-                let [scale, offset] = [scale, offset].map(|param| r.float_param(param));
+                let [scale, offset] = [scale, offset].map(|param| r.param(param));
                 let max = (r.size_value(size) - r.constant(1)).to_f32();
                 let position = out.position(r).to_f32() * scale + offset;
                 let position = position.max(0.0).min(max);
@@ -436,7 +435,7 @@ impl TileOp for GridSample {
             // Return the position and weight of the pixel before a coordinate.
             let position = |index: u32, scale, size: Size| {
                 let coord = coords.load_clamped([r.constant(index).to_tile()]);
-                let [scale, offset] = [scale, p.offset].map(|param| r.float_param(param));
+                let [scale, offset] = [scale, p.offset].map(|param| r.param(param));
                 let position = (coord + 1.0) * 0.5 * scale + offset;
                 // Limit this to a range that includes positions where all pixels are outside.
                 let end = r.size_value(size).to_f32() + r.constant(1.0);

@@ -142,12 +142,12 @@ impl Coord {
             }
             Coord::Part { split, part } => {
                 let Split { dim, first, shape } = r.split(split);
-                let mut index = Coord::Grid(dim).position(r) + r.size_value(first);
+                let mut index = Coord::Grid(dim).position(r) + r.param(first);
                 for size in &shape[..part] {
-                    index = index / r.size_value(*size);
+                    index = index / r.param(*size);
                 }
                 match shape.get(part) {
-                    Some(size) => index % r.size_value(*size),
+                    Some(size) => index % r.param(*size),
                     None => index,
                 }
             }
@@ -403,8 +403,8 @@ mod tests {
             );
             let out = grid.output("result", [1.into(), out_w.into(), out_h * out_w]);
             out.store(|_| {
-                let [x, y] = [x, y].map(|coord| coord.position(r) - r.size_value(p.pad));
-                let kernel = r.size_value(p.kernel);
+                let [x, y] = [x, y].map(|coord| coord.position(r) - r.param(p.pad));
+                let kernel = r.param(p.kernel);
                 r.sum_over(kernel, |i| {
                     r.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
                 })
@@ -524,7 +524,7 @@ mod tests {
                 ],
             );
             out.store(|_| {
-                let index = tile.position(r) + r.size_value(p.first);
+                let index = tile.position(r) + r.param(p.first);
                 move |_| index.to_f32()
             })
         });

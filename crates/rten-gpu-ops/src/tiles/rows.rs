@@ -56,7 +56,7 @@ impl TileOp for Reduce {
         };
         out.store(match self.op {
             ReduceOp::Sum => sum(),
-            ReduceOp::Mean => sum() / r.size_value(row_len).to_f32(),
+            ReduceOp::Mean => sum() / r.param(row_len).to_f32(),
             ReduceOp::L2 => sum_squares().sqrt(),
             ReduceOp::Max => rows.max(|c| a.load(c)),
             ReduceOp::Min => -rows.max(|c| -a.load(c)),
@@ -198,7 +198,7 @@ impl TileOp for LayerNorm {
         });
         let out = rows.output("result");
 
-        let float_len = r.size_value(row_len).to_f32();
+        let float_len = r.param(row_len).to_f32();
         let mean = (!self.rms).then(|| rows.sum(|c| a.load(c)) / float_len);
         let centered = |c: Chunk| {
             let x = a.load(c);
@@ -209,7 +209,7 @@ impl TileOp for LayerNorm {
             x * x
         });
         let variance = sum_squares / float_len;
-        let multiplier = 1.0 / (variance + r.float_param(p.epsilon)).sqrt();
+        let multiplier = 1.0 / (variance + r.param(p.epsilon)).sqrt();
         out.store(|c| {
             let mut x = centered(c) * multiplier;
             if self.has_scale {

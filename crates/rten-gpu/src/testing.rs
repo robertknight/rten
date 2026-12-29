@@ -67,7 +67,7 @@ impl TileOp for Scale {
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input("a", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
-        let scale = r.float_param(p.scale);
+        let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale)
     }
 }
@@ -86,7 +86,7 @@ impl TileOp for ScaleAdd {
         let a = grid.input("a", [1, 0, 0]);
         let b = grid.input("b", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
-        let scale = r.float_param(p.scale);
+        let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale + b.load(c))
     }
 }

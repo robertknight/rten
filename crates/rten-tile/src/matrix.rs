@@ -201,7 +201,7 @@ impl<'r> MatrixGrid<'r> {
     }
 
     fn contiguous(self) -> Access {
-        let [rows, cols] = [self.rows, self.cols].map(|size| self.recorder.size_value(size));
+        let [rows, cols] = [self.rows, self.cols].map(|size| self.recorder.param(size));
         let start = (self.index() * rows * cols).id;
         Access::Matrix { start }
     }

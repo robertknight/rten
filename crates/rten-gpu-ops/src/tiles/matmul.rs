@@ -468,7 +468,7 @@ impl TileOp for TiledMatMul {
             let b = step.pack_right(|c| b.load(c));
             a.matmul(b)
         });
-        let alpha = r.float_param(p.matmul.alpha);
+        let alpha = r.param(p.matmul.alpha);
         out.store(|c| apply_output_ops(c, product.load(c) * alpha))
     }
 }
@@ -508,7 +508,7 @@ impl TileOp for TiledConv {
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
             let a = step.pack_left(|c| a.load(c));
             let b = step.pack_right(|c| {
-                let out_w = r.size_value(p.window.out_w);
+                let out_w = r.param(p.window.out_w);
                 let [kernel_h, kernel_w] = self.kernel;
                 let (row, col) = (step.position(c), grid.column(c));
                 let channel = row / (kernel_h * kernel_w);
@@ -565,7 +565,7 @@ impl TileOp for TiledAttention {
                 q.matmul(k)
             });
             let weights = step.softmax(self.flush_nans, |c| {
-                let score = scores.load(c) * r.float_param(p.scale);
+                let score = scores.load(c) * r.param(p.scale);
                 if self.has_bias {
                     score + bias.load(c)
                 } else {
@@ -574,7 +574,7 @@ impl TileOp for TiledAttention {
             });
             weights.matmul(step.pack_right(|c| v.load(c)))
         });
-        let out_scale = r.float_param(p.out_scale);
+        let out_scale = r.param(p.out_scale);
         out.store(|c| product.load(c) * out_scale)
     }
 }

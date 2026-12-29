@@ -98,7 +98,7 @@ pub use matrix::{
 pub use params::{Fields, Param, ParamPosition, ParamStruct, Params};
 pub use record::{
     Chunk, Element, Grid, Input, InputValue, IntoTile, KernelBuilder, Number, Ordered, Output,
-    OutputValue, Recorder, Rows, Scalar, Stored, Tile,
+    OutputValue, ParamValue, Recorder, Rows, Scalar, Stored, Tile,
 };
 pub use size::Size;
 pub use source::Language;

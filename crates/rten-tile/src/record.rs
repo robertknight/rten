@@ -49,6 +49,28 @@ pub trait Number: Element {}
 impl Number for f32 {}
 impl Number for u32 {}
 
+/// Types of values that a [`Param`] can contain.
+pub trait ParamValue: Element {
+    /// Return the operation which reads a parameter.
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    fn read(param: Param<Self>) -> Op;
+}
+
+impl ParamValue for f32 {
+    #[allow(private_interfaces)]
+    fn read(param: Param<f32>) -> Op {
+        Op::FloatParam(param)
+    }
+}
+
+impl ParamValue for u32 {
+    #[allow(private_interfaces)]
+    fn read(param: Param<u32>) -> Op {
+        Op::Size(Box::new(param.into()))
+    }
+}
+
 /// Types of values which have an order.
 pub trait Ordered: Element {}
 
@@ -300,14 +322,14 @@ impl Recorder {
         }
     }
 
-    /// Return the value of a parameter, or a size which is calculated from parameters.
-    pub fn size_value(&self, size: impl Into<Size>) -> Scalar<'_, u32> {
-        self.scalar(Op::Size(Box::new(size.into().known())))
+    /// Return the value of a parameter.
+    pub fn param<T: ParamValue>(&self, param: Param<T>) -> Scalar<'_, T> {
+        self.scalar(T::read(param))
     }
 
-    /// Return the value of a parameter which is a float.
-    pub fn float_param(&self, param: Param<f32>) -> Scalar<'_, f32> {
-        self.scalar(Op::FloatParam(param))
+    /// Return the value of a size which is calculated from parameters.
+    pub fn size_value(&self, size: Size) -> Scalar<'_, u32> {
+        self.scalar(Op::Size(Box::new(size.known())))
     }
 
     /// Return a value that is known when recording the kernel.
@@ -323,8 +345,8 @@ impl Recorder {
     ) -> Scalar<'r, u32> {
         let mut start = None;
         for [size, stride] in dims {
-            let size = self.size_value(*size);
-            let offset = index % size * self.size_value(*stride);
+            let size = self.param(*size);
+            let offset = index % size * self.param(*stride);
             start = Some(start.map_or(offset, |start| start + offset));
             index = index / size;
         }
@@ -490,7 +512,7 @@ impl<'r> Rows<'r> {
 
     /// Return how to access rows which don't have gaps between them.
     fn contiguous_access(self) -> Access {
-        let start = self.index() * self.recorder.size_value(self.row_len);
+        let start = self.index() * self.recorder.param(self.row_len);
         Access::Rows {
             row_len: self.row_len,
             start: start.id,
@@ -533,7 +555,7 @@ impl<'r> Rows<'r> {
     ///
     /// The input has `count` elements. If there are more rows than this, elements are repeated.
     pub fn repeated_input_values(self, name: &'static str, count: Param<u32>) -> InputValue<'r> {
-        let index = (self.index() % self.recorder.size_value(count)).id;
+        let index = (self.index() % self.recorder.param(count)).id;
         let access = Access::RepeatedValue { count, index };
         InputValue(self.recorder.add_input(name, access))
     }

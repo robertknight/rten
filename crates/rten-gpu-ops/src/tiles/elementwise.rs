@@ -134,7 +134,7 @@ impl TileOp for Fill {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
-        let value = r.float_param(p.value);
+        let value = r.param(p.value);
         out.store(|_| value)
     }
 }
@@ -157,7 +157,7 @@ impl TileOp for BatchNorm {
         let [scale, bias, mean, variance] =
             ["scale", "bias", "mean", "variance"].map(|name| grid.input(name, [0, 1, 0]));
         let out = grid.output("result", strides);
-        let epsilon = r.float_param(p.epsilon);
+        let epsilon = r.param(p.epsilon);
         out.store(|c| {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
             (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
@@ -194,7 +194,7 @@ impl TileOp for Gather {
 /// Return the arguments of a unary operation. These are not part of the variant, so kernels
 /// don't need to be compiled for each value.
 pub(super) fn op_args(r: &Recorder, args: [Param<f32>; N_ARGS]) -> [Scalar<'_, f32>; N_ARGS] {
-    args.map(|arg| r.float_param(arg))
+    args.map(|arg| r.param(arg))
 }
 
 fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
