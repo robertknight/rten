@@ -60,10 +60,10 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the first type of GPU that is available.
+    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the preferred one for the current system.
     ///
     /// Each backend requires the crate feature with the same name.
-    #[argh(option)]
+    #[argh(option, short = 'b')]
     backend: Option<String>,
 
     /// use the TF32 format for matrix multiplications and convolutions, if the backend supports it. This is faster but less accurate.
