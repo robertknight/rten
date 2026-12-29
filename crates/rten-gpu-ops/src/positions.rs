@@ -7,7 +7,7 @@ use crate::op_encoder::OpEncoder;
 use crate::tiles::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
     OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
-    RotaryEmbeddingParams, Triangle,
+    RotaryEmbeddingParams, Triangle, WindowSum, WindowSumParams,
 };
 
 impl DiagonalParams {
@@ -216,6 +216,57 @@ impl OpEncoder<'_> {
         let grid = Grid::Elements([item_len, seq_len, batch]);
         self.dispatch(&ReverseSequence, &[&a, &lengths], &out, &params, grid)?;
         Ok(out)
+    }
+
+    /// Add each element to those before it in a dimension, or to those after it if `reverse` is
+    /// true.
+    ///
+    /// If `exclusive` is true, the element itself is not included in the sum.
+    pub fn cum_sum(
+        &mut self,
+        a: &Tensor,
+        dim: usize,
+        exclusive: bool,
+        reverse: bool,
+    ) -> Result<Tensor, GpuError> {
+        /// Maximum number of elements to add in each step.
+        const MAX_COUNT: usize = 16;
+
+        let Some((&len, item_shape)) = a.shape().get(dim..).and_then(|dims| dims.split_first())
+        else {
+            return Err(GpuError::InvalidArgument("dimension is out of range"));
+        };
+        // The kernel uses 32-bit positions, which can be up to `len` outside of the input.
+        if i32::try_from(len).is_err() {
+            return Err(GpuError::Unsupported("tensor is too large"));
+        }
+        let mut result = self.contiguous(a)?;
+        if a.is_empty() {
+            return Ok(result);
+        }
+        let item_len: usize = item_shape.iter().product();
+        let grid = Grid::Elements([item_len, len, a.shape()[..dim].iter().product()]);
+
+        // Each step adds sums of `step` elements from the previous one, until they cover the whole
+        // dimension.
+        let mut step = 1;
+        loop {
+            let count = len.div_ceil(step).min(MAX_COUNT);
+            let params = WindowSumParams {
+                item_len: to_u32(item_len)?,
+                len: to_u32(len)?,
+                count: to_u32(count)?,
+                step: to_u32(step)?,
+                offset: (exclusive && step == 1).into(),
+            };
+            let out = self.alloc(a.shape())?;
+            self.dispatch(&WindowSum { reverse }, &[&result], &out, &params, grid)?;
+            result = out;
+            step *= count;
+            if step >= len {
+                return Ok(result);
+            }
+        }
     }
 
     /// Apply rotary position embeddings to a `[batch, seq, heads, size]` tensor.

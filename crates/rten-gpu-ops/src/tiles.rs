@@ -28,7 +28,7 @@ pub(crate) use matmul::{
 pub(crate) use positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
     OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
-    RotaryEmbeddingParams, Triangle,
+    RotaryEmbeddingParams, Triangle, WindowSum, WindowSumParams,
 };
 pub(crate) use recurrent::{GRU_GATES, GruStep, LSTM_GATES, LstmStep, RecurrentParams};
 pub(crate) use rows::{

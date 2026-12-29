@@ -1037,6 +1037,11 @@ fn indexing_op_cases() -> Vec<Case> {
         );
     }
 
+    for (axis, exclusive, reverse) in [(-1, false, false), (0, true, false), (1, false, true)] {
+        let op = ops::CumSum { exclusive, reverse };
+        cases.add("CumSum", &[x.binary(op, Expr::constant(axis))]);
+    }
+
     for (axis, largest, k) in [(None, true, 5), (Some(1), false, 3), (Some(-1), true, 8)] {
         let op = ops::TopK {
             axis,

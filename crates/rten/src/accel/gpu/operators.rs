@@ -513,6 +513,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         // Reduction
         ArgMax(op) => arg_max(op.axis, op.keep_dims, false, node),
         ArgMin(op) => arg_max(op.axis, op.keep_dims, true, node),
+        CumSum(op) => cum_sum(op, node),
         ReduceL1(op) => reduce_op!(op, ReduceOp::L1),
         ReduceL2(op) => reduce_op!(op, ReduceOp::L2),
         ReduceLogSum(op) => reduce_op!(op, ReduceOp::LogSum),
@@ -1219,6 +1220,16 @@ fn arg_max(axis: isize, keep_dims: bool, min: bool, node: &mut OpBuilder) -> Res
         } else {
             result
         })
+    }))
+}
+
+fn cum_sum(op: &ops::CumSum, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let (x, axis) = (node.float(0)?, node.int(1)?);
+    let (exclusive, reverse) = (op.exclusive, op.reverse);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let axis = ops::resolve_axis(x.ndim(), inputs.int_scalar(&axis)? as isize)?;
+        Ok(encoder.cum_sum(x, axis, exclusive, reverse)?)
     }))
 }
 

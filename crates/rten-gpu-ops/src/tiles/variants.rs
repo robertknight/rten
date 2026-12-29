@@ -10,8 +10,8 @@ use super::{
     Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
     LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear,
     ReverseSequence, RotaryEmbedding, Select, Softmax, Sort, TileMatMul, TileSize, TiledAttention,
-    TiledConv, TiledMatMul, Triangle, Unary, WinogradInput, WinogradOutput, WinogradWeights,
-    all_flags,
+    TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput, WinogradOutput,
+    WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryFn, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, PoolOp, ReduceOp};
@@ -60,6 +60,10 @@ pub(crate) fn tile_kernel_variants(
     add(&mut kernels, [GatherElements]);
     add(&mut kernels, [OneHot]);
     add(&mut kernels, [ReverseSequence]);
+    add(
+        &mut kernels,
+        [false, true].map(|reverse| WindowSum { reverse }),
+    );
     add(
         &mut kernels,
         [false, true].map(|interleaved| RotaryEmbedding { interleaved }),

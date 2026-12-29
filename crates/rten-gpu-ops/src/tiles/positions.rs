@@ -53,6 +53,21 @@ params! {
         pub batch_stride: u32,
     }
 
+    pub(crate) struct WindowSumParams {
+        /// Number of elements for each position in the summed dimension.
+        pub item_len: u32,
+        pub len: u32,
+
+        /// Number of elements to add.
+        pub count: u32,
+
+        /// Distance between the elements to add.
+        pub step: u32,
+
+        /// Distance from the output's position to the first element to add.
+        pub offset: u32,
+    }
+
     pub(crate) struct RotaryEmbeddingParams {
         /// Size and strides of the dimensions of the input. The innermost is first.
         pub shape: [u32; 4],
@@ -252,6 +267,49 @@ impl TileOp for ReverseSequence {
             let reversed = len - 1 - time;
             let time = time.lt(len).select::<u32>(reversed, time);
             out.store(c, a.load_clamped([time]));
+        });
+    }
+}
+
+/// Add elements which are at or before each position in a dimension, and are the same distance apart.
+/// Elements which are outside of the input are zero.
+///
+/// This computes one step of a cumulative sum.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WindowSum {
+    /// Add elements after each position instead of before it.
+    pub reverse: bool,
+}
+
+impl TileOp for WindowSum {
+    const NAME: &'static str = "window_sum";
+    type Params = WindowSumParams;
+
+    fn record(&self, r: &Recorder) {
+        let (item_len, len) = (r.param("item_len"), r.param("len"));
+        let grid = r.grid([item_len.into(), len.into(), Size::LAUNCH]);
+        let [element, position, outer] = grid.coords();
+        let a: IndexedInput<f32, 1> = grid.indexed_input(
+            "a",
+            &[(element, 1.into()), (outer, item_len * len)],
+            [[len.into(), item_len.into()]],
+        );
+        let out = grid.output("result", [1.into(), item_len.into(), item_len * len]);
+        let [count, step, offset] =
+            ["count", "step", "offset"].map(|name| r.size_value(r.param(name)));
+        grid.for_each(|c| {
+            let position = position.position(r);
+            let sum = r.sum_over(count, |k| {
+                let distance = k * step + offset;
+                let position = if self.reverse {
+                    position + distance
+                } else {
+                    // Positions before the start wrap, so they are outside of the input.
+                    position - distance
+                };
+                a.load_or([position], 0.)
+            });
+            out.store(c, sum);
         });
     }
 }
