@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use argh::FromArgs;
 use rten::ops::{BoxOrder, non_max_suppression};
-use rten::{BufferPool, Dimension, FloatOperators};
-use rten_examples::accelerated_model_options;
+use rten::{BufferPool, Dimension, FloatOperators, ModelOptions};
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::{Painter, Rect};
 use rten_tensor::NdTensor;
@@ -66,7 +65,9 @@ fn resource_path(path: &str) -> PathBuf {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
 
-    let model = accelerated_model_options().load_file(args.model)?;
+    let model = ModelOptions::default()
+        .enable_gpu(true)
+        .load_file(args.model)?;
 
     let image = read_image(&args.image)?;
     let labels: Vec<_> = fs::read_to_string(resource_path("coco.names"))?

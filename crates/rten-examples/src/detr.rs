@@ -3,8 +3,7 @@ use std::error::Error;
 use std::path::Path;
 
 use argh::FromArgs;
-use rten::{FloatOperators, Operators};
-use rten_examples::accelerated_model_options;
+use rten::{FloatOperators, ModelOptions, Operators};
 use rten_imageio::{read_image, write_image};
 use rten_imageproc::{Painter, Rect, normalize_image};
 use rten_tensor::NdTensor;
@@ -150,7 +149,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let config_file = model_dir.join("config.json");
     let preprocessor_config_file = model_dir.join("preprocessor_config.json");
 
-    let model = accelerated_model_options()
+    let model = ModelOptions::default()
+        .enable_gpu(true)
         .load_file(&model_file)
         .map_err(|err| format!("failed to load {}: {}", model_file.display(), err))?;
     let config = read_config(&config_file)?;

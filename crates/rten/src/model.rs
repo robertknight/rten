@@ -748,7 +748,26 @@ impl ModelOptions {
         self
     }
 
-    /// Run supported parts of the model on a GPU.
+    /// Set whether to run supported parts of the model on a GPU.
+    ///
+    /// This uses the preferred GPU backend for the current system, out of those enabled by crate
+    /// features. The features are `cuda`, `metal` and `vulkan`. The whole model runs on the CPU if
+    /// none are available, or if `enable` is false, which is the default.
+    ///
+    /// Use `ModelOptions::backend` instead to choose the backend or set other options. This
+    /// method replaces options which were set by it.
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    pub fn enable_gpu(&mut self, enable: bool) -> &mut Self {
+        #[cfg(feature = "gpu")]
+        {
+            self.backend = enable.then(BackendOptions::new);
+        }
+        self
+    }
+
+    /// Run supported parts of the model on a GPU, using a given backend or other options.
+    ///
+    /// See [`enable_gpu`](Self::enable_gpu) for a simpler way to use the default options.
     ///
     /// This requires the crate feature for at least one [backend](crate::Backend):
     /// `cuda`, `metal` or `vulkan`. Turning off [optimization](Self::enable_optimization) or

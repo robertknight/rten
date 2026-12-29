@@ -3,8 +3,7 @@ use std::fs;
 
 use argh::FromArgs;
 use rten::ops::FloatOperators;
-use rten::{Model, NodeId, ValueOrView};
-use rten_examples::accelerated_model_options;
+use rten::{Model, ModelOptions, NodeId, ValueOrView};
 use rten_tensor::prelude::*;
 use rten_tensor::*;
 use rten_text::tokenizer::{EncodeOptions, Encoded, Tokenizer};
@@ -187,7 +186,9 @@ fn extract_nbest_answers<'a>(
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
     let query = args.query.join(" ");
-    let model = accelerated_model_options().load_file(args.model)?;
+    let model = ModelOptions::default()
+        .enable_gpu(true)
+        .load_file(args.model)?;
     let tokenizer = Tokenizer::from_file(&args.tokenizer)?;
     let context = fs::read_to_string(args.context_doc)?;
 

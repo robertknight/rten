@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten_examples::accelerated_model_options;
+use rten::ModelOptions;
 use rten_sequence::ctc::CtcDecoder;
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
@@ -103,7 +103,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sample_rate = 16_000;
     let chunk_length = 10;
 
-    let model = accelerated_model_options().load_file(args.model)?;
+    let model = ModelOptions::default()
+        .enable_gpu(true)
+        .load_file(args.model)?;
     let samples = read_wav_file(&args.wav_file, sample_rate)?;
 
     // Chunk the audio into fixed-length chunks to support transcription of

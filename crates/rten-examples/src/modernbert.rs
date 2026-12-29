@@ -1,8 +1,7 @@
 use std::error::Error;
 
 use argh::FromArgs;
-use rten::Operators;
-use rten_examples::accelerated_model_options;
+use rten::{ModelOptions, Operators};
 use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
 use rten_text::{TokenId, Tokenizer, TokenizerError};
@@ -49,7 +48,9 @@ struct Args {
 /// [ModernBERT]: https://huggingface.co/answerdotai/ModernBERT-base
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
-    let model = accelerated_model_options().load_file(args.model)?;
+    let model = ModelOptions::default()
+        .enable_gpu(true)
+        .load_file(args.model)?;
     let tokenizer = Tokenizer::from_file(&args.tokenizer)?;
     let cls_token = tokenizer.get_token_id("[CLS]")?;
     let sep_token = tokenizer.get_token_id("[SEP]")?;

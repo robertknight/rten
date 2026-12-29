@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Args = argh::from_env();
     args.temperature = args.temperature.max(0.);
 
-    let mut model_opts = ModelOptions::with_all_ops();
+    let mut model_opts = ModelOptions::default();
 
     // Enable strict shape inference. This enables important attention-related
     // optimizations for this model. See https://github.com/robertknight/rten/issues/1091.

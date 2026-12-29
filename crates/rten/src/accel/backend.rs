@@ -36,8 +36,8 @@ impl BackendOptions {
 
     /// Set which backend to use.
     ///
-    /// By default, this is the first one which is available on the current system, out of
-    /// those which are enabled by crate features.
+    /// By default, this is the preferred one for the current system, out of those enabled by
+    /// crate features.
     pub fn backend(mut self, backend: Backend) -> Self {
         self.backend = Some(backend);
         self
