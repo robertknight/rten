@@ -1,6 +1,5 @@
 //! Runs operators on the GPU.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,14 +30,20 @@ fn uses_float_values(graph: &Graph, op_node: &OperatorNode) -> bool {
     !op_node.operator().uses_only_shape() && op_node.input_ids().iter().flatten().any(is_float)
 }
 
-/// Supported operators in a graph, and the number of unsupported ones for each
-/// operator name and reason.
-type SupportedOps<'a> = (FxHashMap<NodeId, GpuOp>, BTreeMap<(&'a str, String), usize>);
+/// Unsupported operators with the same name and reason.
+struct UnsupportedOps<'a> {
+    name: &'a str,
+    reason: String,
+    count: usize,
+}
+
+/// Supported and unsupported operators in a graph.
+type SupportedOps<'a> = (FxHashMap<NodeId, GpuOp>, Vec<UnsupportedOps<'a>>);
 
 /// Find operators which can run on the GPU.
 fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
     let mut ops = FxHashMap::default();
-    let mut unsupported = BTreeMap::new();
+    let mut unsupported: Vec<UnsupportedOps> = Vec::new();
     for (op_id, node) in graph.iter() {
         let Some(op_node) = node.as_operator() else {
             continue;
@@ -50,9 +55,16 @@ fn supported_ops(graph: &Graph) -> SupportedOps<'_> {
             // Many operators on integers compute shapes, so they run on the CPU.
             Err(_) if !uses_float_values(graph, op_node) => {}
             Err(err) => {
-                *unsupported
-                    .entry((op_node.operator().name(), err.to_string()))
-                    .or_default() += 1;
+                let name = op_node.operator().name();
+                let reason = err.to_string();
+                match (unsupported.iter_mut()).find(|op| op.name == name && op.reason == reason) {
+                    Some(op) => op.count += 1,
+                    None => unsupported.push(UnsupportedOps {
+                        name,
+                        reason,
+                        count: 1,
+                    }),
+                }
             }
         }
     }
@@ -104,8 +116,13 @@ impl GpuExecutor {
         let (ops, unsupported) = supported_ops(graph);
         if debug_enabled() {
             eprintln!("GPU: {} operators supported", ops.len());
-            for ((op_name, reason), count) in unsupported {
-                eprintln!("  {count} {op_name} unsupported: {reason}");
+            for UnsupportedOps {
+                name,
+                reason,
+                count,
+            } in unsupported
+            {
+                eprintln!("  {count} {name} unsupported: {reason}");
             }
         }
         if !ops.values().any(|op| op.support == OpSupport::Heavy) {
@@ -160,7 +177,7 @@ impl GpuExecutor {
         graph: &Graph,
     ) -> Result<GpuExecutor, AcceleratorError> {
         let (ops, unsupported) = supported_ops(graph);
-        if let Some(((_, reason), _)) = unsupported.into_iter().next() {
+        if let Some(UnsupportedOps { reason, .. }) = unsupported.into_iter().next() {
             return Err(AcceleratorError(reason));
         }
         let mut executor = Self::with_ops(device, graph, ops)?;
@@ -480,7 +497,7 @@ impl AcceleratorRun for GpuRun<'_> {
 
     fn take_timings(&mut self) -> Result<Vec<(NodeId, Duration)>, AcceleratorError> {
         self.stats.gpu_time += self.encoder.finish()?;
-        let mut times: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut times: FxHashMap<u32, f64> = FxHashMap::default();
         for (label, seconds) in self.encoder.take_timings() {
             *times.entry(label).or_default() += seconds;
         }

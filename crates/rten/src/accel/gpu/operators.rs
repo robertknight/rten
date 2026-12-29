@@ -5,6 +5,7 @@
 //! declares its inputs. It returns another function, which records the GPU
 //! commands for the operator each time the model is run.
 
+use std::any::Any;
 use std::borrow::Cow;
 
 use rten_gpu::{DataType as GpuDataType, Element as GpuElement, GpuError, Tensor as GpuTensor};
@@ -367,6 +368,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
 }
 
 fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let op: &dyn Any = op;
     macro_rules! match_op {
         ($($type:ident($op:pat) => $encode:expr,)*) => {
             $(
@@ -1056,7 +1058,7 @@ fn lstm(op: &ops::LSTM, node: &mut OpBuilder) -> Result<EncodeFn> {
 fn encode_with_last_axis(
     x: &GpuTensor,
     axis: isize,
-    encode: impl FnOnce(&GpuTensor) -> std::result::Result<GpuTensor, GpuError>,
+    encode: &mut dyn FnMut(&GpuTensor) -> std::result::Result<GpuTensor, GpuError>,
 ) -> Result<GpuTensor> {
     let axis = ops::resolve_axis(x.ndim(), axis)?;
     let last = x.ndim() - 1;
@@ -1071,7 +1073,7 @@ fn encode_with_last_axis(
 fn log_softmax(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
     let x = node.float(0)?;
     Ok(one_output(move |inputs, encoder| {
-        encode_with_last_axis(inputs.tensor(x), axis, |x| encoder.log_softmax(x))
+        encode_with_last_axis(inputs.tensor(x), axis, &mut |x| encoder.log_softmax(x))
     }))
 }
 
@@ -1090,7 +1092,7 @@ fn softmax(
     Ok(one_output(move |inputs, encoder| {
         let bias = bias.map(|bias| inputs.tensor(bias));
         let can_overwrite = inputs.can_overwrite[x.0];
-        encode_with_last_axis(inputs.tensor(x), axis, |x| {
+        encode_with_last_axis(inputs.tensor(x), axis, &mut |x| {
             if can_overwrite {
                 encoder.softmax_overwrite(x, bias, flush_nans_to_zero)
             } else {
@@ -1163,7 +1165,7 @@ fn lp_norm(op: &ops::LpNormalization, node: &mut OpBuilder) -> Result<EncodeFn> 
     let x = node.float(0)?;
     let axis = op.axis;
     Ok(one_output(move |inputs, encoder| {
-        encode_with_last_axis(inputs.tensor(x), axis, |x| encoder.lp_norm(x, l1))
+        encode_with_last_axis(inputs.tensor(x), axis, &mut |x| encoder.lp_norm(x, l1))
     }))
 }
 
