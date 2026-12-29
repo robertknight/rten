@@ -7,5 +7,14 @@ description = "Portable library for writing GPU kernels using tiles"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 
+[features]
+# Support running kernels on the CPU, for tests.
+interpreter = []
+# Support writing kernels as SPIR-V.
+spirv = []
+
+[dev-dependencies]
+rten-tile = { path = ".", features = ["interpreter", "spirv"] }
+
 [lints.clippy]
 uninlined_format_args = "allow"

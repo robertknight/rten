@@ -12,7 +12,7 @@ include = ["/src"]
 # The Vulkan library is loaded when it is first used, so it is not needed to build
 # this crate.
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
-rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
+rten-gpu = { path = "../rten-gpu", version = "0.28.0", features = ["spirv"] }
 
 [dev-dependencies]
 rten-gpu = { path = "../rten-gpu", features = ["testing"] }

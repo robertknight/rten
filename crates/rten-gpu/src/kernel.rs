@@ -170,6 +170,7 @@ impl TileKernel {
     ///
     /// See [`rten_tile::Kernel::write_spirv`] for how to use this. The push constants for the
     /// parameters are the bytes of the kernel's parameter struct.
+    #[cfg(feature = "spirv")]
     pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
         self.kernel
             .write_spirv()

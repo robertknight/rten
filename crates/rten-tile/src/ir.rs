@@ -94,19 +94,6 @@ impl ReduceOp {
             Self::Min => Literal::U32(u32::MAX),
         }
     }
-
-    /// Combine two values in a reduction.
-    ///
-    /// Panics if they don't have the same type as [`identity`](Self::identity).
-    pub fn combine(self, a: Literal, b: Literal) -> Literal {
-        match (self, a, b) {
-            (Self::Sum, Literal::F32(a), Literal::F32(b)) => Literal::F32(a + b),
-            (Self::Product, Literal::F32(a), Literal::F32(b)) => Literal::F32(a * b),
-            (Self::Max, Literal::F32(a), Literal::F32(b)) => Literal::F32(a.max(b)),
-            (Self::Min, Literal::U32(a), Literal::U32(b)) => Literal::U32(a.min(b)),
-            _ => panic!("invalid operands for {self:?}: {a:?} and {b:?}"),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

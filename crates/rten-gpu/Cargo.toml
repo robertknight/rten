@@ -9,12 +9,17 @@ repository = "https://github.com/robertknight/rten"
 include = ["/src"]
 
 [features]
+# Support getting kernels as SPIR-V.
+spirv = ["rten-tile/spirv"]
 # Tests which each backend should pass.
-testing = []
+testing = ["rten-tile/interpreter"]
 
 [dependencies]
 rten-tile = { path = "../rten-tile", version = "0.28.0" }
 smallvec = { workspace = true }
+
+[dev-dependencies]
+rten-tile = { path = "../rten-tile", features = ["interpreter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

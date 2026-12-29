@@ -62,7 +62,7 @@ pub enum KernelFormat {
     /// Source code, from [`TileKernel::source`].
     Source(Language),
 
-    /// SPIR-V, from [`TileKernel::spirv`].
+    /// SPIR-V, from `TileKernel::spirv`. This requires the `spirv` feature.
     SpirV,
 }
 

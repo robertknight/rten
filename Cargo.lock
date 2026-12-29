@@ -1013,6 +1013,9 @@ dependencies = [
 [[package]]
 name = "rten-tile"
 version = "0.28.0"
+dependencies = [
+ "rten-tile",
+]
 
 [[package]]
 name = "rten-vecmath"

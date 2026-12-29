@@ -91,19 +91,24 @@
 
 mod indexed;
 mod inputs;
+#[cfg(feature = "interpreter")]
 mod interpreter;
 mod ir;
+mod launch;
 mod matrix;
 mod params;
 mod record;
 mod size;
 mod source;
+#[cfg(feature = "spirv")]
 mod spirv;
 
 pub use indexed::{BlockOutput, IndexedInput, IndexedOutput};
 pub use inputs::{InputSlot, InputValues, Inputs, NoInputs, Slots};
-pub use interpreter::{Buffers, InputData, LaunchGrid, OutputData};
+#[cfg(feature = "interpreter")]
+pub use interpreter::{Buffers, InputData, OutputData};
 pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Stride};
+pub use launch::LaunchGrid;
 pub use matrix::{
     DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, ScoreMatrix, Scores,
     StepProduct,
