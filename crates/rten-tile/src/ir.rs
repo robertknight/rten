@@ -648,7 +648,10 @@ impl Kernel {
     /// have.
     ///
     /// Panics if one of them is missing.
-    pub fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> impl Iterator<Item = T> {
+    pub fn bind_inputs<T>(
+        &self,
+        inputs: &(impl InputValues<T> + ?Sized),
+    ) -> impl Iterator<Item = T> {
         self.input_slots.iter().map(|slot| {
             let value = inputs.values().nth(slot.index()).flatten();
             value.unwrap_or_else(|| panic!("missing input {}", slot.name()))

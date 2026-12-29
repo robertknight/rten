@@ -6,13 +6,13 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rten_tile::{
-    ElementType, Fields, InputValues, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct,
-    Params, Slots, Stored,
+    ElementType, Fields, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct, Params, Slots,
+    Stored,
 };
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
@@ -89,26 +89,47 @@ impl fmt::Debug for TileKernel {
 
 impl TileKernel {
     fn record<K: TileOp>(op: &K) -> TileKernel {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
         let kernel = rten_tile::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
             op.record(k, inputs, p)
         });
+        let mut definitions = Vec::new();
+        K::Params::add_definitions(&mut definitions);
+        TileKernel::new(
+            kernel,
+            K::NAME,
+            op,
+            K::Params::NAME,
+            definitions.concat(),
+            K::SPLIT_ROWS,
+        )
+    }
+
+    /// Create a `TileKernel` for a recorded kernel.
+    ///
+    /// This is separate from [`record`](Self::record) so that it is only compiled once.
+    fn new(
+        kernel: rten_tile::Kernel,
+        name: &'static str,
+        op: &dyn fmt::Debug,
+        params_type: &'static str,
+        params_source: String,
+        split_rows: bool,
+    ) -> TileKernel {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
         let types = kernel.input_types().chain([kernel.output_type()]);
         let dtypes = types.map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
             ElementType::I32 => DataType::Int32,
         });
         let dtypes = dtypes.collect();
-        let mut definitions = Vec::new();
-        K::Params::add_definitions(&mut definitions);
         TileKernel {
             id: KernelId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-            name: K::NAME,
+            name,
             description: format!("{op:?}"),
-            params_type: K::Params::NAME,
-            params_source: definitions.concat(),
-            split_rows: K::SPLIT_ROWS,
+            params_type,
+            params_source,
+            split_rows,
             dtypes,
             kernel,
         }
@@ -163,7 +184,7 @@ impl TileKernel {
     /// Return the values for the inputs that the kernel loads.
     ///
     /// Panics if one of them is missing.
-    pub(crate) fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> impl Iterator<Item = T> {
+    pub(crate) fn bind_inputs<T: Copy>(&self, inputs: &[Option<T>]) -> impl Iterator<Item = T> {
         self.kernel.bind_inputs(inputs)
     }
 
@@ -215,23 +236,58 @@ fn launch_grid(grid: Grid) -> LaunchGrid {
     }
 }
 
+/// The parts of [`TileOp`] which are needed to look up kernels, without the operation's type.
+///
+/// This allows [`dyn_tile_kernel`] to be compiled once, instead of for every operation.
+pub(crate) trait DynTileOp: Any {
+    fn hash_value(&self) -> u64;
+
+    /// Return true if `other` has the same type and value.
+    fn is_equal(&self, other: &dyn Any) -> bool;
+
+    fn to_key(&self) -> Box<dyn Any + Send>;
+
+    fn record_kernel(&self) -> TileKernel;
+}
+
+impl<K: TileOp> DynTileOp for K {
+    fn hash_value(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn is_equal(&self, other: &dyn Any) -> bool {
+        other.downcast_ref::<K>() == Some(self)
+    }
+
+    fn to_key(&self) -> Box<dyn Any + Send> {
+        Box::new(self.clone())
+    }
+
+    fn record_kernel(&self) -> TileKernel {
+        TileKernel::record(self)
+    }
+}
+
 /// Return the recorded kernel for an operation, after recording it if this is the first use.
 pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
-    /// Contains a `HashMap<K, Arc<TileKernel>>` for each type of kernel.
-    type Cache = HashMap<TypeId, Box<dyn Any + Send>>;
+    dyn_tile_kernel(op)
+}
+
+/// Implements [`tile_kernel`].
+pub(crate) fn dyn_tile_kernel(op: &dyn DynTileOp) -> Arc<TileKernel> {
+    /// Kernels for each type of operation and hash of its value.
+    type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<TileKernel>)>>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
     let mut cache = CACHE.lock().unwrap();
-    let variants = cache
-        .entry(TypeId::of::<K>())
-        .or_insert_with(|| Box::new(HashMap::<K, Arc<TileKernel>>::new()))
-        .downcast_mut::<HashMap<K, Arc<TileKernel>>>()
-        .expect("entry should have the type for its key");
-    if let Some(kernel) = variants.get(op) {
+    let variants = cache.entry((op.type_id(), op.hash_value())).or_default();
+    if let Some((_, kernel)) = variants.iter().find(|(key, _)| op.is_equal(&**key)) {
         return kernel.clone();
     }
-    let kernel = Arc::new(TileKernel::record(op));
-    variants.insert(op.clone(), kernel.clone());
+    let kernel = Arc::new(op.record_kernel());
+    variants.push((op.to_key(), kernel.clone()));
     kernel
 }
 

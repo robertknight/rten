@@ -44,6 +44,12 @@ pub trait InputValues<T> {
     fn values(&self) -> impl Iterator<Item = Option<T>>;
 }
 
+impl<T: Copy> InputValues<T> for [Option<T>] {
+    fn values(&self) -> impl Iterator<Item = Option<T>> {
+        self.iter().copied()
+    }
+}
+
 /// The inputs of kernels which don't have any.
 #[derive(Copy, Clone, Debug)]
 pub struct NoInputs;

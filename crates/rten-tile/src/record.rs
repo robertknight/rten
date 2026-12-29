@@ -141,6 +141,13 @@ impl Kernel {
         f(builder, I::slots(), P::fields(ParamPosition::START));
         let mut param_names = Vec::new();
         P::add_names("params", &mut param_names);
+        Self::from_recorder(recorder, param_names)
+    }
+
+    /// Create a kernel from the recorded operations.
+    ///
+    /// This is separate from [`record`](Self::record) so that it is only compiled once.
+    fn from_recorder(recorder: Recorder, param_names: Vec<String>) -> Kernel {
         // `f` can only return a value after setting the kind and output.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let output = recorder.output.into_inner().expect("kernel has no output");

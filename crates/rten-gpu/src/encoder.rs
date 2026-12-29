@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
-use crate::kernel::{TileOp, tile_kernel};
+use crate::kernel::{DynTileOp, TileOp, dyn_tile_kernel};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// A tensor for each input of a kernel.
@@ -241,7 +241,10 @@ impl<'a> Encoder<'a> {
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        check_overlap(inputs.values().flatten(), output)?;
+        check_overlap(
+            &inputs.values().flatten().collect::<SmallVec<_, 5>>(),
+            output,
+        )?;
         // Safety: No elements are used for both an input and the output.
         unsafe { self.dispatch_in_place(op, inputs, output, params, grid) }
     }
@@ -261,13 +264,33 @@ impl<'a> Encoder<'a> {
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let kernel = tile_kernel(op);
-        let inputs: SmallVec<&Tensor, 5> = kernel.bind_inputs(&inputs).collect();
+        let inputs: SmallVec<_, 5> = inputs.values().collect();
+        // Safety: The caller ensures that the kernel can be used with these tensors.
+        unsafe { self.dispatch_dyn(op, &inputs, output, params.as_bytes(), grid) }
+    }
+
+    /// Implements [`dispatch_in_place`](Self::dispatch_in_place), without depending on the type of
+    /// the operation. This way it is only compiled once.
+    ///
+    /// # Safety
+    ///
+    /// See [`dispatch_in_place`](Self::dispatch_in_place). `params` must be the bytes of the
+    /// operation's parameters.
+    unsafe fn dispatch_dyn(
+        &mut self,
+        op: &dyn DynTileOp,
+        inputs: &[Option<&Tensor>],
+        output: &Tensor,
+        params: &[u8],
+        grid: Grid,
+    ) -> Result<(), GpuError> {
+        let kernel = dyn_tile_kernel(op);
+        let inputs: SmallVec<&Tensor, 5> = kernel.bind_inputs(inputs).collect();
         let buffers = self.use_tensors(&inputs, output, kernel.dtypes().iter().copied())?;
-        kernel.check_launch(&buffers, params.as_bytes(), grid)?;
+        kernel.check_launch(&buffers, params, grid)?;
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.
-        unsafe { (self.commands).dispatch(&kernel, &buffers, params.as_bytes(), grid) }
+        unsafe { (self.commands).dispatch(&kernel, &buffers, params, grid) }
     }
 
     /// Multiply matrices using a BLAS library. Fails if the backend doesn't have one, or if the
@@ -280,7 +303,7 @@ impl<'a> Encoder<'a> {
         inputs: [&Tensor; 2],
         output: &Tensor,
     ) -> Result<(), GpuError> {
-        check_overlap(inputs, output)?;
+        check_overlap(&inputs, output)?;
         let buffers = self.use_tensors(&inputs, output, [DataType::Float32; 3])?;
         let mut lens = buffers.iter().zip(op.min_lens()?);
         if !lens.all(|(buffer, len)| len <= buffer.byte_len / size_of::<f32>()) {
@@ -375,11 +398,8 @@ impl<'a> Encoder<'a> {
     }
 }
 
-fn check_overlap<'t>(
-    inputs: impl IntoIterator<Item = &'t Tensor>,
-    output: &Tensor,
-) -> Result<(), GpuError> {
-    if inputs.into_iter().any(|input| input.overlaps(output)) {
+fn check_overlap(inputs: &[&Tensor], output: &Tensor) -> Result<(), GpuError> {
+    if inputs.iter().any(|input| input.overlaps(output)) {
         return Err(GpuError::InvalidArgument("output overlaps an input"));
     }
     Ok(())
