@@ -1,4 +1,7 @@
-use rten_gpu::{BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, Tensor, TileOp};
+use rten_gpu::{
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, Tensor, TileOp,
+};
+use rten_tile::InputValues;
 
 use crate::elementwise::UnaryOp;
 use crate::matmul::MatMulOptions;
@@ -76,12 +79,13 @@ impl<'a> OpEncoder<'a> {
     pub(crate) fn dispatch<K: TileOp>(
         &mut self,
         op: &K,
-        inputs: &[&Tensor],
+        inputs: InputTensors<K>,
         output: &Tensor,
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        self.record_dependencies(inputs, output)?;
+        let tensors: Vec<&Tensor> = inputs.values().flatten().collect();
+        self.record_dependencies(&tensors, output)?;
         self.encoder.dispatch(op, inputs, output, params, grid)
     }
 

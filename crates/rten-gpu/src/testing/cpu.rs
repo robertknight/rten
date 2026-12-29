@@ -130,7 +130,7 @@ unsafe impl Commands for CpuCommands {
             Data::Floats(data) => OutputData::F32(data),
             Data::Ints(data) => OutputData::I32(data),
         };
-        kernel.run(&inputs, result_data, params, grid)?;
+        kernel.run(inputs, result_data, params, grid)?;
         let bits: Vec<u32> = match result {
             Data::Floats(data) => data.into_iter().map(f32::to_bits).collect(),
             Data::Ints(data) => data.into_iter().map(|x| x as u32).collect(),

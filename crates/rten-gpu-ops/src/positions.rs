@@ -1,13 +1,15 @@
 //! Methods of [`OpEncoder`] for operations which use the positions of elements.
 
 use rten_gpu::{GpuError, Grid, Tensor};
+use rten_tile::NoInputs;
 
 use crate::kernels::{elementwise_grid, merge_dims, split_last_dims, to_u32};
 use crate::op_encoder::OpEncoder;
 use crate::tiles::{
-    DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
-    OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
-    RotaryEmbeddingParams, Triangle, WindowSum, WindowSumParams,
+    DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, GatherInputs,
+    OneHot, OneHotInputs, OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceInputs,
+    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams, Triangle,
+    UnaryInputs, WindowSum, WindowSumParams,
 };
 
 impl DiagonalParams {
@@ -58,7 +60,13 @@ impl OpEncoder<'_> {
         let grid = Grid::Elements([cols, rows, outer_shape.iter().product()]);
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(&Triangle { upper }, &[&a], &out, &params, grid)?;
+        self.dispatch(
+            &Triangle { upper },
+            UnaryInputs { a: &a },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -99,7 +107,7 @@ impl OpEncoder<'_> {
         let out = self.alloc(&shape)?;
         let [rows, cols] = shape;
         let grid = Grid::Elements([cols, rows, 1]);
-        self.dispatch(&FillDiagonal { part }, &[], &out, &params, grid)?;
+        self.dispatch(&FillDiagonal { part }, NoInputs, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -107,7 +115,7 @@ impl OpEncoder<'_> {
     pub fn range(&mut self, start: f32, step: f32, len: usize) -> Result<Tensor, GpuError> {
         let out = self.alloc(&[len])?;
         let params = RangeParams { start, step };
-        self.dispatch(&Range, &[], &out, &params, Grid::Elements([len, 1, 1]))?;
+        self.dispatch(&Range, NoInputs, &out, &params, Grid::Elements([len, 1, 1]))?;
         Ok(out)
     }
 
@@ -153,7 +161,13 @@ impl OpEncoder<'_> {
             axis_stride: to_u32(a.strides()[dim])?,
         };
         let grid = elementwise_grid(&shape);
-        self.dispatch(&GatherElements, &[&a, indices], &out, &params, grid)?;
+        self.dispatch(
+            &GatherElements,
+            GatherInputs { a: &a, indices },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -177,7 +191,13 @@ impl OpEncoder<'_> {
             off_value,
         };
         let grid = Grid::Elements([depth, indices.len(), 1]);
-        self.dispatch(&OneHot, &[&indices], &out, &params, grid)?;
+        self.dispatch(
+            &OneHot,
+            OneHotInputs { indices: &indices },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -214,7 +234,16 @@ impl OpEncoder<'_> {
             batch_stride: to_u32(a.strides()[0])?,
         };
         let grid = Grid::Elements([item_len, seq_len, batch]);
-        self.dispatch(&ReverseSequence, &[&a, &lengths], &out, &params, grid)?;
+        self.dispatch(
+            &ReverseSequence,
+            ReverseSequenceInputs {
+                a: &a,
+                lengths: &lengths,
+            },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -260,7 +289,13 @@ impl OpEncoder<'_> {
                 offset: (exclusive && step == 1).into(),
             };
             let out = self.alloc(a.shape())?;
-            self.dispatch(&WindowSum { reverse }, &[&result], &out, &params, grid)?;
+            self.dispatch(
+                &WindowSum { reverse },
+                UnaryInputs { a: &result },
+                &out,
+                &params,
+                grid,
+            )?;
             result = out;
             step *= count;
             if step >= len {
@@ -300,7 +335,13 @@ impl OpEncoder<'_> {
         let out = self.alloc(a.shape())?;
         let grid = Grid::Elements([size, heads, seq_len * batch]);
         let op = RotaryEmbedding { interleaved };
-        self.dispatch(&op, &[a, cos, sin], &out, &params, grid)?;
+        self.dispatch(
+            &op,
+            RotaryEmbeddingInputs { a, cos, sin },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 }

@@ -1,6 +1,7 @@
 //! Types for writing kernels that compute matrices.
 
 use crate::indexed::IndexedInput;
+use crate::inputs::InputSlot;
 use crate::ir::{
     Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op,
     SUBGROUP_SIZE, Stride, ValueId,
@@ -99,13 +100,13 @@ impl<'r> MatrixGrid<'r> {
     /// `strides` are the distances between rows and columns.
     pub fn left_input<const N: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         depth: Param<u32>,
         strides: [Stride; 2],
         batch_strides: [Param<u32>; N],
     ) -> Input<'r> {
         let axes = [Axis::Row, Axis::Depth(depth)];
-        self.operand(name, axes, strides, &batch_strides)
+        self.operand(slot, axes, strides, &batch_strides)
     }
 
     /// Declare the right operand of a matrix multiplication, which has `depth` rows.
@@ -113,25 +114,25 @@ impl<'r> MatrixGrid<'r> {
     /// `strides` are the distances between rows and columns.
     pub fn right_input<const N: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         depth: Param<u32>,
         strides: [Stride; 2],
         batch_strides: [Param<u32>; N],
     ) -> Input<'r> {
         let axes = [Axis::Depth(depth), Axis::Column];
-        self.operand(name, axes, strides, &batch_strides)
+        self.operand(slot, axes, strides, &batch_strides)
     }
 
     fn operand(
         self,
-        name: &'static str,
+        slot: InputSlot,
         axes: [Axis; 2],
         strides: [Stride; 2],
         batch_strides: &[Param<u32>],
     ) -> Input<'r> {
         let (start, batch) = self.batch_start(batch_strides);
         self.recorder.add_input(
-            name,
+            slot,
             Access::Operand {
                 axes,
                 start: start.id,
@@ -161,7 +162,7 @@ impl<'r> MatrixGrid<'r> {
     /// positions in.
     pub fn indexed_input<T: Element, const N: usize, const M: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         batch_strides: [Param<u32>; N],
         dims: [[Size; 2]; M],
     ) -> IndexedInput<'r, T, M> {
@@ -172,7 +173,7 @@ impl<'r> MatrixGrid<'r> {
             dims: dims.map(|dim| dim.map(Size::known)).to_vec(),
         };
         IndexedInput {
-            input: self.recorder.add_input(name, access),
+            input: self.recorder.add_input(slot, access),
             start: Some(start),
             outer: Vec::new(),
             dims,
@@ -180,19 +181,19 @@ impl<'r> MatrixGrid<'r> {
     }
 
     /// Declare a contiguous input which has the same shape as the output.
-    pub fn input(self, name: &'static str) -> Input<'r> {
-        self.recorder.add_input(name, self.contiguous())
+    pub fn input(self, slot: InputSlot) -> Input<'r> {
+        self.recorder.add_input(slot, self.contiguous())
     }
 
     /// Declare a contiguous input with an element for each row, which is used for all matrices.
-    pub fn row_input(self, name: &'static str) -> Input<'r> {
-        self.recorder.add_input(name, Access::Vector(Axis::Row))
+    pub fn row_input(self, slot: InputSlot) -> Input<'r> {
+        self.recorder.add_input(slot, Access::Vector(Axis::Row))
     }
 
     /// Declare a contiguous input with an element for each column, which is used for all
     /// matrices.
-    pub fn column_input(self, name: &'static str) -> Input<'r> {
-        self.recorder.add_input(name, Access::Vector(Axis::Column))
+    pub fn column_input(self, slot: InputSlot) -> Input<'r> {
+        self.recorder.add_input(slot, Access::Vector(Axis::Column))
     }
 
     /// Declare the output, which is contiguous.
@@ -249,23 +250,23 @@ impl<'r> ScoreMatrix<'r> {
     /// Declare the left operand. See [`MatrixGrid::left_input`].
     pub fn left_input<const N: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         strides: [Stride; 2],
         batch_strides: [Param<u32>; N],
     ) -> Input<'r> {
         let axes = [Axis::Row, Axis::ScoreDepth(self.depth)];
-        self.grid.operand(name, axes, strides, &batch_strides)
+        self.grid.operand(slot, axes, strides, &batch_strides)
     }
 
     /// Declare the right operand. See [`MatrixGrid::right_input`].
     pub fn right_input<const N: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         strides: [Stride; 2],
         batch_strides: [Param<u32>; N],
     ) -> Input<'r> {
         let axes = [Axis::ScoreDepth(self.depth), Axis::Depth(self.cols)];
-        self.grid.operand(name, axes, strides, &batch_strides)
+        self.grid.operand(slot, axes, strides, &batch_strides)
     }
 }
 
@@ -488,9 +489,24 @@ impl<'r> Product<'r> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Buffers, Fields, Kernel, KernelBuilder, Language, LaunchGrid, MatrixLayout, Params, Stored,
-        Stride, params,
+        Buffers, Fields, Kernel, KernelBuilder, Language, LaunchGrid, MatrixLayout, Params, Slots,
+        Stored, Stride, inputs, params,
     };
+
+    inputs! {
+        struct MatMulInputs<T> {
+            a: T,
+            b: T,
+            bias: Option<T>,
+        }
+
+        struct AttentionInputs<T> {
+            q: T,
+            k: T,
+            v: T,
+            bias: T,
+        }
+    }
 
     params! {
         struct MatMulParams {
@@ -524,14 +540,19 @@ mod tests {
     };
 
     /// Compute `(a + 1) @ b + bias`.
-    fn matmul(k: KernelBuilder<'_>, p: Fields<MatMulParams>, layout: MatrixLayout) -> Stored<'_> {
+    fn matmul(
+        k: KernelBuilder<'_>,
+        inputs: Slots<MatMulInputs>,
+        p: Fields<MatMulParams>,
+        layout: MatrixLayout,
+    ) -> Stored<'_> {
         let depth = p.depth;
         let grid = k.matrices([p.rows, p.cols], [p.batch], layout);
         let a_strides = p.a_strides.map(Stride::Param);
-        let a = grid.left_input("a", depth, a_strides, [p.a_batch_stride]);
+        let a = grid.left_input(inputs.a, depth, a_strides, [p.a_batch_stride]);
         let b_strides = p.b_strides.map(Stride::Param);
-        let b = grid.right_input("b", depth, b_strides, [p.b_batch_stride]);
-        let bias = grid.column_input("bias");
+        let b = grid.right_input(inputs.b, depth, b_strides, [p.b_batch_stride]);
+        let bias = grid.column_input(inputs.bias);
         let out = grid.output("result");
 
         let product = grid.depth_steps(depth, 8).sum(|step| {
@@ -573,12 +594,18 @@ mod tests {
         }
 
         for layout in [THREADS, BLOCKS] {
-            let kernel = Kernel::record::<MatMulParams>(|k, p| matmul(k, p, layout));
+            let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
+                matmul(k, inputs, p, layout)
+            });
             let grid = LaunchGrid::Tiles([2, 2, batch]);
             let run = |a: &[f32], b: &[f32], grid| {
                 let mut result = vec![0.; batch * rows * cols];
-                let inputs = [("a", a), ("b", b), ("bias", &bias)];
-                let mut buffers = Buffers::new(inputs, ("result", &mut result));
+                let inputs = MatMulInputs {
+                    a,
+                    b,
+                    bias: Some(&bias[..]),
+                };
+                let mut buffers = Buffers::new(&kernel, inputs, &mut result);
                 kernel
                     .run(params.as_bytes(), &mut buffers, grid, 4)
                     .map(|_| result)
@@ -611,12 +638,12 @@ mod tests {
             thread_cols: 4,
             parts: 8,
         };
-        let kernel = Kernel::record::<SplitParams>(|k, p| {
+        let kernel = Kernel::record::<MatMulInputs, SplitParams>(|k, inputs, p| {
             let [cols, depth] = [p.cols, p.depth];
             let grid = k.matrices([p.rows, cols], [], layout);
             let strides = |cols| [Stride::Param(cols), Stride::Contiguous(p.col_stride)];
-            let a = grid.left_input("a", depth, strides(depth), []);
-            let b = grid.right_input("b", depth, strides(cols), []);
+            let a = grid.left_input(inputs.a, depth, strides(depth), []);
+            let b = grid.right_input(inputs.b, depth, strides(cols), []);
             let out = grid.output("result");
             let product = grid.depth_steps(depth, 1).sum(|step| {
                 let a = step.pack_left(|c| a.load(c));
@@ -638,12 +665,13 @@ mod tests {
                 depth: 2,
                 col_stride,
             };
-            let inputs = [
-                ("a", &[1., 2., 0., 0.][..]),
-                ("b", &[3., 4., 5., 6., 0., 0.]),
-            ];
+            let inputs = MatMulInputs {
+                a: &[1., 2., 0., 0.][..],
+                b: &[3., 4., 5., 6., 0., 0.],
+                bias: None,
+            };
             let mut result = [0.; 2];
-            let mut buffers = Buffers::new(inputs, ("result", &mut result));
+            let mut buffers = Buffers::new(&kernel, inputs, &mut result);
             let status = kernel.run(
                 params.as_bytes(),
                 &mut buffers,
@@ -664,6 +692,7 @@ mod tests {
     /// Compute `softmax(q @ k + bias) @ v`, where `k` is loaded from computed positions.
     fn attention(
         k: KernelBuilder<'_>,
+        inputs: Slots<AttentionInputs>,
         p: Fields<AttentionParams>,
         layout: MatrixLayout,
         key_step: usize,
@@ -673,14 +702,14 @@ mod tests {
         let grid = k.matrices([p.rows, cols], [], layout);
         let score_matrix = grid.scores(keys, depth);
         let strides = |cols| [Stride::Param(cols), Stride::Contiguous(p.col_stride)];
-        let q = score_matrix.left_input("q", strides(depth), []);
+        let q = score_matrix.left_input(inputs.q, strides(depth), []);
         let k = grid.indexed_input(
-            "k",
+            inputs.k,
             [],
             [[depth.into(), keys.into()], [keys.into(), 1.into()]],
         );
-        let v = grid.right_input("v", keys, strides(cols), []);
-        let bias = grid.left_input("bias", keys, strides(keys), []);
+        let v = grid.right_input(inputs.v, keys, strides(cols), []);
+        let bias = grid.left_input(inputs.bias, keys, strides(keys), []);
         let out = grid.output("result");
         let product = grid.depth_steps(keys, key_step).sum(|step| {
             let scores = step.scores(score_matrix, 8, |score_step| {
@@ -704,8 +733,8 @@ mod tests {
             thread_tile: [4, 4],
         };
         let run = |layout, key_step, flush_nans| {
-            let kernel = Kernel::record::<AttentionParams>(|k, p| {
-                attention(k, p, layout, key_step, flush_nans)
+            let kernel = Kernel::record::<AttentionInputs, AttentionParams>(|k, inputs, p| {
+                attention(k, inputs, p, layout, key_step, flush_nans)
             });
             for language in [Language::Metal, Language::Cuda] {
                 let is_supported = language == Language::Metal || layout == threads;
@@ -719,15 +748,15 @@ mod tests {
                 depth: 1,
                 col_stride: 1,
             };
-            let inputs = [
-                ("q", &[1., 2.][..]),
-                ("k", &[0., 1000., 1000.]),
-                ("v", &[1., 2., 4.]),
+            let inputs = AttentionInputs {
+                q: &[1., 2.][..],
+                k: &[0., 1000., 1000.],
+                v: &[1., 2., 4.],
                 // The first row only uses the last two keys, and the second is masked.
-                ("bias", &[0., 0., 0., NEG_INF, NEG_INF, NEG_INF]),
-            ];
+                bias: &[0., 0., 0., NEG_INF, NEG_INF, NEG_INF],
+            };
             let mut result = [0.; 2];
-            let mut buffers = Buffers::new(inputs, ("result", &mut result));
+            let mut buffers = Buffers::new(&kernel, inputs, &mut result);
             let grid = LaunchGrid::Tiles([1, 1, 1]);
             kernel
                 .run(params.as_bytes(), &mut buffers, grid, 4)
@@ -748,7 +777,9 @@ mod tests {
 
     #[test]
     fn test_unsupported_layout() {
-        let kernel = Kernel::record::<MatMulParams>(|k, p| matmul(k, p, BLOCKS));
+        let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
+            matmul(k, inputs, p, BLOCKS)
+        });
         let err = kernel
             .write(Language::Cuda, "matmul", "Params")
             .unwrap_err();
@@ -759,11 +790,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "outside of the loop")]
     fn test_mixed_operands() {
-        Kernel::record::<MatMulParams>(|k, p| {
+        Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
             let depth = p.depth;
             let grid = k.matrices([p.rows, p.cols], [], THREADS);
-            let a = grid.left_input("a", depth, p.a_strides.map(Stride::Param), []);
-            let b = grid.right_input("b", depth, p.b_strides.map(Stride::Param), []);
+            let a = grid.left_input(inputs.a, depth, p.a_strides.map(Stride::Param), []);
+            let b = grid.right_input(inputs.b, depth, p.b_strides.map(Stride::Param), []);
             let out = grid.output("result");
             let product = grid.depth_steps(depth, 8).sum(|step| {
                 let mut leaked = None;

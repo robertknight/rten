@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rten_tile::{
-    ElementType, Fields, KernelBuilder, Language, LaunchGrid, ParamStruct, Params, Stored,
+    ElementType, Fields, InputValues, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct,
+    Params, Slots, Stored,
 };
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
@@ -28,6 +29,10 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// Name of the function in the kernel's source.
     const NAME: &'static str;
 
+    /// Inputs of the kernel. Define these using [`rten_tile::inputs!`], or use
+    /// [`rten_tile::NoInputs`].
+    type Inputs: Inputs;
+
     /// Parameters of the kernel. Define these using [`rten_tile::params!`].
     type Params: ParamStruct;
 
@@ -37,12 +42,20 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// in the cache if the kernel reads them several times. Backends can ignore this.
     const SPLIT_ROWS: bool = false;
 
-    /// Record the operations in the kernel. `p` contains the kernel's parameters.
+    /// Record the operations in the kernel. `inputs` and `p` contain the kernel's inputs and
+    /// parameters.
+    ///
+    /// If a variant doesn't load an input, a tensor isn't needed for it.
     ///
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran. This will either be a fixed but
     /// unspecified value, for newly allocated buffers, or the result of some previous operation.
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r>;
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r>;
 }
 
 /// Identifies a [`TileKernel`].
@@ -63,7 +76,7 @@ pub struct TileKernel {
     params_source: String,
     split_rows: bool,
 
-    /// Types of elements in each input and the output.
+    /// Types of elements in each input that the kernel loads, and the output.
     dtypes: Vec<DataType>,
     kernel: rten_tile::Kernel,
 }
@@ -78,7 +91,9 @@ impl TileKernel {
     fn record<K: TileOp>(op: &K) -> TileKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let kernel = rten_tile::Kernel::record::<K::Params>(|k, p| op.record(k, p));
+        let kernel = rten_tile::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
+            op.record(k, inputs, p)
+        });
         let types = kernel.input_types().chain([kernel.output_type()]);
         let dtypes = types.map(|ty| match ty {
             ElementType::F32 => DataType::Float32,
@@ -140,9 +155,16 @@ impl TileKernel {
             .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))
     }
 
-    /// Return the type of elements in each input and the output.
+    /// Return the type of elements in each input that the kernel loads, and the output.
     pub(crate) fn dtypes(&self) -> &[DataType] {
         &self.dtypes
+    }
+
+    /// Return the values for the inputs that the kernel loads.
+    ///
+    /// Panics if one of them is missing.
+    pub(crate) fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> impl Iterator<Item = T> {
+        self.kernel.bind_inputs(inputs)
     }
 
     /// Check that the kernel only accesses elements which are inside its buffers.
@@ -166,7 +188,7 @@ impl TileKernel {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn run(
         &self,
-        inputs: &[InputData],
+        inputs: Vec<InputData>,
         output: OutputData,
         params: &[u8],
         grid: Grid,
@@ -174,8 +196,7 @@ impl TileKernel {
         /// Number of threads that compute each row on GPUs.
         const LANES: usize = 32;
 
-        let inputs = self.kernel.input_names().zip(inputs.iter().copied());
-        let mut buffers = rten_tile::Buffers::with_types(inputs, ("result", output));
+        let mut buffers = rten_tile::Buffers::from_args(inputs, output);
         self.kernel
             .run(params, &mut buffers, launch_grid(grid), LANES)
             .map_err(|err| self.launch_error(err))
@@ -216,10 +237,16 @@ pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Fields, KernelBuilder, Params, Stored, params};
+    use rten_tile::{Fields, KernelBuilder, Params, Slots, Stored, inputs, params};
 
     use super::{TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
+
+    inputs! {
+        struct SumInputs<T> {
+            a: T,
+        }
+    }
 
     params! {
         struct Sizes {
@@ -236,11 +263,17 @@ mod tests {
 
     impl TileOp for Sum {
         const NAME: &'static str = "sum";
+        type Inputs = SumInputs;
         type Params = Sizes;
 
-        fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+        fn record<'r>(
+            &self,
+            k: KernelBuilder<'r>,
+            inputs: Slots<Self::Inputs>,
+            p: Fields<Self::Params>,
+        ) -> Stored<'r> {
             let rows = k.rows(p.cols);
-            let a = rows.input("a");
+            let a = rows.input(inputs.a);
             let out = rows.output_value("result");
             out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)))
         }
@@ -316,10 +349,16 @@ mod tests {
 
         impl TileOp for OtherSum {
             const NAME: &'static str = "other_sum";
+            type Inputs = SumInputs;
             type Params = Sizes;
 
-            fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
-                Sum { scale: self.scale }.record(k, p)
+            fn record<'r>(
+                &self,
+                k: KernelBuilder<'r>,
+                inputs: Slots<Self::Inputs>,
+                p: Fields<Self::Params>,
+            ) -> Stored<'r> {
+                Sum { scale: self.scale }.record(k, inputs, p)
             }
         }
 

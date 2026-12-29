@@ -2,13 +2,16 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use rten_tile::Params;
+use rten_tile::{InputValues, Inputs, Params};
 use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
 use crate::kernel::{TileOp, tile_kernel};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
+
+/// A tensor for each input of a kernel.
+pub type InputTensors<'t, K> = <<K as TileOp>::Inputs as Inputs>::Values<&'t Tensor>;
 
 /// Buffers for temporary values which can be reused by later operations.
 ///
@@ -229,16 +232,16 @@ impl<'a> Encoder<'a> {
     /// [`finish`](Self::finish), and must not overlap an input. This fails if a tensor has the
     /// wrong type, or if the kernel would access elements outside of the tensors.
     ///
-    /// Panics if the number of inputs is wrong.
+    /// Panics if an optional input that the kernel uses is missing.
     pub fn dispatch<K: TileOp>(
         &mut self,
         op: &K,
-        inputs: &[&Tensor],
+        inputs: InputTensors<K>,
         output: &Tensor,
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        check_overlap(inputs, output)?;
+        check_overlap(inputs.values().flatten(), output)?;
         // Safety: No elements are used for both an input and the output.
         unsafe { self.dispatch_in_place(op, inputs, output, params, grid) }
     }
@@ -253,14 +256,14 @@ impl<'a> Encoder<'a> {
     pub unsafe fn dispatch_in_place<K: TileOp>(
         &mut self,
         op: &K,
-        inputs: &[&Tensor],
+        inputs: InputTensors<K>,
         output: &Tensor,
         params: &K::Params,
         grid: Grid,
     ) -> Result<(), GpuError> {
         let kernel = tile_kernel(op);
-        assert_eq!(inputs.len() + 1, kernel.dtypes().len());
-        let buffers = self.use_tensors(inputs, output, kernel.dtypes().iter().copied())?;
+        let inputs: SmallVec<&Tensor, 5> = kernel.bind_inputs(&inputs).collect();
+        let buffers = self.use_tensors(&inputs, output, kernel.dtypes().iter().copied())?;
         kernel.check_launch(&buffers, params.as_bytes(), grid)?;
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.
@@ -277,7 +280,7 @@ impl<'a> Encoder<'a> {
         inputs: [&Tensor; 2],
         output: &Tensor,
     ) -> Result<(), GpuError> {
-        check_overlap(&inputs, output)?;
+        check_overlap(inputs, output)?;
         let buffers = self.use_tensors(&inputs, output, [DataType::Float32; 3])?;
         let mut lens = buffers.iter().zip(op.min_lens()?);
         if !lens.all(|(buffer, len)| len <= buffer.byte_len / size_of::<f32>()) {
@@ -372,8 +375,11 @@ impl<'a> Encoder<'a> {
     }
 }
 
-fn check_overlap(inputs: &[&Tensor], output: &Tensor) -> Result<(), GpuError> {
-    if inputs.iter().any(|input| input.overlaps(output)) {
+fn check_overlap<'t>(
+    inputs: impl IntoIterator<Item = &'t Tensor>,
+    output: &Tensor,
+) -> Result<(), GpuError> {
+    if inputs.into_iter().any(|input| input.overlaps(output)) {
         return Err(GpuError::InvalidArgument("output overlaps an input"));
     }
     Ok(())

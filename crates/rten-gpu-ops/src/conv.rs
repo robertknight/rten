@@ -6,7 +6,9 @@ use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::kernels::to_u32;
 use crate::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
 use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::{BiasType, Im2Col, OutputOps, TileConvParams, TileMatMul, TiledConv};
+use crate::tiles::{
+    BiasType, Im2Col, MatMulInputs, OutputOps, TileConvParams, TileMatMul, TiledConv, UnaryInputs,
+};
 use crate::winograd::{conv_winograd, use_winograd};
 
 /// A 2D convolution.
@@ -131,20 +133,13 @@ fn conv_direct(enc: &mut Encoder, implementation: TileMatMul, op: &Conv) -> Resu
             activation: UnaryFn(op.activation),
         },
     };
-    // Pass any tensor in place of the bias and addend if they are not used.
-    let inputs = [
-        op.weights,
-        op.input,
-        op.bias.unwrap_or(op.weights),
-        op.addend.unwrap_or(op.weights),
-    ];
-    enc.dispatch(
-        &kernel,
-        &inputs,
-        op.out,
-        &params,
-        matmul_grid(tile, &matmul),
-    )
+    let inputs = MatMulInputs {
+        a: op.weights,
+        b: op.input,
+        bias: op.bias,
+        addend: op.addend,
+    };
+    enc.dispatch(&kernel, inputs, op.out, &params, matmul_grid(tile, &matmul))
 }
 
 /// Compute a convolution using a matrix multiplication.
@@ -181,7 +176,7 @@ fn conv_with_im2col(enc: &mut Encoder, options: MatMulOptions, op: &Conv) -> Res
         kernel_len as usize,
         batch as usize * window.in_channels as usize,
     ]);
-    enc.dispatch(&Im2Col, &[op.input], columns, &window, grid)?;
+    enc.dispatch(&Im2Col, UnaryInputs { a: op.input }, columns, &window, grid)?;
 
     let bias = op.bias.cloned().map(Bias::Rows);
     let product = MatMul {

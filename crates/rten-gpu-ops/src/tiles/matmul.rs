@@ -2,14 +2,39 @@
 
 use rten_gpu::TileOp;
 use rten_tile::{
-    Chunk, Fields, Input, KernelBuilder, MatrixGrid, MatrixLayout, Param, Recorder, Scalar, Size,
-    Stored, Stride, Tile, params,
+    Chunk, Fields, Input, InputSlot, KernelBuilder, MatrixGrid, MatrixLayout, Param, Recorder,
+    Scalar, Size, Slots, Stored, Stride, Tile, inputs, params,
 };
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::{image_dims, window_position, window_x, window_y};
 use crate::elementwise::{N_ARGS, UnaryFn};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
+
+inputs! {
+    /// Inputs of [`TiledMatMul`] and [`TiledConv`].
+    pub(crate) struct MatMulInputs<T> {
+        pub a: T,
+        pub b: T,
+        pub bias: Option<T>,
+        pub addend: Option<T>,
+    }
+
+    /// Inputs of [`TiledAttention`].
+    pub(crate) struct AttentionInputs<T> {
+        pub q: T,
+        pub k: T,
+        pub v: T,
+        pub bias: Option<T>,
+    }
+
+    /// Inputs of [`MatMulOutput`].
+    pub(crate) struct MatMulOutputInputs<T> {
+        pub products: T,
+        pub bias: Option<T>,
+        pub addend: Option<T>,
+    }
+}
 
 params! {
     /// Parameters for [`TiledMatMul`].
@@ -392,14 +417,15 @@ impl OutputOps {
     fn record<'r>(
         &self,
         r: &'r Recorder,
+        [bias, addend]: [InputSlot; 2],
         args: [Param<f32>; N_ARGS],
         grid: MatrixGrid<'r>,
     ) -> impl Fn(Chunk, Tile<'r, f32>) -> Tile<'r, f32> {
         let bias = match self.bias {
-            BiasType::Rows => grid.row_input("bias"),
-            BiasType::None | BiasType::Columns => grid.column_input("bias"),
+            BiasType::Rows => grid.row_input(bias),
+            BiasType::None | BiasType::Columns => grid.column_input(bias),
         };
-        let addend = grid.input("addend");
+        let addend = grid.input(addend);
         let args = op_args(r, args);
         move |c, x| self.apply(c, x, bias, addend, args)
     }
@@ -450,17 +476,25 @@ pub(crate) struct TiledMatMul {
 
 impl TileOp for TiledMatMul {
     const NAME: &'static str = "matmul";
+    type Inputs = MatMulInputs;
     type Params = TileMatMulParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let depth = p.matmul.depth;
         let grid = matmul_grid(k, p.matmul, self.tile);
         let a_strides = matrix_strides(p.matmul.a_strides, self.a_contiguous);
-        let a = grid.left_input("a", depth, a_strides, p.matmul.a_batch_strides);
+        let a = grid.left_input(inputs.a, depth, a_strides, p.matmul.a_batch_strides);
         let b_strides = matrix_strides(p.matmul.b_strides, self.b_contiguous);
-        let b = grid.right_input("b", depth, b_strides, p.matmul.b_batch_strides);
-        let apply_output_ops = self.output.record(r, p.args, grid);
+        let b = grid.right_input(inputs.b, depth, b_strides, p.matmul.b_batch_strides);
+        let apply_output_ops = self
+            .output
+            .record(r, [inputs.bias, inputs.addend], p.args, grid);
         let out = grid.output("result");
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
@@ -489,20 +523,32 @@ pub(crate) struct TiledConv {
 
 impl TileOp for TiledConv {
     const NAME: &'static str = "conv";
+    type Inputs = MatMulInputs;
     type Params = TileConvParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let depth = p.matmul.depth;
         let grid = matmul_grid(k, p.matmul, self.tile);
         let a_strides = matrix_strides(p.matmul.a_strides, [false, true]);
-        let a = grid.left_input("a", depth, a_strides, p.matmul.a_batch_strides);
+        let a = grid.left_input(inputs.a, depth, a_strides, p.matmul.a_batch_strides);
         let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
         let in_channels = p.window.in_channels.into();
         let [y_dim, x_dim] = image_dims(in_size);
         let channel_dim = [in_channels, in_size[0] * in_size[1]];
-        let b = grid.indexed_input("b", p.matmul.b_batch_strides, [channel_dim, y_dim, x_dim]);
-        let apply_output_ops = self.output.record(r, p.args, grid);
+        let b = grid.indexed_input(
+            inputs.b,
+            p.matmul.b_batch_strides,
+            [channel_dim, y_dim, x_dim],
+        );
+        let apply_output_ops = self
+            .output
+            .record(r, [inputs.bias, inputs.addend], p.args, grid);
         let out = grid.output("result");
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
@@ -540,22 +586,28 @@ pub(crate) struct TiledAttention {
 
 impl TileOp for TiledAttention {
     const NAME: &'static str = "attention";
+    type Inputs = AttentionInputs;
     type Params = AttentionParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [rows, keys, depth] = [p.rows, p.keys, p.depth];
         let grid = k.matrices([rows, depth], p.batch_shape, self.tile.layout());
 
         let score_matrix = grid.scores(keys, depth);
         let q_strides = matrix_strides(p.q_strides, self.q_contiguous);
-        let q = score_matrix.left_input("q", q_strides, p.q_batch_strides);
+        let q = score_matrix.left_input(inputs.q, q_strides, p.q_batch_strides);
         let k_strides = matrix_strides(p.k_strides, self.k_contiguous);
-        let k = score_matrix.right_input("k", k_strides, p.k_batch_strides);
+        let k = score_matrix.right_input(inputs.k, k_strides, p.k_batch_strides);
         let v_strides = matrix_strides(p.v_strides, self.v_contiguous);
-        let v = grid.right_input("v", keys, v_strides, p.v_batch_strides);
+        let v = grid.right_input(inputs.v, keys, v_strides, p.v_batch_strides);
         let bias_strides = matrix_strides(p.bias_strides, [false, false]);
-        let bias = grid.left_input("bias", keys, bias_strides, p.bias_batch_strides);
+        let bias = grid.left_input(inputs.bias, keys, bias_strides, p.bias_batch_strides);
         let out = grid.output("result");
 
         let product = grid.depth_steps(keys, self.tile.key_step()).sum(|step| {
@@ -587,20 +639,26 @@ pub(crate) struct MatMulOutput {
 
 impl TileOp for MatMulOutput {
     const NAME: &'static str = "matmul_output";
+    type Inputs = MatMulOutputInputs;
     type Params = MatMulOutputParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [rows, cols] = [p.rows, p.cols];
         let grid = k.grid([cols.into(), rows.into(), Size::LAUNCH]);
         let strides = [1.into(), cols.into(), rows * cols];
-        let products = grid.input("products", strides);
+        let products = grid.input(inputs.products, strides);
         let bias_strides = match self.output.bias {
             BiasType::Rows => [0, 1, 0],
             BiasType::None | BiasType::Columns => [1, 0, 0],
         };
-        let bias = grid.input("bias", bias_strides);
-        let addend = grid.input("addend", strides);
+        let bias = grid.input(inputs.bias, bias_strides);
+        let addend = grid.input(inputs.addend, strides);
         let out = grid.output("result", strides);
         let args = op_args(r, p.args);
         out.store(|c| {

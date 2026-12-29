@@ -2,14 +2,35 @@
 
 use rten_gpu::TileOp;
 use rten_tile::{
-    BlockDim, Coord, Fields, Grid, IndexedInput, KernelBuilder, Output, Param, Recorder, Size,
-    Stored, Tile, params,
+    BlockDim, Coord, Fields, Grid, IndexedInput, InputSlot, KernelBuilder, Output, Param, Recorder,
+    Size, Slots, Stored, Tile, inputs, params,
 };
 
-use super::elementwise::{apply_unary, op_args};
+use super::elementwise::{UnaryInputs, apply_unary, op_args};
 use crate::elementwise::{N_ARGS, UnaryFn};
 use crate::kernels::{DEPTHWISE_TILE, PoolOp};
 use crate::params::WindowParams;
+
+inputs! {
+    /// Inputs of [`Col2Im`].
+    pub(crate) struct Col2ImInputs<T> {
+        pub a: T,
+        pub bias: Option<T>,
+    }
+
+    /// Inputs of [`DepthwiseConv`].
+    pub(crate) struct DepthwiseConvInputs<T> {
+        pub a: T,
+        pub weights: T,
+        pub bias: Option<T>,
+    }
+
+    /// Inputs of [`GridSample`].
+    pub(crate) struct GridSampleInputs<T> {
+        pub a: T,
+        pub coords: T,
+    }
+}
 
 params! {
     /// Parameters for [`DepthwiseConv`].
@@ -56,8 +77,13 @@ pub(super) fn image_dims([height, width]: ImageSize) -> [[Size; 2]; 2] {
 
 /// Declare the input of a kernel which loads the pixels of images. `image` is the dimension of the
 /// grid which contains the index of the image.
-fn image_input<'r>(grid: Grid<'r, 3>, image: Coord, size: ImageSize) -> IndexedInput<'r, f32, 2> {
-    grid.indexed_input("a", &[(image, size[0] * size[1])], image_dims(size))
+fn image_input<'r>(
+    slot: InputSlot,
+    grid: Grid<'r, 3>,
+    image: Coord,
+    size: ImageSize,
+) -> IndexedInput<'r, f32, 2> {
+    grid.indexed_input(slot, &[(image, size[0] * size[1])], image_dims(size))
 }
 
 /// Declare the output of a kernel which computes the pixels of images. The first two dimensions
@@ -96,9 +122,15 @@ pub(crate) struct Im2Col;
 
 impl TileOp for Im2Col {
     const NAME: &'static str = "im2col";
+    type Inputs = UnaryInputs;
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let in_size = [p.in_h, p.in_w].map(Size::from);
         let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
@@ -106,7 +138,7 @@ impl TileOp for Im2Col {
         let [rows, cols] = [kernel_h * kernel_w, out_h * out_w];
         let grid = k.grid([cols, rows, Size::LAUNCH]);
         let [col, row, image] = grid.coords();
-        let a = image_input(grid, image, in_size);
+        let a = image_input(inputs.a, grid, image, in_size);
         let out = grid.output("result", [1.into(), cols, rows * cols]);
 
         out.store(|_| {
@@ -128,9 +160,15 @@ pub(crate) struct Col2Im {
 
 impl TileOp for Col2Im {
     const NAME: &'static str = "col2im";
+    type Inputs = Col2ImInputs;
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [in_h, in_w] = [p.in_h, p.in_w].map(Size::from);
         let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
@@ -140,7 +178,7 @@ impl TileOp for Col2Im {
         let [x, y, channel, batch] = grid.coords();
         let kernel_stride = kernel_h * kernel_w * in_h * in_w;
         let a = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(channel, kernel_stride), (batch, kernel_stride * channels)],
             [
                 [kernel_h, kernel_w * in_h * in_w],
@@ -149,7 +187,7 @@ impl TileOp for Col2Im {
                 [in_w, 1.into()],
             ],
         );
-        let bias = grid.input("bias", [0, 0, 1, 0]);
+        let bias = grid.input(inputs.bias, [0, 0, 1, 0]);
         let out_len = out_h * out_w;
         let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
 
@@ -189,16 +227,22 @@ pub(crate) struct Pool {
 
 impl TileOp for Pool {
     const NAME: &'static str = "pool";
+    type Inputs = UnaryInputs;
     type Params = WindowParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let in_size = [p.in_h, p.in_w].map(Size::from);
         let out_size = [p.out_h, p.out_w].map(Size::from);
         let kernel_size = [p.kernel_h, p.kernel_w].map(Size::from);
         let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [out_x, out_y, image] = grid.coords();
-        let a = image_input(grid, image, in_size);
+        let a = image_input(inputs.a, grid, image, in_size);
         let out = image_output(grid, out_size);
 
         out.store(|_| {
@@ -249,9 +293,15 @@ pub(crate) struct DepthwiseConv {
 
 impl TileOp for DepthwiseConv {
     const NAME: &'static str = "conv_depthwise";
+    type Inputs = DepthwiseConvInputs;
     type Params = DepthwiseConvParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
         let [out_h, out_w] = [p.window.out_h, p.window.out_w].map(Size::from);
@@ -270,16 +320,16 @@ impl TileOp for DepthwiseConv {
         let in_len = in_size[0] * in_size[1];
         let [rows, cols] = image_dims(in_size);
         let a = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(batch, in_len * in_channels)],
             [[in_channels.into(), in_len], rows, cols],
         );
         let weights = grid.indexed_input(
-            "weights",
+            inputs.weights,
             &[(channel, kernel_h * kernel_w)],
             image_dims([kernel_h, kernel_w]),
         );
-        let bias = grid.input("bias", [0, 0, 1, 0]);
+        let bias = grid.input(inputs.bias, [0, 0, 1, 0]);
 
         let [tile_h, tile_w] = match self.tiled_kernel {
             Some(_) => DEPTHWISE_TILE,
@@ -373,15 +423,21 @@ pub(crate) struct ResizeLinear;
 
 impl TileOp for ResizeLinear {
     const NAME: &'static str = "resize_linear";
+    type Inputs = UnaryInputs;
     type Params = ResizeParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let in_size = [p.in_h, p.in_w].map(Size::from);
         let out_size = [p.out_h, p.out_w].map(Size::from);
         let grid = k.grid([out_size[1], out_size[0], Size::LAUNCH]);
         let [x, y, image] = grid.coords();
-        let a = image_input(grid, image, in_size);
+        let a = image_input(inputs.a, grid, image, in_size);
         let out = image_output(grid, out_size);
 
         out.store(|_| {
@@ -408,9 +464,15 @@ pub(crate) struct GridSample;
 
 impl TileOp for GridSample {
     const NAME: &'static str = "grid_sample";
+    type Inputs = GridSampleInputs;
     type Params = GridSampleParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let in_size = [p.in_h, p.in_w].map(Size::from);
         let [out_h, out_w] = [p.out_h, p.out_w].map(Size::from);
@@ -419,12 +481,12 @@ impl TileOp for GridSample {
         let [x, y, channel, batch] = grid.coords();
         let in_len = in_size[0] * in_size[1];
         let a = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(channel, in_len), (batch, in_len * channels)],
             image_dims(in_size),
         );
         let coords: IndexedInput<f32, 1> = grid.indexed_input(
-            "coords",
+            inputs.coords,
             &[(x, 2.into()), (y, out_w * 2), (batch, out_h * out_w * 2)],
             [[2.into(), 1.into()]],
         );

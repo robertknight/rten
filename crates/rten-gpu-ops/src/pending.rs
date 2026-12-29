@@ -8,7 +8,8 @@ use crate::kernels::binary_params;
 use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::tiles::{
-    Binary, DepthwiseConv, DepthwiseConvParams, ElementwiseParams, Softmax, SoftmaxParams,
+    Binary, BinaryInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams,
+    ElementwiseParams, Softmax, SoftmaxInputs, SoftmaxParams,
 };
 
 /// Matrices which are multiplied to compute scores in attention.
@@ -252,10 +253,13 @@ impl PendingOp {
                     params: *params,
                 };
                 matmul(enc, options, &score_op)?;
-                let bias = bias.as_ref().unwrap_or(out);
+                let inputs = SoftmaxInputs {
+                    a: out,
+                    bias: bias.as_ref(),
+                };
                 // Safety: Each group of threads reads elements of one row before it
                 // overwrites them.
-                unsafe { enc.dispatch_in_place(op, &[out, bias], out, softmax_params, *grid) }
+                unsafe { enc.dispatch_in_place(op, inputs, out, softmax_params, *grid) }
             }
             Computation::Attention {
                 q,
@@ -291,7 +295,7 @@ impl PendingOp {
                     op: *op,
                     activation: UnaryFn(activation),
                 };
-                enc.dispatch(&binary, &[a, b], out, &params, *grid)
+                enc.dispatch(&binary, BinaryInputs { a, b }, out, &params, *grid)
             }
             Computation::Conv {
                 input,
@@ -332,9 +336,12 @@ impl PendingOp {
                     window: *params,
                     args: activation.args(),
                 };
-                // Pass any tensor in place of the bias if there isn't one.
-                let bias = bias.as_ref().unwrap_or(input);
-                enc.dispatch(&kernel, &[input, weights, bias], out, &params, *grid)
+                let inputs = DepthwiseConvInputs {
+                    a: input,
+                    weights,
+                    bias: bias.as_ref(),
+                };
+                enc.dispatch(&kernel, inputs, out, &params, *grid)
             }
             Computation::MatMul {
                 a,
@@ -375,7 +382,15 @@ impl PendingOp {
                     activation: UnaryFn(activation),
                 };
                 // Safety: Each thread reads and then writes one element of the output.
-                unsafe { enc.dispatch_in_place(&add, &[out, mask], out, &params, grid) }
+                unsafe {
+                    enc.dispatch_in_place(
+                        &add,
+                        BinaryInputs { a: out, b: mask },
+                        out,
+                        &params,
+                        grid,
+                    )
+                }
             }
         }
     }

@@ -1,7 +1,17 @@
 //! Sorting.
 
 use rten_gpu::TileOp;
-use rten_tile::{Fields, IndexedInput, KernelBuilder, Size, Stored, params};
+use rten_tile::{Fields, IndexedInput, KernelBuilder, Size, Slots, Stored, inputs, params};
+
+inputs! {
+    /// Inputs of [`Sort`].
+    pub(crate) struct SortInputs<T> {
+        pub a: T,
+
+        /// The result of the previous step. This is not used by the first one.
+        pub indices: Option<T>,
+    }
+}
 
 params! {
     pub(crate) struct SortParams {
@@ -44,18 +54,24 @@ pub(crate) struct Sort {
 
 impl TileOp for Sort {
     const NAME: &'static str = "sort";
+    type Inputs = SortInputs;
     type Params = SortParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let row_len = p.row_len;
         let grid = k.grid([row_len.into(), Size::LAUNCH, 1.into()]);
         let [col, row, _] = grid.coords();
         let outer = [(row, row_len.into())];
         let dims = [[row_len.into(), 1.into()]];
-        let a: IndexedInput<f32, 1> = grid.indexed_input("a", &outer, dims);
-        let indices: Option<IndexedInput<i32, 1>> =
-            (self.step != SortStep::First).then(|| grid.indexed_input("indices", &outer, dims));
+        let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, dims);
+        let indices: Option<IndexedInput<i32, 1>> = (self.step != SortStep::First)
+            .then(|| grid.indexed_input(inputs.indices, &outer, dims));
         let out = grid.output("result", [Size::from(1), row_len.into(), 0.into()]);
 
         out.store(|_| {

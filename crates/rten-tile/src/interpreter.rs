@@ -1,5 +1,6 @@
 //! Checks the arguments of kernels, and runs them on the CPU for testing.
 
+use crate::inputs::InputValues;
 use crate::ir::{
     Access, Axis, BLOCK, BinaryOp, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads,
     LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op, ReduceOp, Split, StoreValue, Stride,
@@ -154,45 +155,36 @@ impl OutputData<'_> {
 
 /// Inputs and outputs of a kernel.
 pub struct Buffers<'a> {
-    inputs: Vec<(&'a str, InputData<'a>)>,
-    output: (&'a str, OutputData<'a>),
+    /// The data for each input that the kernel loads.
+    inputs: Vec<InputData<'a>>,
+    output: OutputData<'a>,
 }
 
 impl<'a> Buffers<'a> {
+    /// Create buffers for running `kernel`, which contain floats.
+    ///
+    /// Panics if an input that the kernel loads is missing.
     pub fn new(
-        inputs: impl IntoIterator<Item = (&'a str, &'a [f32])>,
-        output: (&'a str, &'a mut [f32]),
+        kernel: &Kernel,
+        inputs: impl InputValues<&'a [f32]>,
+        output: &'a mut [f32],
     ) -> Buffers<'a> {
-        let inputs = inputs.into_iter();
-        Buffers::with_types(
-            inputs.map(|(name, data)| (name, InputData::F32(data))),
-            (output.0, OutputData::F32(output.1)),
-        )
+        let inputs = kernel.bind_inputs(&inputs).map(InputData::F32).collect();
+        Buffers::from_args(inputs, OutputData::F32(output))
     }
 
-    /// Create buffers which can have different types.
+    /// Create buffers which can have different types. See [`new`](Self::new).
     pub fn with_types(
-        inputs: impl IntoIterator<Item = (&'a str, InputData<'a>)>,
-        output: (&'a str, OutputData<'a>),
+        kernel: &Kernel,
+        inputs: impl InputValues<InputData<'a>>,
+        output: OutputData<'a>,
     ) -> Buffers<'a> {
-        Buffers {
-            inputs: inputs.into_iter().collect(),
-            output,
-        }
+        Buffers::from_args(kernel.bind_inputs(&inputs).collect(), output)
     }
 
-    /// Add an input which contains integers.
-    pub fn with_ints(mut self, name: &'a str, data: &'a [i32]) -> Buffers<'a> {
-        self.inputs.push((name, InputData::I32(data)));
-        self
-    }
-
-    fn input(&self, name: &str) -> Result<InputData<'a>, String> {
-        self.inputs
-            .iter()
-            .find(|(input_name, _)| *input_name == name)
-            .map(|(_, data)| *data)
-            .ok_or_else(|| format!("missing input {name}"))
+    /// Create buffers from inputs returned by [`Kernel::bind_inputs`].
+    pub fn from_args(inputs: Vec<InputData<'a>>, output: OutputData<'a>) -> Buffers<'a> {
+        Buffers { inputs, output }
     }
 }
 
@@ -204,7 +196,7 @@ impl Kernel {
     /// arguments, and that elements of the output are only written once.
     ///
     /// `params` contains the bytes of the kernel's parameters. `buffer_lens` contains the number of
-    /// elements in each input, in the order they were declared, and the output.
+    /// elements in each input, in the order that the kernel's arguments have, and the output.
     pub fn check_launch(
         &self,
         params: &[u8],
@@ -246,16 +238,13 @@ impl Kernel {
             check_no_overlap(self.strided_dims(params, &self.output.access)?)?;
         }
         let mut buffer_lens = buffer_lens.into_iter();
-        for (index, buffer) in self.inputs.iter().chain([&self.output]).enumerate() {
+        for buffer in self.inputs.iter().chain([&self.output]) {
             let name = buffer.name;
             let available = buffer_lens
                 .next()
                 .ok_or_else(|| format!("missing buffer {name}"))?;
-            if index < self.inputs.len() && buffer.loads == Loads::None {
-                continue;
-            }
             // Kernels can use empty inputs if they check positions, but don't load anything.
-            if (index == self.inputs.len() || buffer.loads == Loads::Checked)
+            if buffer.loads != Some(Loads::Always)
                 && let Access::Indexed { .. } | Access::Block { .. } = &buffer.access
                 && (self.strided_dims(params, &buffer.access)?.iter()).any(|(size, _)| *size == 0)
             {
@@ -566,17 +555,17 @@ impl Kernel {
         lanes: usize,
     ) -> Result<(), String> {
         assert!((1..=MAX_LANES).contains(&lanes));
-        let inputs = (self.inputs.iter())
-            .map(|input| {
-                let data = buffers.input(input.name)?;
-                match (data, input.element) {
-                    (InputData::F32(_), ElementType::F32)
-                    | (InputData::I32(_), ElementType::I32) => Ok(data),
-                    _ => Err(format!("input {} has wrong type", input.name)),
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let output = &mut buffers.output.1;
+        let inputs = buffers.inputs.clone();
+        if inputs.len() != self.inputs.len() {
+            return Err("wrong number of inputs".to_string());
+        }
+        for (data, input) in inputs.iter().zip(&self.inputs) {
+            match (data, input.element) {
+                (InputData::F32(_), ElementType::F32) | (InputData::I32(_), ElementType::I32) => {}
+                _ => return Err(format!("input {} has wrong type", input.name)),
+            }
+        }
+        let output = &mut buffers.output;
         match (&output, self.output.element) {
             (OutputData::F32(_), ElementType::F32) | (OutputData::I32(_), ElementType::I32) => {}
             _ => return Err(format!("output {} has wrong type", self.output.name)),
@@ -1112,19 +1101,25 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Buffers, InputData, LaunchGrid, OutputData};
-    use crate::{Kernel, Params, Size, params};
+    use crate::{Kernel, Params, Size, inputs, params};
+
+    inputs! {
+        struct TestInputs<T> {
+            a: T,
+        }
+    }
 
     #[test]
     fn test_int_output() {
-        let kernel = Kernel::record::<[u32; 0]>(|k, _| {
+        let kernel = Kernel::record::<TestInputs, [u32; 0]>(|k, inputs, _| {
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-            let a = grid.input("a", [1, 0, 0]);
+            let a = grid.input(inputs.a, [1, 0, 0]);
             let out = grid.output("result", [1, 0, 0]);
             out.store(|c| a.load(c).gt(0.0).select(1, -1))
         });
         let run = |output: OutputData| {
-            let inputs = [("a", InputData::F32(&[1., -2., 3.]))];
-            let mut buffers = Buffers::with_types(inputs, ("result", output));
+            let a = InputData::F32(&[1., -2., 3.]);
+            let mut buffers = Buffers::with_types(&kernel, TestInputs { a }, output);
             let grid = LaunchGrid::Elements([3, 1, 1]);
             kernel.run(&[], &mut buffers, grid, 2)
         };
@@ -1210,9 +1205,9 @@ mod tests {
             },
             valid,
         ];
-        let kernel = Kernel::record::<GridParams>(|k, p| {
+        let kernel = Kernel::record::<TestInputs, GridParams>(|k, inputs, p| {
             let grid = k.grid(p.shape);
-            let a = grid.input::<f32>("a", p.a_strides);
+            let a = grid.input::<f32>(inputs.a, p.a_strides);
             let out = grid.output("result", p.out_strides);
             out.store(|c| a.load(c))
         });

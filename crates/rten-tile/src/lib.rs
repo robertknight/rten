@@ -12,7 +12,13 @@
 //! # Example
 //!
 //! ```
-//! use rten_tile::{Buffers, Kernel, LaunchGrid, Params, params};
+//! use rten_tile::{Buffers, Kernel, LaunchGrid, Params, inputs, params};
+//!
+//! inputs! {
+//!     struct NormalizeInputs<T> {
+//!         a: T,
+//!     }
+//! }
 //!
 //! params! {
 //!     struct NormalizeParams {
@@ -21,9 +27,9 @@
 //! }
 //!
 //! // Divide each row by its sum.
-//! let kernel = Kernel::record::<NormalizeParams>(|k, p| {
+//! let kernel = Kernel::record::<NormalizeInputs, NormalizeParams>(|k, inputs, p| {
 //!     let rows = k.rows(p.row_len);
-//!     let a = rows.input("a");
+//!     let a = rows.input(inputs.a);
 //!     let out = rows.output("result");
 //!
 //!     let sum = rows.sum(|c| a.load(c));
@@ -32,7 +38,8 @@
 //!
 //! let params = NormalizeParams { row_len: 4 };
 //! let mut out = [0.; 8];
-//! let mut buffers = Buffers::new([("a", &[1., 2., 3., 4., 1., 1., 1., 1.][..])], ("result", &mut out));
+//! let inputs = NormalizeInputs { a: &[1., 2., 3., 4., 1., 1., 1., 1.][..] };
+//! let mut buffers = Buffers::new(&kernel, inputs, &mut out);
 //! kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 32 /* lanes */).unwrap();
 //! assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
 //! ```
@@ -79,6 +86,7 @@
 //!   are in different positions. The caller must check for this.
 
 mod indexed;
+mod inputs;
 mod interpreter;
 mod ir;
 mod matrix;
@@ -89,6 +97,7 @@ mod source;
 mod spirv;
 
 pub use indexed::{BlockOutput, IndexedInput};
+pub use inputs::{InputSlot, InputValues, Inputs, NoInputs, Slots};
 pub use interpreter::{Buffers, InputData, LaunchGrid, OutputData};
 pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Stride};
 pub use matrix::{

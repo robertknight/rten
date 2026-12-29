@@ -14,30 +14,39 @@ mod winograd;
 
 pub(crate) use convert::{Compare, Convert, Logical};
 pub(crate) use elementwise::{
-    BatchNorm, BatchNormParams, Binary, ElementwiseParams, Fill, FillParams, Gather, GatherParams,
-    Select, SelectParams, Unary,
+    BatchNorm, BatchNormInputs, BatchNormParams, Binary, BinaryInputs, ElementwiseParams, Fill,
+    FillParams, Gather, GatherInputs, GatherParams, Select, SelectInputs, SelectParams, Unary,
+    UnaryInputs,
 };
 pub(crate) use images::{
-    Col2Im, DepthwiseConv, DepthwiseConvParams, GridSample, GridSampleParams, Im2Col, Pool,
-    ResizeLinear, ResizeParams,
+    Col2Im, Col2ImInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams, GridSample,
+    GridSampleInputs, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
 };
 pub(crate) use matmul::{
-    BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileConvParams, TileMatMul,
-    TileMatMulParams, TileSize, TiledAttention, TiledConv, TiledMatMul,
+    AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,
+    OutputOps, TileConvParams, TileMatMul, TileMatMulParams, TileSize, TiledAttention, TiledConv,
+    TiledMatMul,
 };
 pub(crate) use positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, OneHot,
-    OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceParams, RotaryEmbedding,
-    RotaryEmbeddingParams, Triangle, WindowSum, WindowSumParams,
+    OneHotInputs, OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceInputs,
+    ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams, Triangle,
+    WindowSum, WindowSumParams,
 };
-pub(crate) use recurrent::{GRU_GATES, GruStep, LSTM_GATES, LstmStep, RecurrentParams};
+pub(crate) use recurrent::{
+    GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,
+};
 pub(crate) use rows::{
-    ArgMax, LayerNorm, LayerNormParams, LpNorm, Reduce, ReduceParams, Softmax, SoftmaxParams,
+    ArgMax, LayerNorm, LayerNormInputs, LayerNormParams, LpNorm, Reduce, ReduceParams, Softmax,
+    SoftmaxInputs, SoftmaxParams,
 };
-pub(crate) use sort::{Sort, SortParams, SortStep};
+pub(crate) use sort::{Sort, SortInputs, SortParams, SortStep};
 #[cfg(test)]
 pub(crate) use variants::tile_kernel_variants;
-pub(crate) use winograd::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
+pub(crate) use winograd::{
+    WinogradInput, WinogradInputInputs, WinogradOutput, WinogradOutputInputs, WinogradParams,
+    WinogradWeights, WinogradWeightsInputs,
+};
 
 /// Return all combinations of values for some flags.
 #[cfg(test)]

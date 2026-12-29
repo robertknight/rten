@@ -13,7 +13,10 @@ use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::kernels::to_u32;
 use crate::matmul::{MatMul, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::{WinogradInput, WinogradOutput, WinogradParams, WinogradWeights};
+use crate::tiles::{
+    WinogradInput, WinogradInputInputs, WinogradOutput, WinogradOutputInputs, WinogradParams,
+    WinogradWeights, WinogradWeightsInputs,
+};
 
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;
@@ -109,16 +112,21 @@ pub(crate) fn conv_winograd(
         args: op.activation.args(),
     };
     let grid = Grid::Elements([in_channels, out_channels, 1]);
-    enc.dispatch(&WinogradWeights, &[op.weights], weights, &params, grid)?;
+    enc.dispatch(
+        &WinogradWeights,
+        WinogradWeightsInputs {
+            weights: op.weights,
+        },
+        weights,
+        &params,
+        grid,
+    )?;
 
     let transform_output = WinogradOutput {
         has_bias: op.bias.is_some(),
         has_addend: op.addend.is_some(),
         activation: UnaryFn(op.activation),
     };
-    // Pass any tensor in place of the bias and addend if they are not used.
-    let bias = op.bias.unwrap_or(op.input);
-    let addend = op.addend.unwrap_or(op.input);
     for first_tile in (0..total_tiles).step_by(chunk_tiles) {
         let n_tiles = chunk_tiles.min(total_tiles - first_tile);
         params.first_tile = first_tile as u32;
@@ -144,10 +152,20 @@ pub(crate) fn conv_winograd(
         };
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
-        enc.dispatch(&WinogradInput, &[op.input], input, &params, input_grid)?;
+        enc.dispatch(
+            &WinogradInput,
+            WinogradInputInputs { image: op.input },
+            input,
+            &params,
+            input_grid,
+        )?;
         matmul(enc, options, &product)?;
-        let inputs = [products, bias, addend];
-        enc.dispatch(&transform_output, &inputs, op.out, &params, output_grid)?;
+        let inputs = WinogradOutputInputs {
+            products,
+            bias: op.bias,
+            addend: op.addend,
+        };
+        enc.dispatch(&transform_output, inputs, op.out, &params, output_grid)?;
     }
     Ok(())
 }

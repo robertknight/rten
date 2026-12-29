@@ -3,11 +3,30 @@
 //! See [`crate::winograd`].
 
 use rten_gpu::TileOp;
-use rten_tile::{BlockDim, Fields, KernelBuilder, Size, Stored, Tile, params};
+use rten_tile::{BlockDim, Fields, KernelBuilder, Size, Slots, Stored, Tile, inputs, params};
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;
 use crate::elementwise::{N_ARGS, UnaryFn};
+
+inputs! {
+    /// Input of [`WinogradWeights`].
+    pub(crate) struct WinogradWeightsInputs<T> {
+        pub weights: T,
+    }
+
+    /// Input of [`WinogradInput`].
+    pub(crate) struct WinogradInputInputs<T> {
+        pub image: T,
+    }
+
+    /// Inputs of [`WinogradOutput`].
+    pub(crate) struct WinogradOutputInputs<T> {
+        pub products: T,
+        pub bias: Option<T>,
+        pub addend: Option<T>,
+    }
+}
 
 params! {
     /// Parameters for the steps of a Winograd convolution.
@@ -94,15 +113,21 @@ pub(crate) struct WinogradWeights;
 
 impl TileOp for WinogradWeights {
     const NAME: &'static str = "winograd_weights";
+    type Inputs = WinogradWeightsInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [in_channels, out_channels] = [p.in_channels, p.out_channels];
         let grid = k.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
         let [in_channel, out_channel, _] = grid.coords();
         let weights = grid.indexed_input(
-            "weights",
+            inputs.weights,
             &[(in_channel, 9.into()), (out_channel, in_channels * 9)],
             image_dims([3.into(), 3.into()]),
         );
@@ -137,9 +162,15 @@ pub(crate) struct WinogradInput;
 
 impl TileOp for WinogradInput {
     const NAME: &'static str = "winograd_input";
+    type Inputs = WinogradInputInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             p.in_channels,
@@ -154,7 +185,7 @@ impl TileOp for WinogradInput {
         let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
         let image_len = height * width;
         let image = grid.indexed_input(
-            "image",
+            inputs.image,
             &[(channel, image_len), (batch, image_len * channels)],
             image_dims([height.into(), width.into()]),
         );
@@ -185,9 +216,15 @@ pub(crate) struct WinogradOutput {
 
 impl TileOp for WinogradOutput {
     const NAME: &'static str = "winograd_output";
+    type Inputs = WinogradOutputInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
             p.out_channels,
@@ -202,16 +239,19 @@ impl TileOp for WinogradOutput {
         let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
         let matrix_len = channels * n_tiles;
         let products = grid.indexed_input(
-            "products",
+            inputs.products,
             &[(tile, 1.into()), (channel, n_tiles.into())],
             image_dims([SIZE as u32, SIZE as u32].map(|size| size.into()))
                 .map(|[size, stride]| [size, stride * matrix_len]),
         );
-        let bias = grid.input("bias", [0, 1, 0]);
+        let bias = grid.input(inputs.bias, [0, 1, 0]);
         let image_len = height * width;
         let image = [(channel, image_len), (batch, image_len * channels)];
-        let addend =
-            grid.indexed_input("addend", &image, image_dims([height.into(), width.into()]));
+        let addend = grid.indexed_input(
+            inputs.addend,
+            &image,
+            image_dims([height.into(), width.into()]),
+        );
         let tile_size = OUT_SIZE as u32;
         let out = grid.block_output(
             "result",

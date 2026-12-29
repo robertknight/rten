@@ -1,11 +1,29 @@
 //! Operations on rows.
 
 use rten_gpu::TileOp;
-use rten_tile::{Chunk, Fields, Input, InputValue, KernelBuilder, Stored, Tile, params};
+use rten_tile::{
+    Chunk, Fields, Input, InputValue, KernelBuilder, Slots, Stored, Tile, inputs, params,
+};
 
 #[cfg(test)]
 use super::all_flags;
+use super::elementwise::UnaryInputs;
 use crate::kernels::{MAX_DIMS, ReduceOp};
+
+inputs! {
+    /// Inputs of [`Softmax`].
+    pub(crate) struct SoftmaxInputs<T> {
+        pub a: T,
+        pub bias: Option<T>,
+    }
+
+    /// Inputs of [`LayerNorm`].
+    pub(crate) struct LayerNormInputs<T> {
+        pub a: T,
+        pub scale: Option<T>,
+        pub bias: Option<T>,
+    }
+}
 
 params! {
     pub(crate) struct ReduceParams {
@@ -38,13 +56,19 @@ pub(crate) struct Reduce {
 
 impl TileOp for Reduce {
     const NAME: &'static str = "reduce";
+    type Inputs = UnaryInputs;
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let row_len = p.row_len;
         let rows = k.rows(row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output_value("result");
 
         let sum = || rows.sum(|c| a.load(c));
@@ -86,11 +110,17 @@ impl TileOp for ArgMax {
     const NAME: &'static str = "arg_max";
     const SPLIT_ROWS: bool = true;
 
+    type Inputs = UnaryInputs;
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output_value("result");
 
         // The minimum is the maximum after negating values. The highest value is at least
@@ -115,11 +145,17 @@ pub(crate) struct LpNorm {
 
 impl TileOp for LpNorm {
     const NAME: &'static str = "lp_norm";
+    type Inputs = UnaryInputs;
     type Params = ReduceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output("result");
         let norm = if self.l1 {
             rows.sum(|c| a.load(c).abs())
@@ -181,19 +217,25 @@ impl LayerNorm {
 
 impl TileOp for LayerNorm {
     const NAME: &'static str = "layer_norm";
+    type Inputs = LayerNormInputs;
     type Params = LayerNormParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let row_len = p.row_len;
         let rows = k.rows(row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
 
-        let [scale, bias] = ["scale", "bias"].map(|name| {
+        let [scale, bias] = [inputs.scale, inputs.bias].map(|slot| {
             if self.is_instance_norm {
-                Weights::Channels(rows.repeated_input_values(name, p.channels))
+                Weights::Channels(rows.repeated_input_values(slot, p.channels))
             } else {
-                Weights::Elements(rows.shared_input(name))
+                Weights::Elements(rows.shared_input(slot))
             }
         });
         let out = rows.output("result");
@@ -251,13 +293,19 @@ impl TileOp for Softmax {
     const NAME: &'static str = "softmax";
     const SPLIT_ROWS: bool = true;
 
+    type Inputs = SoftmaxInputs;
     type Params = SoftmaxParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let bias = rows.strided_input::<{ MAX_DIMS - 1 }>(
-            "bias",
+            inputs.bias,
             p.outer_shape,
             p.bias_outer_strides,
             p.bias_stride,
@@ -292,7 +340,10 @@ mod tests {
     use rten_gpu::TileOp;
     use rten_tile::{Buffers, InputData, Kernel, LaunchGrid, OutputData, Params};
 
-    use super::{ArgMax, LayerNorm, LayerNormParams, Reduce, ReduceParams, Softmax, SoftmaxParams};
+    use super::{
+        ArgMax, LayerNorm, LayerNormInputs, LayerNormParams, Reduce, ReduceParams, Softmax,
+        SoftmaxInputs, SoftmaxParams, UnaryInputs,
+    };
     use crate::kernels::ReduceOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
@@ -344,12 +395,17 @@ mod tests {
             bias_outer_strides: [0, row_len as u32, 0, 0],
         };
         for op in Softmax::all() {
-            let kernel = Kernel::record::<SoftmaxParams>(|k, p| op.record(k, p));
+            let kernel = Kernel::record::<SoftmaxInputs, SoftmaxParams>(|k, inputs, p| {
+                op.record(k, inputs, p)
+            });
             let expected = reference(&op, &a, &expanded_bias, row_len);
             for lanes in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
-                let mut buffers =
-                    Buffers::new([("a", &a[..]), ("bias", &bias)], ("result", &mut result));
+                let inputs = SoftmaxInputs {
+                    a: &a[..],
+                    bias: op.has_bias.then_some(&bias[..]),
+                };
+                let mut buffers = Buffers::new(&kernel, inputs, &mut result);
                 kernel
                     .run(
                         params.as_bytes(),
@@ -378,9 +434,11 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record::<ReduceParams>(|k, p| Reduce { op }.record(k, p));
+            let kernel = Kernel::record::<UnaryInputs, ReduceParams>(|k, inputs, p| {
+                Reduce { op }.record(k, inputs, p)
+            });
             let mut result = [0.; 2];
-            let mut buffers = Buffers::new([("a", &a[..])], ("result", &mut result));
+            let mut buffers = Buffers::new(&kernel, UnaryInputs { a: &a[..] }, &mut result);
             let params = ReduceParams { row_len: 4 };
             kernel
                 .run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 3)
@@ -397,12 +455,17 @@ mod tests {
             [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
             [NEG_INF; 5],
         ];
-        let kernel = Kernel::record::<ReduceParams>(|k, p| ArgMax { min: false }.record(k, p));
+        let kernel = Kernel::record::<UnaryInputs, ReduceParams>(|k, inputs, p| {
+            ArgMax { min: false }.record(k, inputs, p)
+        });
         for lanes in [1, 2, 32] {
             let mut result = [-1; 4];
             let mut buffers = Buffers::with_types(
-                [("a", InputData::F32(a.as_flattened()))],
-                ("result", OutputData::I32(&mut result)),
+                &kernel,
+                UnaryInputs {
+                    a: InputData::F32(a.as_flattened()),
+                },
+                OutputData::I32(&mut result),
             );
             let params = ReduceParams { row_len: 5 };
             kernel
@@ -444,7 +507,9 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record::<LayerNormParams>(|k, p| op.record(k, p));
+            let kernel = Kernel::record::<LayerNormInputs, LayerNormParams>(|k, inputs, p| {
+                op.record(k, inputs, p)
+            });
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -452,12 +517,12 @@ mod tests {
             };
             let run = |param_len| {
                 let mut result = vec![0.; a.len()];
-                let inputs = [
-                    ("a", &a[..]),
-                    ("scale", &scale[..param_len]),
-                    ("bias", &bias[..param_len]),
-                ];
-                let mut buffers = Buffers::new(inputs, ("result", &mut result));
+                let inputs = LayerNormInputs {
+                    a: &a[..],
+                    scale: Some(&scale[..param_len]),
+                    bias: Some(&bias[..param_len]),
+                };
+                let mut buffers = Buffers::new(&kernel, inputs, &mut result);
                 kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(n_rows), 4)?;
                 Ok::<_, String>(result)
             };
@@ -530,7 +595,8 @@ mod tests {
             flush_nans: false,
             log: false,
         };
-        let kernel = Kernel::record::<SoftmaxParams>(|k, p| op.record(k, p));
+        let kernel =
+            Kernel::record::<SoftmaxInputs, SoftmaxParams>(|k, inputs, p| op.record(k, inputs, p));
         for case in cases {
             let params = SoftmaxParams {
                 row_len: case.row_len,
@@ -539,8 +605,11 @@ mod tests {
                 bias_outer_strides: [0; 4],
             };
             let mut result = [0.; 10];
-            let inputs = [("a", &[1.; 10][..]), ("bias", &[1.; 5])];
-            let mut buffers = Buffers::new(inputs, ("result", &mut result));
+            let inputs = SoftmaxInputs {
+                a: &[1.; 10][..],
+                bias: Some(&[1.; 5]),
+            };
+            let mut buffers = Buffers::new(&kernel, inputs, &mut result);
             let err = kernel
                 .run(
                     params.as_bytes(),

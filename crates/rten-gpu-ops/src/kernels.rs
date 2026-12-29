@@ -1,6 +1,7 @@
 //! Methods of [`OpEncoder`] which record operations.
 
 use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, TileOp, checked_len};
+use rten_tile::NoInputs;
 
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::matmul::Bias;
@@ -8,10 +9,11 @@ use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 use crate::tiles::{
-    ArgMax, BatchNorm, BatchNormParams, Col2Im, Compare, Convert, ElementwiseParams, Fill,
-    FillParams, Gather, GatherParams, GridSample, GridSampleParams, LayerNorm, LayerNormParams,
-    Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectParams,
-    Softmax, SoftmaxParams, Unary,
+    ArgMax, BatchNorm, BatchNormInputs, BatchNormParams, BinaryInputs, Col2Im, Col2ImInputs,
+    Compare, Convert, ElementwiseParams, Fill, FillParams, Gather, GatherInputs, GatherParams,
+    GridSample, GridSampleInputs, GridSampleParams, LayerNorm, LayerNormInputs, LayerNormParams,
+    Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectInputs,
+    SelectParams, Softmax, SoftmaxInputs, SoftmaxParams, Unary, UnaryInputs,
 };
 
 /// Maximum number of dimensions in elementwise operations.
@@ -364,7 +366,7 @@ impl OpEncoder<'_> {
         };
         self.dispatch(
             &Unary { op: UnaryFn(op) },
-            &[a],
+            UnaryInputs { a },
             out,
             &params,
             elementwise_grid(&shape),
@@ -432,7 +434,7 @@ impl OpEncoder<'_> {
     fn convert(&mut self, op: Convert, a: &Tensor) -> Result<Tensor, GpuError> {
         let out = self.alloc_with_type(op.output_type(), a.shape())?;
         let (params, grid) = binary_params(&out, a, a)?;
-        self.dispatch(&op, &[a], &out, &params, grid)?;
+        self.dispatch(&op, UnaryInputs { a }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -483,7 +485,7 @@ impl OpEncoder<'_> {
     }
 
     /// Apply an operation which returns integers to pairs of elements.
-    fn binary_int<K: TileOp<Params = ElementwiseParams>>(
+    fn binary_int<K: TileOp<Inputs = BinaryInputs, Params = ElementwiseParams>>(
         &mut self,
         op: &K,
         a: &Tensor,
@@ -492,7 +494,7 @@ impl OpEncoder<'_> {
         let out_shape = broadcast_shapes(a.shape(), b.shape())?;
         let out = self.alloc_with_type(DataType::Int32, &out_shape)?;
         let (params, grid) = binary_params(&out, a, b)?;
-        self.dispatch(op, &[a, b], &out, &params, grid)?;
+        self.dispatch(op, BinaryInputs { a, b }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -519,7 +521,7 @@ impl OpEncoder<'_> {
             out_strides,
         };
         let grid = elementwise_grid(&shape);
-        self.dispatch(&Select, &[cond, a, b], &out, &params, grid)?;
+        self.dispatch(&Select, SelectInputs { cond, a, b }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -558,7 +560,7 @@ impl OpEncoder<'_> {
         let out = self.alloc(shape)?;
         self.dispatch(
             &Fill,
-            &[],
+            NoInputs,
             &out,
             &FillParams { value },
             Grid::Elements([out.len(), 1, 1]),
@@ -649,7 +651,16 @@ impl OpEncoder<'_> {
             axis_size: to_u32(size)?,
         };
         let grid = Grid::Elements([entry_len, indices.len(), outer_shape.iter().product()]);
-        self.dispatch(&Gather, &[&a, &indices], &out, &params, grid)?;
+        self.dispatch(
+            &Gather,
+            GatherInputs {
+                a: &a,
+                indices: &indices,
+            },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -756,7 +767,7 @@ impl OpEncoder<'_> {
         let (params, grid) = softmax_params(a, bias)?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(&op, &[&a, bias.unwrap_or(&a)], &out, &params, grid)?;
+        self.dispatch(&op, SoftmaxInputs { a: &a, bias }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -849,8 +860,14 @@ impl OpEncoder<'_> {
             epsilon,
         };
         let grid = Grid::Elements([channel_len, channels, batch]);
-        let inputs = [&a, &scale, &bias, &mean, &variance];
-        self.dispatch(&BatchNorm, &inputs, &out, &params, grid)?;
+        let inputs = BatchNormInputs {
+            a: &a,
+            scale: &scale,
+            bias: &bias,
+            mean: &mean,
+            variance: &variance,
+        };
+        self.dispatch(&BatchNorm, inputs, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -862,7 +879,7 @@ impl OpEncoder<'_> {
         let (params, grid) = reduce_params(outer_shape, last_dim[0])?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(&LpNorm { l1 }, &[&a], &out, &params, grid)?;
+        self.dispatch(&LpNorm { l1 }, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -891,7 +908,7 @@ impl OpEncoder<'_> {
         };
         self.dispatch(
             &op,
-            &[&a, scale.unwrap_or(&a), bias.unwrap_or(&a)],
+            LayerNormInputs { a: &a, scale, bias },
             &out,
             &params,
             Grid::Rows {
@@ -914,7 +931,7 @@ impl OpEncoder<'_> {
         let (outer_shape, reduced_shape) = split_last_dims(a.shape(), n_dims)?;
         let out = self.alloc(outer_shape)?;
         let (params, grid) = reduce_params(outer_shape, reduced_shape.iter().product())?;
-        self.dispatch(&Reduce { op }, &[&a], &out, &params, grid)?;
+        self.dispatch(&Reduce { op }, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -936,7 +953,7 @@ impl OpEncoder<'_> {
         }
         let out = self.alloc_with_type(DataType::Int32, outer_shape)?;
         let (params, grid) = reduce_params(outer_shape, row_len)?;
-        self.dispatch(&ArgMax { min }, &[&a], &out, &params, grid)?;
+        self.dispatch(&ArgMax { min }, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -1258,8 +1275,10 @@ impl OpEncoder<'_> {
             &Col2Im {
                 has_bias: bias.is_some(),
             },
-            // Pass any tensor in place of the bias if there isn't one.
-            &[&columns, bias.as_ref().unwrap_or(&columns)],
+            Col2ImInputs {
+                a: &columns,
+                bias: bias.as_ref(),
+            },
             &out,
             &params,
             Grid::Elements([out_w, out_h, batch * out_channels]),
@@ -1286,7 +1305,7 @@ impl OpEncoder<'_> {
         let out = self.alloc(&[batch, channels, out_h, out_w])?;
         let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(&Pool { op }, &[&a], &out, &params, grid)?;
+        self.dispatch(&Pool { op }, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 
@@ -1327,7 +1346,16 @@ impl OpEncoder<'_> {
             offset: if align_corners { 0. } else { -0.5 },
         };
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(&GridSample, &[&a, &coords], &out, &params, grid)?;
+        self.dispatch(
+            &GridSample,
+            GridSampleInputs {
+                a: &a,
+                coords: &coords,
+            },
+            &out,
+            &params,
+            grid,
+        )?;
         Ok(out)
     }
 
@@ -1361,7 +1389,7 @@ impl OpEncoder<'_> {
             offset_x: x.offset,
         };
         let grid = Grid::Elements([x.out_size, y.out_size, batch * channels]);
-        self.dispatch(&ResizeLinear, &[&a], &out, &params, grid)?;
+        self.dispatch(&ResizeLinear, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 }

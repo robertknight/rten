@@ -32,8 +32,8 @@ impl Kernel {
     ///
     /// The shader uses:
     ///
-    /// - Storage buffers in descriptor set 0. The bindings are the kernel's inputs in the order they
-    ///   were declared, followed by the output. The device must have enabled robust buffer access.
+    /// - Storage buffers in descriptor set 0. The bindings are the inputs that the kernel loads in
+    ///   the order they were declared, followed by the output. The device must have enabled robust buffer access.
     /// - An array of push constants with 4-byte elements. This contains the index of the first
     ///   element to use in each buffer, the size of the launch in 3 dimensions, and then the
     ///   parameters. If the kernel processes rows, the first dimension is the number of rows.
@@ -578,7 +578,20 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Fields, Kernel, KernelBuilder, MatrixLayout, Stored, Stride, params};
+    use crate::{
+        Fields, Kernel, KernelBuilder, MatrixLayout, Slots, Stored, Stride, inputs, params,
+    };
+
+    inputs! {
+        struct ScaleInputs<T> {
+            a: T,
+        }
+
+        struct MatMulInputs<T> {
+            a: T,
+            b: T,
+        }
+    }
 
     params! {
         struct ScaleParams {
@@ -593,20 +606,29 @@ mod tests {
         }
     }
 
-    fn scale_rows(k: KernelBuilder<'_>, p: Fields<ScaleParams>) -> Stored<'_> {
+    fn scale_rows(
+        k: KernelBuilder<'_>,
+        inputs: Slots<ScaleInputs>,
+        p: Fields<ScaleParams>,
+    ) -> Stored<'_> {
         let r = k.recorder();
         let rows = k.rows(p.row_len);
         let scale = r.param(p.scale);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output("result");
         out.store(|c| a.load(c) * scale)
     }
 
-    fn matmul(k: KernelBuilder<'_>, p: Fields<MatMulParams>, layout: MatrixLayout) -> Stored<'_> {
+    fn matmul(
+        k: KernelBuilder<'_>,
+        inputs: Slots<MatMulInputs>,
+        p: Fields<MatMulParams>,
+        layout: MatrixLayout,
+    ) -> Stored<'_> {
         let [rows, cols, depth] = [p.rows, p.cols, p.depth];
         let grid = k.matrices([rows, cols], [], layout);
-        let a = grid.left_input("a", depth, [depth, cols].map(Stride::Param), []);
-        let b = grid.right_input("b", depth, [cols, depth].map(Stride::Param), []);
+        let a = grid.left_input(inputs.a, depth, [depth, cols].map(Stride::Param), []);
+        let b = grid.right_input(inputs.b, depth, [cols, depth].map(Stride::Param), []);
         let out = grid.output("result");
         let product = grid.depth_steps(depth, 8).sum(|step| {
             step.pack_left(|c| a.load(c))
@@ -633,7 +655,7 @@ mod tests {
         const OP_CAPABILITY: u32 = 17;
         const OP_FUNCTION_END: u32 = 56;
 
-        let kernel = Kernel::record::<ScaleParams>(scale_rows);
+        let kernel = Kernel::record::<ScaleInputs, ScaleParams>(scale_rows);
         let code = kernel.write_spirv().unwrap();
         assert_eq!(code[..2], [0x0723_0203, 0x0001_0600]);
         let opcodes = opcodes(&code);
@@ -669,7 +691,9 @@ mod tests {
             is_supported,
         } in cases
         {
-            let kernel = Kernel::record::<MatMulParams>(|k, p| matmul(k, p, layout));
+            let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
+                matmul(k, inputs, p, layout)
+            });
             let result = kernel.write_spirv();
             assert_eq!(result.is_ok(), is_supported, "{layout:?}: {result:?}");
         }

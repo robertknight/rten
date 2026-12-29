@@ -2,10 +2,27 @@
 
 use rten_gpu::TileOp;
 use rten_tile::{
-    Coord, Fields, Grid, IndexedInput, KernelBuilder, Recorder, Size, Stored, Tile, params,
+    Coord, Fields, Grid, IndexedInput, InputSlot, KernelBuilder, Recorder, Size, Slots, Stored,
+    Tile, inputs, params,
 };
 
 use super::elementwise::sigmoid;
+
+inputs! {
+    /// Inputs of [`GruStep`].
+    pub(crate) struct GruInputs<T> {
+        pub from_input: T,
+        pub from_state: T,
+        pub state: T,
+    }
+
+    /// Inputs of [`LstmStep`].
+    pub(crate) struct LstmInputs<T> {
+        pub from_input: T,
+        pub from_state: T,
+        pub cell: T,
+    }
+}
 
 params! {
     /// Parameters for one time step of a recurrent operation.
@@ -47,6 +64,7 @@ impl<'r> Gates<'r> {
     /// Each row of these inputs contains the values for all gates.
     fn new(
         r: &'r Recorder,
+        [from_input, from_state]: [InputSlot; 2],
         p: Fields<RecurrentParams>,
         grid: Grid<'r, 3>,
         n_gates: u32,
@@ -61,12 +79,12 @@ impl<'r> Gates<'r> {
         let row_len = size * n_gates;
         let gates = [n_gates.into(), size.into()];
         let from_input = grid.indexed_input(
-            "from_input",
+            from_input,
             &[(unit, 1.into()), (direction, n_rows * row_len)],
             [[n_rows, row_len], gates],
         );
         let from_state = grid.indexed_input(
-            "from_state",
+            from_state,
             &[
                 (unit, 1.into()),
                 (item, row_len),
@@ -152,13 +170,26 @@ pub(crate) struct GruStep {
 
 impl TileOp for GruStep {
     const NAME: &'static str = "gru_step";
+    type Inputs = GruInputs;
     type Params = RecurrentParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let (grid, strides) = state_grid(k, p);
-        let gates = Gates::new(r, p, grid, GRU_GATES, self.has_bias);
-        let state = grid.input("state", strides);
+        let gates = Gates::new(
+            r,
+            [inputs.from_input, inputs.from_state],
+            p,
+            grid,
+            GRU_GATES,
+            self.has_bias,
+        );
+        let state = grid.input(inputs.state, strides);
         let out = grid.output("result", strides);
 
         out.store(|c| {
@@ -188,9 +219,15 @@ pub(crate) struct LstmStep {
 
 impl TileOp for LstmStep {
     const NAME: &'static str = "lstm_step";
+    type Inputs = LstmInputs;
     type Params = RecurrentParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         const INPUT: u32 = 0;
         const OUTPUT: u32 = 1;
@@ -198,8 +235,15 @@ impl TileOp for LstmStep {
         const CELL: u32 = 3;
 
         let (grid, strides) = state_grid(k, p);
-        let gates = Gates::new(r, p, grid, LSTM_GATES, self.has_bias);
-        let cell = grid.input("cell", strides);
+        let gates = Gates::new(
+            r,
+            [inputs.from_input, inputs.from_state],
+            p,
+            grid,
+            LSTM_GATES,
+            self.has_bias,
+        );
+        let cell = grid.input(inputs.cell, strides);
         let out = grid.output("result", strides);
 
         out.store(|c| {

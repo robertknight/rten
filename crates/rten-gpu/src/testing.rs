@@ -5,7 +5,7 @@
 
 use std::mem::MaybeUninit;
 
-use rten_tile::{Fields, KernelBuilder, Size, Stored, params};
+use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
 
 use crate::{BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, Tensor, TileOp};
 
@@ -44,6 +44,17 @@ macro_rules! device_tests {
 mod cpu;
 pub use cpu::CpuDevice;
 
+inputs! {
+    struct UnaryInputs<T> {
+        a: T,
+    }
+
+    struct BinaryInputs<T> {
+        a: T,
+        b: T,
+    }
+}
+
 params! {
     struct ScaleParams {
         scale: f32,
@@ -60,12 +71,18 @@ struct Scale;
 
 impl TileOp for Scale {
     const NAME: &'static str = "scale";
+    type Inputs = UnaryInputs;
     type Params = ScaleParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let a = grid.input("a", [1, 0, 0]);
+        let a = grid.input(inputs.a, [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale)
@@ -78,13 +95,19 @@ struct ScaleAdd;
 
 impl TileOp for ScaleAdd {
     const NAME: &'static str = "scale_add";
+    type Inputs = BinaryInputs;
     type Params = ScaleParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let a = grid.input("a", [1, 0, 0]);
-        let b = grid.input("b", [1, 0, 0]);
+        let a = grid.input(inputs.a, [1, 0, 0]);
+        let b = grid.input(inputs.b, [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale + b.load(c))
@@ -97,11 +120,17 @@ struct Sum;
 
 impl TileOp for Sum {
     const NAME: &'static str = "sum_rows";
+    type Inputs = UnaryInputs;
     type Params = SumParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output_value("result");
         out.store(rows.sum(|c| a.load(c)))
     }
@@ -114,7 +143,13 @@ fn encoder(device: &dyn Device) -> Encoder<'_> {
 fn scale(encoder: &mut Encoder, x: &Tensor, scale: f32) -> Result<Tensor, GpuError> {
     let out = encoder.alloc(x.shape())?;
     let grid = Grid::Elements([x.len(), 1, 1]);
-    encoder.dispatch(&Scale, &[x], &out, &ScaleParams { scale }, grid)?;
+    encoder.dispatch(
+        &Scale,
+        UnaryInputs { a: x },
+        &out,
+        &ScaleParams { scale },
+        grid,
+    )?;
     Ok(out)
 }
 
@@ -125,7 +160,13 @@ fn sum_rows(encoder: &mut Encoder, x: &Tensor, out: &Tensor) -> Result<(), GpuEr
     let params = SumParams {
         row_len: row_len as u32,
     };
-    encoder.dispatch(&Sum, &[x], out, &params, Grid::Rows { count, row_len })
+    encoder.dispatch(
+        &Sum,
+        UnaryInputs { a: x },
+        out,
+        &params,
+        Grid::Rows { count, row_len },
+    )
 }
 
 fn read(encoder: &mut Encoder, x: &Tensor) -> Vec<f32> {
@@ -185,13 +226,16 @@ pub fn test_dispatch_in_place(device: &dyn Device) {
     let grid = Grid::Elements([3, 1, 1]);
     assert!(is_invalid(encoder.dispatch(
         &ScaleAdd,
-        &[&y, &x],
+        BinaryInputs { a: &y, b: &x },
         &y,
         &params,
         grid
     )));
     // Safety: Each thread reads and then writes one element.
-    unsafe { encoder.dispatch_in_place(&ScaleAdd, &[&y, &x], &y, &params, grid) }.unwrap();
+    unsafe {
+        encoder.dispatch_in_place(&ScaleAdd, BinaryInputs { a: &y, b: &x }, &y, &params, grid)
+    }
+    .unwrap();
     assert_eq!(read(&mut encoder, &y), [21., 42., 63.]);
 }
 
@@ -203,7 +247,7 @@ pub fn test_empty_grids(device: &dyn Device) {
     for size in [[0, 1, 1], [2, 0, 1], [2, 1, 0], [0, 0, 0]] {
         let params = ScaleParams { scale: 5. };
         let grid = Grid::Elements(size);
-        (encoder.dispatch(&Scale, &[&x], &out, &params, grid)).unwrap();
+        (encoder.dispatch(&Scale, UnaryInputs { a: &x }, &out, &params, grid)).unwrap();
     }
     let no_rows = encoder.tensor::<f32>(&[], &[0, 2]).unwrap();
     sum_rows(&mut encoder, &no_rows, &out).unwrap();
@@ -228,7 +272,13 @@ pub fn test_invalid_launches(device: &dyn Device) {
             count: 2,
             row_len: 4,
         };
-        encoder.dispatch(&Sum, &[input], out, &SumParams { row_len: 4 }, grid)
+        encoder.dispatch(
+            &Sum,
+            UnaryInputs { a: input },
+            out,
+            &SumParams { row_len: 4 },
+            grid,
+        )
     };
     sum(&input, &slice(&out, 0, 2)).unwrap();
 
@@ -255,7 +305,7 @@ pub fn test_invalid_launches(device: &dyn Device) {
     let params = ScaleParams { scale: 1. };
     assert!(is_invalid(encoder.dispatch(
         &Scale,
-        &[&input],
+        UnaryInputs { a: &input },
         &out,
         &params,
         grid
@@ -423,7 +473,13 @@ pub fn test_concurrent_encoders(device: &dyn Device) {
                         let grid = Grid::Elements([x.len(), 1, 1]);
                         let params = ScaleParams { scale: 1. };
                         encoder
-                            .dispatch(&ScaleAdd, &[&sum, &y], &out, &params, grid)
+                            .dispatch(
+                                &ScaleAdd,
+                                BinaryInputs { a: &sum, b: &y },
+                                &out,
+                                &params,
+                                grid,
+                            )
                             .unwrap();
                         sum = out;
                     }

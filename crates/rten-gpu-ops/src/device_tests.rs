@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex};
 use rten_gpu::{
     BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelFormat, Language, Tensor,
 };
+use rten_tile::NoInputs;
 
 use crate::conv::{Conv, conv};
 use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
@@ -2089,7 +2090,7 @@ fn test_empty_outputs() {
     let out = encoder.alloc(&[4]).unwrap();
     let grid = Grid::Elements([4, 1, 1]);
     encoder
-        .dispatch(&Fill, &[], &out, &FillParams { value: 5. }, grid)
+        .dispatch(&Fill, NoInputs, &out, &FillParams { value: 5. }, grid)
         .unwrap();
 
     for [rows, cols, batch] in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0]] {

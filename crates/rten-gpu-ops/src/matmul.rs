@@ -6,8 +6,8 @@ use rten_tile::{Language, MatrixLayout};
 use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::params::{AttentionParams, MatMulParams};
 use crate::tiles::{
-    BiasType, MatMulOutput, MatMulOutputParams, OutputOps, TileMatMul, TileMatMulParams, TileSize,
-    TiledAttention, TiledMatMul,
+    AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,
+    OutputOps, TileMatMul, TileMatMulParams, TileSize, TiledAttention, TiledMatMul,
 };
 
 /// Minimum number of rows and columns for which matrices should have contiguous rows or columns.
@@ -210,7 +210,7 @@ fn matmul_with_blas(enc: &mut Encoder, op: &MatMul, tf32: bool) -> Result<(), Gp
     Ok(())
 }
 
-impl<'a> MatMul<'a> {
+impl MatMul<'_> {
     fn output_ops(&self) -> OutputOps {
         OutputOps {
             bias: match self.bias {
@@ -221,13 +221,6 @@ impl<'a> MatMul<'a> {
             has_addend: self.addend.is_some(),
             activation: UnaryFn(self.activation),
         }
-    }
-
-    /// Return the bias and addend, or `unused` in place of those which don't exist. Kernels need
-    /// a tensor for each argument, but don't read these.
-    fn output_inputs(&self, unused: &'a Tensor) -> [&'a Tensor; 2] {
-        let bias = self.bias.map(|bias| bias.tensor());
-        [bias, self.addend].map(|input| input.unwrap_or(unused))
     }
 }
 
@@ -249,10 +242,13 @@ fn finish_matmul(enc: &mut Encoder, op: &MatMul) -> Result<(), GpuError> {
         args: op.activation.args(),
     };
     let grid = Grid::Elements([cols as usize, rows as usize, op.params.batch_size()]);
-    let [bias, addend] = op.output_inputs(op.out);
-    let inputs = [op.out, bias, addend];
+    let inputs = MatMulOutputInputs {
+        products: op.out,
+        bias: op.bias.map(Bias::tensor),
+        addend: op.addend,
+    };
     // Safety: Each thread reads and then writes one element of the output.
-    unsafe { enc.dispatch_in_place(&kernel, &inputs, op.out, &params, grid) }
+    unsafe { enc.dispatch_in_place(&kernel, inputs, op.out, &params, grid) }
 }
 
 /// Return whether the elements of each column, and of each row, are contiguous.
@@ -279,11 +275,15 @@ fn matmul_with_tiles(
         matmul: op.params,
         args: op.activation.args(),
     };
-    let [bias, addend] = op.output_inputs(op.a);
-    let inputs = [op.a, op.b, bias, addend];
+    let inputs = MatMulInputs {
+        a: op.a,
+        b: op.b,
+        bias: op.bias.map(Bias::tensor),
+        addend: op.addend,
+    };
     enc.dispatch(
         &kernel,
-        &inputs,
+        inputs,
         op.out,
         &params,
         matmul_grid(tile, &op.params),
@@ -347,7 +347,11 @@ pub(crate) fn attention(
         [params.rows, params.depth],
         params.batch_size(),
     );
-    // Pass any tensor in place of the bias if there isn't one.
-    let inputs = [op.q, op.k, op.v, op.bias.unwrap_or(op.q)];
-    enc.dispatch(&kernel, &inputs, op.out, params, grid)
+    let inputs = AttentionInputs {
+        q: op.q,
+        k: op.k,
+        v: op.v,
+        bias: op.bias,
+    };
+    enc.dispatch(&kernel, inputs, op.out, params, grid)
 }

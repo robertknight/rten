@@ -1,5 +1,6 @@
 //! Representation of recorded kernels.
 
+use crate::inputs::{InputSlot, InputValues};
 use crate::params::Param;
 use crate::size::Size;
 
@@ -520,7 +521,9 @@ impl Access {
 pub(crate) struct Buffer {
     pub name: &'static str,
     pub element: ElementType,
-    pub loads: Loads,
+
+    /// How the kernel loads elements, if this is an input.
+    pub loads: Option<Loads>,
     pub access: Access,
 }
 
@@ -534,9 +537,6 @@ pub enum ElementType {
 /// How a kernel loads elements of an input.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Loads {
-    /// The input isn't used.
-    None,
-
     /// Elements are only loaded after checking that they are inside the input.
     Checked,
 
@@ -615,7 +615,12 @@ pub(crate) enum Kind {
 pub struct Kernel {
     pub(crate) kind: Kind,
     pub(crate) values: Vec<Value>,
+
+    /// The inputs that the kernel loads, in the order they were declared.
     pub(crate) inputs: Vec<Buffer>,
+
+    /// The slot for each entry in `inputs`.
+    pub(crate) input_slots: Vec<InputSlot>,
     pub(crate) output: Buffer,
     pub(crate) loops: Vec<Loop>,
 
@@ -639,9 +644,15 @@ pub(crate) enum ValueType {
 }
 
 impl Kernel {
-    /// Return the names of the inputs, in the order they were declared.
-    pub fn input_names(&self) -> impl Iterator<Item = &str> {
-        self.inputs.iter().map(|input| input.name)
+    /// Return the values for the inputs that the kernel loads, in the order that its arguments
+    /// have.
+    ///
+    /// Panics if one of them is missing.
+    pub fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> impl Iterator<Item = T> {
+        self.input_slots.iter().map(|slot| {
+            let value = inputs.values().nth(slot.index()).flatten();
+            value.unwrap_or_else(|| panic!("missing input {}", slot.name()))
+        })
     }
 
     /// Return the number of threads in each workgroup, if each one computes a tile of a matrix.
@@ -652,7 +663,7 @@ impl Kernel {
         }
     }
 
-    /// Return the type of elements in each input, in the order they were declared.
+    /// Return the type of elements in each input, in the order that the kernel's arguments have.
     pub fn input_types(&self) -> impl Iterator<Item = ElementType> + '_ {
         self.inputs.iter().map(|input| input.element)
     }
@@ -865,19 +876,40 @@ impl Kernel {
         })
     }
 
-    /// Return how elements of an input are loaded.
-    pub(crate) fn find_loads(&self, index: usize) -> Loads {
-        let mut loads = Loads::None;
+    /// Remove the inputs that the kernel never loads, and set [`Buffer::loads`] for the others.
+    pub(crate) fn remove_unused_inputs(&mut self) {
+        // New index of each input.
+        let mut indices = Vec::new();
+        let inputs = std::mem::take(&mut self.inputs);
+        let slots = std::mem::take(&mut self.input_slots);
+        for (index, (mut input, slot)) in std::iter::zip(inputs, slots).enumerate() {
+            indices.push(self.inputs.len());
+            input.loads = self.find_loads(index);
+            if input.loads.is_some() {
+                self.inputs.push(input);
+                self.input_slots.push(slot);
+            }
+        }
+        for value in &mut self.values {
+            if let Op::Load(input) | Op::LoadAt { input, .. } = &mut value.op {
+                *input = indices[*input];
+            }
+        }
+    }
+
+    /// Return how elements of an input are loaded, or `None` if they aren't.
+    fn find_loads(&self, index: usize) -> Option<Loads> {
+        let mut loads = None;
         for value in &self.values {
             match value.op {
-                Op::Load(input) if input == index => return Loads::Always,
+                Op::Load(input) if input == index => return Some(Loads::Always),
                 Op::LoadAt {
                     input, otherwise, ..
                 } if input == index => {
                     if otherwise.is_none() || self.is_branch_free(value) {
-                        return Loads::Always;
+                        return Some(Loads::Always);
                     }
-                    loads = Loads::Checked;
+                    loads = Some(Loads::Checked);
                 }
                 _ => {}
             }

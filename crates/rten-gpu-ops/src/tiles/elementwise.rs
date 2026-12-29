@@ -5,11 +5,47 @@
 
 use rten_gpu::TileOp;
 use rten_tile::{
-    Fields, IndexedInput, Input, KernelBuilder, Param, Recorder, Scalar, Size, Stored, Tile, params,
+    Fields, IndexedInput, Input, KernelBuilder, NoInputs, Param, Recorder, Scalar, Size, Slots,
+    Stored, Tile, inputs, params,
 };
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
 use crate::kernels::MAX_DIMS;
+
+inputs! {
+    /// Input of kernels which have one.
+    pub(crate) struct UnaryInputs<T> {
+        pub a: T,
+    }
+
+    /// Inputs of kernels which combine pairs of elements.
+    pub(crate) struct BinaryInputs<T> {
+        pub a: T,
+        pub b: T,
+    }
+
+    /// Inputs of [`Select`].
+    pub(crate) struct SelectInputs<T> {
+        pub cond: T,
+        pub a: T,
+        pub b: T,
+    }
+
+    /// Inputs of [`BatchNorm`].
+    pub(crate) struct BatchNormInputs<T> {
+        pub a: T,
+        pub scale: T,
+        pub bias: T,
+        pub mean: T,
+        pub variance: T,
+    }
+
+    /// Inputs of [`Gather`] and [`GatherElements`](super::GatherElements).
+    pub(crate) struct GatherInputs<T> {
+        pub a: T,
+        pub indices: T,
+    }
+}
 
 params! {
     /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
@@ -64,12 +100,18 @@ pub(crate) struct Unary {
 
 impl TileOp for Unary {
     const NAME: &'static str = "unary";
+    type Inputs = UnaryInputs;
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid(p.shape);
-        let a = grid.input("a", p.a_strides);
+        let a = grid.input(inputs.a, p.a_strides);
         let out = grid.output("result", p.out_strides);
         let args = op_args(r, p.args);
         out.store(|c| apply_unary(self.op, a.load(c), args))
@@ -85,13 +127,19 @@ pub(crate) struct Binary {
 
 impl TileOp for Binary {
     const NAME: &'static str = "binary";
+    type Inputs = BinaryInputs;
     type Params = ElementwiseParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid(p.shape);
-        let a = grid.input("a", p.a_strides);
-        let b = grid.input("b", p.b_strides);
+        let a = grid.input(inputs.a, p.a_strides);
+        let b = grid.input(inputs.b, p.b_strides);
         let out = grid.output("result", p.out_strides);
         let args = op_args(r, p.args);
         out.store(|c| {
@@ -107,13 +155,19 @@ pub(crate) struct Select;
 
 impl TileOp for Select {
     const NAME: &'static str = "select";
+    type Inputs = SelectInputs;
     type Params = SelectParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let grid = k.grid(p.shape);
-        let cond: Input<i32> = grid.input("cond", p.cond_strides);
-        let a = grid.input("a", p.a_strides);
-        let b = grid.input("b", p.b_strides);
+        let cond: Input<i32> = grid.input(inputs.cond, p.cond_strides);
+        let a = grid.input(inputs.a, p.a_strides);
+        let b = grid.input(inputs.b, p.b_strides);
         let out = grid.output::<f32>("result", p.out_strides);
         out.store(|c| {
             let is_zero = cond.load(c).eq(0);
@@ -128,9 +182,15 @@ pub(crate) struct Fill;
 
 impl TileOp for Fill {
     const NAME: &'static str = "fill";
+    type Inputs = NoInputs;
     type Params = FillParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        _: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
@@ -145,17 +205,24 @@ pub(crate) struct BatchNorm;
 
 impl TileOp for BatchNorm {
     const NAME: &'static str = "batch_norm";
+    type Inputs = BatchNormInputs;
     type Params = BatchNormParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let (channels, channel_len) = (p.channels, p.channel_len);
         let grid = k.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
         let strides = [1.into(), channel_len.into(), channel_len * channels];
-        let a = grid.input("a", strides);
+        let a = grid.input(inputs.a, strides);
         // These have one element for each channel.
         let [scale, bias, mean, variance] =
-            ["scale", "bias", "mean", "variance"].map(|name| grid.input(name, [0, 1, 0]));
+            [inputs.scale, inputs.bias, inputs.mean, inputs.variance]
+                .map(|slot| grid.input(slot, [0, 1, 0]));
         let out = grid.output("result", strides);
         let epsilon = r.param(p.epsilon);
         out.store(|c| {
@@ -171,18 +238,24 @@ pub(crate) struct Gather;
 
 impl TileOp for Gather {
     const NAME: &'static str = "gather";
+    type Inputs = GatherInputs;
     type Params = GatherParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let [entry_len, n_indices, axis_size] = [p.entry_len, p.n_indices, p.axis_size];
         let grid = k.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
         let [element, _, outer] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(element, 1.into()), (outer, entry_len * axis_size)],
             [[axis_size.into(), entry_len.into()]],
         );
-        let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
+        let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
         let out = grid.output(
             "result",
             [1.into(), entry_len.into(), entry_len * n_indices],
@@ -448,7 +521,7 @@ mod tests {
     use rten_gpu::TileOp;
     use rten_tile::{Buffers, Kernel, LaunchGrid, Params};
 
-    use super::{Binary, ElementwiseParams};
+    use super::{Binary, BinaryInputs, ElementwiseParams};
     use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
 
     #[test]
@@ -467,9 +540,11 @@ mod tests {
             op: BinaryOp::Sub,
             activation: UnaryFn(UnaryOp::Neg),
         };
-        let kernel = Kernel::record::<ElementwiseParams>(|k, p| op.record(k, p));
+        let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
+            op.record(k, inputs, p)
+        });
         let mut result = [0.; 6];
-        let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
+        let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
         kernel
             .run(
                 params.as_bytes(),
@@ -508,9 +583,11 @@ mod tests {
             op: BinaryOp::Pow,
             activation: UnaryFn(UnaryOp::Identity),
         };
-        let kernel = Kernel::record::<ElementwiseParams>(|k, p| op.record(k, p));
+        let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
+            op.record(k, inputs, p)
+        });
         let mut result = [0.; 8];
-        let mut buffers = Buffers::new([("a", &a[..]), ("b", &b)], ("result", &mut result));
+        let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
         kernel
             .run(
                 params.as_bytes(),

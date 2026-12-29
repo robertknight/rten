@@ -4,7 +4,9 @@ use rten_gpu::{GpuError, Grid, Tensor};
 
 use crate::kernels::to_u32;
 use crate::op_encoder::OpEncoder;
-use crate::tiles::{GRU_GATES, GruStep, LSTM_GATES, LstmStep, RecurrentParams};
+use crate::tiles::{
+    GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,
+};
 
 /// Order in which a recurrent operation processes a sequence.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -172,8 +174,12 @@ impl OpEncoder<'_> {
             let next_state = run.states.slice(0, step as usize, step as usize + 1)?;
             let next_state = next_state.squeeze(0)?;
             let params = RecurrentParams { step, ..run.params };
-            let op_inputs = [&run.from_input, &run.from_state, &state];
-            self.dispatch(&op, &op_inputs, &next_state, &params, run.grid)?;
+            let op_inputs = GruInputs {
+                from_input: &run.from_input,
+                from_state: &run.from_state,
+                state: &state,
+            };
+            self.dispatch(&op, op_inputs, &next_state, &params, run.grid)?;
             state = next_state;
         }
         Ok([self.order_states(run.states, inputs.direction)?, state])
@@ -210,15 +216,23 @@ impl OpEncoder<'_> {
             self.matmul_into(&state, &run.recurrent_weights, &run.from_state, 1., None)?;
             let params = RecurrentParams { step, ..run.params };
 
-            let op_inputs = [&run.from_input, &run.from_state, &cell];
-            self.dispatch(&cell_op, &op_inputs, &next_cells[0], &params, run.grid)?;
+            let op_inputs = LstmInputs {
+                from_input: &run.from_input,
+                from_state: &run.from_state,
+                cell: &cell,
+            };
+            self.dispatch(&cell_op, op_inputs, &next_cells[0], &params, run.grid)?;
             cell = next_cells[0].clone();
             next_cells.swap(0, 1);
 
             let next_state = run.states.slice(0, step as usize, step as usize + 1)?;
             let next_state = next_state.squeeze(0)?;
-            let op_inputs = [&run.from_input, &run.from_state, &cell];
-            self.dispatch(&hidden_op, &op_inputs, &next_state, &params, run.grid)?;
+            let op_inputs = LstmInputs {
+                from_input: &run.from_input,
+                from_state: &run.from_state,
+                cell: &cell,
+            };
+            self.dispatch(&hidden_op, op_inputs, &next_state, &params, run.grid)?;
             state = next_state;
         }
         let states = self.order_states(run.states, inputs.direction)?;

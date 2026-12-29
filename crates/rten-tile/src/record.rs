@@ -4,9 +4,10 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
+use crate::inputs::{InputSlot, Inputs, Slots};
 use crate::ir::{
-    Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loads, Loop,
-    LoopBody, MatMul, Matrices, Op, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
+    Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loop, LoopBody,
+    MatMul, Matrices, Op, ReduceOp, Split, StoreValue, UnaryOp, Value, ValueId,
 };
 use crate::params::{Fields, Param, ParamPosition, Params};
 use crate::size::Size;
@@ -86,7 +87,7 @@ pub struct Recorder {
     // Values refer to the recorder, so that operators can add to it. Fields are in cells because
     // many values exist at once, so these references are shared.
     values: RefCell<Vec<Value>>,
-    inputs: RefCell<Vec<Buffer>>,
+    inputs: RefCell<Vec<(InputSlot, Buffer)>>,
     output: RefCell<Option<Buffer>>,
     loops: RefCell<Vec<Loop>>,
     row_value: Cell<Option<ValueId>>,
@@ -121,34 +122,41 @@ impl Kernel {
     /// Record the operations used by a kernel.
     ///
     /// `f` declares what the kernel computes using the [`KernelBuilder`], and returns the result of
-    /// storing the output. `P` is the type of the kernel's parameters, whose fields are passed to
-    /// `f`.
+    /// storing the output. `I` and `P` are the types of the kernel's inputs and parameters. `f` is
+    /// called with the slots of the inputs and the fields of the parameters.
+    ///
+    /// The recorded kernel doesn't have inputs which are never loaded.
     ///
     /// The kernel should write every element of its output. Any elements not written by the kernel
     /// will have whatever value they had before the kernel ran.
     ///
     /// Panics if the kernel is invalid.
-    pub fn record<P: Params>(f: impl FnOnce(KernelBuilder<'_>, Fields<P>) -> Stored<'_>) -> Kernel {
+    pub fn record<I: Inputs, P: Params>(
+        f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
+    ) -> Kernel {
         let recorder = Recorder::default();
         let builder = KernelBuilder {
             recorder: &recorder,
         };
-        f(builder, P::fields(ParamPosition::START));
+        f(builder, I::slots(), P::fields(ParamPosition::START));
         let mut param_names = Vec::new();
         P::add_names("params", &mut param_names);
         // `f` can only return a value after setting the kind and output.
         let kind = recorder.kind.into_inner().expect("kernel has no kind");
         let output = recorder.output.into_inner().expect("kernel has no output");
+        let (input_slots, inputs) = recorder.inputs.into_inner().into_iter().unzip();
         let mut kernel = Kernel {
             kind,
             values: recorder.values.into_inner(),
-            inputs: recorder.inputs.into_inner(),
+            inputs,
+            input_slots,
             output,
             loops: recorder.loops.into_inner(),
             row_value: recorder.row_value.get(),
             divisors: Vec::new(),
             param_names,
         };
+        kernel.remove_unused_inputs();
         let uses = kernel.find_uses();
         let mut divisors = Vec::new();
         for id in kernel.divisors() {
@@ -164,9 +172,6 @@ impl Kernel {
             }
         }
         kernel.divisors = divisors;
-        for index in 0..kernel.inputs.len() {
-            kernel.inputs[index].loads = kernel.find_loads(index);
-        }
         kernel
     }
 }
@@ -353,20 +358,25 @@ impl Recorder {
         start.unwrap_or_else(|| self.constant(0))
     }
 
-    pub(crate) fn add_input<T: Element>(&self, name: &'static str, access: Access) -> Input<'_, T> {
+    pub(crate) fn add_input<T: Element>(&self, slot: InputSlot, access: Access) -> Input<'_, T> {
         assert!(
             self.current_loop.get().is_none(),
             "inputs must be declared outside of loops"
         );
         let mut inputs = self.inputs.borrow_mut();
-        let element = T::BUFFER.expect("inputs can't contain this type");
-        inputs.push(Buffer {
-            name,
-            element,
+        assert!(
+            inputs.iter().all(|(other, _)| *other != slot),
+            "input {} is declared twice",
+            slot.name()
+        );
+        let buffer = Buffer {
+            name: slot.name(),
+            element: T::BUFFER.expect("inputs can't contain this type"),
             // This is replaced after recording the kernel.
-            loads: Loads::None,
+            loads: None,
             access,
-        });
+        };
+        inputs.push((slot, buffer));
         Input {
             recorder: self,
             index: inputs.len() - 1,
@@ -386,7 +396,7 @@ impl Recorder {
         let previous = self.output.borrow_mut().replace(Buffer {
             name,
             element: T::BUFFER.expect("outputs can't contain this type"),
-            loads: Loads::None,
+            loads: None,
             access,
         });
         assert!(previous.is_none(), "kernels can only have one output");
@@ -520,8 +530,8 @@ impl<'r> Rows<'r> {
     }
 
     /// Declare a contiguous input which has the same number of rows as the output.
-    pub fn input(self, name: &'static str) -> Input<'r> {
-        self.recorder.add_input(name, self.contiguous_access())
+    pub fn input(self, slot: InputSlot) -> Input<'r> {
+        self.recorder.add_input(slot, self.contiguous_access())
     }
 
     /// Declare an input that can be broadcast or have gaps between elements.
@@ -530,7 +540,7 @@ impl<'r> Rows<'r> {
     /// first. `stride` is the distance between elements in a row.
     pub fn strided_input<const N: usize>(
         self,
-        name: &'static str,
+        slot: InputSlot,
         outer_shape: [Param<u32>; N],
         outer_strides: [Param<u32>; N],
         stride: Param<u32>,
@@ -542,22 +552,22 @@ impl<'r> Rows<'r> {
             stride,
             outer,
         };
-        self.recorder.add_input(name, access)
+        self.recorder.add_input(slot, access)
     }
 
     /// Declare a contiguous input that contains one row, which every workgroup uses.
-    pub fn shared_input(self, name: &'static str) -> Input<'r> {
+    pub fn shared_input(self, slot: InputSlot) -> Input<'r> {
         let row_len = self.row_len;
-        self.recorder.add_input(name, Access::SharedRow { row_len })
+        self.recorder.add_input(slot, Access::SharedRow { row_len })
     }
 
     /// Declare an input that contains one element for each row.
     ///
     /// The input has `count` elements. If there are more rows than this, elements are repeated.
-    pub fn repeated_input_values(self, name: &'static str, count: Param<u32>) -> InputValue<'r> {
+    pub fn repeated_input_values(self, slot: InputSlot, count: Param<u32>) -> InputValue<'r> {
         let index = (self.index() % self.recorder.param(count)).id;
         let access = Access::RepeatedValue { count, index };
-        InputValue(self.recorder.add_input(name, access))
+        InputValue(self.recorder.add_input(slot, access))
     }
 
     /// Declare the output, which is contiguous.
@@ -618,13 +628,9 @@ pub struct Grid<'r, const N: usize> {
 
 impl<'r, const N: usize> Grid<'r, N> {
     /// Declare an input, given the stride of each dimension. Strides can be zero.
-    pub fn input<T: Element>(
-        self,
-        name: &'static str,
-        strides: [impl Into<Size>; N],
-    ) -> Input<'r, T> {
+    pub fn input<T: Element>(self, slot: InputSlot, strides: [impl Into<Size>; N]) -> Input<'r, T> {
         let strides = strides.map(|stride| stride.into().known()).to_vec();
-        self.recorder.add_input(name, Access::Grid { strides })
+        self.recorder.add_input(slot, Access::Grid { strides })
     }
 
     /// Declare the output, given the stride of each dimension.
@@ -657,7 +663,7 @@ impl<'r, T> Input<'r, T> {
     /// Load the elements for part of the workgroup's row or grid.
     pub fn load(&self, chunk: Chunk) -> Tile<'r, T> {
         assert_eq!(
-            self.recorder.inputs.borrow()[self.index].access.extent(),
+            self.recorder.inputs.borrow()[self.index].1.access.extent(),
             Some(chunk.extent),
             "input and chunk have different shapes"
         );
@@ -1045,7 +1051,14 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::{KernelBuilder, Stored};
-    use crate::{Fields, Kernel, MatrixLayout, Stride, params};
+    use crate::{Fields, Kernel, MatrixLayout, Slots, Stride, inputs, params};
+
+    inputs! {
+        struct TestInputs<T> {
+            a: T,
+            b: Option<T>,
+        }
+    }
 
     params! {
         struct TestParams {
@@ -1060,15 +1073,15 @@ mod tests {
     #[test]
     fn test_invalid_kernels() {
         struct Case {
-            kernel: fn(KernelBuilder<'_>, Fields<TestParams>) -> Stored<'_>,
+            kernel: fn(KernelBuilder<'_>, Slots<TestInputs>, Fields<TestParams>) -> Stored<'_>,
             expected: &'static str,
         }
         let cases = [
             // Threads could reach the barriers in the inner reduction a different number of times.
             Case {
-                kernel: |k, p| {
+                kernel: |k, inputs, p| {
                     let rows = k.rows(p.row_len);
-                    let a = rows.input("a");
+                    let a = rows.input(inputs.a);
                     let out = rows.output_value("result");
                     out.store(rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c))))
                 },
@@ -1076,9 +1089,9 @@ mod tests {
             },
             // The tile would only contain part of the row.
             Case {
-                kernel: |k, p| {
+                kernel: |k, inputs, p| {
                     let rows = k.rows(p.row_len);
-                    let a = rows.input("a");
+                    let a = rows.input(inputs.a);
                     let out = rows.output_value("result");
                     let leaked = Cell::new(None);
                     rows.sum(|c| {
@@ -1090,20 +1103,20 @@ mod tests {
                 expected: "outside of the loop",
             },
             Case {
-                kernel: |k, p| {
+                kernel: |k, inputs, p| {
                     let layout = MatrixLayout::Threads {
                         tile: [4, 4],
                         thread_tile: [4, 4],
                     };
                     let grid = k.matrices([p.rows, p.cols], [], layout);
-                    let a = grid.left_input("a", p.depth, p.strides.map(Stride::Param), []);
+                    let a = grid.left_input(inputs.a, p.depth, p.strides.map(Stride::Param), []);
                     let out = grid.output("result");
                     out.store(|c| a.load(c))
                 },
                 expected: "different shapes",
             },
             Case {
-                kernel: |k, p| {
+                kernel: |k, _, p| {
                     let rows = k.rows(p.row_len);
                     rows.output::<f32>("values");
                     let out = rows.output("result");
@@ -1111,13 +1124,50 @@ mod tests {
                 },
                 expected: "only have one output",
             },
+            Case {
+                kernel: |k, inputs, p| {
+                    let rows = k.rows(p.row_len);
+                    let [a, b] = [inputs.a; 2].map(|a| rows.input(a));
+                    let out = rows.output("result");
+                    out.store(|c| a.load(c) + b.load(c))
+                },
+                expected: "input a is declared twice",
+            },
         ];
         for Case { kernel, expected } in cases {
-            let err = catch_unwind(|| Kernel::record::<TestParams>(kernel)).unwrap_err();
+            let err =
+                catch_unwind(|| Kernel::record::<TestInputs, TestParams>(kernel)).unwrap_err();
             let message = (err.downcast_ref::<String>().cloned())
                 .or_else(|| err.downcast_ref::<&str>().map(|msg| msg.to_string()))
                 .unwrap();
             assert!(message.contains(expected), "{message}");
         }
+    }
+
+    #[test]
+    fn test_optional_inputs() {
+        // Declare the inputs in a different order than their fields.
+        let record = |has_b: bool| {
+            Kernel::record::<TestInputs, TestParams>(|k, inputs, p| {
+                let rows = k.rows(p.row_len);
+                let b = rows.input(inputs.b);
+                let a = rows.input(inputs.a);
+                let out = rows.output("result");
+                out.store(|c| {
+                    if has_b {
+                        a.load(c) - b.load(c)
+                    } else {
+                        a.load(c)
+                    }
+                })
+            })
+        };
+        let without_b = TestInputs { a: 1, b: None };
+        let with_b = TestInputs { a: 1, b: Some(2) };
+        let args = |kernel: &Kernel, inputs| kernel.bind_inputs(&inputs).collect::<Vec<_>>();
+        assert_eq!(args(&record(true), with_b), [2, 1]);
+        assert_eq!(args(&record(false), with_b), [1]);
+        assert_eq!(args(&record(false), without_b), [1]);
+        assert!(catch_unwind(|| args(&record(true), without_b)).is_err());
     }
 }

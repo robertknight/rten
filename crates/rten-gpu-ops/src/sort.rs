@@ -4,7 +4,7 @@ use rten_gpu::{DataType, GpuError, Grid, Tensor};
 
 use crate::kernels::{split_last_dims, to_u32};
 use crate::op_encoder::OpEncoder;
-use crate::tiles::{Sort, SortParams, SortStep};
+use crate::tiles::{Sort, SortInputs, SortParams, SortStep};
 
 impl OpEncoder<'_> {
     /// Return the first `k` elements of each vector in the last dimension after sorting it, and
@@ -41,9 +41,9 @@ impl OpEncoder<'_> {
                 row_len: to_u32(row_len)?,
                 size: to_u32(size)?,
             };
-            let inputs = match step {
-                SortStep::First => &[&a][..],
-                SortStep::Merge | SortStep::Compare => &[&a, &indices],
+            let inputs = SortInputs {
+                a: &a,
+                indices: (step != SortStep::First).then_some(&indices),
             };
             self.dispatch(&op, inputs, &next_indices, &params, grid)?;
             std::mem::swap(&mut indices, &mut next_indices);

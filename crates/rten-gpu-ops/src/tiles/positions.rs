@@ -3,10 +3,32 @@
 
 use rten_gpu::TileOp;
 use rten_tile::{
-    Coord, Fields, IndexedInput, Input, KernelBuilder, Param, Recorder, Size, Stored, Tile, params,
+    Coord, Fields, IndexedInput, Input, KernelBuilder, NoInputs, Param, Recorder, Size, Slots,
+    Stored, Tile, inputs, params,
 };
 
+use super::elementwise::{GatherInputs, UnaryInputs};
 use crate::kernels::MAX_DIMS;
+
+inputs! {
+    /// Inputs of [`OneHot`].
+    pub(crate) struct OneHotInputs<T> {
+        pub indices: T,
+    }
+
+    /// Inputs of [`ReverseSequence`].
+    pub(crate) struct ReverseSequenceInputs<T> {
+        pub a: T,
+        pub lengths: T,
+    }
+
+    /// Inputs of [`RotaryEmbedding`].
+    pub(crate) struct RotaryEmbeddingInputs<T> {
+        pub a: T,
+        pub cos: T,
+        pub sin: T,
+    }
+}
 
 params! {
     pub(crate) struct DiagonalParams {
@@ -117,14 +139,20 @@ pub(crate) struct Triangle {
 
 impl TileOp for Triangle {
     const NAME: &'static str = "triangle";
+    type Inputs = UnaryInputs;
     type Params = DiagonalParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let (rows, cols) = (p.rows, p.cols);
         let grid = k.grid([cols.into(), rows.into(), Size::LAUNCH]);
         let strides = [1.into(), cols.into(), rows * cols];
-        let a = grid.input::<f32>("a", strides);
+        let a = grid.input::<f32>(inputs.a, strides);
         let out = grid.output("result", strides);
         let [col, row, _] = grid.coords();
         let value = r.param(p.value);
@@ -162,9 +190,15 @@ pub(crate) struct FillDiagonal {
 
 impl TileOp for FillDiagonal {
     const NAME: &'static str = "fill_diagonal";
+    type Inputs = NoInputs;
     type Params = DiagonalParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        _: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let (rows, cols) = (p.rows, p.cols);
         let grid = k.grid([cols.into(), rows.into(), Size::from(1)]);
@@ -188,9 +222,15 @@ pub(crate) struct Range;
 
 impl TileOp for Range {
     const NAME: &'static str = "range";
+    type Inputs = NoInputs;
     type Params = RangeParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        _: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
@@ -208,17 +248,23 @@ pub(crate) struct GatherElements;
 
 impl TileOp for GatherElements {
     const NAME: &'static str = "gather_elements";
+    type Inputs = GatherInputs;
     type Params = GatherElementsParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid(p.shape);
         let strides = p.a_strides.map(Size::from);
         let outer: Vec<_> = std::iter::zip(grid.coords(), strides).collect();
         let size = p.axis_size;
         let axis = [size.into(), p.axis_stride.into()];
-        let a: IndexedInput<f32, 1> = grid.indexed_input("a", &outer, [axis]);
-        let indices: Input<i32> = grid.input("indices", p.indices_strides);
+        let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, [axis]);
+        let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
         let out = grid.output("result", p.out_strides);
         out.store(|c| {
             let position = resolve_index(r, indices.load(c), size);
@@ -235,13 +281,19 @@ pub(crate) struct OneHot;
 
 impl TileOp for OneHot {
     const NAME: &'static str = "one_hot";
+    type Inputs = OneHotInputs;
     type Params = OneHotParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let depth = p.depth;
         let grid = k.grid([depth.into(), Size::LAUNCH, 1.into()]);
-        let indices: Input<i32> = grid.input("indices", [0, 1, 0]);
+        let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
         let out = grid.output("result", [Size::from(1), depth.into(), 0.into()]);
         let [col, _, _] = grid.coords();
         let [on, off] = [p.on_value, p.off_value].map(|param| r.param(param));
@@ -259,19 +311,25 @@ pub(crate) struct ReverseSequence;
 
 impl TileOp for ReverseSequence {
     const NAME: &'static str = "reverse_sequence";
+    type Inputs = ReverseSequenceInputs;
     type Params = ReverseSequenceParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let [item_len, seq_len, batch] = [p.item_len, p.seq_len, p.batch];
         let grid = k.grid([item_len, seq_len, batch]);
         let [element, time, item] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(element, 1.into()), (item, p.batch_stride.into())],
             [[seq_len.into(), p.time_stride.into()]],
         );
-        let lengths: Input<i32> = grid.input("lengths", [0, 0, 1]);
+        let lengths: Input<i32> = grid.input(inputs.lengths, [0, 0, 1]);
         let out = grid.output("result", [1.into(), item_len.into(), item_len * seq_len]);
         out.store(|c| {
             let time = time.position(r);
@@ -295,15 +353,21 @@ pub(crate) struct WindowSum {
 
 impl TileOp for WindowSum {
     const NAME: &'static str = "window_sum";
+    type Inputs = UnaryInputs;
     type Params = WindowSumParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let (item_len, len) = (p.item_len, p.len);
         let grid = k.grid([item_len.into(), len.into(), Size::LAUNCH]);
         let [element, position, outer] = grid.coords();
         let a: IndexedInput<f32, 1> = grid.indexed_input(
-            "a",
+            inputs.a,
             &[(element, 1.into()), (outer, item_len * len)],
             [[len.into(), item_len.into()]],
         );
@@ -335,16 +399,22 @@ pub(crate) struct RotaryEmbedding {
 
 impl TileOp for RotaryEmbedding {
     const NAME: &'static str = "rotary_embedding";
+    type Inputs = RotaryEmbeddingInputs;
     type Params = RotaryEmbeddingParams;
 
-    fn record<'r>(&self, k: KernelBuilder<'r>, p: Fields<Self::Params>) -> Stored<'r> {
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
         let r = k.recorder();
         let shape = p.shape;
         let grid = k.grid(shape);
         let [element, head, step, item] = grid.coords();
         let [stride, head_stride, step_stride, item_stride] = p.a_strides;
         let a: IndexedInput<f32, 1> = grid.indexed_input(
-            "a",
+            inputs.a,
             &[
                 (head, head_stride.into()),
                 (step, step_stride.into()),
@@ -353,13 +423,14 @@ impl TileOp for RotaryEmbedding {
             [[shape[0].into(), stride.into()]],
         );
         let pairs = p.pairs;
-        let [cos, sin] = [("cos", p.cos_strides), ("sin", p.sin_strides)].map(|(name, strides)| {
-            let [pair_stride, step_stride, item_stride] = strides;
-            let outer = [(step, step_stride.into()), (item, item_stride.into())];
-            let input: IndexedInput<f32, 1> =
-                grid.indexed_input(name, &outer, [[pairs.into(), pair_stride.into()]]);
-            input
-        });
+        let [cos, sin] =
+            [(inputs.cos, p.cos_strides), (inputs.sin, p.sin_strides)].map(|(slot, strides)| {
+                let [pair_stride, step_stride, item_stride] = strides;
+                let outer = [(step, step_stride.into()), (item, item_stride.into())];
+                let input: IndexedInput<f32, 1> =
+                    grid.indexed_input(slot, &outer, [[pairs.into(), pair_stride.into()]]);
+                input
+            });
         let [size, heads, steps, _] = shape;
         let out = grid.output(
             "result",

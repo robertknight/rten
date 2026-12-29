@@ -36,8 +36,8 @@ pub enum Language {
 impl Kernel {
     /// Return the source of this kernel.
     ///
-    /// The kernel's arguments are its inputs in the order they were declared, the output, and
-    /// a struct containing parameters whose type is `params_type`. In CUDA these are followed by
+    /// The kernel's arguments are the inputs that it loads in the order they were declared, the
+    /// output, and a struct containing parameters whose type is `params_type`. In CUDA these are followed by
     /// the grid.
     pub fn write(
         &self,
@@ -753,7 +753,13 @@ fn strip_parens(expression: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Language;
-    use crate::{Fields, Kernel, KernelBuilder, Stored, params};
+    use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
+
+    inputs! {
+        struct TestInputs<T> {
+            a: T,
+        }
+    }
 
     params! {
         struct TestParams {
@@ -765,9 +771,13 @@ mod tests {
         }
     }
 
-    fn normalize(k: KernelBuilder<'_>, p: Fields<TestParams>) -> Stored<'_> {
+    fn normalize(
+        k: KernelBuilder<'_>,
+        inputs: Slots<TestInputs>,
+        p: Fields<TestParams>,
+    ) -> Stored<'_> {
         let rows = k.rows(p.row_len);
-        let a = rows.input("a");
+        let a = rows.input(inputs.a);
         let out = rows.output("result");
         // This is not used, so it is not included in the output.
         rows.max(|c| a.load(c));
@@ -778,10 +788,14 @@ mod tests {
         })
     }
 
-    fn clamp_grid(k: KernelBuilder<'_>, p: Fields<TestParams>) -> Stored<'_> {
+    fn clamp_grid(
+        k: KernelBuilder<'_>,
+        inputs: Slots<TestInputs>,
+        p: Fields<TestParams>,
+    ) -> Stored<'_> {
         let r = k.recorder();
         let grid = k.grid(p.shape);
-        let a = grid.input("a", p.a_strides);
+        let a = grid.input(inputs.a, p.a_strides);
         let out = grid.output("result", p.out_strides);
         let max = r.param(p.max);
         out.store(|c| {
@@ -793,7 +807,7 @@ mod tests {
     #[test]
     fn test_write() {
         struct Case {
-            kernel: fn(KernelBuilder<'_>, Fields<TestParams>) -> Stored<'_>,
+            kernel: fn(KernelBuilder<'_>, Slots<TestInputs>, Fields<TestParams>) -> Stored<'_>,
             language: Language,
             expected: &'static str,
         }
@@ -837,7 +851,8 @@ mod tests {
             expected,
         } in cases
         {
-            let source = Kernel::record::<TestParams>(kernel).write(language, "kernel", "Params");
+            let source = Kernel::record::<TestInputs, TestParams>(kernel)
+                .write(language, "kernel", "Params");
             let source = source.unwrap();
             assert!(source.ends_with(expected), "{source}");
         }
@@ -845,7 +860,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_constant() {
-        let kernel = Kernel::record::<TestParams>(|k, p| {
+        let kernel = Kernel::record::<TestInputs, TestParams>(|k, _, p| {
             let rows = k.rows(p.row_len);
             let out = rows.output("result");
             out.store(|_| f32::INFINITY)
