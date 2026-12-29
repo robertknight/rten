@@ -246,7 +246,6 @@ impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
 }
 
 /// An output where each thread stores a block of elements.
-#[derive(Clone)]
 pub struct BlockOutput<'r, const M: usize> {
     recorder: &'r Recorder,
     outer: Vec<(Coord, Size)>,
@@ -254,42 +253,53 @@ pub struct BlockOutput<'r, const M: usize> {
 }
 
 impl<'r, const M: usize> BlockOutput<'r, M> {
-    /// Store a block. `f` returns the element for each position in the block.
-    pub fn store(&self, chunk: Chunk, mut f: impl FnMut([usize; M]) -> Tile<'r, f32>) {
+    /// Store a block for each element of the grid.
+    ///
+    /// `f` returns a function which is called with each position in the block, and returns the
+    /// element to store there.
+    pub fn store<B>(self, f: impl FnOnce(Chunk) -> B)
+    where
+        B: FnMut([usize; M]) -> Tile<'r, f32>,
+    {
         let r = self.recorder;
-        assert_eq!(
-            chunk.extent,
-            Extent::Grid,
-            "output and chunk have different shapes"
-        );
-        let lens = self.block.map(|dim| dim.len as usize);
-        for i in 0..lens.iter().product() {
-            let mut position = [0; M];
-            let mut rest = i;
-            for dim in (0..M).rev() {
-                position[dim] = rest % lens[dim];
-                rest /= lens[dim];
-            }
-            let value = f(position);
+        r.record_loop(Extent::Grid, |chunk| {
+            let mut block = f(chunk);
+            let lens = self.block.map(|dim| dim.len as usize);
+            let stores = (0..lens.iter().product()).map(|i| {
+                let mut position = [0; M];
+                let mut rest = i;
+                for dim in (0..M).rev() {
+                    position[dim] = rest % lens[dim];
+                    rest /= lens[dim];
+                }
+                let value = block(position);
+                r.check_scope(value.id);
+                self.store_value(position, value)
+            });
+            LoopBody::Store(stores.collect())
+        });
+    }
 
-            let mut is_inside: Option<Tile<bool>> = None;
-            let dims = std::iter::zip(position, self.block).map(|(offset, dim)| {
-                let offset = r.constant(offset as u32).to_tile();
-                let Some(coord) = dim.coord else {
-                    return (offset, dim.stride);
-                };
-                let position = coord.position(r) * r.constant(dim.len) + offset;
-                let is_less = position.lt(r.size_value(dim.size));
-                is_inside = Some(is_inside.map_or(is_less, |other| other & is_less));
-                (position, dim.stride)
-            });
-            let dims: Vec<_> = dims.collect();
-            let index = element_index(r, &self.outer, dims).id;
-            r.store(StoreValue {
-                index: Some(index),
-                condition: is_inside.map(|is_inside| is_inside.id),
-                value: value.id,
-            });
+    /// Return how to store `value` in the element at `position` in the block.
+    fn store_value(&self, position: [usize; M], value: Tile<'r, f32>) -> StoreValue {
+        let r = self.recorder;
+        let mut is_inside: Option<Tile<bool>> = None;
+        let dims = std::iter::zip(position, self.block).map(|(offset, dim)| {
+            let offset = r.constant(offset as u32).to_tile();
+            let Some(coord) = dim.coord else {
+                return (offset, dim.stride);
+            };
+            let position = coord.position(r) * r.constant(dim.len) + offset;
+            let is_less = position.lt(r.size_value(dim.size));
+            is_inside = Some(is_inside.map_or(is_less, |other| other & is_less));
+            (position, dim.stride)
+        });
+        let dims: Vec<_> = dims.collect();
+        let index = element_index(r, &self.outer, dims).id;
+        StoreValue {
+            index: Some(index),
+            condition: is_inside.map(|is_inside| is_inside.id),
+            value: value.id,
         }
     }
 }
@@ -366,13 +376,12 @@ mod tests {
                 [[height.into(), width.into()], [width.into(), 1.into()]],
             );
             let out = grid.output("result", [1.into(), out_w.into(), out_h * out_w]);
-            grid.for_each(|c| {
+            out.store(|_| {
                 let [x, y] = [x, y].map(|coord| coord.position(r) - r.size_value(pad));
                 let kernel = r.size_value(kernel);
-                let sum = r.sum_over(kernel, |i| {
+                r.sum_over(kernel, |i| {
                     r.sum_over(kernel, |j| a.load_or([y + i, x + j], 0.0))
-                });
-                out.store(c, sum);
+                })
             });
         })
     }
@@ -451,7 +460,7 @@ mod tests {
             );
             let indices = grid.input::<i32>("indices", [0, 1, 0]);
             let out = grid.output::<f32>("result", [Size::from(1), cols.into(), 0.into()]);
-            grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
+            out.store(|c| a.load_clamped([indices.load(c).to_u32()]));
         });
         let run = |rows: u32| {
             let params = [("rows", &[rows][..]), ("cols", &[2])];
@@ -485,9 +494,9 @@ mod tests {
                     BlockDim::tiled(x, 2, width, 1),
                 ],
             );
-            grid.for_each(|c| {
+            out.store(|_| {
                 let index = tile.position(r) + r.size_value(first);
-                out.store(c, |_| index.to_f32());
+                move |_| index.to_f32()
             });
         });
 
@@ -575,7 +584,7 @@ mod tests {
             let grid = r.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.block_output("result", &[(x, 2.into())], [BlockDim::new(2, 1)]);
-            grid.for_each(|c| out.store(c, |_| r.constant(0.).to_tile()));
+            out.store(|_| |_| r.constant(0.).to_tile());
         });
     }
 
@@ -586,9 +595,9 @@ mod tests {
             let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [x, _, _] = grid.coords();
             let out = grid.output("result", [1, 0, 0]);
-            grid.for_each(|c| {
+            out.store(|_| {
                 let x = x.position(r);
-                out.store(c, (r.constant(6).to_tile() / x).to_f32());
+                (r.constant(6).to_tile() / x).to_f32()
             });
         });
     }

@@ -606,7 +606,7 @@ mod tests {
         let scale = r.float_param(r.param("scale"));
         let a = rows.input("a");
         let out = rows.output("result");
-        rows.for_each(|c| out.store(c, a.load(c) * scale));
+        out.store(|c| a.load(c) * scale);
     }
 
     fn matmul(r: &Recorder, layout: MatrixLayout) {
@@ -619,7 +619,7 @@ mod tests {
             step.pack_left(|c| a.load(c))
                 .matmul(step.pack_right(|c| b.load(c)))
         });
-        grid.for_each(|c| out.store(c, product.load(c)));
+        out.store(|c| product.load(c));
     }
 
     fn param_index(param: Param) -> Option<usize> {

@@ -758,9 +758,9 @@ mod tests {
         // This is not used, so it is not included in the output.
         rows.max(|c| a.load(c));
         let scale = 1.0 / rows.sum(|c| a.load(c));
-        rows.for_each(|c| {
+        out.store(|c| {
             let x = a.load(c);
-            out.store(c, (x + x * x) * scale);
+            (x + x * x) * scale
         });
     }
 
@@ -769,9 +769,9 @@ mod tests {
         let a = grid.input("a", r.param_array("a_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
         let max = r.float_param(r.param("max"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let x = a.load(c);
-            out.store(c, x.lt(0.0).select(0.0, x).min(max));
+            x.lt(0.0).select(0.0, x).min(max)
         });
     }
 
@@ -833,7 +833,7 @@ mod tests {
         let kernel = Kernel::record(|r| {
             let rows = r.rows(r.param("row_len"));
             let out = rows.output("result");
-            rows.for_each(|c| out.store(c, f32::INFINITY));
+            out.store(|_| f32::INFINITY);
         });
         let err = kernel.write(Language::Cuda, "fill", "Params").unwrap_err();
         assert!(err.contains("constant inf"), "{err}");

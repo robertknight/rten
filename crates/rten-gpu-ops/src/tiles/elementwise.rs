@@ -69,7 +69,7 @@ impl TileOp for Unary {
         let a = grid.input("a", r.param_array("a_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
         let args = op_args(r);
-        grid.for_each(|c| out.store(c, apply_unary(self.op, a.load(c), args)));
+        out.store(|c| apply_unary(self.op, a.load(c), args));
     }
 }
 
@@ -90,9 +90,9 @@ impl TileOp for Binary {
         let b = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
         let args = op_args(r);
-        grid.for_each(|c| {
+        out.store(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
-            out.store(c, apply_unary(self.activation, value, args));
+            apply_unary(self.activation, value, args)
         });
     }
 }
@@ -111,9 +111,9 @@ impl TileOp for Select {
         let a = grid.input("a", r.param_array("a_strides"));
         let b = grid.input("b", r.param_array("b_strides"));
         let out = grid.output::<f32>("result", r.param_array("out_strides"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let is_zero = cond.load(c).eq(0);
-            out.store(c, is_zero.select(b.load(c), a.load(c)));
+            is_zero.select(b.load(c), a.load(c))
         });
     }
 }
@@ -130,7 +130,7 @@ impl TileOp for Fill {
         let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let out = grid.output("result", [1, 0, 0]);
         let value = r.float_param(r.param("value"));
-        grid.for_each(|c| out.store(c, value));
+        out.store(|_| value);
     }
 }
 
@@ -152,9 +152,9 @@ impl TileOp for BatchNorm {
             ["scale", "bias", "mean", "variance"].map(|name| grid.input(name, [0, 1, 0]));
         let out = grid.output("result", strides);
         let epsilon = r.float_param(r.param("epsilon"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
-            out.store(c, (a.load(c) - mean.load(c)) * multiplier + bias.load(c));
+            (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
         });
     }
 }
@@ -182,7 +182,7 @@ impl TileOp for Gather {
             "result",
             [1.into(), entry_len.into(), entry_len * n_indices],
         );
-        grid.for_each(|c| out.store(c, a.load_clamped([indices.load(c).to_u32()])));
+        out.store(|c| a.load_clamped([indices.load(c).to_u32()]));
     }
 }
 

@@ -73,9 +73,6 @@ pub struct Recorder {
 
     /// Index in `loops` of the innermost loop which is being recorded, or `None` outside of loops.
     current_loop: Cell<Option<usize>>,
-
-    /// The values stored by the current loop.
-    stored: RefCell<Vec<StoreValue>>,
 }
 
 impl Kernel {
@@ -90,8 +87,10 @@ impl Kernel {
         f(&recorder);
         let output = recorder.output.into_inner().expect("kernel has no output");
         let row_value = recorder.row_value.get();
+        let loops = recorder.loops.into_inner();
+        let mut bodies = loops.iter().map(|info| &info.body);
         assert!(
-            output.access != Access::RowValue || row_value.is_some(),
+            row_value.is_some() || bodies.any(|body| matches!(body, LoopBody::Store(_))),
             "kernel doesn't store anything"
         );
         // Outputs are declared using types that are returned by methods which set this.
@@ -101,7 +100,7 @@ impl Kernel {
             values: recorder.values.into_inner(),
             inputs: recorder.inputs.into_inner(),
             output,
-            loops: recorder.loops.into_inner(),
+            loops,
             row_value,
             divisors: Vec::new(),
         };
@@ -251,12 +250,6 @@ impl Recorder {
             self.current_loop.get().is_some(),
             "tiles can only be used inside loops"
         );
-    }
-
-    /// Store a value in the output for each iteration of the current loop.
-    pub(crate) fn store(&self, value: StoreValue) {
-        self.check_scope(value.value);
-        self.stored.borrow_mut().push(value);
     }
 
     /// Check that a value can be used by the code which is being recorded.
@@ -490,16 +483,6 @@ impl Recorder {
         }
         Some(info.extent)
     }
-
-    /// Record a loop which stores a tile in the output.
-    pub(crate) fn record_store(&self, extent: Extent, f: impl FnOnce(Chunk)) {
-        self.record_loop(extent, |chunk| {
-            f(chunk);
-            let stored = self.stored.take();
-            assert!(!stored.is_empty(), "loop doesn't store anything");
-            LoopBody::Store(stored)
-        });
-    }
 }
 
 impl<'r> Rows<'r> {
@@ -606,11 +589,6 @@ impl<'r> Rows<'r> {
             f(chunk).select(position, u32::MAX)
         })
     }
-
-    /// Call `f` to process each chunk of the row. This must store a tile in the output.
-    pub fn for_each(self, f: impl FnOnce(Chunk)) {
-        self.recorder.record_store(Extent::Row(self.row_len), f);
-    }
 }
 
 /// A grid of elements that are computed independently, by any number of workgroups.
@@ -638,11 +616,6 @@ impl<'r, const N: usize> Grid<'r, N> {
     ) -> Output<'r, T> {
         let strides = strides.map(|stride| stride.into().known()).to_vec();
         self.recorder.add_output(name, Access::Grid { strides })
-    }
-
-    /// Call `f` to process each chunk of the grid. This must store a tile in the output.
-    pub fn for_each(self, f: impl FnOnce(Chunk)) {
-        self.recorder.record_store(Extent::Grid, f);
     }
 }
 
@@ -698,54 +671,38 @@ pub struct Output<'r, T = f32> {
     element: PhantomData<T>,
 }
 
-impl<T> Copy for Output<'_, T> {}
-
-impl<T> Clone for Output<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
 impl<'r, T> Output<'r, T> {
-    /// Store the elements for part of the workgroup's row or grid.
-    pub fn store(&self, chunk: Chunk, tile: impl IntoTile<'r, T>) {
-        let output = self.recorder.output.borrow();
-        assert_eq!(
-            output.as_ref().and_then(|output| output.access.extent()),
-            Some(chunk.extent),
-            "output and chunk have different shapes"
-        );
-        assert!(
-            self.recorder.current_loop.get().is_some(),
-            "tiles can only be stored inside loops"
-        );
-        let tile = tile.into_tile(self.recorder);
-        self.recorder.check_scope(tile.id);
-        let mut stored = self.recorder.stored.borrow_mut();
-        assert!(stored.is_empty(), "loops can only store one tile");
-        stored.push(StoreValue {
-            index: None,
-            condition: None,
-            value: tile.id,
+    /// Store the tile that `f` returns for each chunk of the workgroup's row, grid or matrix.
+    pub fn store<V: IntoTile<'r, T>>(self, f: impl FnOnce(Chunk) -> V) {
+        let recorder = self.recorder;
+        let extent = (recorder.output.borrow().as_ref())
+            .and_then(|output| output.access.extent())
+            .expect("output should contain tiles");
+        recorder.record_loop(extent, |chunk| {
+            let tile = f(chunk).into_tile(recorder);
+            recorder.check_scope(tile.id);
+            LoopBody::Store(vec![StoreValue {
+                index: None,
+                condition: None,
+                value: tile.id,
+            }])
         });
     }
 }
 
 /// An output which contains one element for each row.
-#[derive(Copy, Clone)]
 pub struct OutputValue<'r, T = f32>(Output<'r, T>);
 
 impl<'r, T> OutputValue<'r, T> {
     /// Store the element for the workgroup's row.
-    pub fn store(&self, value: Scalar<'r, T>) {
+    pub fn store(self, value: Scalar<'r, T>) {
         let recorder = self.0.recorder;
         assert!(
             recorder.current_loop.get().is_none(),
             "scalars can't be stored inside loops"
         );
         recorder.check_scope(value.id);
-        let previous = recorder.row_value.replace(Some(value.id));
-        assert!(previous.is_none(), "kernels can only store one scalar");
+        recorder.row_value.set(Some(value.id));
     }
 }
 
@@ -1115,7 +1072,7 @@ mod tests {
                         ["row_stride", "col_stride"].map(|name| Stride::Param(r.param(name)));
                     let a = grid.left_input("a", depth, strides, []);
                     let out = grid.output("result");
-                    grid.for_each(|c| out.store(c, a.load(c)));
+                    out.store(|c| a.load(c));
                 },
                 expected: "different shapes",
             },
@@ -1138,6 +1095,13 @@ mod tests {
                 kernel: |r| {
                     let rows = r.rows(r.param("row_len"));
                     rows.output_value::<f32>("result");
+                },
+                expected: "doesn't store anything",
+            },
+            Case {
+                kernel: |r| {
+                    let grid = r.grid(r.param_array::<3>("shape"));
+                    grid.output::<f32>("result", r.param_array("strides"));
                 },
                 expected: "doesn't store anything",
             },

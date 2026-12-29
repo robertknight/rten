@@ -130,7 +130,7 @@ impl TileOp for LpNorm {
             sum_squares.sqrt()
         };
         let scale = norm.gt(0.0).select(1.0 / norm, 0.0);
-        rows.for_each(|c| out.store(c, a.load(c) * scale));
+        out.store(|c| a.load(c) * scale);
     }
 }
 
@@ -208,7 +208,7 @@ impl TileOp for LayerNorm {
         });
         let variance = sum_squares / float_len;
         let multiplier = 1.0 / (variance + r.float_param(r.param("epsilon"))).sqrt();
-        rows.for_each(|c| {
+        out.store(|c| {
             let mut x = centered(c) * multiplier;
             if self.has_scale {
                 x = x * scale.load(c);
@@ -216,7 +216,7 @@ impl TileOp for LayerNorm {
             if self.has_bias {
                 x = x + bias.load(c);
             }
-            out.store(c, x);
+            x
         });
     }
 }
@@ -273,14 +273,14 @@ impl TileOp for Softmax {
 
         if self.log {
             let log_sum = sum.ln();
-            rows.for_each(|c| out.store(c, load(c) - highest - log_sum));
+            out.store(|c| load(c) - highest - log_sum);
         } else {
             let mut scale = 1.0 / sum;
             if self.flush_nans {
                 // The sum is zero if all elements are negative infinity.
                 scale = sum.gt(0.0).select(scale, 0.0);
             }
-            rows.for_each(|c| out.store(c, (load(c) - highest).exp() * scale));
+            out.store(|c| (load(c) - highest).exp() * scale);
         }
     }
 }

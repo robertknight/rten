@@ -227,11 +227,6 @@ impl<'r> MatrixGrid<'r> {
             size,
         }
     }
-
-    /// Call `f` to compute the tile. This must store a tile in the output.
-    pub fn for_each(self, f: impl FnOnce(Chunk)) {
-        self.recorder.record_store(Extent::MatrixTile, f);
-    }
 }
 
 /// A matrix which is used to compute the left operand of a matrix multiplication.
@@ -515,7 +510,7 @@ mod tests {
             let b = step.pack_right(|c| b.load(c));
             a.matmul(b)
         });
-        grid.for_each(|c| out.store(c, product.load(c) + bias.load(c)));
+        out.store(|c| product.load(c) + bias.load(c));
     }
 
     #[test]
@@ -592,7 +587,7 @@ mod tests {
                 let a = step.pack_left(|c| a.load(c));
                 a.matmul(step.pack_right(|c| b.load(c)))
             });
-            grid.for_each(|c| out.store(c, product.load(c)));
+            out.store(|c| product.load(c));
         });
         assert_eq!(kernel.tile_threads(), Some(32));
         for language in [Language::Metal, Language::Cuda] {
@@ -656,7 +651,7 @@ mod tests {
             let weights = step.softmax(flush_nans, |c| scores.load(c) + bias.load(c));
             weights.matmul(step.pack_right(|c| v.load(c)))
         });
-        grid.for_each(|c| out.store(c, product.load(c)));
+        out.store(|c| product.load(c));
     }
 
     #[test]

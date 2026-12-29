@@ -120,14 +120,14 @@ impl TileOp for Triangle {
         let out = grid.output("result", strides);
         let [col, row, _] = grid.coords();
         let value = r.float_param(r.param("value"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let [position, diagonal] = diagonal_positions(r, col, row);
             let is_outside = if self.upper {
                 position.lt(diagonal)
             } else {
                 position.gt(diagonal)
             };
-            out.store(c, is_outside.select(value, a.load(c)));
+            is_outside.select(value, a.load(c))
         });
     }
 }
@@ -162,14 +162,13 @@ impl TileOp for FillDiagonal {
         let out = grid.output("result", [Size::from(1), cols.into(), 0.into()]);
         let [col, row, _] = grid.coords();
         let value = r.float_param(r.param("value"));
-        grid.for_each(|c| {
+        out.store(|_| {
             let [position, diagonal] = diagonal_positions(r, col, row);
-            let result = match self.part {
+            match self.part {
                 DiagonalPart::On => position.eq(diagonal).select::<f32>(value, 0.0),
                 DiagonalPart::Above => position.lt(diagonal).select::<f32>(0.0, value),
                 DiagonalPart::Below => position.gt(diagonal).select::<f32>(0.0, value),
-            };
-            out.store(c, result);
+            }
         });
     }
 }
@@ -187,7 +186,7 @@ impl TileOp for Range {
         let out = grid.output("result", [1, 0, 0]);
         let [index, _, _] = grid.coords();
         let [start, step] = ["start", "step"].map(|name| r.float_param(r.param(name)));
-        grid.for_each(|c| out.store(c, index.position(r).to_f32().mul_add(step, start)));
+        out.store(|_| index.position(r).to_f32().mul_add(step, start));
     }
 }
 
@@ -210,9 +209,9 @@ impl TileOp for GatherElements {
         let a: IndexedInput<f32, 1> = grid.indexed_input("a", &outer, [axis]);
         let indices: Input<i32> = grid.input("indices", r.param_array("indices_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let position = resolve_index(r, indices.load(c), size);
-            out.store(c, a.load_clamped([position]));
+            a.load_clamped([position])
         });
     }
 }
@@ -234,9 +233,9 @@ impl TileOp for OneHot {
         let out = grid.output("result", [Size::from(1), depth.into(), 0.into()]);
         let [col, _, _] = grid.coords();
         let [on, off] = ["on_value", "off_value"].map(|name| r.float_param(r.param(name)));
-        grid.for_each(|c| {
+        out.store(|c| {
             let position = resolve_index(r, indices.load(c), depth);
-            out.store(c, col.position(r).eq(position).select::<f32>(on, off));
+            col.position(r).eq(position).select::<f32>(on, off)
         });
     }
 }
@@ -261,12 +260,12 @@ impl TileOp for ReverseSequence {
         );
         let lengths: Input<i32> = grid.input("lengths", [0, 0, 1]);
         let out = grid.output("result", [1.into(), item_len.into(), item_len * seq_len]);
-        grid.for_each(|c| {
+        out.store(|c| {
             let time = time.position(r);
             let len = lengths.load(c).to_u32();
             let reversed = len - 1 - time;
             let time = time.lt(len).select::<u32>(reversed, time);
-            out.store(c, a.load_clamped([time]));
+            a.load_clamped([time])
         });
     }
 }
@@ -297,9 +296,9 @@ impl TileOp for WindowSum {
         let out = grid.output("result", [1.into(), item_len.into(), item_len * len]);
         let [count, step, offset] =
             ["count", "step", "offset"].map(|name| r.size_value(r.param(name)));
-        grid.for_each(|c| {
+        out.store(|_| {
             let position = position.position(r);
-            let sum = r.sum_over(count, |k| {
+            r.sum_over(count, |k| {
                 let distance = k * step + offset;
                 let position = if self.reverse {
                     position + distance
@@ -308,8 +307,7 @@ impl TileOp for WindowSum {
                     position - distance
                 };
                 a.load_or([position], 0.)
-            });
-            out.store(c, sum);
+            })
         });
     }
 }
@@ -354,7 +352,7 @@ impl TileOp for RotaryEmbedding {
             [1.into(), size.into(), size * heads, size * heads * steps],
         );
 
-        grid.for_each(|c| {
+        out.store(|_| {
             let position = element.position(r);
             let pairs = r.size_value(pairs);
             // Find the pair, and the other element in it.
@@ -373,7 +371,7 @@ impl TileOp for RotaryEmbedding {
             let y = is_first.select::<f32>(-y, y);
             let rotated = x * cos.load_clamped([pair]) + y * sin.load_clamped([pair]);
             let is_rotated = position.lt(pairs + pairs);
-            out.store(c, is_rotated.select::<f32>(rotated, x));
+            is_rotated.select::<f32>(rotated, x)
         });
     }
 }

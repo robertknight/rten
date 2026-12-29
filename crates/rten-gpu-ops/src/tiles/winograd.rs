@@ -111,12 +111,12 @@ impl TileOp for WinogradWeights {
             &[(in_channel, 1.into()), (out_channel, in_channels.into())],
             matrix_block(matrix_len),
         );
-        grid.for_each(|c| {
+        out.store(|_| {
             let values = transform_2d(
                 |position| weights.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),
                 transform_weights,
             );
-            out.store(c, |[y, x]| values[y][x]);
+            move |[y, x]| values[y][x]
         });
     }
 }
@@ -162,7 +162,7 @@ impl TileOp for WinogradInput {
             &[(tile, 1.into()), (channel, n_tiles.into())],
             matrix_block(channels * n_tiles),
         );
-        grid.for_each(|c| {
+        out.store(|_| {
             let [first_y, first_x] =
                 [(tile_y, "pad_top"), (tile_x, "pad_left")].map(|(tile, pad)| {
                     tile.position(r) * r.constant(OUT_SIZE as u32) - r.size_value(r.param(pad))
@@ -171,7 +171,7 @@ impl TileOp for WinogradInput {
                 |[y, x]| image.load_or([first_y + y as u32, first_x + x as u32], 0.0),
                 transform_input,
             );
-            out.store(c, |[y, x]| values[y][x]);
+            move |[y, x]| values[y][x]
         });
     }
 }
@@ -224,13 +224,13 @@ impl TileOp for WinogradOutput {
         );
 
         let args = op_args(r);
-        grid.for_each(|c| {
+        out.store(|c| {
             let values = transform_2d(
                 |position| products.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),
                 transform_output,
             );
             let first = [tile_y, tile_x].map(|tile| tile.position(r) * r.constant(tile_size));
-            out.store(c, |[y, x]| {
+            move |[y, x]| {
                 let mut value = values[y][x];
                 if self.has_bias {
                     value = value + bias.load(c);
@@ -239,7 +239,7 @@ impl TileOp for WinogradOutput {
                     value = value + addend.load_or([first[0] + y as u32, first[1] + x as u32], 0.0);
                 }
                 apply_unary(self.activation, value, args)
-            });
+            }
         });
     }
 }

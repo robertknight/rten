@@ -69,7 +69,7 @@ impl TileOp for Scale {
         let a = grid.input("a", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.float_param(r.param("scale"));
-        grid.for_each(|c| out.store(c, a.load(c) * scale));
+        out.store(|c| a.load(c) * scale);
     }
 }
 
@@ -87,7 +87,7 @@ impl TileOp for ScaleAdd {
         let b = grid.input("b", [1, 0, 0]);
         let out = grid.output("result", [1, 0, 0]);
         let scale = r.float_param(r.param("scale"));
-        grid.for_each(|c| out.store(c, a.load(c) * scale + b.load(c)));
+        out.store(|c| a.load(c) * scale + b.load(c));
     }
 }
 

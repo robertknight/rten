@@ -153,14 +153,14 @@ impl TileOp for GruStep {
         let state = grid.input("state", strides);
         let out = grid.output("result", strides);
 
-        grid.for_each(|c| {
+        out.store(|c| {
             let row = gates.row();
             let load_input = |gate| gates.load_input(row, gate);
             let load_state = |gate| gates.load_state(gate);
             let update = sigmoid(load_input(0) + load_state(0));
             let reset = sigmoid(load_input(1) + load_state(1));
             let hidden = (load_input(2) + reset * load_state(2)).tanh();
-            out.store(c, (1.0 - update) * hidden + update * state.load(c));
+            (1.0 - update) * hidden + update * state.load(c)
         });
     }
 }
@@ -193,18 +193,15 @@ impl TileOp for LstmStep {
         let cell = grid.input("cell", strides);
         let out = grid.output("result", strides);
 
-        grid.for_each(|c| {
+        out.store(|c| {
             let row = gates.row();
             let gate = |gate| gates.load_input(row, gate) + gates.load_state(gate);
             let cell = cell.load(c);
-            out.store(
-                c,
-                if self.hidden {
-                    sigmoid(gate(OUTPUT)) * cell.tanh()
-                } else {
-                    sigmoid(gate(FORGET)) * cell + sigmoid(gate(INPUT)) * gate(CELL).tanh()
-                },
-            );
+            if self.hidden {
+                sigmoid(gate(OUTPUT)) * cell.tanh()
+            } else {
+                sigmoid(gate(FORGET)) * cell + sigmoid(gate(INPUT)) * gate(CELL).tanh()
+            }
         });
     }
 }

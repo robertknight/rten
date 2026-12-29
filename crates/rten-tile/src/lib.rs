@@ -21,7 +21,7 @@
 //!     let out = rows.output("result");
 //!
 //!     let sum = rows.sum(|c| a.load(c));
-//!     rows.for_each(|c| out.store(c, a.load(c) / sum));
+//!     out.store(|c| a.load(c) / sum);
 //! });
 //!
 //! let params = [("row_len", &[4][..])];

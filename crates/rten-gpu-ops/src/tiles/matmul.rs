@@ -474,7 +474,7 @@ impl TileOp for TiledMatMul {
             a.matmul(b)
         });
         let alpha = r.float_param(r.param("matmul.alpha"));
-        grid.for_each(|c| out.store(c, apply_output_ops(c, product.load(c) * alpha)));
+        out.store(|c| apply_output_ops(c, product.load(c) * alpha));
     }
 }
 
@@ -524,7 +524,7 @@ impl TileOp for TiledConv {
             });
             a.matmul(b)
         });
-        grid.for_each(|c| out.store(c, apply_output_ops(c, product.load(c))));
+        out.store(|c| apply_output_ops(c, product.load(c)));
     }
 }
 
@@ -584,7 +584,7 @@ impl TileOp for TiledAttention {
             weights.matmul(step.pack_right(|c| v.load(c)))
         });
         let out_scale = r.float_param(r.param("out_scale"));
-        grid.for_each(|c| out.store(c, product.load(c) * out_scale));
+        out.store(|c| product.load(c) * out_scale);
     }
 }
 
@@ -611,9 +611,9 @@ impl TileOp for MatMulOutput {
         let addend = grid.input("addend", strides);
         let out = grid.output("result", strides);
         let args = op_args(r);
-        grid.for_each(|c| {
+        out.store(|c| {
             let x = products.load(c);
-            out.store(c, self.output.apply(c, x, bias, addend, args));
+            self.output.apply(c, x, bias, addend, args)
         });
     }
 }

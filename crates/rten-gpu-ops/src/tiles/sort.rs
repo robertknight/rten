@@ -57,7 +57,7 @@ impl TileOp for Sort {
             (self.step != SortStep::First).then(|| grid.indexed_input("indices", &outer, dims));
         let out = grid.output("result", [Size::from(1), row_len.into(), 0.into()]);
 
-        grid.for_each(|c| {
+        out.store(|_| {
             let position = col.position(r);
             let size = r.size_value(r.param("size")).to_tile();
             let (is_lower, other) = match self.step {
@@ -98,7 +98,7 @@ impl TileOp for Sort {
 
             // Elements after the end of the row are last.
             let has_other = other.lt(r.size_value(row_len));
-            out.store(c, has_other.select::<u32>(result, index).to_i32());
+            has_other.select::<u32>(result, index).to_i32()
         });
     }
 }

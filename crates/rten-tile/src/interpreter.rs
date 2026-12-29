@@ -1121,7 +1121,7 @@ mod tests {
             let grid = r.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let a = grid.input("a", [1, 0, 0]);
             let out = grid.output("result", [1, 0, 0]);
-            grid.for_each(|c| out.store(c, a.load(c).gt(0.0).select(1, -1)));
+            out.store(|c| a.load(c).gt(0.0).select(1, -1));
         });
         let run = |output: OutputData| {
             let inputs = [("a", InputData::F32(&[1., -2., 3.]))];
@@ -1207,7 +1207,7 @@ mod tests {
             let grid = r.grid(r.param_array::<4>("shape"));
             let a = grid.input::<f32>("a", r.param_array("a_strides"));
             let out = grid.output("result", r.param_array("out_strides"));
-            grid.for_each(|c| out.store(c, a.load(c)));
+            out.store(|c| a.load(c));
         });
         for case in cases {
             let params = [

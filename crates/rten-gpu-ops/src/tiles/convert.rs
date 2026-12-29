@@ -72,7 +72,7 @@ fn record_convert<A: Element, B: Element>(r: &Recorder, f: fn(Tile<A>) -> Tile<B
     let grid = r.grid(r.param_array::<MAX_DIMS>("shape"));
     let a = grid.input("a", r.param_array("a_strides"));
     let out = grid.output("result", r.param_array("out_strides"));
-    grid.for_each(|c| out.store(c, f(a.load(c))));
+    out.store(|c| f(a.load(c)));
 }
 
 /// Compare pairs of elements. The result is one where the comparison is true, and zero otherwise.
@@ -89,15 +89,14 @@ impl Compare {
         let a: Input<T> = grid.input("a", r.param_array("a_strides"));
         let b: Input<T> = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let (x, y) = (a.load(c), b.load(c));
             let is_equal = || x.eq(y).select::<i32>(1, 0);
-            let result = match self.op {
+            match self.op {
                 CompareOp::Equal => is_equal(),
                 CompareOp::Less => x.lt(y).select(1, 0),
                 CompareOp::LessOrEqual => x.lt(y).select(1, is_equal()),
-            };
-            out.store(c, result);
+            }
         });
     }
 }
@@ -131,16 +130,15 @@ impl TileOp for Logical {
         let a: Input<i32> = grid.input("a", r.param_array("a_strides"));
         let b: Input<i32> = grid.input("b", r.param_array("b_strides"));
         let out = grid.output("result", r.param_array("out_strides"));
-        grid.for_each(|c| {
+        out.store(|c| {
             let x_is_false = a.load(c).eq(0);
             let y_is_false = b.load(c).eq(0);
             let y = y_is_false.select::<i32>(0, 1);
-            let result = match self.op {
+            match self.op {
                 LogicalOp::And => x_is_false.select(0, y),
                 LogicalOp::Or => x_is_false.select(y, 1),
                 LogicalOp::Xor => x_is_false.select(y, y_is_false.select::<i32>(1, 0)),
-            };
-            out.store(c, result);
+            }
         });
     }
 }

@@ -110,12 +110,12 @@ impl TileOp for Im2Col {
         let a = image_input(grid, image, in_size);
         let out = grid.output("result", [1.into(), cols, rows * cols]);
 
-        grid.for_each(|c| {
+        out.store(|_| {
             let [row, col] = [row, col].map(|coord| coord.position(r));
             let [out_w, kernel_w] = [out_w, kernel_w].map(|size| r.size_value(size));
             let y = window_position(r, col / out_w, row / kernel_w, WINDOW_Y);
             let x = window_position(r, col % out_w, row % kernel_w, WINDOW_X);
-            out.store(c, a.load_or([y, x], 0.0));
+            a.load_or([y, x], 0.0)
         });
     }
 }
@@ -153,7 +153,7 @@ impl TileOp for Col2Im {
         let out_len = out_h * out_w;
         let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
 
-        grid.for_each(|c| {
+        out.store(|c| {
             // Return the last input which contributes to the output, the position in the kernel where
             // it does, and an upper bound for the number of inputs.
             let find_inputs = |out: Coord, pad, stride, kernel_len| {
@@ -176,7 +176,7 @@ impl TileOp for Col2Im {
             if self.has_bias {
                 sum = sum + bias.load(c);
             }
-            out.store(c, sum);
+            sum
         });
     }
 }
@@ -200,7 +200,7 @@ impl TileOp for Pool {
         let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
 
-        grid.for_each(|c| {
+        out.store(|_| {
             // Return the first position in a dimension, starting from the padding.
             let start = |out: Coord, stride| out.position(r) * r.size_value(r.param(stride));
             let start_y = start(out_y, "stride_y");
@@ -214,7 +214,7 @@ impl TileOp for Pool {
                     r.sum_over(count_x, |kx| a.load_or([y, first_x + kx], 0.0))
                 })
             };
-            let value = match self.op {
+            match self.op {
                 PoolOp::Max => r.max_over(count_y, |ky| {
                     let y = first_y + ky;
                     r.max_over(count_x, |kx| a.load_or([y, first_x + kx], f32::MIN))
@@ -231,8 +231,7 @@ impl TileOp for Pool {
                     sum() / (rows * cols)
                 }
                 PoolOp::AverageWithPadding => sum() / (count_y * count_x).to_f32(),
-            };
-            out.store(c, value);
+            }
         });
     }
 }
@@ -296,16 +295,20 @@ impl TileOp for DepthwiseConv {
         );
 
         let args = op_args(r);
-        grid.for_each(|c| {
+        out.store(|c| {
             // The number of output channels is a multiple of the number of input channels.
             let in_channel =
                 channel.position(r) * r.size_value(in_channels) / r.size_value(out_channels);
             let load = |y, x| a.load_or([in_channel, y, x], 0.0);
-            let finish = |mut sum: Tile<'r, f32>| {
-                if self.has_bias {
-                    sum = sum + bias.load(c);
+            // Return a function which finishes computing the elements of a block.
+            let finish = |sums: Vec<Vec<Tile<'r, f32>>>| {
+                move |[y, x]: [usize; 2]| {
+                    let mut sum = sums[y][x];
+                    if self.has_bias {
+                        sum = sum + bias.load(c);
+                    }
+                    apply_unary(self.activation, sum, args)
                 }
-                sum
             };
 
             let Some(size) = self.tiled_kernel else {
@@ -316,8 +319,7 @@ impl TileOp for DepthwiseConv {
                         load(in_y, in_x) * weights.load_clamped([ky, kx])
                     })
                 });
-                out.store(c, |_| apply_unary(self.activation, finish(sum), args));
-                return;
+                return finish(vec![vec![sum]]);
             };
 
             let index = |i: usize| r.constant(i as u32).to_tile();
@@ -352,10 +354,11 @@ impl TileOp for DepthwiseConv {
                     }
                 }
             }
-            out.store(c, |[y, x]| {
-                let sum = sums[y][x].expect("kernel is empty");
-                apply_unary(self.activation, finish(sum), args)
+            let sums = sums.into_iter().map(|row| {
+                let row = row.into_iter();
+                row.map(|sum| sum.expect("kernel is empty")).collect()
             });
+            finish(sums.collect())
         });
     }
 }
@@ -381,7 +384,7 @@ impl TileOp for ResizeLinear {
         let a = image_input(grid, image, in_size);
         let out = image_output(grid, out_size);
 
-        grid.for_each(|c| {
+        out.store(|_| {
             // Return the input positions to interpolate between, and the weight of the second one.
             let positions = |out: Coord, size: Size, scale, offset| {
                 let [scale, offset] = [scale, offset].map(|name| r.float_param(r.param(name)));
@@ -394,7 +397,7 @@ impl TileOp for ResizeLinear {
             let ([y0, y1], weight_y) = positions(y, in_size[0], "scale_y", "offset_y");
             let ([x0, x1], weight_x) = positions(x, in_size[1], "scale_x", "offset_x");
             let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
-            out.store(c, lerp(load_row(y0), load_row(y1), weight_y));
+            lerp(load_row(y0), load_row(y1), weight_y)
         });
     }
 }
@@ -427,7 +430,7 @@ impl TileOp for GridSample {
         let out_len = out_h * out_w;
         let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
 
-        grid.for_each(|c| {
+        out.store(|_| {
             // Return the position and weight of the pixel before a coordinate.
             let position = |index: u32, scale, size: Size| {
                 let coord = coords.load_clamped([r.constant(index).to_tile()]);
@@ -446,7 +449,7 @@ impl TileOp for GridSample {
                 left + (right - left) * weight_x
             };
             let [top, bottom] = [y, y + 1].map(load_row);
-            out.store(c, top + (bottom - top) * weight_y);
+            top + (bottom - top) * weight_y
         });
     }
 }
