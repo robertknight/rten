@@ -72,7 +72,6 @@ impl<'r, const N: usize> Grid<'r, N> {
     /// Panics if the output doesn't use each dimension of the grid, unless its size is one.
     pub fn block_output<const M: usize>(
         self,
-        name: &'static str,
         outer: &[(Coord, Size)],
         block: [BlockDim; M],
     ) -> BlockOutput<'r, M> {
@@ -84,7 +83,7 @@ impl<'r, const N: usize> Grid<'r, N> {
             outer: known_strides(outer),
             block: block.to_vec(),
         };
-        self.recorder.add_output::<f32>(name, access);
+        self.recorder.add_output::<f32>(access);
         BlockOutput {
             recorder: self.recorder,
             outer: outer.to_vec(),
@@ -416,7 +415,7 @@ mod tests {
                 &[(image, height * width)],
                 [[height.into(), width.into()], [width.into(), 1.into()]],
             );
-            let out = grid.output("result", [1.into(), out_w.into(), out_h * out_w]);
+            let out = grid.output([1.into(), out_w.into(), out_h * out_w]);
             out.store(|_| {
                 let [x, y] = [x, y].map(|coord| coord.position(r) - r.param(p.pad));
                 let kernel = r.param(p.kernel);
@@ -501,7 +500,7 @@ mod tests {
                 [[Size::from(rows), Size::from(cols)]],
             );
             let indices = grid.input::<i32>(inputs.indices, [0, 1, 0]);
-            let out = grid.output::<f32>("result", [Size::from(1), cols.into(), 0.into()]);
+            let out = grid.output::<f32>([Size::from(1), cols.into(), 0.into()]);
             out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
         });
         let run = |rows: u32| {
@@ -534,7 +533,6 @@ mod tests {
             let [tile, _, _] = grid.coords();
             let ([x, y], image) = grid.split(0, p.first, [tiles_w, tiles_h]);
             let out = grid.block_output(
-                "result",
                 &[(image, height * width)],
                 [
                     BlockDim::tiled(y, 2, height, p.stride),
@@ -630,7 +628,7 @@ mod tests {
             let r = k.recorder();
             let grid = k.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
             let [x, _, _] = grid.coords();
-            let out = grid.block_output("result", &[(x, 2.into())], [BlockDim::new(2, 1)]);
+            let out = grid.block_output(&[(x, 2.into())], [BlockDim::new(2, 1)]);
             out.store(|_| |_| r.constant(0.).to_tile())
         });
     }
@@ -642,7 +640,7 @@ mod tests {
             let r = k.recorder();
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let [x, _, _] = grid.coords();
-            let out = grid.output("result", [1, 0, 0]);
+            let out = grid.output([1, 0, 0]);
             out.store(|_| {
                 let x = x.position(r);
                 (r.constant(6).to_tile() / x).to_f32()

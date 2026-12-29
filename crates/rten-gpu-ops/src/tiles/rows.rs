@@ -69,7 +69,7 @@ impl TileOp for Reduce {
         let row_len = p.row_len;
         let rows = k.rows(row_len);
         let a = rows.input(inputs.a);
-        let out = rows.output_value("result");
+        let out = rows.output_value();
 
         let sum = || rows.sum(|c| a.load(c));
         let sum_squares = || {
@@ -121,7 +121,7 @@ impl TileOp for ArgMax {
     ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
         let a = rows.input(inputs.a);
-        let out = rows.output_value("result");
+        let out = rows.output_value();
 
         // The minimum is the maximum after negating values. The highest value is at least
         // `f32::MIN`, so replace negative infinities in order to find it in rows which only contain
@@ -156,7 +156,7 @@ impl TileOp for LpNorm {
     ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
         let a = rows.input(inputs.a);
-        let out = rows.output("result");
+        let out = rows.output();
         let norm = if self.l1 {
             rows.sum(|c| a.load(c).abs())
         } else {
@@ -238,7 +238,7 @@ impl TileOp for LayerNorm {
                 Weights::Elements(rows.shared_input(slot))
             }
         });
-        let out = rows.output("result");
+        let out = rows.output();
 
         let float_len = r.param(row_len).to_f32();
         let mean = (!self.rms).then(|| rows.sum(|c| a.load(c)) / float_len);
@@ -310,7 +310,7 @@ impl TileOp for Softmax {
             p.bias_outer_strides,
             p.bias_stride,
         );
-        let out = rows.output("result");
+        let out = rows.output();
 
         let load = |c: Chunk| {
             let x = a.load(c);

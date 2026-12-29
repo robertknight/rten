@@ -190,7 +190,7 @@ impl TileOp for GruStep {
             self.has_bias,
         );
         let state = grid.input(inputs.state, strides);
-        let out = grid.output("result", strides);
+        let out = grid.output(strides);
 
         out.store(|c| {
             let row = gates.row();
@@ -244,7 +244,7 @@ impl TileOp for LstmStep {
             self.has_bias,
         );
         let cell = grid.input(inputs.cell, strides);
-        let out = grid.output("result", strides);
+        let out = grid.output(strides);
 
         out.store(|c| {
             let row = gates.row();

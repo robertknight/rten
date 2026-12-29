@@ -83,7 +83,7 @@ impl TileOp for Scale {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input(inputs.a, [1, 0, 0]);
-        let out = grid.output("result", [1, 0, 0]);
+        let out = grid.output([1, 0, 0]);
         let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale)
     }
@@ -108,7 +108,7 @@ impl TileOp for ScaleAdd {
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
         let a = grid.input(inputs.a, [1, 0, 0]);
         let b = grid.input(inputs.b, [1, 0, 0]);
-        let out = grid.output("result", [1, 0, 0]);
+        let out = grid.output([1, 0, 0]);
         let scale = r.param(p.scale);
         out.store(|c| a.load(c) * scale + b.load(c))
     }
@@ -131,7 +131,7 @@ impl TileOp for Sum {
     ) -> Stored<'r> {
         let rows = k.rows(p.row_len);
         let a = rows.input(inputs.a);
-        let out = rows.output_value("result");
+        let out = rows.output_value();
         out.store(rows.sum(|c| a.load(c)))
     }
 }

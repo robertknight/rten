@@ -778,7 +778,7 @@ mod tests {
     ) -> Stored<'_> {
         let rows = k.rows(p.row_len);
         let a = rows.input(inputs.a);
-        let out = rows.output("result");
+        let out = rows.output();
         // This is not used, so it is not included in the output.
         rows.max(|c| a.load(c));
         let scale = 1.0 / rows.sum(|c| a.load(c));
@@ -796,7 +796,7 @@ mod tests {
         let r = k.recorder();
         let grid = k.grid(p.shape);
         let a = grid.input(inputs.a, p.a_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         let max = r.param(p.max);
         out.store(|c| {
             let x = a.load(c);
@@ -862,7 +862,7 @@ mod tests {
     fn test_unsupported_constant() {
         let kernel = Kernel::record::<TestInputs, TestParams>(|k, _, p| {
             let rows = k.rows(p.row_len);
-            let out = rows.output("result");
+            let out = rows.output();
             out.store(|_| f32::INFINITY)
         });
         let err = kernel.write(Language::Cuda, "fill", "Params").unwrap_err();

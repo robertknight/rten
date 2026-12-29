@@ -30,7 +30,7 @@
 //! let kernel = Kernel::record::<NormalizeInputs, NormalizeParams>(|k, inputs, p| {
 //!     let rows = k.rows(p.row_len);
 //!     let a = rows.input(inputs.a);
-//!     let out = rows.output("result");
+//!     let out = rows.output();
 //!
 //!     let sum = rows.sum(|c| a.load(c));
 //!     out.store(|c| a.load(c) / sum)

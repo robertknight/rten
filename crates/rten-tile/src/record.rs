@@ -384,17 +384,13 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn add_output<T: Element>(
-        &self,
-        name: &'static str,
-        access: Access,
-    ) -> Output<'_, T> {
+    pub(crate) fn add_output<T: Element>(&self, access: Access) -> Output<'_, T> {
         assert!(
             self.current_loop.get().is_none(),
             "outputs must be declared outside of loops"
         );
         let previous = self.output.borrow_mut().replace(Buffer {
-            name,
+            name: "result",
             element: T::BUFFER.expect("outputs can't contain this type"),
             loads: None,
             access,
@@ -571,13 +567,13 @@ impl<'r> Rows<'r> {
     }
 
     /// Declare the output, which is contiguous.
-    pub fn output<T: Element>(self, name: &'static str) -> Output<'r, T> {
-        self.recorder.add_output(name, self.contiguous_access())
+    pub fn output<T: Element>(self) -> Output<'r, T> {
+        self.recorder.add_output(self.contiguous_access())
     }
 
     /// Declare an output that contains one element for each row.
-    pub fn output_value<T: Element>(self, name: &'static str) -> OutputValue<'r, T> {
-        OutputValue(self.recorder.add_output(name, Access::RowValue))
+    pub fn output_value<T: Element>(self) -> OutputValue<'r, T> {
+        OutputValue(self.recorder.add_output(Access::RowValue))
     }
 
     /// Combine the values that `f` returns. `T` must be the type that `op` supports.
@@ -634,13 +630,9 @@ impl<'r, const N: usize> Grid<'r, N> {
     }
 
     /// Declare the output, given the stride of each dimension.
-    pub fn output<T: Element>(
-        self,
-        name: &'static str,
-        strides: [impl Into<Size>; N],
-    ) -> Output<'r, T> {
+    pub fn output<T: Element>(self, strides: [impl Into<Size>; N]) -> Output<'r, T> {
         let strides = strides.map(|stride| stride.into().known()).to_vec();
-        self.recorder.add_output(name, Access::Grid { strides })
+        self.recorder.add_output(Access::Grid { strides })
     }
 }
 
@@ -1082,7 +1074,7 @@ mod tests {
                 kernel: |k, inputs, p| {
                     let rows = k.rows(p.row_len);
                     let a = rows.input(inputs.a);
-                    let out = rows.output_value("result");
+                    let out = rows.output_value();
                     out.store(rows.sum(|c| a.load(c) / rows.sum(|c| a.load(c))))
                 },
                 expected: "can't be used inside loops",
@@ -1092,7 +1084,7 @@ mod tests {
                 kernel: |k, inputs, p| {
                     let rows = k.rows(p.row_len);
                     let a = rows.input(inputs.a);
-                    let out = rows.output_value("result");
+                    let out = rows.output_value();
                     let leaked = Cell::new(None);
                     rows.sum(|c| {
                         leaked.set(Some(a.load(c)));
@@ -1110,7 +1102,7 @@ mod tests {
                     };
                     let grid = k.matrices([p.rows, p.cols], [], layout);
                     let a = grid.left_input(inputs.a, p.depth, p.strides.map(Stride::Param), []);
-                    let out = grid.output("result");
+                    let out = grid.output();
                     out.store(|c| a.load(c))
                 },
                 expected: "different shapes",
@@ -1118,8 +1110,8 @@ mod tests {
             Case {
                 kernel: |k, _, p| {
                     let rows = k.rows(p.row_len);
-                    rows.output::<f32>("values");
-                    let out = rows.output("result");
+                    rows.output::<f32>();
+                    let out = rows.output();
                     out.store(|_| 0.0)
                 },
                 expected: "only have one output",
@@ -1128,7 +1120,7 @@ mod tests {
                 kernel: |k, inputs, p| {
                     let rows = k.rows(p.row_len);
                     let [a, b] = [inputs.a; 2].map(|a| rows.input(a));
-                    let out = rows.output("result");
+                    let out = rows.output();
                     out.store(|c| a.load(c) + b.load(c))
                 },
                 expected: "input a is declared twice",
@@ -1152,7 +1144,7 @@ mod tests {
                 let rows = k.rows(p.row_len);
                 let b = rows.input(inputs.b);
                 let a = rows.input(inputs.a);
-                let out = rows.output("result");
+                let out = rows.output();
                 out.store(|c| {
                     if has_b {
                         a.load(c) - b.load(c)

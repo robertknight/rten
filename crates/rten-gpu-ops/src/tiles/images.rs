@@ -89,7 +89,7 @@ fn image_input<'r>(
 /// Declare the output of a kernel which computes the pixels of images. The first two dimensions
 /// of the grid are X and Y.
 fn image_output<'r>(grid: Grid<'r, 3>, [height, width]: ImageSize) -> Output<'r> {
-    grid.output("result", [1.into(), width, height * width])
+    grid.output([1.into(), width, height * width])
 }
 
 /// Return the position of an element of a window in an input image.
@@ -139,7 +139,7 @@ impl TileOp for Im2Col {
         let grid = k.grid([cols, rows, Size::LAUNCH]);
         let [col, row, image] = grid.coords();
         let a = image_input(inputs.a, grid, image, in_size);
-        let out = grid.output("result", [1.into(), cols, rows * cols]);
+        let out = grid.output([1.into(), cols, rows * cols]);
 
         out.store(|_| {
             let [row, col] = [row, col].map(|coord| coord.position(r));
@@ -189,7 +189,7 @@ impl TileOp for Col2Im {
         );
         let bias = grid.input(inputs.bias, [0, 0, 1, 0]);
         let out_len = out_h * out_w;
-        let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+        let out = grid.output([1.into(), out_w, out_len, out_len * channels]);
 
         out.store(|c| {
             // Return the last input which contributes to the output, the position in the kernel where
@@ -337,7 +337,6 @@ impl TileOp for DepthwiseConv {
         };
         let out_len = out_h * out_w;
         let out = grid.block_output(
-            "result",
             &[(channel, out_len), (batch, out_len * out_channels)],
             [
                 BlockDim::tiled(y, tile_h as u32, out_h, out_w),
@@ -491,7 +490,7 @@ impl TileOp for GridSample {
             [[2.into(), 1.into()]],
         );
         let out_len = out_h * out_w;
-        let out = grid.output("result", [1.into(), out_w, out_len, out_len * channels]);
+        let out = grid.output([1.into(), out_w, out_len, out_len * channels]);
 
         out.store(|_| {
             // Return the position and weight of the pixel before a coordinate.

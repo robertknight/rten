@@ -615,7 +615,7 @@ mod tests {
         let rows = k.rows(p.row_len);
         let scale = r.param(p.scale);
         let a = rows.input(inputs.a);
-        let out = rows.output("result");
+        let out = rows.output();
         out.store(|c| a.load(c) * scale)
     }
 
@@ -629,7 +629,7 @@ mod tests {
         let grid = k.matrices([rows, cols], [], layout);
         let a = grid.left_input(inputs.a, depth, [depth, cols].map(Stride::Param), []);
         let b = grid.right_input(inputs.b, depth, [cols, depth].map(Stride::Param), []);
-        let out = grid.output("result");
+        let out = grid.output();
         let product = grid.depth_steps(depth, 8).sum(|step| {
             step.pack_left(|c| a.load(c))
                 .matmul(step.pack_right(|c| b.load(c)))

@@ -133,7 +133,6 @@ impl TileOp for WinogradWeights {
         );
         let matrix_len = in_channels * out_channels;
         let out = grid.block_output(
-            "result",
             &[(in_channel, 1.into()), (out_channel, in_channels.into())],
             matrix_block(matrix_len),
         );
@@ -190,7 +189,6 @@ impl TileOp for WinogradInput {
             image_dims([height.into(), width.into()]),
         );
         let out = grid.block_output(
-            "result",
             &[(tile, 1.into()), (channel, n_tiles.into())],
             matrix_block(channels * n_tiles),
         );
@@ -254,7 +252,6 @@ impl TileOp for WinogradOutput {
         );
         let tile_size = OUT_SIZE as u32;
         let out = grid.block_output(
-            "result",
             &image,
             [
                 BlockDim::tiled(tile_y, tile_size, height, width),

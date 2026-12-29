@@ -274,7 +274,7 @@ mod tests {
         ) -> Stored<'r> {
             let rows = k.rows(p.cols);
             let a = rows.input(inputs.a);
-            let out = rows.output_value("result");
+            let out = rows.output_value();
             out.store(rows.sum(|c| a.load(c) * f32::from(self.scale)))
         }
     }

@@ -495,7 +495,7 @@ impl TileOp for TiledMatMul {
         let apply_output_ops = self
             .output
             .record(r, [inputs.bias, inputs.addend], p.args, grid);
-        let out = grid.output("result");
+        let out = grid.output();
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
             let a = step.pack_left(|c| a.load(c));
@@ -549,7 +549,7 @@ impl TileOp for TiledConv {
         let apply_output_ops = self
             .output
             .record(r, [inputs.bias, inputs.addend], p.args, grid);
-        let out = grid.output("result");
+        let out = grid.output();
 
         let product = grid.depth_steps(depth, self.tile.depth_step()).sum(|step| {
             let a = step.pack_left(|c| a.load(c));
@@ -608,7 +608,7 @@ impl TileOp for TiledAttention {
         let v = grid.right_input(inputs.v, keys, v_strides, p.v_batch_strides);
         let bias_strides = matrix_strides(p.bias_strides, [false, false]);
         let bias = grid.left_input(inputs.bias, keys, bias_strides, p.bias_batch_strides);
-        let out = grid.output("result");
+        let out = grid.output();
 
         let product = grid.depth_steps(keys, self.tile.key_step()).sum(|step| {
             let scores = step.scores(score_matrix, self.tile.depth_step(), |step| {
@@ -659,7 +659,7 @@ impl TileOp for MatMulOutput {
         };
         let bias = grid.input(inputs.bias, bias_strides);
         let addend = grid.input(inputs.addend, strides);
-        let out = grid.output("result", strides);
+        let out = grid.output(strides);
         let args = op_args(r, p.args);
         out.store(|c| {
             let x = products.load(c);

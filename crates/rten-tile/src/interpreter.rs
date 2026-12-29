@@ -1114,7 +1114,7 @@ mod tests {
         let kernel = Kernel::record::<TestInputs, [u32; 0]>(|k, inputs, _| {
             let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
             let a = grid.input(inputs.a, [1, 0, 0]);
-            let out = grid.output("result", [1, 0, 0]);
+            let out = grid.output([1, 0, 0]);
             out.store(|c| a.load(c).gt(0.0).select(1, -1))
         });
         let run = |output: OutputData| {
@@ -1208,7 +1208,7 @@ mod tests {
         let kernel = Kernel::record::<TestInputs, GridParams>(|k, inputs, p| {
             let grid = k.grid(p.shape);
             let a = grid.input::<f32>(inputs.a, p.a_strides);
-            let out = grid.output("result", p.out_strides);
+            let out = grid.output(p.out_strides);
             out.store(|c| a.load(c))
         });
         for case in cases {

@@ -153,7 +153,7 @@ impl TileOp for Triangle {
         let grid = k.grid([cols.into(), rows.into(), Size::LAUNCH]);
         let strides = [1.into(), cols.into(), rows * cols];
         let a = grid.input::<f32>(inputs.a, strides);
-        let out = grid.output("result", strides);
+        let out = grid.output(strides);
         let [col, row, _] = grid.coords();
         let value = r.param(p.value);
         out.store(|c| {
@@ -202,7 +202,7 @@ impl TileOp for FillDiagonal {
         let r = k.recorder();
         let (rows, cols) = (p.rows, p.cols);
         let grid = k.grid([cols.into(), rows.into(), Size::from(1)]);
-        let out = grid.output("result", [Size::from(1), cols.into(), 0.into()]);
+        let out = grid.output([Size::from(1), cols.into(), 0.into()]);
         let [col, row, _] = grid.coords();
         let value = r.param(p.value);
         out.store(|_| {
@@ -233,7 +233,7 @@ impl TileOp for Range {
     ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let out = grid.output("result", [1, 0, 0]);
+        let out = grid.output([1, 0, 0]);
         let [index, _, _] = grid.coords();
         let [start, step] = [p.start, p.step].map(|param| r.param(param));
         out.store(|_| index.position(r).to_f32().mul_add(step, start))
@@ -265,7 +265,7 @@ impl TileOp for GatherElements {
         let axis = [size.into(), p.axis_stride.into()];
         let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, [axis]);
         let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         out.store(|c| {
             let position = resolve_index(r, indices.load(c), size);
             a.load_clamped([position])
@@ -294,7 +294,7 @@ impl TileOp for OneHot {
         let depth = p.depth;
         let grid = k.grid([depth.into(), Size::LAUNCH, 1.into()]);
         let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
-        let out = grid.output("result", [Size::from(1), depth.into(), 0.into()]);
+        let out = grid.output([Size::from(1), depth.into(), 0.into()]);
         let [col, _, _] = grid.coords();
         let [on, off] = [p.on_value, p.off_value].map(|param| r.param(param));
         out.store(|c| {
@@ -330,7 +330,7 @@ impl TileOp for ReverseSequence {
             [[seq_len.into(), p.time_stride.into()]],
         );
         let lengths: Input<i32> = grid.input(inputs.lengths, [0, 0, 1]);
-        let out = grid.output("result", [1.into(), item_len.into(), item_len * seq_len]);
+        let out = grid.output([1.into(), item_len.into(), item_len * seq_len]);
         out.store(|c| {
             let time = time.position(r);
             let len = lengths.load(c).to_u32();
@@ -371,7 +371,7 @@ impl TileOp for WindowSum {
             &[(element, 1.into()), (outer, item_len * len)],
             [[len.into(), item_len.into()]],
         );
-        let out = grid.output("result", [1.into(), item_len.into(), item_len * len]);
+        let out = grid.output([1.into(), item_len.into(), item_len * len]);
         let [count, step, offset] = [p.count, p.step, p.offset].map(|param| r.param(param));
         out.store(|_| {
             let position = position.position(r);
@@ -432,10 +432,7 @@ impl TileOp for RotaryEmbedding {
                 input
             });
         let [size, heads, steps, _] = shape;
-        let out = grid.output(
-            "result",
-            [1.into(), size.into(), size * heads, size * heads * steps],
-        );
+        let out = grid.output([1.into(), size.into(), size * heads, size * heads * steps]);
 
         out.store(|_| {
             let position = element.position(r);

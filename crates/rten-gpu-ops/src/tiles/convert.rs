@@ -82,7 +82,7 @@ fn record_convert<A: Element, B: Element>(
 ) -> Stored<'_> {
     let grid = k.grid(p.shape);
     let a = grid.input(inputs.a, p.a_strides);
-    let out = grid.output("result", p.out_strides);
+    let out = grid.output(p.out_strides);
     out.store(|c| f(a.load(c)))
 }
 
@@ -104,7 +104,7 @@ impl Compare {
     ) -> Stored<'r> {
         let a: Input<T> = grid.input(inputs.a, p.a_strides);
         let b: Input<T> = grid.input(inputs.b, p.b_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         out.store(|c| {
             let (x, y) = (a.load(c), b.load(c));
             let is_equal = || x.eq(y).select::<i32>(1, 0);
@@ -157,7 +157,7 @@ impl TileOp for Logical {
         let grid = k.grid(p.shape);
         let a: Input<i32> = grid.input(inputs.a, p.a_strides);
         let b: Input<i32> = grid.input(inputs.b, p.b_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         out.store(|c| {
             let x_is_false = a.load(c).eq(0);
             let y_is_false = b.load(c).eq(0);

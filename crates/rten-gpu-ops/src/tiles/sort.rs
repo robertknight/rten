@@ -72,7 +72,7 @@ impl TileOp for Sort {
         let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, dims);
         let indices: Option<IndexedInput<i32, 1>> = (self.step != SortStep::First)
             .then(|| grid.indexed_input(inputs.indices, &outer, dims));
-        let out = grid.output("result", [Size::from(1), row_len.into(), 0.into()]);
+        let out = grid.output([Size::from(1), row_len.into(), 0.into()]);
 
         out.store(|_| {
             let position = col.position(r);

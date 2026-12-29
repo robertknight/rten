@@ -197,8 +197,8 @@ impl<'r> MatrixGrid<'r> {
     }
 
     /// Declare the output, which is contiguous.
-    pub fn output(self, name: &'static str) -> Output<'r> {
-        self.recorder.add_output(name, self.contiguous())
+    pub fn output(self) -> Output<'r> {
+        self.recorder.add_output(self.contiguous())
     }
 
     fn contiguous(self) -> Access {
@@ -553,7 +553,7 @@ mod tests {
         let b_strides = p.b_strides.map(Stride::Param);
         let b = grid.right_input(inputs.b, depth, b_strides, [p.b_batch_stride]);
         let bias = grid.column_input(inputs.bias);
-        let out = grid.output("result");
+        let out = grid.output();
 
         let product = grid.depth_steps(depth, 8).sum(|step| {
             let a = step.pack_left(|c| a.load(c) + 1.0);
@@ -644,7 +644,7 @@ mod tests {
             let strides = |cols| [Stride::Param(cols), Stride::Contiguous(p.col_stride)];
             let a = grid.left_input(inputs.a, depth, strides(depth), []);
             let b = grid.right_input(inputs.b, depth, strides(cols), []);
-            let out = grid.output("result");
+            let out = grid.output();
             let product = grid.depth_steps(depth, 1).sum(|step| {
                 let a = step.pack_left(|c| a.load(c));
                 a.matmul(step.pack_right(|c| b.load(c)))
@@ -710,7 +710,7 @@ mod tests {
         );
         let v = grid.right_input(inputs.v, keys, strides(cols), []);
         let bias = grid.left_input(inputs.bias, keys, strides(keys), []);
-        let out = grid.output("result");
+        let out = grid.output();
         let product = grid.depth_steps(keys, key_step).sum(|step| {
             let scores = step.scores(score_matrix, 8, |score_step| {
                 let q = score_step.pack_left(|c| q.load(c));
@@ -795,7 +795,7 @@ mod tests {
             let grid = k.matrices([p.rows, p.cols], [], THREADS);
             let a = grid.left_input(inputs.a, depth, p.a_strides.map(Stride::Param), []);
             let b = grid.right_input(inputs.b, depth, p.b_strides.map(Stride::Param), []);
-            let out = grid.output("result");
+            let out = grid.output();
             let product = grid.depth_steps(depth, 8).sum(|step| {
                 let mut leaked = None;
                 let left = step.pack_left(|c| {

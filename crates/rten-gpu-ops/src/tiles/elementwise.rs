@@ -112,7 +112,7 @@ impl TileOp for Unary {
         let r = k.recorder();
         let grid = k.grid(p.shape);
         let a = grid.input(inputs.a, p.a_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         let args = op_args(r, p.args);
         out.store(|c| apply_unary(self.op, a.load(c), args))
     }
@@ -140,7 +140,7 @@ impl TileOp for Binary {
         let grid = k.grid(p.shape);
         let a = grid.input(inputs.a, p.a_strides);
         let b = grid.input(inputs.b, p.b_strides);
-        let out = grid.output("result", p.out_strides);
+        let out = grid.output(p.out_strides);
         let args = op_args(r, p.args);
         out.store(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
@@ -168,7 +168,7 @@ impl TileOp for Select {
         let cond: Input<i32> = grid.input(inputs.cond, p.cond_strides);
         let a = grid.input(inputs.a, p.a_strides);
         let b = grid.input(inputs.b, p.b_strides);
-        let out = grid.output::<f32>("result", p.out_strides);
+        let out = grid.output::<f32>(p.out_strides);
         out.store(|c| {
             let is_zero = cond.load(c).eq(0);
             is_zero.select(b.load(c), a.load(c))
@@ -193,7 +193,7 @@ impl TileOp for Fill {
     ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let out = grid.output("result", [1, 0, 0]);
+        let out = grid.output([1, 0, 0]);
         let value = r.param(p.value);
         out.store(|_| value)
     }
@@ -223,7 +223,7 @@ impl TileOp for BatchNorm {
         let [scale, bias, mean, variance] =
             [inputs.scale, inputs.bias, inputs.mean, inputs.variance]
                 .map(|slot| grid.input(slot, [0, 1, 0]));
-        let out = grid.output("result", strides);
+        let out = grid.output(strides);
         let epsilon = r.param(p.epsilon);
         out.store(|c| {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
@@ -256,10 +256,7 @@ impl TileOp for Gather {
             [[axis_size.into(), entry_len.into()]],
         );
         let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
-        let out = grid.output(
-            "result",
-            [1.into(), entry_len.into(), entry_len * n_indices],
-        );
+        let out = grid.output([1.into(), entry_len.into(), entry_len * n_indices]);
         out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
     }
 }
