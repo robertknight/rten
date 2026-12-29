@@ -6,7 +6,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use rten::{
-    Model, ModelMetadata, ModelOptions, NodeId, RunOptions, ThreadPool, Value, ValueOrView,
+    Backend, BackendOptions, Model, ModelMetadata, ModelOptions, NodeId, RunOptions, ThreadPool,
+    Value, ValueOrView,
 };
 use rten_base::num::AsUsize;
 use rten_tensor::TensorView;
@@ -60,9 +61,9 @@ struct Args {
     #[argh(switch)]
     mmap: bool,
 
-    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the preferred one for the current system.
+    /// run supported parts of the model on a GPU using "cuda", "metal" or "vulkan", or "auto" to use the preferred one for the current system. "cpu" runs the whole model on the CPU, which is the default.
     ///
-    /// Each backend requires the crate feature with the same name.
+    /// Each GPU backend requires the crate feature with the same name.
     #[argh(option, short = 'b')]
     backend: Option<String>,
 
@@ -471,21 +472,15 @@ fn read_safetensors(path: &Path) -> Result<HashMap<String, Value>, Box<dyn Error
         .collect()
 }
 
-/// Run supported parts of the model on a GPU, using the backend with a given name.
-#[cfg_attr(
-    not(any(feature = "cuda", feature = "metal", feature = "vulkan")),
-    allow(unused_variables)
-)]
+/// Run supported parts of the model using the backend with a given name.
 fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> Result<(), String> {
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
-    use rten::{Backend, BackendOptions};
-    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     let options = BackendOptions::new().tf32(tf32);
 
     #[allow(unreachable_patterns)] // If all backends are enabled
     match backend {
         #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         "auto" => model_opts.backend(options),
+        "cpu" => model_opts.backend(options.backend(Backend::Cpu)),
         #[cfg(feature = "cuda")]
         "cuda" => model_opts.backend(options.backend(Backend::Cuda)),
         #[cfg(feature = "metal")]
@@ -505,12 +500,11 @@ fn enable_backend(model_opts: &mut ModelOptions, backend: &str, tf32: bool) -> R
         }
         _ => {
             return Err(
-                "Invalid --backend argument. Valid options are \"auto\", \"cuda\", \"metal\" or \"vulkan\""
+                "Invalid --backend argument. Valid options are \"auto\", \"cpu\", \"cuda\", \"metal\" or \"vulkan\""
                     .to_string(),
             );
         }
     };
-    #[allow(unreachable_code)] // If no backends are enabled
     Ok(())
 }
 

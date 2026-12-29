@@ -9,7 +9,6 @@ use std::fs::File;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
 
-#[cfg(feature = "gpu")]
 use crate::accel::BackendOptions;
 use crate::constant_storage::ConstantStorage;
 use crate::env::str_as_bool;
@@ -680,7 +679,7 @@ pub struct ModelOptions {
     prepack_weights: bool,
     external_data: HashMap<String, Arc<ConstantStorage>>,
     infer_shapes: ShapeInferenceMode,
-    #[cfg(feature = "gpu")]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     backend: Option<BackendOptions>,
 }
 
@@ -701,7 +700,6 @@ impl ModelOptions {
             prepack_weights: false,
             external_data: HashMap::new(),
             infer_shapes: ShapeInferenceMode::On,
-            #[cfg(feature = "gpu")]
             backend: None,
         }
     }
@@ -748,34 +746,30 @@ impl ModelOptions {
         self
     }
 
-    /// Set whether to run supported parts of the model on a GPU.
+    /// Run supported parts of the model on the GPU.
     ///
-    /// This uses the preferred GPU backend for the current system, out of those enabled by crate
-    /// features. The features are `cuda`, `metal` and `vulkan`. The whole model runs on the CPU if
-    /// none are available, or if `enable` is false, which is the default.
+    /// To use a GPU for inference, first enable one or more backend crate
+    /// features (`cuda`, `metal`, `vulkan`), then call `enable_gpu(true)` when
+    /// loading the model.
     ///
-    /// Use `ModelOptions::backend` instead to choose the backend or set other options. This
-    /// method replaces options which were set by it.
-    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    /// This method chooses the preferred GPU backend from those available and
+    /// configures it automatically. For more control over the backend
+    /// configuration, use [`backend`](Self::backend) instead.
     pub fn enable_gpu(&mut self, enable: bool) -> &mut Self {
-        #[cfg(feature = "gpu")]
-        {
-            self.backend = enable.then(BackendOptions::new);
-        }
+        self.backend = enable.then(BackendOptions::new);
         self
     }
 
-    /// Run supported parts of the model on a GPU, using a given backend or other options.
+    /// Configure the accelerator backend to use for inference.
     ///
-    /// See [`enable_gpu`](Self::enable_gpu) for a simpler way to use the default options.
+    /// This can be used to select whether the model runs on the CPU, GPU or
+    /// other device, and what configuration the backend uses. For the common
+    /// use case of running the model on a GPU with automatic settings, use
+    /// [`enable_gpu`](Self::enable_gpu).
     ///
-    /// This requires the crate feature for at least one [backend](crate::Backend):
-    /// `cuda`, `metal` or `vulkan`. Turning off [optimization](Self::enable_optimization) or
-    /// [shape inference](Self::shape_inference) can prevent the GPU from being used.
-    ///
-    /// The rest of the model runs on the CPU, as does the whole model if the backend is
-    /// not available. Loading fails if there is not enough GPU memory for the weights.
-    #[cfg(feature = "gpu")]
+    /// To use a backend, you must first enable the appropriate crate feature
+    /// (`cuda`, `metal`, `vulkan` etc.) and then use either `enable_gpu` or
+    /// `backend` to enable it at runtime.
     pub fn backend(&mut self, options: BackendOptions) -> &mut Self {
         self.backend = Some(options);
         self

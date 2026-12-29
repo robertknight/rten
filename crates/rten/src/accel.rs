@@ -22,9 +22,7 @@ use crate::graph::{NodeId, OperatorNode};
 use crate::operator::OpError;
 use crate::value::{DataType, Value, ValueView};
 
-#[cfg(feature = "gpu")]
 mod backend;
-#[cfg(feature = "gpu")]
 pub use backend::{Backend, BackendOptions};
 #[cfg(feature = "gpu")]
 mod einsum;

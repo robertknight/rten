@@ -2,10 +2,13 @@
 
 /// Specifies which hardware runs supported parts of a model, and the API used to access it.
 ///
-/// Each backend is enabled by the crate feature with the same name.
+/// Each backend except for [`Cpu`](Self::Cpu) is enabled by the crate feature with the same name.
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Backend {
+    /// Run the whole model on the CPU.
+    Cpu,
+
     /// Use NVIDIA GPUs. The CUDA toolkit must be installed.
     #[cfg(feature = "cuda")]
     Cuda,
@@ -23,6 +26,7 @@ pub enum Backend {
 ///
 /// See [`ModelOptions::backend`](crate::ModelOptions::backend).
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub struct BackendOptions {
     pub(super) backend: Option<Backend>,
     pub(super) tf32: bool,

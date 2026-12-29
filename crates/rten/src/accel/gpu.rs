@@ -28,6 +28,8 @@ impl Backend {
     ];
 
     /// Return a connection to the GPU which is shared by all models.
+    ///
+    /// Panics if this is [`Backend::Cpu`].
     fn shared_device(self) -> Result<Arc<dyn Device>, AcceleratorError> {
         static DEVICES: Mutex<Vec<(Backend, Arc<dyn Device>)>> = Mutex::new(Vec::new());
 
@@ -42,6 +44,7 @@ impl Backend {
 
     fn connect(self) -> Result<Arc<dyn Device>, GpuError> {
         match self {
+            Self::Cpu => panic!("the CPU backend does not use a GPU"),
             #[cfg(feature = "cuda")]
             Self::Cuda => Ok(Arc::new(rten_cuda::CudaDevice::new()?)),
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -71,12 +74,15 @@ fn automatic_device() -> Result<Arc<dyn Device>, AcceleratorError> {
 
 /// Run operators in `graph` on a GPU where possible.
 ///
-/// This has no effect if the backend is not available. It fails if there is a problem
-/// after connecting to the GPU, such as not having enough memory for the weights.
+/// This has no effect if the backend is [`Backend::Cpu`] or is not available. It fails if there is
+/// a problem after connecting to the GPU, such as not having enough memory for the weights.
 pub fn accelerate_graph(
     graph: &mut Graph,
     options: &BackendOptions,
 ) -> Result<(), AcceleratorError> {
+    if options.backend == Some(Backend::Cpu) {
+        return Ok(());
+    }
     let connect = || {
         let device = match options.backend {
             Some(backend) => backend.shared_device(),
