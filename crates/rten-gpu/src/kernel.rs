@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rten_tile::{
-    ElementType, Fields, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct, ParamType,
-    Params, Slots, Stored,
+    ElementType, Fields, Identifier, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct,
+    ParamType, Params, Slots, Stored,
 };
 #[cfg(any(test, feature = "testing"))]
 use rten_tile::{InputData, OutputData};
@@ -26,7 +26,7 @@ use crate::tensor::DataType;
 /// The value describes a variant of the kernel. Each one which is used is recorded and compiled
 /// separately, so it should not contain anything that can be a parameter instead.
 pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
-    /// Name of the function in the kernel's source.
+    /// Name of the function in the kernel's source. This must be a valid [`Identifier`].
     const NAME: &'static str;
 
     /// Inputs of the kernel. Define these using [`rten_tile::inputs!`], or use
@@ -65,12 +65,12 @@ pub struct KernelId(u64);
 /// A recorded variant of a kernel.
 pub struct TileKernel {
     id: KernelId,
-    name: &'static str,
+    name: Identifier,
 
     /// Describes the variant, for use in errors.
     description: String,
 
-    params_type: &'static str,
+    params_type: Identifier,
 
     /// Definition of `params_type` and the types that it uses.
     params_source: String,
@@ -94,7 +94,7 @@ impl TileKernel {
         });
         TileKernel::new(
             kernel,
-            K::NAME,
+            const { Identifier::new(K::NAME) },
             op,
             K::Params::NAME,
             K::Params::TYPE,
@@ -107,9 +107,9 @@ impl TileKernel {
     /// This is separate from [`record`](Self::record) so that it is only compiled once.
     fn new(
         kernel: rten_tile::Kernel,
-        name: &'static str,
+        name: Identifier,
         op: &dyn fmt::Debug,
-        params_type: &'static str,
+        params_type: Identifier,
         params: ParamType,
         split_rows: bool,
     ) -> TileKernel {
@@ -140,7 +140,7 @@ impl TileKernel {
 
     /// Return the name of the function in the kernel's source.
     pub fn name(&self) -> &'static str {
-        self.name
+        self.name.as_str()
     }
 
     /// Return true if using more threads for long rows is expected to be faster, because the

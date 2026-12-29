@@ -89,6 +89,7 @@
 //!   is written at most once, or using atomic stores. There are no data races, unless the output
 //!   overlaps an input whose elements are in different positions. The caller must check for this.
 
+mod identifier;
 mod indexed;
 mod inputs;
 #[cfg(feature = "interpreter")]
@@ -103,6 +104,7 @@ mod source;
 #[cfg(feature = "spirv")]
 mod spirv;
 
+pub use identifier::Identifier;
 pub use indexed::{BlockOutput, IndexedInput, IndexedOutput};
 pub use inputs::{InputSlot, InputValues, Inputs, NoInputs, Slots};
 #[cfg(feature = "interpreter")]

@@ -1,17 +1,19 @@
 //! Inputs that are passed to kernels.
 
+use crate::identifier::Identifier;
+
 /// Identifies one of a kernel's inputs.
 ///
 /// Kernels get these from the [`Slots`] of their inputs.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct InputSlot {
     index: usize,
-    name: &'static str,
+    name: Identifier,
 }
 
 impl InputSlot {
     /// Return the input with a given position in [`InputValues::values`].
-    pub fn new(index: usize, name: &'static str) -> InputSlot {
+    pub fn new(index: usize, name: Identifier) -> InputSlot {
         InputSlot { index, name }
     }
 
@@ -19,7 +21,7 @@ impl InputSlot {
         self.index
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> Identifier {
         self.name
     }
 }
@@ -115,7 +117,9 @@ macro_rules! inputs {
                     let mut indices = 0..;
                     let mut slot = |name| $crate::InputSlot::new(indices.next().unwrap(), name);
                     InputSlots {
-                        $($field: slot(stringify!($field))),*
+                        $($field: slot(
+                            const { $crate::Identifier::new(stringify!($field)) }
+                        )),*
                     }
                 }
             }

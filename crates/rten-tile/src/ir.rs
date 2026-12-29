@@ -1,5 +1,6 @@
 //! Representation of recorded kernels.
 
+use crate::identifier::Identifier;
 use crate::inputs::{InputSlot, InputValues};
 use crate::params::Param;
 use crate::size::Size;
@@ -506,7 +507,7 @@ impl Access {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Buffer {
-    pub name: &'static str,
+    pub name: Identifier,
     pub element: ElementType,
 
     /// How the kernel loads elements, if this is an input.

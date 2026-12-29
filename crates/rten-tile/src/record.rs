@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, Div, Mul, Neg, Rem, Sub};
 
+use crate::identifier::Identifier;
 use crate::inputs::{InputSlot, Inputs, Slots};
 use crate::ir::{
     Access, BinaryOp, Buffer, Coord, ElementType, Extent, Kernel, Kind, Literal, Loop, LoopBody,
@@ -400,7 +401,7 @@ impl Recorder {
             "outputs must be declared outside of loops"
         );
         let previous = self.output.borrow_mut().replace(Buffer {
-            name: "result",
+            name: const { Identifier::new("result") },
             element: T::BUFFER.expect("outputs can't contain this type"),
             loads: None,
             access,

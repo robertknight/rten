@@ -2,6 +2,8 @@
 
 use std::marker::PhantomData;
 
+use crate::identifier::Identifier;
+
 /// Position of a value in a kernel's parameters.
 ///
 /// Only [`Kernel::record`](crate::Kernel::record) creates the first position, so that kernels can
@@ -62,8 +64,8 @@ pub enum ParamType {
 
     /// A struct with the name and type of each field.
     Struct {
-        name: &'static str,
-        fields: &'static [(&'static str, ParamType)],
+        name: Identifier,
+        fields: &'static [(Identifier, ParamType)],
     },
 }
 
@@ -112,7 +114,10 @@ impl ParamType {
                 for (_, ty) in fields {
                     ty.add_definitions(definitions);
                 }
-                let fields: Vec<_> = fields.iter().map(|(name, ty)| ty.declare(name)).collect();
+                let fields: Vec<_> = fields
+                    .iter()
+                    .map(|(name, ty)| ty.declare(name.as_str()))
+                    .collect();
                 let fields = fields.join(";\n    ");
                 let definition = format!("struct {name} {{\n    {fields};\n}};\n");
                 if !definitions.contains(&definition) {
@@ -184,7 +189,7 @@ unsafe impl<T: Params, const N: usize> Params for [T; N] {
 
 /// Structs which contain all of a kernel's parameters.
 pub trait ParamStruct: Params {
-    const NAME: &'static str;
+    const NAME: Identifier;
 }
 
 /// Define structs which contain parameters for kernels.
@@ -221,9 +226,12 @@ macro_rules! params {
                 type Fields = ParamFields;
 
                 const TYPE: $crate::ParamType = $crate::ParamType::Struct {
-                    name: stringify!($name),
+                    name: $crate::Identifier::new(stringify!($name)),
                     fields: &[
-                        $((stringify!($field), <$type as $crate::Params>::TYPE)),*
+                        $((
+                            $crate::Identifier::new(stringify!($field)),
+                            <$type as $crate::Params>::TYPE,
+                        )),*
                     ],
                 };
 
@@ -238,7 +246,7 @@ macro_rules! params {
         };
 
         impl $crate::ParamStruct for $name {
-            const NAME: &'static str = stringify!($name);
+            const NAME: $crate::Identifier = $crate::Identifier::new(stringify!($name));
         }
     )*};
 }
