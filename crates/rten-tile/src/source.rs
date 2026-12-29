@@ -266,6 +266,8 @@ fn write_literal(literal: Literal) -> Result<String, String> {
             Err(format!("the constant {value} is not supported"))
         }
         Literal::F32(value) => Ok(format!("{value:?}f")),
+        // `2147483648` doesn't fit in an `int`, so negating it would produce a 64-bit value.
+        Literal::I32(i32::MIN) => Ok("(-2147483647 - 1)".to_string()),
         Literal::I32(value) => Ok(format!("({value})")),
         Literal::U32(value) => Ok(format!("{value}u")),
         Literal::Bool(value) => Ok(value.to_string()),
@@ -463,7 +465,8 @@ impl<'a> Writer<'a> {
             }
             Extent::MatrixTile => self.start_tile_loop(),
             Extent::Range(count) => {
-                let count = strip_parens(&self.expressions[&count]);
+                // Keep parentheses, because `<` has a higher precedence than `?`.
+                let count = &self.expressions[&count];
                 let start = format!("for (uint n{index} = 0u; n{index} < {count}; n{index}++)");
                 self.open_block(&start);
             }
@@ -757,7 +760,8 @@ fn strip_parens(expression: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::Language;
+    use super::{Language, write_literal};
+    use crate::ir::Literal;
     use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
 
     inputs! {
@@ -860,6 +864,41 @@ mod tests {
                 .write(language, "kernel", "Params");
             let source = source.unwrap();
             assert!(source.ends_with(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_conditional_loop_count() {
+        let kernel = Kernel::record::<TestInputs, TestParams>(|k, inputs, p| {
+            let r = k.recorder();
+            let grid = k.grid(p.shape);
+            let a = grid.input(inputs.a, p.a_strides);
+            let out = grid.output(p.out_strides);
+            let [len, max_len] = [p.row_len, p.shape[0]].map(|len| r.param(len).to_tile());
+            out.store(|c| {
+                let x = a.load(c);
+                r.sum_over(len.min(max_len), |_| x)
+            })
+        });
+        let expected = "for (uint n1 = 0u; n1 < ((params.row_len < params.shape[0]) \
+                        ? params.row_len : params.shape[0]); n1++) {";
+        for language in [Language::Metal, Language::Cuda] {
+            let source = kernel.write(language, "kernel", "Params").unwrap();
+            assert!(source.contains(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_write_literal() {
+        let cases = [
+            (Literal::I32(-1), "(-1)"),
+            (Literal::I32(i32::MIN), "(-2147483647 - 1)"),
+            (Literal::U32(u32::MAX), "4294967295u"),
+            (Literal::F32(-0.5), "-0.5f"),
+            (Literal::F32(1e-7), "1e-7f"),
+        ];
+        for (literal, expected) in cases {
+            assert_eq!(write_literal(literal).unwrap(), expected);
         }
     }
 
