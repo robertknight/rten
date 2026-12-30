@@ -278,6 +278,18 @@ pub fn op_cases() -> Vec<Case> {
     reduce_case!(ReduceLogSumExp);
     reduce_case!(ReduceL2);
     reduce_case!(ReduceMax);
+    add_case(
+        "ReduceSum with `noop_with_empty_axes`",
+        &[&b],
+        &[b.binary(
+            ops::ReduceSum {
+                axes: None,
+                keep_dims: false,
+                noop_with_empty_axes: true,
+            },
+            ints(&[1]),
+        )],
+    );
     unary_case!(ops::ArgMax {
         axis: -1,
         keep_dims: false

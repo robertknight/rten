@@ -1176,15 +1176,17 @@ fn reduce(
     noop_with_empty_axes: bool,
     node: &mut OpBuilder,
 ) -> Result<EncodeFn> {
-    if noop_with_empty_axes {
-        return unsupported("`noop_with_empty_axes` is not supported");
-    }
     let x = node.float(0)?;
     let axes = match (node.optional_int(1)?, axes) {
         (Some(axes), _) => Some(axes),
         (None, Some(axes)) => Some(IntInput::Constant(Tensor::from(axes.clone()))),
         (None, None) => None,
     };
+    // This option has no effect if there are axes.
+    let has_axes = matches!(&axes, Some(IntInput::Constant(axes)) if !axes.is_empty());
+    if noop_with_empty_axes && !has_axes {
+        return unsupported("`noop_with_empty_axes` is only supported if axes are constant");
+    }
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.tensor(x);
         let mut axes = match &axes {
