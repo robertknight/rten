@@ -13,13 +13,13 @@ use crate::template::KernelTemplate;
 
 /// A recorded variant of a kernel.
 ///
-/// Values are stored in the order they were created, so operands precede the values that use
-/// them.
+/// This is created from a [`KernelTemplate`]. It contains the operations that the kernel uses,
+/// which can be translated to code for a GPU, or run on the CPU for testing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kernel {
     pub(crate) name: Identifier,
 
-    /// Describes the variant, for use in errors.
+    /// The `Debug` representation of the template, which identifies the variant.
     pub(crate) description: String,
     pub(crate) split_rows: bool,
 
@@ -27,6 +27,9 @@ pub struct Kernel {
     pub(crate) params: ParamType,
 
     pub(crate) kind: Kind,
+
+    /// The operations in the kernel. Each one comes after its operands, which are identified by
+    /// their index in this list.
     pub(crate) values: Vec<Value>,
 
     /// The inputs that the kernel loads, in the order they were declared.
@@ -75,7 +78,9 @@ impl Kernel {
         self.name.as_str()
     }
 
-    /// Return a description of the template which the kernel was recorded from.
+    /// Return the `Debug` representation of the template that the kernel was recorded from.
+    ///
+    /// This identifies the variant in errors and other output for debugging.
     pub fn description(&self) -> &str {
         &self.description
     }
