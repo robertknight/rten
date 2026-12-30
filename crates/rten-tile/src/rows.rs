@@ -1,4 +1,7 @@
 //! Types for kernels which compute rows.
+//!
+//! Use [`KernelBuilder::rows`] to create [`Rows`]. Each workgroup computes one row, so kernels can
+//! use reductions such as [`Rows::sum`]. See the [crate docs](crate) for an example.
 
 use std::marker::PhantomData;
 

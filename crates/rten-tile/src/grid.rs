@@ -1,4 +1,58 @@
 //! Types for kernels which compute the elements of a grid independently.
+//!
+//! Use [`KernelBuilder::grid`] to create a [`Grid`]. Inputs and outputs which are declared using
+//! [`Grid::input`] and [`Grid::output`] have an element for each position in the grid.
+//!
+//! # Computed positions
+//!
+//! Kernels can also use:
+//!
+//! - [`IndexedInput`]s, whose elements are loaded from any position. There is no unchecked load.
+//!   Positions outside of the input are either clamped or replaced with a default value.
+//! - [`IndexedOutput`]s, whose elements are stored at any position. Values are not stored if the
+//!   position is outside of the output. If several threads store to an element, any one of the
+//!   values can be the result.
+//! - [`BlockOutput`]s, where each thread stores several elements. The position of the block is
+//!   given by the thread's [`Coord`]s, so that blocks don't overlap.
+//! - Loops within each thread, using [`Recorder::sum_over`] and [`Recorder::max_over`].
+//!
+//! ```
+//! use rten_tile::grid::IndexedInput;
+//! use rten_tile::{Kernel, Size, inputs, params};
+//!
+//! inputs! {
+//!     struct RepeatInputs<T> {
+//!         a: T,
+//!     }
+//! }
+//!
+//! params! {
+//!     struct RepeatParams {
+//!         len: u32,
+//!     }
+//! }
+//!
+//! // Repeat each element twice.
+//! let kernel = Kernel::record::<RepeatInputs, RepeatParams>(|k, inputs, p| {
+//!     let r = k.recorder();
+//!     let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
+//!     let [x, _, _] = grid.coords();
+//!     let dims = [[p.len.into(), 1.into()]];
+//!     let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &[], dims);
+//!     let out = grid.output([1, 0, 0]);
+//!     out.store(|_| a.load_clamped([x.position(r) / 2]))
+//! });
+//! #
+//! # use rten_tile::args::Params;
+//! # use rten_tile::backend::LaunchGrid;
+//! # use rten_tile::interpreter::Buffers;
+//! # let mut out = [0.; 6];
+//! # let mut buffers = Buffers::new(&kernel, RepeatInputs { a: &[1., 2., 3.][..] }, &mut out);
+//! # let params = RepeatParams { len: 3 };
+//! # let grid = LaunchGrid::Elements([6, 1, 1]);
+//! # kernel.run(params.as_bytes(), &mut buffers, grid, 4).unwrap();
+//! # assert_eq!(out, [1., 1., 2., 2., 3., 3.]);
+//! ```
 
 use std::marker::PhantomData;
 

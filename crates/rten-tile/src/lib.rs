@@ -47,40 +47,38 @@
 //! assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
 //! ```
 //!
-//! # Values
+//! # Writing kernels
 //!
-//! Kernels compute one of:
+//! A kernel starts with a [`KernelBuilder`], and declares which kind of values it computes:
 //!
-//! - [`Rows`](rows::Rows), as above. Each row is computed by one workgroup, so it can use reductions.
-//! - A [`Grid`](grid::Grid) of elements which don't depend on each other.
-//! - Matrices, using a [`MatrixGrid`](matrix::MatrixGrid). Each workgroup computes a tile of a matrix, which can be
-//!   the result of a matrix multiplication. The kernel chooses the size of tiles and how threads
-//!   divide them, so there can be different kernels for each type of GPU.
+//! - [`rows`], as above. Each row is computed by one workgroup, so it can use reductions.
+//! - A [`grid`] of elements which don't depend on each other. These kernels can also load and
+//!   store elements at positions that they compute.
+//! - Matrices, using the [`matrix`] module. Each workgroup computes a tile of a matrix, which can
+//!   be the result of a matrix multiplication.
+//!
+//! It then declares its inputs and output, and stores the output using a function that is called
+//! with a [`Chunk`]. This is the part of the row, grid or matrix that a tile contains.
 //!
 //! A [`Scalar`] has the same value in every thread of a workgroup. A [`Tile`] has a different
-//! value in each lane, and only exists while processing a [`Chunk`] of a row or grid. Lanes after
-//! the end are inactive: they don't load, store or contribute to reductions.
+//! value in each lane, and only exists while processing a [`Chunk`]. Lanes after the end are
+//! inactive: they don't load, store or contribute to reductions. Both support arithmetic, and the
+//! [`Recorder`] creates them from parameters and constants.
 //!
-//! # Computed positions
+//! Inputs and parameters are structs that are defined using [`inputs!`] and [`params!`]. Kernels
+//! get [`Slots`], which identify each input, and [`Fields`], which contain a [`Param`] for each
+//! parameter. A [`Size`] is calculated from parameters, for use in shapes and strides.
 //!
-//! Kernels which process a [`Grid`](grid::Grid) can also use:
+//! The [`element`] module contains traits for functions that support several types of elements.
 //!
-//! - [`IndexedInput`](grid::IndexedInput)s, whose elements are loaded from any position. There is no unchecked load.
-//!   Positions outside of the input are either clamped or replaced with a default value.
-//! - [`IndexedOutput`](grid::IndexedOutput)s, whose elements are stored at any position. Values are not stored if the
-//!   position is outside of the output. If several threads store to an element, any one of the
-//!   values can be the result.
-//! - [`BlockOutput`](grid::BlockOutput)s, where each thread stores several elements. The position of the block is
-//!   given by the thread's [`Coord`](grid::Coord)s, so that blocks don't overlap.
-//! - Loops within each thread, using [`Recorder::sum_over`] and [`Recorder::max_over`].
+//! # Running kernels
 //!
-//! Operands of matrix multiplications can also be loaded from an [`IndexedInput`](grid::IndexedInput). See
-//! [`MatrixGrid::indexed_input`](matrix::MatrixGrid::indexed_input).
+//! Backends translate a [`Kernel`] using [`Kernel::write`] or `Kernel::write_spirv`, which needs
+//! the `spirv` feature. They call [`Kernel::check_launch`] before each launch. The [`backend`]
+//! and [`args`] modules contain the types that these use.
 //!
-//! # Attention
-//!
-//! The left operand of a matrix multiplication can be the result of applying a softmax to the
-//! product of two other matrices. See [`DepthStep::softmax`](matrix::DepthStep::softmax).
+//! Tests can run kernels on the CPU using `Kernel::run` and the `interpreter` module, which need
+//! the `interpreter` feature.
 //!
 //! # Guarantees
 //!
@@ -91,6 +89,15 @@
 //! - If [`Kernel::check_launch`] succeeds, accesses are in bounds and each element of the output
 //!   is written at most once, or using atomic stores. There are no data races, unless the output
 //!   overlaps an input whose elements are in different positions. The caller must check for this.
+
+// Kernels go through these stages:
+//
+// 1. `recorder`, and the modules for values and each kind of kernel, record operations.
+// 2. `ir` represents the recorded operations. These are the contents of a `kernel::Kernel`.
+// 3. `check` checks the arguments of each launch.
+// 4. `codegen` translates kernels for backends, and `interpreter` runs them on the CPU.
+//
+// The last two stages don't depend on how kernels are recorded.
 
 pub mod args;
 pub mod backend;

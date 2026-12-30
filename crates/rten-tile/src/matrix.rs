@@ -1,4 +1,73 @@
-//! Types for writing kernels that compute matrices.
+//! Types for kernels which compute matrices.
+//!
+//! Use [`KernelBuilder::matrices`] to create a [`MatrixGrid`], where each workgroup computes a tile
+//! of a matrix. The [`MatrixLayout`] is the size of tiles and how threads divide them, so there can
+//! be different kernels for each type of GPU.
+//!
+//! # Matrix multiplication
+//!
+//! A tile of the output is the sum of products for each step of the depth. In each step the
+//! workgroup packs a tile of both operands, and multiplies them. Operands can be calculated from
+//! several inputs, including an [`IndexedInput`] which is declared using
+//! [`MatrixGrid::indexed_input`].
+//!
+//! ```
+//! use rten_tile::matrix::{MatrixLayout, Stride};
+//! use rten_tile::{Kernel, inputs, params};
+//!
+//! inputs! {
+//!     struct MatMulInputs<T> {
+//!         a: T,
+//!         b: T,
+//!     }
+//! }
+//!
+//! params! {
+//!     struct MatMulParams {
+//!         rows: u32,
+//!         cols: u32,
+//!         depth: u32,
+//!         a_strides: [u32; 2],
+//!         b_strides: [u32; 2],
+//!     }
+//! }
+//!
+//! let layout = MatrixLayout::Threads {
+//!     tile: [8, 8],
+//!     thread_tile: [4, 4],
+//! };
+//! let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
+//!     let grid = k.matrices([p.rows, p.cols], [], layout);
+//!     let a = grid.left_input(inputs.a, p.depth, p.a_strides.map(Stride::Param), []);
+//!     let b = grid.right_input(inputs.b, p.depth, p.b_strides.map(Stride::Param), []);
+//!     let out = grid.output();
+//!
+//!     let product = grid.depth_steps(p.depth, 8).sum(|step| {
+//!         let a = step.pack_left(|c| a.load(c));
+//!         let b = step.pack_right(|c| b.load(c));
+//!         a.matmul(b)
+//!     });
+//!     out.store(|c| product.load(c))
+//! });
+//! #
+//! # use rten_tile::args::Params;
+//! # use rten_tile::backend::LaunchGrid;
+//! # use rten_tile::interpreter::Buffers;
+//! # let mut out = [0.; 4];
+//! # let inputs = MatMulInputs { a: &[1., 2., 3., 4.][..], b: &[5., 6., 7., 8.] };
+//! # let mut buffers = Buffers::new(&kernel, inputs, &mut out);
+//! # let strides = [2, 1];
+//! # let params =
+//! #     MatMulParams { rows: 2, cols: 2, depth: 2, a_strides: strides, b_strides: strides };
+//! # let grid = LaunchGrid::Tiles([1, 1, 1]);
+//! # kernel.run(params.as_bytes(), &mut buffers, grid, 4).unwrap();
+//! # assert_eq!(out, [19., 22., 43., 50.]);
+//! ```
+//!
+//! # Attention
+//!
+//! The left operand of a matrix multiplication can be the result of applying a softmax to the
+//! product of two other matrices. See [`MatrixGrid::scores`] and [`DepthStep::softmax`].
 
 use crate::args::InputSlot;
 use crate::args::params::Param;

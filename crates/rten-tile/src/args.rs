@@ -1,4 +1,7 @@
 //! Inputs and parameters that are passed to kernels.
+//!
+//! [`inputs!`](crate::inputs) and [`params!`](crate::params) define structs which implement the
+//! traits in this module.
 
 pub(crate) mod identifier;
 pub(crate) mod inputs;
