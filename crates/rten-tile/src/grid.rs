@@ -97,7 +97,7 @@ impl<'r> KernelBuilder<'r> {
 /// A grid of elements that are computed independently, by any number of workgroups.
 #[derive(Copy, Clone)]
 pub struct Grid<'r, const N: usize> {
-    pub(crate) recorder: &'r Recorder,
+    recorder: &'r Recorder,
 }
 
 impl<'r, const N: usize> Grid<'r, N> {

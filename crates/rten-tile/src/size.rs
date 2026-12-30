@@ -227,14 +227,6 @@ impl<T: Into<Size>> Mul<T> for Param<u32> {
     }
 }
 
-impl<T: Into<Size>> Add<T> for Param<u32> {
-    type Output = Size;
-
-    fn add(self, other: T) -> Size {
-        Size::from(self) + other
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Factor, Size};

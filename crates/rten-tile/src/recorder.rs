@@ -190,7 +190,7 @@ impl Recorder {
     }
 
     /// Check that code inside a loop is being recorded.
-    pub(crate) fn check_in_loop(&self) {
+    fn check_in_loop(&self) {
         assert!(
             self.current_loop.get().is_some(),
             "tiles can only be used inside loops"
@@ -363,11 +363,7 @@ impl Recorder {
     }
 
     /// Record a loop which can be inside another one. `body` is called with the loop's index.
-    pub(crate) fn record_nested(
-        &self,
-        extent: Extent,
-        body: impl FnOnce(usize) -> LoopBody,
-    ) -> usize {
+    fn record_nested(&self, extent: Extent, body: impl FnOnce(usize) -> LoopBody) -> usize {
         let index = self.start_loop(extent);
         let body = body(index);
         self.finish_loop(body);

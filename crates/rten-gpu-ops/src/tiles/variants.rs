@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use rten_gpu::{TileKernel, TileOp, tile_kernel};
+use rten_gpu::testing::tile_kernel;
+use rten_gpu::{TileKernel, TileOp};
 
 use super::matmul::AttentionTile;
 use super::{

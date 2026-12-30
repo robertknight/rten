@@ -4,11 +4,14 @@
 //! are written using rten-tile. The results of operations are tested by rten-gpu-ops.
 
 use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
 
+use crate::kernel::dyn_tile_kernel;
 use crate::{
-    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, Tensor, TileOp,
+    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, Tensor,
+    TileKernel, TileOp,
 };
 
 /// Define a test for each function in this module.
@@ -45,6 +48,11 @@ macro_rules! device_tests {
 
 mod cpu;
 pub use cpu::CpuDevice;
+
+/// Return the recorded kernel for an operation, after recording it if this is the first use.
+pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
+    dyn_tile_kernel(op)
+}
 
 inputs! {
     struct UnaryInputs<T> {

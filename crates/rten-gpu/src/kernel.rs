@@ -269,11 +269,6 @@ impl<K: TileOp> DynTileOp for K {
 }
 
 /// Return the recorded kernel for an operation, after recording it if this is the first use.
-pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
-    dyn_tile_kernel(op)
-}
-
-/// Implements [`tile_kernel`].
 pub(crate) fn dyn_tile_kernel(op: &dyn DynTileOp) -> Arc<TileKernel> {
     /// Kernels for each type of operation and hash of its value.
     type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<TileKernel>)>>;
@@ -294,7 +289,7 @@ mod tests {
     use rten_tile::args::Params;
     use rten_tile::{Fields, KernelBuilder, Slots, Stored, inputs, params};
 
-    use super::{TileKernel, TileOp, tile_kernel};
+    use super::{TileKernel, TileOp, dyn_tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
 
     inputs! {
@@ -417,11 +412,11 @@ mod tests {
             }
         }
 
-        let sum = |scale| tile_kernel(&Sum { scale }).id();
+        let sum = |scale| dyn_tile_kernel(&Sum { scale }).id();
         assert_eq!(sum(1), sum(1));
         assert_ne!(sum(1), sum(2));
 
         // Types of kernel with equal fields are different.
-        assert_ne!(tile_kernel(&OtherSum { scale: 1 }).id(), sum(1));
+        assert_ne!(dyn_tile_kernel(&OtherSum { scale: 1 }).id(), sum(1));
     }
 }
