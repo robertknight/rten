@@ -59,10 +59,10 @@ pub enum KernelFormat {
     /// The device runs recorded kernels without translating them.
     Recorded,
 
-    /// Source code, from [`CachedKernel::source`].
+    /// Source code, from [`CachedKernel::to_source`].
     Source(Language),
 
-    /// SPIR-V, from `CachedKernel::spirv`. This requires the `spirv` feature.
+    /// SPIR-V, from `CachedKernel::to_spirv`. This requires the `spirv` feature.
     SpirV,
 }
 

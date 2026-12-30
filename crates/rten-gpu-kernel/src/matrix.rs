@@ -743,7 +743,7 @@ mod tests {
         });
         assert_eq!(kernel.tile_threads(), Some(32));
         for language in [Language::Metal, Language::Cuda] {
-            let source = kernel.write(language).unwrap();
+            let source = kernel.to_source(language).unwrap();
             assert!(source.contains("load4(b_data"), "{source}");
         }
 
@@ -828,7 +828,7 @@ mod tests {
             });
             for language in [Language::Metal, Language::Cuda] {
                 let is_supported = language == Language::Metal || layout == threads;
-                let source = kernel.write(language);
+                let source = kernel.to_source(language);
                 assert_eq!(source.is_ok(), is_supported, "{source:?}");
             }
             let params = AttentionParams {
@@ -870,9 +870,9 @@ mod tests {
         let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
             matmul(k, inputs, p, BLOCKS)
         });
-        let err = kernel.write(Language::Cuda).unwrap_err();
+        let err = kernel.to_source(Language::Cuda).unwrap_err();
         assert!(err.contains("not supported"), "{err}");
-        kernel.write(Language::Metal).unwrap();
+        kernel.to_source(Language::Metal).unwrap();
     }
 
     #[test]

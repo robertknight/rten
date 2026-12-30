@@ -103,7 +103,7 @@
 //!
 //! # Running kernels
 //!
-//! Backends translate a [`Kernel`] using [`Kernel::write`] or `Kernel::write_spirv`, which needs
+//! Backends translate a [`Kernel`] using [`Kernel::to_source`] or `Kernel::to_spirv`, which needs
 //! the `spirv` feature. They call [`Kernel::check_launch`] before each launch. The [`backend`]
 //! and [`args`] modules contain the types that these use.
 //!

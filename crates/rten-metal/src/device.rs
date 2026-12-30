@@ -87,7 +87,7 @@ const PRELUDE: &str = include_str!("prelude.metal");
 
 /// Return the source of a kernel.
 fn kernel_source(kernel: &CachedKernel) -> Result<String, GpuError> {
-    Ok(PRELUDE.to_string() + &kernel.source(Language::Metal)?)
+    Ok(PRELUDE.to_string() + &kernel.to_source(Language::Metal)?)
 }
 
 fn compile_library(

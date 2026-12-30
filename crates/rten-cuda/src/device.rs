@@ -270,7 +270,7 @@ impl CudaDevice {
             return Ok(function);
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
-        let source = PRELUDE.to_string() + &kernel.source(Language::Cuda)?;
+        let source = PRELUDE.to_string() + &kernel.to_source(Language::Cuda)?;
         dump_shader(kernel, ShaderCode::Source(Language::Cuda, &source))?;
         let function = Module::compile(source, self.arch)?.function(kernel.kernel().name())?;
         self.kernels.lock().unwrap().insert(kernel.id(), function);

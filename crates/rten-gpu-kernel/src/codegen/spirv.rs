@@ -28,7 +28,7 @@ use crate::size::Size;
 /// Number of dimensions in the size of a launch.
 const GRID_DIMS: usize = 3;
 
-/// Implements [`Kernel::write_spirv`].
+/// Implements [`Kernel::to_spirv`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> Result<Vec<u32>, String> {
     // Kernels which use this expect a specific rounding of each operation.
     let exact = (kernel.values.iter()).any(|value| matches!(value.op, Op::MulAdd(..)));
@@ -645,7 +645,7 @@ mod tests {
         const OP_FUNCTION_END: u32 = 56;
 
         let kernel = Kernel::record::<ScaleInputs, ScaleParams>(scale_rows);
-        let code = kernel.write_spirv().unwrap();
+        let code = kernel.to_spirv().unwrap();
         assert_eq!(code[..2], [0x0723_0203, 0x0001_0600]);
         let opcodes = opcodes(&code);
         assert_eq!(opcodes.first(), Some(&OP_CAPABILITY));
@@ -683,7 +683,7 @@ mod tests {
             let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
                 matmul(k, inputs, p, layout)
             });
-            let result = kernel.write_spirv();
+            let result = kernel.to_spirv();
             assert_eq!(result.is_ok(), is_supported, "{layout:?}: {result:?}");
         }
     }

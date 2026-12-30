@@ -63,18 +63,18 @@ impl CachedKernel {
         &self.kernel
     }
 
-    /// Return the source of the kernel. See [`Kernel::write`].
-    pub fn source(&self, language: Language) -> Result<String, GpuError> {
-        (self.kernel.write(language)).map_err(|err| self.write_error(err))
+    /// Generate the source of the kernel. See [`Kernel::to_source`].
+    pub fn to_source(&self, language: Language) -> Result<String, GpuError> {
+        (self.kernel.to_source(language)).map_err(|err| self.write_error(err))
     }
 
-    /// Return the code of a SPIR-V shader which runs the kernel.
+    /// Generate the code of a SPIR-V shader which runs the kernel.
     ///
-    /// See [`Kernel::write_spirv`] for how to use this. The push constants for the parameters are
+    /// See [`Kernel::to_spirv`] for how to use this. The push constants for the parameters are
     /// the bytes of the kernel's parameter struct.
     #[cfg(feature = "spirv")]
-    pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
-        (self.kernel.write_spirv()).map_err(|err| self.write_error(err))
+    pub fn to_spirv(&self) -> Result<Vec<u32>, GpuError> {
+        (self.kernel.to_spirv()).map_err(|err| self.write_error(err))
     }
 
     /// Return the type of elements in each input that the kernel loads, and the output.

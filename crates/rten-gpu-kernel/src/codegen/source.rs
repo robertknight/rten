@@ -20,7 +20,7 @@ use crate::size::Size;
 /// Maximum number of subgroups in a workgroup, for kernels which process rows.
 const MAX_SUBGROUPS: usize = 32;
 
-/// Implements [`Kernel::write`].
+/// Implements [`Kernel::to_source`].
 pub(crate) fn write_kernel(kernel: &Kernel, language: Language) -> Result<String, String> {
     let name = kernel.name;
     let ParamType::Struct {
@@ -841,7 +841,7 @@ mod tests {
             expected,
         } in cases
         {
-            let source = Kernel::record::<TestInputs, TestParams>(kernel).write(language);
+            let source = Kernel::record::<TestInputs, TestParams>(kernel).to_source(language);
             let source = source.unwrap();
             assert!(source.ends_with(expected), "{source}");
         }
@@ -863,7 +863,7 @@ mod tests {
         let expected = "for (uint n1 = 0u; n1 < ((params.row_len < params.shape[0]) \
                         ? params.row_len : params.shape[0]); n1++) {";
         for language in [Language::Metal, Language::Cuda] {
-            let source = kernel.write(language).unwrap();
+            let source = kernel.to_source(language).unwrap();
             assert!(source.contains(expected), "{source}");
         }
     }
@@ -889,7 +889,7 @@ mod tests {
             let out = rows.output();
             out.store(|_| f32::INFINITY)
         });
-        let err = kernel.write(Language::Cuda).unwrap_err();
+        let err = kernel.to_source(Language::Cuda).unwrap_err();
         assert!(err.contains("constant inf"), "{err}");
     }
 }

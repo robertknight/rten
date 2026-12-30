@@ -3377,7 +3377,7 @@ fn test_validate_spirv() {
     let small = TileMatMul::SmallShared;
     let kernels = kernel_variants(&[small], small);
     for_each_parallel(kernels, |kernel| {
-        let code = kernel.spirv().unwrap();
+        let code = kernel.to_spirv().unwrap();
         let mut validator = Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3", "-"])
             .stdin(Stdio::piped())

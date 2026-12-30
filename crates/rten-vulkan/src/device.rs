@@ -93,7 +93,7 @@ impl VulkanDevice {
             return Ok(pipeline);
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
-        let code = kernel.spirv()?;
+        let code = kernel.to_spirv()?;
         dump_shader(kernel, ShaderCode::SpirV(&code))?;
         let pipeline = self.compile_pipeline(&code, workgroup_size)?;
         match self.pipelines.lock().unwrap().entry(key) {

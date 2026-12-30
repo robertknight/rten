@@ -135,16 +135,16 @@ impl Kernel {
         check::check_launch(self, params, buffer_lens, grid)
     }
 
-    /// Return the source of this kernel, including the definition of its parameters. See
+    /// Generate the source of this kernel, including the definition of its parameters. See
     /// [`Language`] for the other definitions it needs.
     ///
     /// The kernel's arguments are the inputs that it loads in the order they were declared, the
     /// output, and a struct containing parameters. In CUDA these are followed by the grid.
-    pub fn write(&self, language: Language) -> Result<String, String> {
+    pub fn to_source(&self, language: Language) -> Result<String, String> {
         codegen::source::write_kernel(self, language)
     }
 
-    /// Return the code of a SPIR-V 1.6 shader which runs this kernel.
+    /// Generate the code of a SPIR-V 1.6 shader which runs this kernel.
     ///
     /// The shader uses:
     ///
@@ -162,7 +162,7 @@ impl Kernel {
     /// have a thread for each element or one for each row. These are numbered along the first
     /// dimension and then the second, and those which aren't needed do nothing.
     #[cfg(feature = "spirv")]
-    pub fn write_spirv(&self) -> Result<Vec<u32>, String> {
+    pub fn to_spirv(&self) -> Result<Vec<u32>, String> {
         codegen::spirv::write_kernel(self)
     }
 
