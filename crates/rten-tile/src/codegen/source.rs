@@ -90,19 +90,19 @@ pub(crate) fn write_kernel(
                 // consecutive indices being in the same subgroup.
                 Kind::Matrices(_) => format!(
                     "    uint3 tile [[threadgroup_position_in_grid]],
-uint subgroup [[simdgroup_index_in_threadgroup]],
-uint lane [[thread_index_in_simdgroup]]
+    uint subgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {{
-const uint thread_index = subgroup * {SUBGROUP_SIZE}u + lane;\n"
+    const uint thread_index = subgroup * {SUBGROUP_SIZE}u + lane;\n"
                 ),
                 Kind::Grid { .. } => "    uint3 pos [[thread_position_in_grid]]\n) {\n".to_string(),
                 Kind::Rows => "    uint3 workgroup [[threadgroup_position_in_grid]],
-uint thread_index [[thread_index_in_threadgroup]],
-uint subgroup [[simdgroup_index_in_threadgroup]],
-uint n_subgroups [[simdgroups_per_threadgroup]],
-uint lane [[thread_index_in_simdgroup]]
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint subgroup [[simdgroup_index_in_threadgroup]],
+    uint n_subgroups [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-const uint row = workgroup.x;\n"
+    const uint row = workgroup.x;\n"
                     .to_string(),
             };
             for array in &partial_arrays {
@@ -118,25 +118,25 @@ const uint row = workgroup.x;\n"
             source += match kernel.kind {
                 Kind::Matrices(_) => {
                     "    const uint thread_index = threadIdx.x;
-const Grid tile = {
-    blockIdx.x % grid.x,
-    blockIdx.x / grid.x % grid.y,
-    blockIdx.x / grid.x / grid.y
-};\n"
+    const Grid tile = {
+        blockIdx.x % grid.x,
+        blockIdx.x / grid.x % grid.y,
+        blockIdx.x / grid.x / grid.y
+    };\n"
                 }
                 Kind::Grid { .. } => {
                     "    Grid pos;
-if (!grid_position(grid, pos)) {
-    return;
-}\n"
+    if (!grid_position(grid, pos)) {
+        return;
+    }\n"
                 }
                 Kind::Rows => {
                     "    const uint row = blockIdx.x;
-const uint thread_index = threadIdx.x;
-const uint subgroup = threadIdx.x / warpSize;
-const uint lane = threadIdx.x % warpSize;
-const uint WORKGROUP_SIZE = blockDim.x;
-const uint n_subgroups = blockDim.x / warpSize;\n"
+    const uint thread_index = threadIdx.x;
+    const uint subgroup = threadIdx.x / warpSize;
+    const uint lane = threadIdx.x % warpSize;
+    const uint WORKGROUP_SIZE = blockDim.x;
+    const uint n_subgroups = blockDim.x / warpSize;\n"
                 }
             };
         }
