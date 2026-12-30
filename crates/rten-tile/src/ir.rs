@@ -358,7 +358,7 @@ pub(crate) struct MatMul {
 
 /// The position of an element in a dimension of a grid, or in part of one.
 ///
-/// See [`Grid::coords`](crate::Grid::coords) and [`Grid::split`](crate::Grid::split).
+/// See [`Grid::coords`](crate::grid::Grid::coords) and [`Grid::split`](crate::grid::Grid::split).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Coord {
     #[doc(hidden)]
@@ -369,7 +369,7 @@ pub enum Coord {
 
 /// A dimension of the grid which contains part of a space with several dimensions.
 ///
-/// See [`Grid::split`](crate::Grid::split).
+/// See [`Grid::split`](crate::grid::Grid::split).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Split {
     pub dim: usize,
@@ -379,7 +379,7 @@ pub(crate) struct Split {
     pub shape: Vec<Param<u32>>,
 }
 
-/// A dimension of the blocks in a [`BlockOutput`](crate::BlockOutput).
+/// A dimension of the blocks in a [`BlockOutput`](crate::grid::BlockOutput).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BlockDim {
     /// Position of the block, if this dimension is divided between threads.

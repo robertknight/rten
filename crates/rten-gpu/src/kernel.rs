@@ -10,12 +10,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_tile::{
-    ElementType, Fields, Identifier, Inputs, KernelBuilder, Language, LaunchGrid, ParamStruct,
-    ParamType, Params, Slots, Stored,
-};
+use rten_tile::args::{Identifier, Inputs, ParamStruct, ParamType, Params};
+use rten_tile::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
-use rten_tile::{InputData, OutputData};
+use rten_tile::interpreter::{InputData, OutputData};
+use rten_tile::{Fields, KernelBuilder, Slots, Stored};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
@@ -216,7 +215,7 @@ impl TileKernel {
         /// Number of threads that compute each row on GPUs.
         const LANES: usize = 32;
 
-        let mut buffers = rten_tile::Buffers::from_args(inputs, output);
+        let mut buffers = rten_tile::interpreter::Buffers::from_args(inputs, output);
         self.kernel
             .run(params, &mut buffers, launch_grid(grid), LANES)
             .map_err(|err| self.launch_error(err))
@@ -292,7 +291,8 @@ pub(crate) fn dyn_tile_kernel(op: &dyn DynTileOp) -> Arc<TileKernel> {
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::{Fields, KernelBuilder, Params, Slots, Stored, inputs, params};
+    use rten_tile::args::Params;
+    use rten_tile::{Fields, KernelBuilder, Slots, Stored, inputs, params};
 
     use super::{TileKernel, TileOp, tile_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};

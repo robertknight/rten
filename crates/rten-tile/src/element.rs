@@ -3,6 +3,8 @@
 use crate::args::params::Param;
 use crate::ir::{ElementType, Literal, Op};
 
+pub use crate::tile::IntoTile;
+
 /// Types of elements in tiles.
 pub trait Element: Copy {
     /// The type of buffers that contain these elements, if supported.

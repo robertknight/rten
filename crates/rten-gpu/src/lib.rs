@@ -34,7 +34,7 @@ pub use device::{
 };
 pub use encoder::{BufferPool, Encoder, InputTensors, KernelCall};
 pub use kernel::{KernelId, TileKernel, TileOp, tile_kernel};
-pub use rten_tile::Language;
+pub use rten_tile::backend::Language;
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
 
 /// Errors running operations on the GPU.

@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use rten_tile::Language;
+use rten_tile::backend::Language;
 
 use crate::GpuError;
 use crate::encoder::BufferPool;

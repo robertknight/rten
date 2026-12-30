@@ -568,9 +568,8 @@ fn combine_op(op: ReduceOp) -> BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        Fields, Kernel, KernelBuilder, MatrixLayout, Slots, Stored, Stride, inputs, params,
-    };
+    use crate::matrix::{MatrixLayout, Stride};
+    use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
 
     inputs! {
         struct ScaleInputs<T> {

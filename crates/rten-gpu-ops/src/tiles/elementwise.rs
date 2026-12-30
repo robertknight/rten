@@ -4,9 +4,10 @@
 #![allow(clippy::excessive_precision)]
 
 use rten_gpu::TileOp;
+use rten_tile::grid::IndexedInput;
 use rten_tile::{
-    Fields, IndexedInput, Input, KernelBuilder, NoInputs, Param, Recorder, Scalar, Size, Slots,
-    Stored, Tile, inputs, params,
+    Fields, Input, KernelBuilder, NoInputs, Param, Recorder, Scalar, Size, Slots, Stored, Tile,
+    inputs, params,
 };
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
@@ -516,7 +517,10 @@ fn sin_cos(x: Floats, quadrant: f32) -> Floats {
 #[cfg(test)]
 mod tests {
     use rten_gpu::TileOp;
-    use rten_tile::{Buffers, Kernel, LaunchGrid, Params};
+    use rten_tile::Kernel;
+    use rten_tile::args::Params;
+    use rten_tile::backend::LaunchGrid;
+    use rten_tile::interpreter::Buffers;
 
     use super::{Binary, BinaryInputs, ElementwiseParams};
     use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};

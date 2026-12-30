@@ -1,9 +1,11 @@
 //! Matrix multiplication.
 
 use rten_gpu::TileOp;
+use rten_tile::args::InputSlot;
+use rten_tile::matrix::{MatrixGrid, MatrixLayout, Stride};
 use rten_tile::{
-    Chunk, Fields, Input, InputSlot, KernelBuilder, MatrixGrid, MatrixLayout, Param, Recorder,
-    Scalar, Size, Slots, Stored, Stride, Tile, inputs, params,
+    Chunk, Fields, Input, KernelBuilder, Param, Recorder, Scalar, Size, Slots, Stored, Tile,
+    inputs, params,
 };
 
 use super::elementwise::{apply_unary, op_args};

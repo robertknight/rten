@@ -222,22 +222,22 @@ macro_rules! params {
 
             // Safety: Fields have the same order and types in kernels. There is no
             // padding because the size is the total size of the fields.
-            unsafe impl $crate::Params for $name {
+            unsafe impl $crate::args::Params for $name {
                 type Fields = ParamFields;
 
-                const TYPE: $crate::ParamType = $crate::ParamType::Struct {
-                    name: $crate::Identifier::new(stringify!($name)),
+                const TYPE: $crate::args::ParamType = $crate::args::ParamType::Struct {
+                    name: $crate::args::Identifier::new(stringify!($name)),
                     fields: &[
                         $((
-                            $crate::Identifier::new(stringify!($field)),
-                            <$type as $crate::Params>::TYPE,
+                            $crate::args::Identifier::new(stringify!($field)),
+                            <$type as $crate::args::Params>::TYPE,
                         )),*
                     ],
                 };
 
-                fn fields(position: $crate::ParamPosition) -> ParamFields {
+                fn fields(position: $crate::args::ParamPosition) -> ParamFields {
                     ParamFields {
-                        $($field: <$type as $crate::Params>::fields(
+                        $($field: <$type as $crate::args::Params>::fields(
                             position.add_bytes(std::mem::offset_of!($name, $field))
                         )),*
                     }
@@ -245,8 +245,8 @@ macro_rules! params {
             }
         };
 
-        impl $crate::ParamStruct for $name {
-            const NAME: $crate::Identifier = $crate::Identifier::new(stringify!($name));
+        impl $crate::args::ParamStruct for $name {
+            const NAME: $crate::args::Identifier = $crate::args::Identifier::new(stringify!($name));
         }
     )*};
 }

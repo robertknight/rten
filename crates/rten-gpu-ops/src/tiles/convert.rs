@@ -1,7 +1,9 @@
 //! Elementwise operations where the inputs or outputs are integers.
 
 use rten_gpu::{DataType, TileOp};
-use rten_tile::{Element, Fields, Grid, Input, KernelBuilder, Ordered, Slots, Stored, Tile};
+use rten_tile::element::{Element, Ordered};
+use rten_tile::grid::Grid;
+use rten_tile::{Fields, Input, KernelBuilder, Slots, Stored, Tile};
 
 use super::elementwise::{BinaryInputs, ElementwiseParams, UnaryInputs};
 use crate::elementwise::{CompareOp, LogicalOp};

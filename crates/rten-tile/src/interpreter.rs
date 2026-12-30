@@ -666,7 +666,8 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Buffers, InputData, OutputData};
-    use crate::{Kernel, LaunchGrid, Size, inputs};
+    use crate::backend::LaunchGrid;
+    use crate::{Kernel, Size, inputs};
 
     inputs! {
         struct TestInputs<T> {

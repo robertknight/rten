@@ -1,10 +1,9 @@
 //! Recurrent neural networks.
 
 use rten_gpu::TileOp;
-use rten_tile::{
-    Coord, Fields, Grid, IndexedInput, InputSlot, KernelBuilder, Recorder, Size, Slots, Stored,
-    Tile, inputs, params,
-};
+use rten_tile::args::InputSlot;
+use rten_tile::grid::{Coord, Grid, IndexedInput};
+use rten_tile::{Fields, KernelBuilder, Recorder, Size, Slots, Stored, Tile, inputs, params};
 
 use super::elementwise::sigmoid;
 

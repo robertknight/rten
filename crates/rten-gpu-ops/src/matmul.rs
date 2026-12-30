@@ -3,7 +3,8 @@
 use rten_gpu::{
     BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelCall, KernelFormat, Tensor,
 };
-use rten_tile::{Language, MatrixLayout};
+use rten_tile::backend::Language;
+use rten_tile::matrix::MatrixLayout;
 
 use crate::elementwise::{UnaryFn, UnaryOp};
 use crate::params::{AttentionParams, MatMulParams};

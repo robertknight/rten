@@ -2,9 +2,10 @@
 //! compute.
 
 use rten_gpu::TileOp;
+use rten_tile::grid::{Coord, IndexedInput};
 use rten_tile::{
-    Coord, Fields, IndexedInput, Input, KernelBuilder, NoInputs, Param, Recorder, Size, Slots,
-    Stored, Tile, inputs, params,
+    Fields, Input, KernelBuilder, NoInputs, Param, Recorder, Size, Slots, Stored, Tile, inputs,
+    params,
 };
 
 use super::elementwise::{GatherInputs, UnaryInputs};

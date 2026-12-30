@@ -156,7 +156,10 @@ impl<'r, T> IndexedOutput<'r, T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Buffers, InputData, Kernel, LaunchGrid, OutputData, Params, Size, inputs, params};
+    use crate::args::Params;
+    use crate::backend::LaunchGrid;
+    use crate::interpreter::{Buffers, InputData, OutputData};
+    use crate::{Kernel, Size, inputs, params};
 
     inputs! {
         struct WindowInputs<T> {

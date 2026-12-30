@@ -3,7 +3,8 @@
 //! See [`crate::winograd`].
 
 use rten_gpu::TileOp;
-use rten_tile::{BlockDim, Fields, KernelBuilder, Size, Slots, Stored, Tile, inputs, params};
+use rten_tile::grid::BlockDim;
+use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, Tile, inputs, params};
 
 use super::elementwise::{apply_unary, op_args};
 use super::images::image_dims;

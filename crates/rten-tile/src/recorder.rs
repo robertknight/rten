@@ -510,7 +510,8 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::{KernelBuilder, Stored};
-    use crate::{Fields, Kernel, MatrixLayout, NoInputs, Size, Slots, Stride, inputs, params};
+    use crate::matrix::{MatrixLayout, Stride};
+    use crate::{Fields, Kernel, NoInputs, Size, Slots, inputs, params};
 
     inputs! {
         struct TestInputs<T> {

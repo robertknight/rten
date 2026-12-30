@@ -1,9 +1,8 @@
 //! Operations on rows.
 
 use rten_gpu::TileOp;
-use rten_tile::{
-    Chunk, Fields, Input, InputValue, KernelBuilder, Slots, Stored, Tile, inputs, params,
-};
+use rten_tile::rows::InputValue;
+use rten_tile::{Chunk, Fields, Input, KernelBuilder, Slots, Stored, Tile, inputs, params};
 
 #[cfg(test)]
 use super::all_flags;
@@ -338,7 +337,10 @@ impl TileOp for Softmax {
 #[cfg(test)]
 mod tests {
     use rten_gpu::TileOp;
-    use rten_tile::{Buffers, InputData, Kernel, LaunchGrid, OutputData, Params};
+    use rten_tile::Kernel;
+    use rten_tile::args::Params;
+    use rten_tile::backend::LaunchGrid;
+    use rten_tile::interpreter::{Buffers, InputData, OutputData};
 
     use super::{
         ArgMax, LayerNorm, LayerNormInputs, LayerNormParams, Reduce, ReduceParams, Softmax,

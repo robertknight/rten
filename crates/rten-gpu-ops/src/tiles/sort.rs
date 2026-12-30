@@ -1,7 +1,8 @@
 //! Sorting.
 
 use rten_gpu::TileOp;
-use rten_tile::{Fields, IndexedInput, KernelBuilder, Size, Slots, Stored, inputs, params};
+use rten_tile::grid::IndexedInput;
+use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
 
 inputs! {
     /// Inputs of [`Sort`].

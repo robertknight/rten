@@ -98,7 +98,11 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{BlockDim, Buffers, Kernel, LaunchGrid, NoInputs, Params, Size, params};
+    use crate::args::Params;
+    use crate::backend::LaunchGrid;
+    use crate::grid::BlockDim;
+    use crate::interpreter::Buffers;
+    use crate::{Kernel, NoInputs, Size, params};
 
     params! {
         struct TileParams {

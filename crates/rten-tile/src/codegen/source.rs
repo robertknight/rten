@@ -739,8 +739,9 @@ fn strip_parens(expression: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{Language, write_literal};
+    use crate::args::Identifier;
     use crate::ir::Literal;
-    use crate::{Fields, Identifier, Kernel, KernelBuilder, Slots, Stored, inputs, params};
+    use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
 
     const KERNEL: Identifier = Identifier::new("kernel");
     const PARAMS: Identifier = Identifier::new("Params");

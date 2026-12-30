@@ -491,10 +491,11 @@ impl<'r> Product<'r> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        Buffers, Fields, Identifier, Kernel, KernelBuilder, Language, LaunchGrid, MatrixLayout,
-        Params, Slots, Stored, Stride, inputs, params,
-    };
+    use crate::args::{Identifier, Params};
+    use crate::backend::{Language, LaunchGrid};
+    use crate::interpreter::Buffers;
+    use crate::matrix::{MatrixLayout, Stride};
+    use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
 
     const KERNEL: Identifier = Identifier::new("kernel");
     const PARAMS: Identifier = Identifier::new("Params");

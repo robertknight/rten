@@ -100,8 +100,8 @@ impl Kernel {
     /// Check that accesses to buffers are in bounds if the kernel is launched with these
     /// arguments, and that elements of the output are only written once.
     ///
-    /// Elements of an [`IndexedOutput`](crate::IndexedOutput) can be written several times. Each
-    /// store checks that its position is in bounds.
+    /// Elements of an [`IndexedOutput`](crate::grid::IndexedOutput) can be written several times.
+    /// Each store checks that its position is in bounds.
     ///
     /// `params` contains the bytes of the kernel's parameters. `buffer_lens` contains the number of
     /// elements in each input, in the order that the kernel's arguments have, and the output.
@@ -117,8 +117,8 @@ impl Kernel {
     /// Return the source of this kernel.
     ///
     /// The kernel's arguments are the inputs that it loads in the order they were declared, the
-    /// output, and a struct containing parameters whose type is `params_type`. In CUDA these are followed by
-    /// the grid.
+    /// output, and a struct containing parameters whose type is `params_type`. In CUDA these are
+    /// followed by the grid.
     pub fn write(
         &self,
         language: Language,
@@ -133,7 +133,8 @@ impl Kernel {
     /// The shader uses:
     ///
     /// - Storage buffers in descriptor set 0. The bindings are the inputs that the kernel loads in
-    ///   the order they were declared, followed by the output. The device must have enabled robust buffer access.
+    ///   the order they were declared, followed by the output. The device must have enabled robust
+    ///   buffer access.
     /// - An array of push constants with 4-byte elements. This contains the index of the first
     ///   element to use in each buffer, the size of the launch in 3 dimensions, and then the
     ///   parameters. If the kernel processes rows, the first dimension is the number of rows.

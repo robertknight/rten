@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use rten_tile::{InputValues, Inputs, Params};
+use rten_tile::args::{InputValues, Inputs, Params};
 use smallvec::SmallVec;
 
 use crate::GpuError;

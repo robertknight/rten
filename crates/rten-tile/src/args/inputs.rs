@@ -76,7 +76,8 @@ impl<T> InputValues<T> for NoInputs {
 /// name without a type implements [`Inputs`].
 ///
 /// ```
-/// use rten_tile::{InputValues, inputs};
+/// use rten_tile::args::InputValues;
+/// use rten_tile::inputs;
 ///
 /// inputs! {
 ///     struct SumInputs<T> {
@@ -106,25 +107,26 @@ macro_rules! inputs {
         const _: () = {
             #[derive(Copy, Clone)]
             pub struct InputSlots {
-                $(pub $field: $crate::InputSlot),*
+                $(pub $field: $crate::args::InputSlot),*
             }
 
-            impl $crate::Inputs for $name {
+            impl $crate::args::Inputs for $name {
                 type Slots = InputSlots;
                 type Values<T: Copy> = $name<T>;
 
                 fn slots() -> InputSlots {
                     let mut indices = 0..;
-                    let mut slot = |name| $crate::InputSlot::new(indices.next().unwrap(), name);
+                    let mut slot =
+                        |name| $crate::args::InputSlot::new(indices.next().unwrap(), name);
                     InputSlots {
                         $($field: slot(
-                            const { $crate::Identifier::new(stringify!($field)) }
+                            const { $crate::args::Identifier::new(stringify!($field)) }
                         )),*
                     }
                 }
             }
 
-            impl<$value: Copy> $crate::InputValues<$value> for $name<$value> {
+            impl<$value: Copy> $crate::args::InputValues<$value> for $name<$value> {
                 fn values(&self) -> impl Iterator<Item = Option<$value>> {
                     [$(self.$field.into()),*].into_iter()
                 }

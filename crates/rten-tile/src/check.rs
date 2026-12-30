@@ -432,7 +432,9 @@ fn check_no_overlap(dims: Vec<(u64, u64)>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Kernel, LaunchGrid, Params, inputs, params};
+    use crate::args::Params;
+    use crate::backend::LaunchGrid;
+    use crate::{Kernel, inputs, params};
 
     inputs! {
         struct TestInputs<T> {

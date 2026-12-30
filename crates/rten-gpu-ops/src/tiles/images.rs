@@ -1,9 +1,10 @@
 //! Operations on batches of images.
 
 use rten_gpu::TileOp;
+use rten_tile::args::InputSlot;
+use rten_tile::grid::{BlockDim, Coord, Grid, IndexedInput};
 use rten_tile::{
-    BlockDim, Coord, Fields, Grid, IndexedInput, InputSlot, KernelBuilder, Output, Param, Recorder,
-    Size, Slots, Stored, Tile, inputs, params,
+    Fields, KernelBuilder, Output, Param, Recorder, Size, Slots, Stored, Tile, inputs, params,
 };
 
 use super::elementwise::{UnaryInputs, apply_unary, op_args};
