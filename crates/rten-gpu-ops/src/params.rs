@@ -1,8 +1,8 @@
 //! Parameters which are used by several kernels.
 
-use rten_tile::params;
+use rten_gpu_kernel::params;
 
-use crate::kernels::MAX_DIMS;
+use crate::ops::MAX_DIMS;
 
 params! {
     /// Parameters for kernels which apply a sliding window to an image.

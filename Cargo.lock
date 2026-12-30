@@ -866,8 +866,15 @@ name = "rten-gpu"
 version = "0.28.0"
 dependencies = [
  "libc",
- "rten-tile",
+ "rten-gpu-kernel",
  "smallvec",
+]
+
+[[package]]
+name = "rten-gpu-kernel"
+version = "0.28.0"
+dependencies = [
+ "rten-gpu-kernel",
 ]
 
 [[package]]
@@ -876,8 +883,8 @@ version = "0.28.0"
 dependencies = [
  "rten-cuda",
  "rten-gpu",
+ "rten-gpu-kernel",
  "rten-metal",
- "rten-tile",
  "rten-vulkan",
 ]
 
@@ -1008,13 +1015,6 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "unicode_categories",
-]
-
-[[package]]
-name = "rten-tile"
-version = "0.28.0"
-dependencies = [
- "rten-tile",
 ]
 
 [[package]]

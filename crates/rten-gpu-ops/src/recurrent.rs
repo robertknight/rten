@@ -2,11 +2,11 @@
 
 use rten_gpu::{GpuError, Grid, Tensor};
 
-use crate::kernels::to_u32;
-use crate::op_encoder::OpEncoder;
-use crate::tiles::{
+use crate::kernels::{
     GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,
 };
+use crate::op_encoder::OpEncoder;
+use crate::ops::to_u32;
 
 /// Order in which a recurrent operation processes a sequence.
 #[derive(Copy, Clone, Debug, PartialEq)]

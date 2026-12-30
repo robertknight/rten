@@ -1,6 +1,6 @@
 use rten_gpu::{
     BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, KernelCall,
-    Tensor, TileOp,
+    KernelTemplate, Tensor,
 };
 
 use crate::elementwise::UnaryOp;
@@ -76,7 +76,7 @@ impl<'a> OpEncoder<'a> {
     }
 
     /// Record a kernel, after pending operations that it depends on. See [`Encoder::dispatch`].
-    pub(crate) fn dispatch<'t, K: TileOp>(
+    pub(crate) fn dispatch<'t, K: KernelTemplate>(
         &mut self,
         op: &'t K,
         inputs: InputTensors<'t, K>,

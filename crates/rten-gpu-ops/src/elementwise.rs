@@ -12,7 +12,7 @@ pub const N_ARGS: usize = 2;
 /// - `UnaryOp<()>` is an operation without its arguments, such as "clip". A kernel is compiled for
 ///   each of these, and gets the arguments as parameters when it runs. This way the same kernel can
 ///   be used for all limits.
-/// - `UnaryOp<Scalar<f32>>` is used in the code of kernels, where the arguments are variables that
+/// - `UnaryOp<Uniform<f32>>` is used in the code of kernels, where the arguments are variables that
 ///   contain the values of those parameters.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp<T = f32> {

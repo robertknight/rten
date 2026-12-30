@@ -3,15 +3,15 @@
 use rten_gpu::{
     BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelCall, KernelFormat, Tensor,
 };
-use rten_tile::backend::Language;
-use rten_tile::matrix::MatrixLayout;
+use rten_gpu_kernel::backend::Language;
+use rten_gpu_kernel::matrix::MatrixLayout;
 
 use crate::elementwise::UnaryOp;
-use crate::params::{AttentionParams, MatMulParams};
-use crate::tiles::{
+use crate::kernels::{
     AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,
     OutputOps, TileMatMul, TileMatMulParams, TileSize, TiledAttention, TiledMatMul,
 };
+use crate::params::{AttentionParams, MatMulParams};
 
 /// Minimum number of rows and columns for which matrices should have contiguous rows or columns.
 const MIN_CONTIGUOUS_SIZE: usize = 8;

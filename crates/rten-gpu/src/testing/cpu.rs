@@ -3,18 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use rten_tile::interpreter::{InputData, OutputData};
+use rten_gpu_kernel::interpreter::{InputData, OutputData};
 
 use crate::KernelFormat;
 
 use crate::util::Timer;
 use crate::{
-    Buffer, BufferPool, BufferSlice, Commands, DataType, Device, GpuError, Grid, TileKernel,
+    Buffer, BufferPool, BufferSlice, Commands, DataType, Device, GpuError, Grid, RecordedKernel,
 };
 
 /// Runs kernels on the CPU by interpreting them, for use in tests when there is no GPU.
 ///
-/// This is slow, and only supports kernels that are written using rten-tile.
+/// This is slow, and only supports kernels that are written using rten-gpu-kernel.
 #[derive(Debug, Default)]
 pub struct CpuDevice;
 
@@ -58,7 +58,7 @@ unsafe impl Device for CpuDevice {
         KernelFormat::Recorded
     }
 
-    fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {
+    fn compile(&self, _kernel: &RecordedKernel) -> Result<(), GpuError> {
         Ok(())
     }
 
@@ -98,7 +98,7 @@ unsafe impl Commands for CpuCommands {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

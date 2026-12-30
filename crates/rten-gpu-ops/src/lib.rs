@@ -18,15 +18,15 @@ mod elementwise;
 mod kernels;
 mod matmul;
 mod op_encoder;
+mod ops;
 mod params;
 mod pending;
 mod positions;
 mod recurrent;
 mod sort;
-mod tiles;
 mod winograd;
 
 pub use elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
-pub use kernels::{PoolOp, ReduceOp, ResizeAxis, Window};
 pub use op_encoder::OpEncoder;
+pub use ops::{PoolOp, ReduceOp, ResizeAxis, Window};
 pub use recurrent::{Direction, RecurrentInputs};

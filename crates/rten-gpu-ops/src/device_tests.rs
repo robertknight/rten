@@ -11,12 +11,12 @@ use rten_gpu::{
     BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelCall, KernelFormat,
     Language, Tensor,
 };
-use rten_tile::NoInputs;
+use rten_gpu_kernel::NoInputs;
 
 use crate::conv::{Conv, conv};
+use crate::kernels::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, kernel_variants};
 use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, tile_kernel_variants};
 use crate::{
     BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, RecurrentInputs, ReduceOp,
     ResizeAxis, UnaryOp, Window,
@@ -54,7 +54,7 @@ fn tile_matmuls() -> &'static [TileMatMul] {
     }
 }
 
-/// Return the default for the device, which is `None`, and the methods that use tile kernels.
+/// Return the default for the device, which is `None`, and the methods that use tiles.
 fn matmul_methods() -> impl Iterator<Item = Option<MatMulMethod>> {
     let tiles = tile_matmuls().iter().copied().map(MatMulMethod::Tiles);
     [None].into_iter().chain(tiles.map(Some))
@@ -3362,9 +3362,9 @@ fn bench_conv_transpose() {
 
 /// Return all variants of kernels that the device supports.
 #[cfg(any(feature = "test-metal", feature = "test-vulkan"))]
-fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::TileKernel>> {
+fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::RecordedKernel>> {
     let options = MatMulOptions::for_format(device().kernel_format());
-    tile_kernel_variants(tile_matmuls(), options.method.attention_tiles())
+    kernel_variants(tile_matmuls(), options.method.attention_tiles())
 }
 
 /// Test that all variants of kernels are valid SPIR-V.
@@ -3375,7 +3375,7 @@ fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::TileKernel>> {
 #[ignore = "requires spirv-val"]
 fn test_validate_spirv() {
     let small = TileMatMul::SmallShared;
-    let kernels = tile_kernel_variants(&[small], small);
+    let kernels = kernel_variants(&[small], small);
     for_each_parallel(kernels, |kernel| {
         let code = kernel.spirv().unwrap();
         let mut validator = Command::new("spirv-val")

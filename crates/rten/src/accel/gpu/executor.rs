@@ -545,7 +545,7 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, TileKernel};
+    use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, RecordedKernel};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;
@@ -731,7 +731,7 @@ mod tests {
             KernelFormat::Recorded
         }
 
-        fn compile(&self, _kernel: &TileKernel) -> Result<(), GpuError> {
+        fn compile(&self, _kernel: &RecordedKernel) -> Result<(), GpuError> {
             Err(GpuError::Framework(OUT_OF_MEMORY.to_string()))
         }
 

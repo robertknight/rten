@@ -10,13 +10,13 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall};
 
 use crate::conv::Conv;
 use crate::elementwise::UnaryOp;
-use crate::kernels::to_u32;
-use crate::matmul::{MatMul, MatMulOptions, matmul};
-use crate::params::{MatMulParams, WindowParams};
-use crate::tiles::{
+use crate::kernels::{
     WinogradInput, WinogradInputInputs, WinogradOutput, WinogradOutputInputs, WinogradParams,
     WinogradWeights, WinogradWeightsInputs,
 };
+use crate::matmul::{MatMul, MatMulOptions, matmul};
+use crate::ops::to_u32;
+use crate::params::{MatMulParams, WindowParams};
 
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;

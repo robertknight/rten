@@ -16,7 +16,7 @@ test-vulkan = []
 
 [dependencies]
 rten-gpu = { path = "../rten-gpu", version = "0.28.0" }
-rten-tile = { path = "../rten-tile", version = "0.28.0" }
+rten-gpu-kernel = { path = "../rten-gpu-kernel", version = "0.28.0" }
 
 [dev-dependencies]
 rten-cuda = { path = "../rten-cuda" }

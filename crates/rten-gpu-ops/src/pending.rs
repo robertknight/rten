@@ -4,13 +4,13 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::kernels::binary_params;
-use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
-use crate::params::{AttentionParams, MatMulParams, WindowParams};
-use crate::tiles::{
+use crate::kernels::{
     Binary, BinaryInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams,
     ElementwiseParams, Softmax, SoftmaxInputs, SoftmaxParams,
 };
+use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
+use crate::ops::binary_params;
+use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 /// Matrices which are multiplied to compute scores in attention.
 #[derive(Clone)]

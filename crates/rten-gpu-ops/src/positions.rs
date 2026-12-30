@@ -1,17 +1,17 @@
 //! Methods of [`OpEncoder`] for operations which use the positions of elements.
 
 use rten_gpu::{GpuError, Grid, Tensor};
-use rten_tile::NoInputs;
+use rten_gpu_kernel::NoInputs;
 
 use crate::elementwise::UnaryOp;
-use crate::kernels::{MAX_DIMS, elementwise_grid, merge_dims, split_last_dims, to_u32};
-use crate::op_encoder::OpEncoder;
-use crate::tiles::{
+use crate::kernels::{
     DiagonalParams, DiagonalPart, FillDiagonal, GatherElements, GatherElementsParams, GatherInputs,
     OneHot, OneHotInputs, OneHotParams, Range, RangeParams, ReverseSequence, ReverseSequenceInputs,
     ReverseSequenceParams, RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams,
     ScatterNd, ScatterNdInputs, ScatterNdParams, Triangle, UnaryInputs, WindowSum, WindowSumParams,
 };
+use crate::op_encoder::OpEncoder;
+use crate::ops::{MAX_DIMS, elementwise_grid, merge_dims, split_last_dims, to_u32};
 
 impl DiagonalParams {
     /// Return parameters for the diagonal which starts at column `k` of the first row, or at row

@@ -2,9 +2,9 @@
 
 use rten_gpu::{DataType, GpuError, Grid, Tensor};
 
-use crate::kernels::{split_last_dims, to_u32};
+use crate::kernels::{Sort, SortInputs, SortParams, SortStep};
 use crate::op_encoder::OpEncoder;
-use crate::tiles::{Sort, SortInputs, SortParams, SortStep};
+use crate::ops::{split_last_dims, to_u32};
 
 impl OpEncoder<'_> {
     /// Return the first `k` elements of each vector in the last dimension after sorting it, and

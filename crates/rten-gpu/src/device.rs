@@ -5,11 +5,11 @@ use std::fmt::Debug;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use rten_tile::backend::Language;
+use rten_gpu_kernel::backend::Language;
 
 use crate::GpuError;
 use crate::encoder::BufferPool;
-use crate::kernel::TileKernel;
+use crate::kernel::RecordedKernel;
 use crate::tensor::{Element, Tensor, as_bytes, checked_len};
 
 /// Memory that the GPU can access.
@@ -59,10 +59,10 @@ pub enum KernelFormat {
     /// The device runs recorded kernels without translating them.
     Recorded,
 
-    /// Source code, from [`TileKernel::source`].
+    /// Source code, from [`RecordedKernel::source`].
     Source(Language),
 
-    /// SPIR-V, from `TileKernel::spirv`. This requires the `spirv` feature.
+    /// SPIR-V, from `RecordedKernel::spirv`. This requires the `spirv` feature.
     SpirV,
 }
 
@@ -81,7 +81,7 @@ pub unsafe trait Device: Debug + Send + Sync {
 
     /// Compile a kernel, if it has not been used before. This is done when it is first used
     /// otherwise.
-    fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError>;
+    fn compile(&self, kernel: &RecordedKernel) -> Result<(), GpuError>;
 
     /// Allocate a buffer with at least the given size, which can be zero.
     ///
@@ -124,7 +124,7 @@ pub enum Grid {
     /// A group of threads computes each tile in a batch of matrices.
     ///
     /// This contains the number of tiles in the columns and rows of each matrix, and the
-    /// number of matrices. The number of threads is [`TileKernel::tile_threads`].
+    /// number of matrices. The number of threads is [`RecordedKernel::tile_threads`].
     Tiles([usize; 3]),
 }
 
@@ -277,7 +277,7 @@ pub unsafe trait Commands {
     ///   the buffers.
     unsafe fn dispatch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

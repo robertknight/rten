@@ -4,7 +4,7 @@ use std::sync::Arc;
 use ash::vk;
 use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, TileKernel, checked_len,
+    Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, RecordedKernel, checked_len,
 };
 
 use crate::context::{
@@ -368,7 +368,7 @@ impl<'a> VulkanCommands<'a> {
     /// `n_workgroups` can be zero.
     fn launch_linear(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: [u32; 3],
@@ -392,7 +392,7 @@ impl<'a> VulkanCommands<'a> {
     /// Run a kernel with a given number of workgroups, which is not zero.
     fn launch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: [u32; 3],
@@ -521,7 +521,7 @@ unsafe impl Commands for VulkanCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

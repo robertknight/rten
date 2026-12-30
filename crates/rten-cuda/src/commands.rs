@@ -7,8 +7,8 @@ use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::{
-    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid, TileKernel,
-    checked_len,
+    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid,
+    RecordedKernel, checked_len,
 };
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
@@ -169,7 +169,7 @@ impl<'a> CudaCommands<'a> {
     /// each block.
     fn launch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: [u32; 3],
@@ -256,7 +256,7 @@ unsafe impl Commands for CudaCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

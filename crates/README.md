@@ -10,6 +10,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | --- | --- |
 | [rten-base](rten-base/) | Common utilities shared by other RTen crates |
 | [rten-gpu](rten-gpu/) | Infrastructure for describing kernels and running them on GPUs |
+| [rten-gpu-kernel](rten-gpu-kernel/) | Portable library for writing GPU kernels |
 | [rten-gpu-ops](rten-gpu-ops/) | Machine learning operations for GPUs |
 | [rten-metal](rten-metal/) | Runs kernels on Apple GPUs using Metal |
 | [rten-cuda](rten-cuda/) | Runs kernels on NVIDIA GPUs using CUDA |
@@ -22,7 +23,6 @@ These crates provide the building blocks used by the main `rten` crate.
 | [rten-shape-inference](rten-shape-inference/) | Shape inference for ONNX graphs |
 | [rten-simd](rten-simd/) | Portable SIMD for stable Rust |
 | [rten-tensor](rten-tensor/) | N-dimensional tensor library |
-| [rten-tile](rten-tile/) | Portable library for writing GPU kernels using tiles |
 | [rten-vecmath](rten-vecmath/) | SIMD-vectorized implementations of math functions used in ML models |
 | [rten-bench](rten-bench/) | Benchmarking utilities for RTen development |
 | [rten-testing](rten-testing/) | Testing utilities for RTen development |

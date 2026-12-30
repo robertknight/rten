@@ -1,17 +1,16 @@
 //! Tests which each backend should pass, and a [`CpuDevice`] for testing without a GPU.
 //!
 //! The tests are for the parts of [`Device`] and [`Commands`](crate::Commands) which run kernels that
-//! are written using rten-tile. The results of operations are tested by rten-gpu-ops.
+//! are written using rten-gpu-kernel. The results of operations are tested by rten-gpu-ops.
 
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
+use rten_gpu_kernel::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
 
-use crate::kernel::dyn_tile_kernel;
 use crate::{
-    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, Tensor,
-    TileKernel, TileOp,
+    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, KernelTemplate,
+    RecordedKernel, Tensor, kernel,
 };
 
 /// Define a test for each function in this module.
@@ -49,9 +48,9 @@ macro_rules! device_tests {
 mod cpu;
 pub use cpu::CpuDevice;
 
-/// Return the recorded kernel for an operation, after recording it if this is the first use.
-pub fn tile_kernel<K: TileOp>(op: &K) -> Arc<TileKernel> {
-    dyn_tile_kernel(op)
+/// Return the recorded kernel for a template, after recording it if this is the first use.
+pub fn recorded_kernel<K: KernelTemplate>(template: &K) -> Arc<RecordedKernel> {
+    kernel::recorded_kernel(template)
 }
 
 inputs! {
@@ -79,7 +78,7 @@ params! {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Scale;
 
-impl TileOp for Scale {
+impl KernelTemplate for Scale {
     const NAME: &'static str = "scale";
     type Inputs = UnaryInputs;
     type Params = ScaleParams;
@@ -103,7 +102,7 @@ impl TileOp for Scale {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ScaleAdd;
 
-impl TileOp for ScaleAdd {
+impl KernelTemplate for ScaleAdd {
     const NAME: &'static str = "scale_add";
     type Inputs = BinaryInputs;
     type Params = ScaleParams;
@@ -128,7 +127,7 @@ impl TileOp for ScaleAdd {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Sum;
 
-impl TileOp for Sum {
+impl KernelTemplate for Sum {
     const NAME: &'static str = "sum_rows";
     type Inputs = UnaryInputs;
     type Params = SumParams;

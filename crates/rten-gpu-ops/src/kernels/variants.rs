@@ -1,0 +1,214 @@
+//! Lists the variants of kernels, for use in tests.
+
+use std::sync::Arc;
+
+use rten_gpu::testing::recorded_kernel;
+use rten_gpu::{KernelTemplate, RecordedKernel};
+
+use super::matmul::AttentionTile;
+use super::{
+    ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
+    Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
+    LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear,
+    ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul, TileSize,
+    TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput,
+    WinogradOutput, WinogradWeights, all_flags,
+};
+use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
+use crate::ops::{DEPTHWISE_MAX_TILED_KERNEL, MAX_DIMS, PoolOp, ReduceOp};
+
+const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
+
+/// Return the variants of all kernels.
+///
+/// For kernels which support an activation and other options, this has a variant for each
+/// activation and for each combination of the other options, but not all combinations of both.
+///
+/// `matmuls` and `attention` are the implementations to use for matrix multiplication and
+/// attention.
+pub(crate) fn kernel_variants(
+    matmuls: &[TileMatMul],
+    attention: TileMatMul,
+) -> Vec<Arc<RecordedKernel>> {
+    let activations = UnaryOp::ALL.map(UnaryOp::without_args);
+    let identity = UnaryOp::Identity;
+
+    let mut kernels = Vec::new();
+    add(&mut kernels, activations.map(|op| Unary { op }));
+    for op in BinaryOp::ALL {
+        add(
+            &mut kernels,
+            activations.map(|activation| Binary { op, activation }),
+        );
+    }
+    add(&mut kernels, [Select]);
+    add(&mut kernels, [Fill]);
+    add(&mut kernels, [Gather]);
+    add(&mut kernels, [BatchNorm]);
+    add(&mut kernels, Convert::ALL);
+    for op in CompareOp::ALL {
+        add(&mut kernels, [false, true].map(|ints| Compare { op, ints }));
+    }
+    add(&mut kernels, LogicalOp::ALL.map(|op| Logical { op }));
+
+    add(&mut kernels, [false, true].map(|upper| Triangle { upper }));
+    add(
+        &mut kernels,
+        [DiagonalPart::On, DiagonalPart::Above, DiagonalPart::Below]
+            .map(|part| FillDiagonal { part }),
+    );
+    add(&mut kernels, [Range]);
+    add(&mut kernels, [GatherElements]);
+    add(&mut kernels, [OneHot]);
+    add(&mut kernels, [ReverseSequence]);
+    add(
+        &mut kernels,
+        (1..=MAX_DIMS).map(|index_len| ScatterNd { index_len }),
+    );
+    add(
+        &mut kernels,
+        [false, true].map(|reverse| WindowSum { reverse }),
+    );
+    add(
+        &mut kernels,
+        [false, true].map(|interleaved| RotaryEmbedding { interleaved }),
+    );
+
+    add(&mut kernels, ReduceOp::ALL.map(|op| Reduce { op }));
+    add(&mut kernels, [false, true].map(|min| ArgMax { min }));
+    add(&mut kernels, [false, true].map(|l1| LpNorm { l1 }));
+    add(&mut kernels, LayerNorm::all());
+    add(&mut kernels, Softmax::all());
+    add(
+        &mut kernels,
+        [false, true].map(|has_bias| GruStep { has_bias }),
+    );
+    let lstm_steps = all_flags().map(|[has_bias, hidden]| LstmStep { has_bias, hidden });
+    add(&mut kernels, lstm_steps);
+    add(&mut kernels, Sort::all());
+
+    add(&mut kernels, [Im2Col]);
+    add(
+        &mut kernels,
+        [false, true].map(|has_bias| Col2Im { has_bias }),
+    );
+    add(&mut kernels, PoolOp::ALL.map(|op| Pool { op }));
+    add(&mut kernels, [ResizeLinear]);
+    add(&mut kernels, [GridSample]);
+    let conv = DepthwiseConv {
+        tiled_kernel: None,
+        has_bias: false,
+        activation: identity,
+    };
+    for has_bias in [false, true] {
+        let sizes = (1..=DEPTHWISE_MAX_TILED_KERNEL).map(Some);
+        let convs = sizes.chain([None]).map(|tiled_kernel| DepthwiseConv {
+            tiled_kernel,
+            has_bias,
+            ..conv
+        });
+        add(&mut kernels, convs);
+    }
+    let with_activation = |activation| DepthwiseConv { activation, ..conv };
+    add(&mut kernels, activations.map(with_activation));
+
+    add(&mut kernels, [WinogradWeights]);
+    add(&mut kernels, [WinogradInput]);
+    let outputs = all_flags().map(|[has_bias, has_addend]| WinogradOutput {
+        has_bias,
+        has_addend,
+        activation: identity,
+    });
+    add(&mut kernels, outputs);
+    let with_activation = |activation| WinogradOutput {
+        has_bias: false,
+        has_addend: false,
+        activation,
+    };
+    add(&mut kernels, activations.map(with_activation));
+
+    let output_ops = OutputOps {
+        bias: BiasType::None,
+        has_addend: false,
+        activation: identity,
+    };
+    let matmul = TiledMatMul {
+        tile: TileSize::all(matmuls[0])[0],
+        a_contiguous: [false; 2],
+        b_contiguous: [false; 2],
+        output: output_ops.clone(),
+    };
+    for bias in BIAS_TYPES {
+        let outputs = [false, true].map(|has_addend| MatMulOutput {
+            output: OutputOps {
+                bias,
+                has_addend,
+                ..output_ops
+            },
+        });
+        add(&mut kernels, outputs);
+        for tile in matmuls.iter().flat_map(|matmul| TileSize::all(*matmul)) {
+            let matmuls =
+                all_flags().map(|[a_cols, a_rows, b_cols, b_rows, has_addend]| TiledMatMul {
+                    tile,
+                    a_contiguous: [a_cols, a_rows],
+                    b_contiguous: [b_cols, b_rows],
+                    output: OutputOps {
+                        bias,
+                        has_addend,
+                        ..output_ops
+                    },
+                });
+            add(&mut kernels, matmuls);
+            if !matches!(tile, TileSize::SplitDepth { .. }) {
+                let convs = [[1, 1], [3, 3]].map(|kernel| TiledConv {
+                    tile,
+                    kernel,
+                    output: OutputOps {
+                        bias,
+                        ..output_ops.clone()
+                    },
+                });
+                add(&mut kernels, convs);
+            }
+        }
+    }
+    let with_activation = |activation| MatMulOutput {
+        output: OutputOps {
+            activation,
+            ..output_ops.clone()
+        },
+    };
+    add(&mut kernels, activations.map(with_activation));
+    let with_activation = |activation| TiledMatMul {
+        output: OutputOps {
+            activation,
+            ..output_ops.clone()
+        },
+        ..matmul.clone()
+    };
+    add(&mut kernels, activations.map(with_activation));
+
+    for tile in AttentionTile::all(attention) {
+        let attention = all_flags().map(|[q_rows, k_rows, v_rows, has_bias, flush_nans]| {
+            let contiguous = |rows: bool| [!rows, rows];
+            TiledAttention {
+                tile,
+                q_contiguous: contiguous(q_rows),
+                k_contiguous: contiguous(k_rows),
+                v_contiguous: contiguous(v_rows),
+                has_bias,
+                flush_nans,
+            }
+        });
+        add(&mut kernels, attention);
+    }
+    kernels
+}
+
+fn add<K: KernelTemplate>(
+    kernels: &mut Vec<Arc<RecordedKernel>>,
+    ops: impl IntoIterator<Item = K>,
+) {
+    kernels.extend(ops.into_iter().map(|op| recorded_kernel(&op)));
+}

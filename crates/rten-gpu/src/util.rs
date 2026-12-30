@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::{GpuError, Language, TileKernel};
+use crate::{GpuError, Language, RecordedKernel};
 
 /// The code of a kernel that a device compiles.
 pub enum ShaderCode<'a> {
@@ -15,7 +15,7 @@ pub enum ShaderCode<'a> {
 ///
 /// Devices should call this before compiling a kernel, so that the code is available if this
 /// fails. The directory is created if needed. Existing files are replaced.
-pub fn dump_shader(kernel: &TileKernel, code: ShaderCode) -> Result<(), GpuError> {
+pub fn dump_shader(kernel: &RecordedKernel, code: ShaderCode) -> Result<(), GpuError> {
     let Some(dir) = std::env::var_os("RTEN_DUMP_GPU_SHADERS") else {
         return Ok(());
     };

@@ -1,7 +1,8 @@
-//! Kernels that are written using rten-tile.
+//! Kernels that are written using rten-gpu-kernel.
 //!
-//! Each kernel is a type that implements [`TileOp`]. Kernels are recorded when they are first
-//! used. Backends get the source from a [`TileKernel`], and compile it.
+//! Each kernel is described by a type that implements [`KernelTemplate`]. Variants of it are
+//! recorded when they are first used. Backends get the source from a [`RecordedKernel`], and compile
+//! it.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -10,29 +11,30 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_tile::args::{Identifier, Inputs, ParamStruct, ParamType, Params};
-use rten_tile::backend::{ElementType, Language, LaunchGrid};
+use rten_gpu_kernel::args::{Identifier, Inputs, ParamStruct, ParamType, Params};
+use rten_gpu_kernel::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
-use rten_tile::interpreter::{InputData, OutputData};
-use rten_tile::{Fields, KernelBuilder, Slots, Stored};
+use rten_gpu_kernel::interpreter::{InputData, OutputData};
+use rten_gpu_kernel::{Fields, KernelBuilder, Slots, Stored};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
 use crate::tensor::DataType;
 
-/// A kernel which is written using rten-tile.
+/// A template for a kernel, which is written using rten-gpu-kernel.
 ///
-/// The value describes a variant of the kernel. Each one which is used is recorded and compiled
-/// separately, so it should not contain anything that can be a parameter instead.
-pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
+/// The fields of the type are the template's arguments. Each combination of values that is used is
+/// recorded and compiled separately, so use [`Params`](Self::Params) instead for anything that can
+/// be supplied when launching the kernel.
+pub trait KernelTemplate: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// Name of the function in the kernel's source. This must be a valid [`Identifier`].
     const NAME: &'static str;
 
-    /// Inputs of the kernel. Define these using [`rten_tile::inputs!`], or use
-    /// [`rten_tile::NoInputs`].
+    /// Inputs of the kernel. Define these using [`rten_gpu_kernel::inputs!`], or use
+    /// [`rten_gpu_kernel::NoInputs`].
     type Inputs: Inputs;
 
-    /// Parameters of the kernel. Define these using [`rten_tile::params!`].
+    /// Parameters of the kernel. Define these using [`rten_gpu_kernel::params!`].
     type Params: ParamStruct;
 
     /// Whether to use more threads for long rows, if the kernel processes rows.
@@ -57,7 +59,7 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     ) -> Stored<'r>;
 }
 
-/// Identifies a [`TileKernel`].
+/// Identifies a [`RecordedKernel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelId(u64);
 
@@ -68,7 +70,7 @@ impl fmt::Display for KernelId {
 }
 
 /// A recorded variant of a kernel.
-pub struct TileKernel {
+pub struct RecordedKernel {
     id: KernelId,
     name: Identifier,
 
@@ -83,41 +85,41 @@ pub struct TileKernel {
 
     /// Types of elements in each input that the kernel loads, and the output.
     dtypes: Vec<DataType>,
-    kernel: rten_tile::Kernel,
+    kernel: rten_gpu_kernel::Kernel,
 }
 
-impl fmt::Debug for TileKernel {
+impl fmt::Debug for RecordedKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.description)
     }
 }
 
-impl TileKernel {
-    fn record<K: TileOp>(op: &K) -> TileKernel {
-        let kernel = rten_tile::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
-            op.record(k, inputs, p)
+impl RecordedKernel {
+    fn record<K: KernelTemplate>(template: &K) -> RecordedKernel {
+        let kernel = rten_gpu_kernel::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
+            template.record(k, inputs, p)
         });
-        TileKernel::new(
+        RecordedKernel::new(
             kernel,
             const { Identifier::new(K::NAME) },
-            op,
+            template,
             K::Params::NAME,
             K::Params::TYPE,
             K::SPLIT_ROWS,
         )
     }
 
-    /// Create a `TileKernel` for a recorded kernel.
+    /// Create a `RecordedKernel` for a recorded kernel.
     ///
     /// This is separate from [`record`](Self::record) so that it is only compiled once.
     fn new(
-        kernel: rten_tile::Kernel,
+        kernel: rten_gpu_kernel::Kernel,
         name: Identifier,
-        op: &dyn fmt::Debug,
+        template: &dyn fmt::Debug,
         params_type: Identifier,
         params: ParamType,
         split_rows: bool,
-    ) -> TileKernel {
+    ) -> RecordedKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
         let types = kernel.input_types().chain([kernel.output_type()]);
@@ -126,10 +128,10 @@ impl TileKernel {
             ElementType::I32 => DataType::Int32,
         });
         let dtypes = dtypes.collect();
-        TileKernel {
+        RecordedKernel {
             id: KernelId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
-            description: format!("{op:?}"),
+            description: format!("{template:?}"),
             params_type,
             params_source: params.definitions(),
             split_rows,
@@ -171,7 +173,7 @@ impl TileKernel {
 
     /// Return the code of a SPIR-V shader which runs the kernel.
     ///
-    /// See [`rten_tile::Kernel::write_spirv`] for how to use this. The push constants for the
+    /// See [`rten_gpu_kernel::Kernel::write_spirv`] for how to use this. The push constants for the
     /// parameters are the bytes of the kernel's parameter struct.
     #[cfg(feature = "spirv")]
     pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
@@ -219,11 +221,11 @@ impl TileKernel {
         grid: Grid,
     ) -> Result<(), GpuError> {
         /// Number of threads that compute each row on GPUs.
-        const LANES: usize = 32;
+        const THREADS: usize = 32;
 
-        let mut buffers = rten_tile::interpreter::Buffers::from_args(inputs, output);
+        let mut buffers = rten_gpu_kernel::interpreter::Buffers::from_args(inputs, output);
         self.kernel
-            .run(params, &mut buffers, launch_grid(grid), LANES)
+            .run(params, &mut buffers, launch_grid(grid), THREADS)
             .map_err(|err| self.launch_error(err))
     }
 
@@ -240,10 +242,11 @@ fn launch_grid(grid: Grid) -> LaunchGrid {
     }
 }
 
-/// The parts of [`TileOp`] which are needed to look up kernels, without the operation's type.
+/// The parts of [`KernelTemplate`] which are needed to look up kernels, without the
+/// template's type.
 ///
-/// This allows [`dyn_tile_kernel`] to be compiled once, instead of for every operation.
-pub(crate) trait DynTileOp: Any {
+/// This allows [`recorded_kernel`] to be compiled once, instead of for every template.
+pub(crate) trait DynKernelTemplate: Any {
     fn hash_value(&self) -> u64;
 
     /// Return true if `other` has the same type and value.
@@ -251,10 +254,10 @@ pub(crate) trait DynTileOp: Any {
 
     fn to_key(&self) -> Box<dyn Any + Send>;
 
-    fn record_kernel(&self) -> TileKernel;
+    fn record_kernel(&self) -> RecordedKernel;
 }
 
-impl<K: TileOp> DynTileOp for K {
+impl<K: KernelTemplate> DynKernelTemplate for K {
     fn hash_value(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.hash(&mut hasher);
@@ -269,33 +272,35 @@ impl<K: TileOp> DynTileOp for K {
         Box::new(self.clone())
     }
 
-    fn record_kernel(&self) -> TileKernel {
-        TileKernel::record(self)
+    fn record_kernel(&self) -> RecordedKernel {
+        RecordedKernel::record(self)
     }
 }
 
-/// Return the recorded kernel for an operation, after recording it if this is the first use.
-pub(crate) fn dyn_tile_kernel(op: &dyn DynTileOp) -> Arc<TileKernel> {
-    /// Kernels for each type of operation and hash of its value.
-    type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<TileKernel>)>>;
+/// Return the recorded kernel for a template, after recording it if this is the first use.
+pub(crate) fn recorded_kernel(template: &dyn DynKernelTemplate) -> Arc<RecordedKernel> {
+    /// Kernels for each type of template and hash of its value.
+    type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<RecordedKernel>)>>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
     let mut cache = CACHE.lock().unwrap();
-    let variants = cache.entry((op.type_id(), op.hash_value())).or_default();
-    if let Some((_, kernel)) = variants.iter().find(|(key, _)| op.is_equal(&**key)) {
+    let variants = cache
+        .entry((template.type_id(), template.hash_value()))
+        .or_default();
+    if let Some((_, kernel)) = variants.iter().find(|(key, _)| template.is_equal(&**key)) {
         return kernel.clone();
     }
-    let kernel = Arc::new(op.record_kernel());
-    variants.push((op.to_key(), kernel.clone()));
+    let kernel = Arc::new(template.record_kernel());
+    variants.push((template.to_key(), kernel.clone()));
     kernel
 }
 
 #[cfg(test)]
 mod tests {
-    use rten_tile::args::Params;
-    use rten_tile::{Fields, KernelBuilder, Slots, Stored, inputs, params};
+    use rten_gpu_kernel::args::Params;
+    use rten_gpu_kernel::{Fields, KernelBuilder, Slots, Stored, inputs, params};
 
-    use super::{TileKernel, TileOp, dyn_tile_kernel};
+    use super::{KernelTemplate, RecordedKernel, recorded_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
 
     inputs! {
@@ -317,7 +322,7 @@ mod tests {
         scale: i8,
     }
 
-    impl TileOp for Sum {
+    impl KernelTemplate for Sum {
         const NAME: &'static str = "sum";
         type Inputs = SumInputs;
         type Params = Sizes;
@@ -382,7 +387,7 @@ mod tests {
             is_valid,
         } in cases
         {
-            let kernel = TileKernel::record(&Sum { scale: 1 });
+            let kernel = RecordedKernel::record(&Sum { scale: 1 });
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
@@ -397,13 +402,13 @@ mod tests {
     }
 
     #[test]
-    fn test_tile_kernel() {
+    fn test_recorded_kernel() {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         struct OtherSum {
             scale: i8,
         }
 
-        impl TileOp for OtherSum {
+        impl KernelTemplate for OtherSum {
             const NAME: &'static str = "other_sum";
             type Inputs = SumInputs;
             type Params = Sizes;
@@ -418,11 +423,11 @@ mod tests {
             }
         }
 
-        let sum = |scale| dyn_tile_kernel(&Sum { scale }).id();
+        let sum = |scale| recorded_kernel(&Sum { scale }).id();
         assert_eq!(sum(1), sum(1));
         assert_ne!(sum(1), sum(2));
 
         // Types of kernel with equal fields are different.
-        assert_ne!(dyn_tile_kernel(&OtherSum { scale: 1 }).id(), sum(1));
+        assert_ne!(recorded_kernel(&OtherSum { scale: 1 }).id(), sum(1));
     }
 }

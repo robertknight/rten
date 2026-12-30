@@ -18,14 +18,14 @@ use objc2_metal::{
 use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelFormat, KernelId,
-    Language, TileKernel,
+    Language, RecordedKernel,
 };
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
 
 /// Maximum number of SIMD groups that work together on a row, for kernels where
-/// [`TileKernel::split_rows`] is true.
+/// [`RecordedKernel::split_rows`] is true.
 const MAX_ROW_SIMD_GROUPS: usize = 8;
 
 /// Number of operations to record before starting to run them.
@@ -86,7 +86,7 @@ impl fmt::Debug for MetalDevice {
 const PRELUDE: &str = include_str!("prelude.metal");
 
 /// Return the source of a kernel.
-fn kernel_source(kernel: &TileKernel) -> Result<String, GpuError> {
+fn kernel_source(kernel: &RecordedKernel) -> Result<String, GpuError> {
     Ok(PRELUDE.to_string() + &kernel.source(Language::Metal)?)
 }
 
@@ -127,7 +127,7 @@ impl MetalDevice {
     }
 
     /// Return a library that contains a kernel.
-    fn library(&self, kernel: &TileKernel) -> Result<Library, GpuError> {
+    fn library(&self, kernel: &RecordedKernel) -> Result<Library, GpuError> {
         let existing = self.libraries.lock().unwrap().get(&kernel.id()).cloned();
         if let Some(library) = existing {
             return Ok(library);
@@ -145,7 +145,7 @@ impl MetalDevice {
     ///
     /// `workgroup_size` is zero if the kernel doesn't depend on the number of threads in
     /// each threadgroup.
-    fn pipeline(&self, kernel: &TileKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
+    fn pipeline(&self, kernel: &RecordedKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
         let key = (kernel.id(), workgroup_size);
         let existing = self.pipelines.lock().unwrap().get(&key).cloned();
         if let Some(pipeline) = existing {
@@ -190,7 +190,7 @@ unsafe impl Device for MetalDevice {
         KernelFormat::Source(Language::Metal)
     }
 
-    fn compile(&self, kernel: &TileKernel) -> Result<(), GpuError> {
+    fn compile(&self, kernel: &RecordedKernel) -> Result<(), GpuError> {
         self.library(kernel)?;
         Ok(())
     }
@@ -350,7 +350,7 @@ unsafe impl Commands for MetalCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &TileKernel,
+        kernel: &RecordedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,

@@ -7,6 +7,7 @@ members = [
   "crates/rten-cli",
   "crates/rten-cuda",
   "crates/rten-gpu",
+  "crates/rten-gpu-kernel",
   "crates/rten-gpu-ops",
   "crates/rten-metal",
   "crates/rten-fft",
@@ -24,7 +25,6 @@ members = [
   "crates/rten-simd",
   "crates/rten-tensor",
   "crates/rten-text",
-  "crates/rten-tile",
   "crates/rten-vulkan",
   "crates/rten-vecmath",
 
@@ -58,5 +58,5 @@ typeid = "1.0.3"
 
 # Tests of GPU operations use this crate to run kernels on the CPU, which is slow without
 # optimizations.
-[profile.dev.package.rten-tile]
+[profile.dev.package.rten-gpu-kernel]
 opt-level = 2

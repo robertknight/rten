@@ -2,38 +2,38 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use rten_tile::args::{InputValues, Inputs, Params};
+use rten_gpu_kernel::args::{InputValues, Inputs, Params};
 use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
-use crate::kernel::{DynTileOp, TileOp, dyn_tile_kernel};
+use crate::kernel::{DynKernelTemplate, KernelTemplate, recorded_kernel};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// A tensor for each input of a kernel.
-pub type InputTensors<'t, K> = <<K as TileOp>::Inputs as Inputs>::Values<&'t Tensor>;
+pub type InputTensors<'t, K> = <<K as KernelTemplate>::Inputs as Inputs>::Values<&'t Tensor>;
 
 /// A kernel, with the inputs and parameters to run it with.
 ///
 /// This doesn't depend on the type of the kernel, so code which uses it is only compiled once.
 pub struct KernelCall<'a> {
-    op: &'a dyn DynTileOp,
+    template: &'a dyn DynKernelTemplate,
 
     /// The tensor for each input, or `None` for optional inputs which are missing.
     inputs: SmallVec<Option<&'a Tensor>, 5>,
 
-    /// The bytes of the operation's parameters.
+    /// The bytes of the kernel's parameters.
     params: &'a [u8],
 }
 
 impl<'a> KernelCall<'a> {
-    pub fn new<K: TileOp>(
-        op: &'a K,
+    pub fn new<K: KernelTemplate>(
+        template: &'a K,
         inputs: InputTensors<'a, K>,
         params: &'a K::Params,
     ) -> KernelCall<'a> {
         KernelCall {
-            op,
+            template,
             inputs: inputs.values().collect(),
             params: params.as_bytes(),
         }
@@ -289,7 +289,7 @@ impl<'a> Encoder<'a> {
         output: &Tensor,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let kernel = dyn_tile_kernel(call.op);
+        let kernel = recorded_kernel(call.template);
         let inputs: SmallVec<&Tensor, 5> = kernel.bind_inputs(&call.inputs).collect();
         let buffers = self.use_tensors(&inputs, output, kernel.dtypes().iter().copied())?;
         kernel.check_launch(&buffers, call.params, grid)?;
