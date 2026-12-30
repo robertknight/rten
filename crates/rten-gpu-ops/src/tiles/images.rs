@@ -7,8 +7,8 @@ use rten_tile::{
     Fields, KernelBuilder, Output, Param, Recorder, Size, Slots, Stored, Tile, inputs, params,
 };
 
-use super::elementwise::{UnaryInputs, apply_unary, op_args};
-use crate::elementwise::{N_ARGS, UnaryFn};
+use super::elementwise::{UnaryInputs, apply_unary, load_args};
+use crate::elementwise::{N_ARGS, UnaryOp};
 use crate::kernels::{DEPTHWISE_TILE, PoolOp};
 use crate::params::WindowParams;
 
@@ -289,7 +289,7 @@ pub(crate) struct DepthwiseConv {
     /// and dilations must be one in that case.
     pub tiled_kernel: Option<usize>,
     pub has_bias: bool,
-    pub activation: UnaryFn,
+    pub activation: UnaryOp<()>,
 }
 
 impl TileOp for DepthwiseConv {
@@ -345,7 +345,7 @@ impl TileOp for DepthwiseConv {
             ],
         );
 
-        let args = op_args(r, p.args);
+        let activation = load_args(r, self.activation, p.args);
         out.store(|c| {
             // The number of output channels is a multiple of the number of input channels.
             let in_channel = channel.position(r) * r.param(in_channels) / r.param(out_channels);
@@ -357,7 +357,7 @@ impl TileOp for DepthwiseConv {
                     if self.has_bias {
                         sum = sum + bias.load(c);
                     }
-                    apply_unary(self.activation, sum, args)
+                    apply_unary(activation, sum)
                 }
             };
 

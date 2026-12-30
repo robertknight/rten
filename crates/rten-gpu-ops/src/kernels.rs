@@ -3,7 +3,7 @@
 use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, TileOp, checked_len};
 use rten_tile::NoInputs;
 
-use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryFn, UnaryOp};
+use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryOp};
 use crate::matmul::Bias;
 use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
@@ -365,7 +365,9 @@ impl OpEncoder<'_> {
             args: op.args(),
         };
         self.dispatch(
-            &Unary { op: UnaryFn(op) },
+            &Unary {
+                op: op.without_args(),
+            },
             UnaryInputs { a },
             out,
             &params,

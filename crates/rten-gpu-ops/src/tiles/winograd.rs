@@ -6,9 +6,9 @@ use rten_gpu::TileOp;
 use rten_tile::grid::BlockDim;
 use rten_tile::{Fields, KernelBuilder, Size, Slots, Stored, Tile, inputs, params};
 
-use super::elementwise::{apply_unary, op_args};
+use super::elementwise::{apply_unary, load_args};
 use super::images::image_dims;
-use crate::elementwise::{N_ARGS, UnaryFn};
+use crate::elementwise::{N_ARGS, UnaryOp};
 
 inputs! {
     /// Input of [`WinogradWeights`].
@@ -210,7 +210,7 @@ impl TileOp for WinogradInput {
 pub(crate) struct WinogradOutput {
     pub has_bias: bool,
     pub has_addend: bool,
-    pub activation: UnaryFn,
+    pub activation: UnaryOp<()>,
 }
 
 impl TileOp for WinogradOutput {
@@ -260,7 +260,7 @@ impl TileOp for WinogradOutput {
             ],
         );
 
-        let args = op_args(r, p.args);
+        let activation = load_args(r, self.activation, p.args);
         out.store(|c| {
             let values = transform_2d(
                 |position| products.load_clamped(position.map(|i| r.constant(i as u32).to_tile())),
@@ -275,7 +275,7 @@ impl TileOp for WinogradOutput {
                 if self.has_addend {
                     value = value + addend.load_or([first[0] + y as u32, first[1] + x as u32], 0.0);
                 }
-                apply_unary(self.activation, value, args)
+                apply_unary(activation, value)
             }
         })
     }

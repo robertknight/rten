@@ -1,14 +1,21 @@
 //! Definitions of elementwise operations, which are shared by all backends.
 
-use std::hash::{Hash, Hasher};
-use std::mem::discriminant;
-
 /// Number of arguments that are passed to kernels for unary operations.
 pub const N_ARGS: usize = 2;
 
 /// Elementwise operations with one input.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum UnaryOp {
+///
+/// Some operations have arguments, such as the limits for [`Clip`](Self::Clip). `T` is the type of
+/// these:
+///
+/// - `UnaryOp<f32>` is an operation with known arguments, such as "clip to between 0 and 6".
+/// - `UnaryOp<()>` is an operation without its arguments, such as "clip". A kernel is compiled for
+///   each of these, and gets the arguments as parameters when it runs. This way the same kernel can
+///   be used for all limits.
+/// - `UnaryOp<Scalar<f32>>` is used in the code of kernels, where the arguments are variables that
+///   contain the values of those parameters.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp<T = f32> {
     Identity,
     Erf,
     Exp,
@@ -44,21 +51,21 @@ pub enum UnaryOp {
     Softsign,
     Tan,
     LeakyRelu {
-        alpha: f32,
+        alpha: T,
     },
     Clip {
-        min: f32,
-        max: f32,
+        min: T,
+        max: T,
     },
     HardSigmoid {
-        alpha: f32,
-        beta: f32,
+        alpha: T,
+        beta: T,
     },
     Elu {
-        alpha: f32,
+        alpha: T,
     },
     Swish {
-        alpha: f32,
+        alpha: T,
     },
 }
 
@@ -110,33 +117,74 @@ impl UnaryOp {
 
     /// Return the operation's arguments, padded with zeros.
     pub fn args(self) -> [f32; N_ARGS] {
+        let mut args = [0.; N_ARGS];
+        let mut slots = args.iter_mut();
+        self.map(|arg| *slots.next().unwrap() = arg);
+        args
+    }
+
+    /// Return the operation without its arguments, for choosing which kernel to use.
+    pub(crate) fn without_args(self) -> UnaryOp<()> {
+        self.map(|_| ())
+    }
+}
+
+impl UnaryOp<()> {
+    /// Return the operation with arguments in the order returned by [`UnaryOp::args`].
+    pub(crate) fn with_args<T>(self, args: [T; N_ARGS]) -> UnaryOp<T> {
+        let mut args = args.into_iter();
+        self.map(|()| args.next().unwrap())
+    }
+}
+
+impl<T> UnaryOp<T> {
+    /// Replace each argument with the result of a function.
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> UnaryOp<U> {
         match self {
-            Self::LeakyRelu { alpha } | Self::Elu { alpha } | Self::Swish { alpha } => [alpha, 0.],
-            Self::Clip { min, max } => [min, max],
-            Self::HardSigmoid { alpha, beta } => [alpha, beta],
-            _ => [0.; N_ARGS],
+            Self::Identity => UnaryOp::Identity,
+            Self::Erf => UnaryOp::Erf,
+            Self::Exp => UnaryOp::Exp,
+            Self::Gelu => UnaryOp::Gelu,
+            Self::ApproxGelu => UnaryOp::ApproxGelu,
+            Self::Neg => UnaryOp::Neg,
+            Self::Relu => UnaryOp::Relu,
+            Self::Sigmoid => UnaryOp::Sigmoid,
+            Self::Silu => UnaryOp::Silu,
+            Self::Sqrt => UnaryOp::Sqrt,
+            Self::Tanh => UnaryOp::Tanh,
+            Self::Abs => UnaryOp::Abs,
+            Self::Cos => UnaryOp::Cos,
+            Self::Sin => UnaryOp::Sin,
+            Self::Log => UnaryOp::Log,
+            Self::Reciprocal => UnaryOp::Reciprocal,
+            Self::Ceil => UnaryOp::Ceil,
+            Self::Floor => UnaryOp::Floor,
+            Self::Softplus => UnaryOp::Softplus,
+            Self::HardSwish => UnaryOp::HardSwish,
+            Self::Acos => UnaryOp::Acos,
+            Self::Acosh => UnaryOp::Acosh,
+            Self::Asin => UnaryOp::Asin,
+            Self::Asinh => UnaryOp::Asinh,
+            Self::Atan => UnaryOp::Atan,
+            Self::Atanh => UnaryOp::Atanh,
+            Self::Cosh => UnaryOp::Cosh,
+            Self::Round => UnaryOp::Round,
+            Self::Sign => UnaryOp::Sign,
+            Self::Sinh => UnaryOp::Sinh,
+            Self::Softsign => UnaryOp::Softsign,
+            Self::Tan => UnaryOp::Tan,
+            Self::LeakyRelu { alpha } => UnaryOp::LeakyRelu { alpha: f(alpha) },
+            Self::Clip { min, max } => UnaryOp::Clip {
+                min: f(min),
+                max: f(max),
+            },
+            Self::HardSigmoid { alpha, beta } => UnaryOp::HardSigmoid {
+                alpha: f(alpha),
+                beta: f(beta),
+            },
+            Self::Elu { alpha } => UnaryOp::Elu { alpha: f(alpha) },
+            Self::Swish { alpha } => UnaryOp::Swish { alpha: f(alpha) },
         }
-    }
-}
-
-/// A [`UnaryOp`] in a kernel, which gets the arguments from its parameters.
-///
-/// Two of these are equal if they only differ in their arguments, so that a kernel is not
-/// compiled for each value.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct UnaryFn(pub UnaryOp);
-
-impl PartialEq for UnaryFn {
-    fn eq(&self, other: &UnaryFn) -> bool {
-        discriminant(&self.0) == discriminant(&other.0)
-    }
-}
-
-impl Eq for UnaryFn {}
-
-impl Hash for UnaryFn {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        discriminant(&self.0).hash(state);
     }
 }
 
@@ -207,12 +255,15 @@ impl LogicalOp {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnaryFn, UnaryOp};
+    use super::UnaryOp;
 
     #[test]
-    fn test_unary_fn() {
-        let clip = |max| UnaryFn(UnaryOp::Clip { min: 0., max });
-        assert_eq!(clip(1.), clip(2.));
-        assert_ne!(clip(1.), UnaryFn(UnaryOp::Relu));
+    fn test_unary_op_args() {
+        for op in UnaryOp::ALL {
+            assert_eq!(op.without_args().with_args(op.args()), op);
+        }
+
+        let clip = UnaryOp::Clip { min: 1., max: 2. };
+        assert_eq!(clip.args(), [1., 2.]);
     }
 }

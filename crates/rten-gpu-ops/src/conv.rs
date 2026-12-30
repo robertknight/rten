@@ -2,7 +2,7 @@
 
 use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
-use crate::elementwise::{UnaryFn, UnaryOp};
+use crate::elementwise::UnaryOp;
 use crate::kernels::to_u32;
 use crate::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
 use crate::params::{MatMulParams, WindowParams};
@@ -130,7 +130,7 @@ fn conv_direct(enc: &mut Encoder, implementation: TileMatMul, op: &Conv) -> Resu
                 None => BiasType::None,
             },
             has_addend: op.addend.is_some(),
-            activation: UnaryFn(op.activation),
+            activation: op.activation.without_args(),
         },
     };
     let inputs = MatMulInputs {

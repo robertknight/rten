@@ -9,7 +9,7 @@
 use rten_gpu::{Encoder, GpuError, Grid, KernelCall};
 
 use crate::conv::Conv;
-use crate::elementwise::{UnaryFn, UnaryOp};
+use crate::elementwise::UnaryOp;
 use crate::kernels::to_u32;
 use crate::matmul::{MatMul, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
@@ -127,7 +127,7 @@ pub(crate) fn conv_winograd(
     let transform_output = WinogradOutput {
         has_bias: op.bias.is_some(),
         has_addend: op.addend.is_some(),
-        activation: UnaryFn(op.activation),
+        activation: op.activation.without_args(),
     };
     for first_tile in (0..total_tiles).step_by(chunk_tiles) {
         let n_tiles = chunk_tiles.min(total_tiles - first_tile);

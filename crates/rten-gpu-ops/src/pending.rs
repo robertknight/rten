@@ -3,7 +3,7 @@
 use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::conv::{Conv, conv};
-use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
+use crate::elementwise::{BinaryOp, UnaryOp};
 use crate::kernels::binary_params;
 use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
@@ -295,7 +295,7 @@ impl PendingOp {
                 };
                 let binary = Binary {
                     op: *op,
-                    activation: UnaryFn(activation),
+                    activation: activation.without_args(),
                 };
                 enc.dispatch(
                     &KernelCall::new(&binary, BinaryInputs { a, b }, &params),
@@ -336,7 +336,7 @@ impl PendingOp {
                 let kernel = DepthwiseConv {
                     tiled_kernel: *tiled_kernel,
                     has_bias: bias.is_some(),
-                    activation: UnaryFn(activation),
+                    activation: activation.without_args(),
                 };
                 let params = DepthwiseConvParams {
                     window: *params,
@@ -385,7 +385,7 @@ impl PendingOp {
                 };
                 let add = Binary {
                     op: BinaryOp::Add,
-                    activation: UnaryFn(activation),
+                    activation: activation.without_args(),
                 };
                 // Safety: Each thread reads and then writes one element of the output.
                 unsafe {

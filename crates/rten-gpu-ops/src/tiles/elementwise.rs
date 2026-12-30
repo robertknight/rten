@@ -10,7 +10,7 @@ use rten_tile::{
     inputs, params,
 };
 
-use crate::elementwise::{BinaryOp, N_ARGS, UnaryFn, UnaryOp};
+use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
 use crate::kernels::MAX_DIMS;
 
 inputs! {
@@ -96,7 +96,7 @@ type Floats<'r> = Tile<'r, f32>;
 /// Apply an operation to each element.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Unary {
-    pub op: UnaryFn,
+    pub op: UnaryOp<()>,
 }
 
 impl TileOp for Unary {
@@ -114,8 +114,8 @@ impl TileOp for Unary {
         let grid = k.grid(p.shape);
         let a = grid.input(inputs.a, p.a_strides);
         let out = grid.output(p.out_strides);
-        let args = op_args(r, p.args);
-        out.store(|c| apply_unary(self.op, a.load(c), args))
+        let op = load_args(r, self.op, p.args);
+        out.store(|c| apply_unary(op, a.load(c)))
     }
 }
 
@@ -123,7 +123,7 @@ impl TileOp for Unary {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binary {
     pub op: BinaryOp,
-    pub activation: UnaryFn,
+    pub activation: UnaryOp<()>,
 }
 
 impl TileOp for Binary {
@@ -142,10 +142,10 @@ impl TileOp for Binary {
         let a = grid.input(inputs.a, p.a_strides);
         let b = grid.input(inputs.b, p.b_strides);
         let out = grid.output(p.out_strides);
-        let args = op_args(r, p.args);
+        let activation = load_args(r, self.activation, p.args);
         out.store(|c| {
             let value = apply_binary(self.op, a.load(c), b.load(c));
-            apply_unary(self.activation, value, args)
+            apply_unary(activation, value)
         })
     }
 }
@@ -262,10 +262,13 @@ impl TileOp for Gather {
     }
 }
 
-/// Return the arguments of a unary operation. These are not part of the variant, so kernels
-/// don't need to be compiled for each value.
-pub(super) fn op_args(r: &Recorder, args: [Param<f32>; N_ARGS]) -> [Scalar<'_, f32>; N_ARGS] {
-    args.map(|arg| r.param(arg))
+/// Return a unary operation with arguments that are loaded from a kernel's parameters.
+pub(super) fn load_args<'r>(
+    r: &'r Recorder,
+    op: UnaryOp<()>,
+    args: [Param<f32>; N_ARGS],
+) -> UnaryOp<Scalar<'r, f32>> {
+    op.with_args(args.map(|arg| r.param(arg)))
 }
 
 fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
@@ -287,12 +290,8 @@ fn apply_binary<'r>(op: BinaryOp, x: Floats<'r>, y: Floats<'r>) -> Floats<'r> {
     }
 }
 
-/// Apply an operation, given its arguments from [`op_args`].
-pub(super) fn apply_unary<'r>(
-    UnaryFn(op): UnaryFn,
-    x: Floats<'r>,
-    [arg0, arg1]: [Scalar<'r, f32>; N_ARGS],
-) -> Floats<'r> {
+/// Apply an operation to each element of `x`.
+pub(super) fn apply_unary<'r>(op: UnaryOp<Scalar<'r, f32>>, x: Floats<'r>) -> Floats<'r> {
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, FRAC_PI_2, LN_2, PI};
 
     match op {
@@ -367,11 +366,11 @@ pub(super) fn apply_unary<'r>(
         }
         UnaryOp::Softsign => x / (1.0 + x.abs()),
         UnaryOp::Tan => sin_cos(x, 0.0) / sin_cos(x, 1.0),
-        UnaryOp::LeakyRelu { .. } => x.lt(0.0).select(x * arg0, x),
-        UnaryOp::Clip { .. } => x.max(arg0).min(arg1),
-        UnaryOp::HardSigmoid { .. } => (x * arg0 + arg1).max(0.0).min(1.0),
-        UnaryOp::Elu { .. } => x.lt(0.0).select(arg0 * (x.exp() - 1.0), x),
-        UnaryOp::Swish { .. } => x / (1.0 + (-arg0 * x).exp()),
+        UnaryOp::LeakyRelu { alpha } => x.lt(0.0).select(x * alpha, x),
+        UnaryOp::Clip { min, max } => x.max(min).min(max),
+        UnaryOp::HardSigmoid { alpha, beta } => (x * alpha + beta).max(0.0).min(1.0),
+        UnaryOp::Elu { alpha } => x.lt(0.0).select(alpha * (x.exp() - 1.0), x),
+        UnaryOp::Swish { alpha } => x / (1.0 + (-alpha * x).exp()),
     }
 }
 
@@ -523,7 +522,7 @@ mod tests {
     use rten_tile::interpreter::Buffers;
 
     use super::{Binary, BinaryInputs, ElementwiseParams};
-    use crate::elementwise::{BinaryOp, UnaryFn, UnaryOp};
+    use crate::elementwise::{BinaryOp, UnaryOp};
 
     #[test]
     fn test_binary_strides() {
@@ -539,7 +538,7 @@ mod tests {
         };
         let op = Binary {
             op: BinaryOp::Sub,
-            activation: UnaryFn(UnaryOp::Neg),
+            activation: UnaryOp::Neg,
         };
         let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
             op.record(k, inputs, p)
@@ -582,7 +581,7 @@ mod tests {
         };
         let op = Binary {
             op: BinaryOp::Pow,
-            activation: UnaryFn(UnaryOp::Identity),
+            activation: UnaryOp::Identity,
         };
         let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
             op.record(k, inputs, p)

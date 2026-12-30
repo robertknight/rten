@@ -8,9 +8,9 @@ use rten_tile::{
     inputs, params,
 };
 
-use super::elementwise::{apply_unary, op_args};
+use super::elementwise::{apply_unary, load_args};
 use super::images::{image_dims, window_position, window_x, window_y};
-use crate::elementwise::{N_ARGS, UnaryFn};
+use crate::elementwise::{N_ARGS, UnaryOp};
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 inputs! {
@@ -411,7 +411,7 @@ pub(crate) enum BiasType {
 pub(crate) struct OutputOps {
     pub bias: BiasType,
     pub has_addend: bool,
-    pub activation: UnaryFn,
+    pub activation: UnaryOp<()>,
 }
 
 impl OutputOps {
@@ -428,8 +428,8 @@ impl OutputOps {
             BiasType::None | BiasType::Columns => grid.column_input(bias),
         };
         let addend = grid.input(addend);
-        let args = op_args(r, args);
-        move |c, x| self.apply(c, x, bias, addend, args)
+        let activation = load_args(r, self.activation, args);
+        move |c, x| self.apply(c, x, bias, addend, activation)
     }
 
     /// Apply the operations to a tile of the output.
@@ -439,7 +439,7 @@ impl OutputOps {
         mut x: Tile<'r, f32>,
         bias: Input<'r, f32>,
         addend: Input<'r, f32>,
-        args: [Scalar<'r, f32>; N_ARGS],
+        activation: UnaryOp<Scalar<'r, f32>>,
     ) -> Tile<'r, f32> {
         if self.bias != BiasType::None {
             x = x + bias.load(c);
@@ -447,7 +447,7 @@ impl OutputOps {
         if self.has_addend {
             x = x + addend.load(c);
         }
-        apply_unary(self.activation, x, args)
+        apply_unary(activation, x)
     }
 }
 
@@ -662,10 +662,10 @@ impl TileOp for MatMulOutput {
         let bias = grid.input(inputs.bias, bias_strides);
         let addend = grid.input(inputs.addend, strides);
         let out = grid.output(strides);
-        let args = op_args(r, p.args);
+        let activation = load_args(r, self.output.activation, p.args);
         out.store(|c| {
             let x = products.load(c);
-            self.output.apply(c, x, bias, addend, args)
+            self.output.apply(c, x, bias, addend, activation)
         })
     }
 }

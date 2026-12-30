@@ -14,7 +14,7 @@ use super::{
     TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput,
     WinogradOutput, WinogradWeights, all_flags,
 };
-use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryFn, UnaryOp};
+use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
 use crate::kernels::{DEPTHWISE_MAX_TILED_KERNEL, MAX_DIMS, PoolOp, ReduceOp};
 
 const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
@@ -30,8 +30,8 @@ pub(crate) fn tile_kernel_variants(
     matmuls: &[TileMatMul],
     attention: TileMatMul,
 ) -> Vec<Arc<TileKernel>> {
-    let activations = UnaryOp::ALL.map(UnaryFn);
-    let identity = UnaryFn(UnaryOp::Identity);
+    let activations = UnaryOp::ALL.map(UnaryOp::without_args);
+    let identity = UnaryOp::Identity;
 
     let mut kernels = Vec::new();
     add(&mut kernels, activations.map(|op| Unary { op }));

@@ -6,7 +6,7 @@ use rten_gpu::{
 use rten_tile::backend::Language;
 use rten_tile::matrix::MatrixLayout;
 
-use crate::elementwise::{UnaryFn, UnaryOp};
+use crate::elementwise::UnaryOp;
 use crate::params::{AttentionParams, MatMulParams};
 use crate::tiles::{
     AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,
@@ -222,7 +222,7 @@ impl MatMul<'_> {
                 None => BiasType::None,
             },
             has_addend: self.addend.is_some(),
-            activation: UnaryFn(self.activation),
+            activation: self.activation.without_args(),
         }
     }
 }
