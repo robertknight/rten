@@ -61,6 +61,12 @@ pub trait TileOp: Clone + fmt::Debug + Eq + Hash + Send + 'static {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelId(u64);
 
+impl fmt::Display for KernelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A recorded variant of a kernel.
 pub struct TileKernel {
     id: KernelId,

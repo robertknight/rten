@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
+use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, KernelId, Language, TileKernel};
 
 use crate::commands::{CudaCommands, Queue};
@@ -268,6 +269,7 @@ impl CudaDevice {
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
         let source = PRELUDE.to_string() + &kernel.source(Language::Cuda)?;
+        dump_shader(kernel, ShaderCode::Source(Language::Cuda, &source))?;
         let function = Module::compile(source, self.arch)?.function(kernel.name())?;
         self.kernels.lock().unwrap().insert(kernel.id(), function);
         Ok(function)

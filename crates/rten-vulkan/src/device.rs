@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
+use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, KernelId, TileKernel};
 
 use crate::commands::{ELEMENTS_WORKGROUP_SIZE, Queue, VulkanCommands};
@@ -92,7 +93,9 @@ impl VulkanDevice {
             return Ok(pipeline);
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
-        let pipeline = self.compile_pipeline(&kernel.spirv()?, workgroup_size)?;
+        let code = kernel.spirv()?;
+        dump_shader(kernel, ShaderCode::SpirV(&code))?;
+        let pipeline = self.compile_pipeline(&code, workgroup_size)?;
         match self.pipelines.lock().unwrap().entry(key) {
             Entry::Vacant(entry) => Ok(*entry.insert(pipeline)),
             Entry::Occupied(entry) => {

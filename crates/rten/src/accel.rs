@@ -10,7 +10,9 @@
 //! The environment variable `RTEN_ACCEL_DEBUG` enables printing information
 //! about which operators are accelerated. Setting `RTEN_ACCEL_VERIFY` runs each
 //! operator that is accelerated by a GPU on the CPU as well, and prints the
-//! largest difference between the results.
+//! largest difference between the results. Setting `RTEN_DUMP_GPU_SHADERS` to the
+//! path of a directory writes the code of each GPU kernel to a file there when
+//! it is compiled.
 
 use std::borrow::Cow;
 use std::fmt;

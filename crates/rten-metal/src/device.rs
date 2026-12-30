@@ -15,6 +15,7 @@ use objc2_metal::{
     MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
+use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{
     Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelFormat, KernelId,
     Language, TileKernel,
@@ -132,7 +133,9 @@ impl MetalDevice {
             return Ok(library);
         }
         // Unlock the map, so that other threads can compile kernels at the same time.
-        let library = compile_library(&self.device, &kernel_source(kernel)?)?;
+        let source = kernel_source(kernel)?;
+        dump_shader(kernel, ShaderCode::Source(Language::Metal, &source))?;
+        let library = compile_library(&self.device, &source)?;
         let mut libraries = self.libraries.lock().unwrap();
         libraries.insert(kernel.id(), library.clone());
         Ok(library)
