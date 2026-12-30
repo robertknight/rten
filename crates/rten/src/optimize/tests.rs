@@ -823,21 +823,47 @@ fn test_fuse_gelu() {
 
 #[test]
 fn test_fuse_approx_gelu() {
-    let graph = {
-        let x = Expr::value("x");
-        let sqrt_2_pi = Expr::constant((2.0f32 / std::f32::consts::PI).sqrt());
-        let expr = x.clone()
-            * 0.5
-            * (Expr::constant(1.)
-                + (sqrt_2_pi * (x.clone() + x.pow(Expr::constant(3.0)) * 0.044715)).tanh());
-        expr.build_graph(["x"])
-    };
+    #[derive(Debug)]
+    struct Case {
+        build: fn(Expr) -> Expr,
+    }
 
-    let graph = optimize_graph(graph).unwrap();
+    fn sqrt_2_pi() -> Expr {
+        Expr::constant((2.0f32 / std::f32::consts::PI).sqrt())
+    }
 
-    let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
-    let gelu = op.operator().downcast_ref::<Gelu>().unwrap();
-    assert!(gelu.approximate);
+    let cases = [
+        // Cube computed with `Pow`.
+        Case {
+            build: |x| {
+                let cube = x.pow(Expr::constant(3.0));
+                x.clone()
+                    * 0.5
+                    * (Expr::constant(1.) + (sqrt_2_pi() * (x.clone() + cube * 0.044715)).tanh())
+            },
+        },
+        // Cube computed with `Mul`, as in models exported from JAX.
+        Case {
+            build: |x| {
+                let scaled_cube = x.clone() * (x.clone() * (Expr::constant(0.044715) * x.clone()));
+                let tanh = (sqrt_2_pi() * (x.clone() + scaled_cube)).tanh();
+                x * (Expr::constant(0.5) * (Expr::constant(1.) + tanh))
+            },
+        },
+    ];
+
+    cases.test_each(|case| {
+        let graph = (case.build)(Expr::value("x")).build_graph(["x"]);
+
+        let graph = optimize_graph(graph).unwrap();
+
+        let (_, op) = graph.get_source_node(graph.output_ids()[0]).unwrap();
+        let gelu = op
+            .operator()
+            .downcast_ref::<Gelu>()
+            .expect("expected fused Gelu op");
+        assert!(gelu.approximate);
+    });
 }
 
 fn layer_norm_graph(with_bias: bool, epsilon: Option<f32>) -> Graph {

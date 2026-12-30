@@ -547,13 +547,14 @@ impl PatternFusion for ApproxGeluFusion {
         // https://onnx.ai/onnx/operators/onnx__Gelu.html.
         let sqrt_2_pi = (2.0f32 / std::f32::consts::PI).sqrt();
         let x = Pattern::symbol("x");
-        x.clone()
-            * 0.5
-            * (1.
-                + Pattern::unary_op(
-                    "Tanh",
-                    sqrt_2_pi * (x.clone() + Pattern::binary_op("Pow", x.clone(), 3.0) * 0.044715),
-                ))
+        let scaled_cube = Pattern::any_of(
+            [
+                Pattern::binary_op("Pow", x.clone(), 3.0) * 0.044715,
+                x.clone() * x.clone() * x.clone() * 0.044715,
+            ]
+            .into(),
+        );
+        x.clone() * 0.5 * (1. + Pattern::unary_op("Tanh", sqrt_2_pi * (x.clone() + scaled_cube)))
     }
 
     fn inputs(&self) -> &[&str] {
