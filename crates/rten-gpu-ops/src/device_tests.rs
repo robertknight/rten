@@ -3362,7 +3362,7 @@ fn bench_conv_transpose() {
 
 /// Return all variants of kernels that the device supports.
 #[cfg(any(feature = "test-metal", feature = "test-vulkan"))]
-fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::RecordedKernel>> {
+fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::CachedKernel>> {
     let options = MatMulOptions::for_format(device().kernel_format());
     kernel_variants(tile_matmuls(), options.method.attention_tiles())
 }

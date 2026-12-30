@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
-use crate::kernel::{DynKernelTemplate, recorded_kernel};
+use crate::kernel::{DynKernelTemplate, cached_kernel};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// A tensor for each input of a kernel.
@@ -290,9 +290,9 @@ impl<'a> Encoder<'a> {
         output: &Tensor,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let kernel = recorded_kernel(call.template);
-        let inputs: SmallVec<&Tensor, 5> = kernel.bind_inputs(&call.inputs).collect();
-        let buffers = self.use_tensors(&inputs, output, kernel.dtypes().iter().copied())?;
+        let kernel = cached_kernel(call.template);
+        let inputs: SmallVec<&Tensor, 5> = kernel.kernel().bind_inputs(&*call.inputs).collect();
+        let buffers = self.use_tensors(&inputs, output, kernel.dtypes())?;
         kernel.check_launch(&buffers, call.params, grid)?;
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.

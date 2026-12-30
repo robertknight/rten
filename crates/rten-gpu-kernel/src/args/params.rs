@@ -54,7 +54,7 @@ impl<T> Param<T> {
 pub type Fields<P> = <P as Params>::Fields;
 
 /// Describes a type which implements [`Params`].
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ParamType {
     U32,
     F32,
@@ -99,7 +99,7 @@ impl ParamType {
 
     /// Return the definitions of structs that this type uses. Each one follows those it depends
     /// on.
-    pub fn definitions(&self) -> String {
+    pub(crate) fn definitions(&self) -> String {
         let mut definitions = Vec::new();
         self.add_definitions(&mut definitions);
         definitions.concat()
@@ -188,9 +188,7 @@ unsafe impl<T: Params, const N: usize> Params for [T; N] {
 }
 
 /// Structs which contain all of a kernel's parameters.
-pub trait ParamStruct: Params {
-    const NAME: Identifier;
-}
+pub trait ParamStruct: Params {}
 
 /// Define structs which contain parameters for kernels.
 ///
@@ -245,9 +243,7 @@ macro_rules! params {
             }
         };
 
-        impl $crate::args::ParamStruct for $name {
-            const NAME: $crate::args::Identifier = $crate::args::Identifier::new(stringify!($name));
-        }
+        impl $crate::args::ParamStruct for $name {}
     )*};
 }
 

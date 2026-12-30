@@ -577,14 +577,11 @@ impl<'r> Product<'r> {
 
 #[cfg(test)]
 mod tests {
-    use crate::args::{Identifier, Params};
+    use crate::args::Params;
     use crate::backend::{Language, LaunchGrid};
     use crate::interpreter::Buffers;
     use crate::matrix::{MatrixLayout, Stride};
     use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs, params};
-
-    const KERNEL: Identifier = Identifier::new("kernel");
-    const PARAMS: Identifier = Identifier::new("Params");
 
     inputs! {
         struct MatMulInputs<T> {
@@ -746,7 +743,7 @@ mod tests {
         });
         assert_eq!(kernel.tile_threads(), Some(32));
         for language in [Language::Metal, Language::Cuda] {
-            let source = kernel.write(language, KERNEL, PARAMS).unwrap();
+            let source = kernel.write(language).unwrap();
             assert!(source.contains("load4(b_data"), "{source}");
         }
 
@@ -831,7 +828,7 @@ mod tests {
             });
             for language in [Language::Metal, Language::Cuda] {
                 let is_supported = language == Language::Metal || layout == threads;
-                let source = kernel.write(language, KERNEL, PARAMS);
+                let source = kernel.write(language);
                 assert_eq!(source.is_ok(), is_supported, "{source:?}");
             }
             let params = AttentionParams {
@@ -873,9 +870,9 @@ mod tests {
         let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
             matmul(k, inputs, p, BLOCKS)
         });
-        let err = kernel.write(Language::Cuda, KERNEL, PARAMS).unwrap_err();
+        let err = kernel.write(Language::Cuda).unwrap_err();
         assert!(err.contains("not supported"), "{err}");
-        kernel.write(Language::Metal, KERNEL, PARAMS).unwrap();
+        kernel.write(Language::Metal).unwrap();
     }
 
     #[test]

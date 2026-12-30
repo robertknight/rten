@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use rten_gpu::util::{ShaderCode, dump_shader};
-use rten_gpu::{Buffer, Commands, Device, GpuError, KernelFormat, KernelId, RecordedKernel};
+use rten_gpu::{Buffer, CachedKernel, Commands, Device, GpuError, KernelFormat, KernelId};
 
 use crate::commands::{ELEMENTS_WORKGROUP_SIZE, Queue, VulkanCommands};
 use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, vk_error};
@@ -84,7 +84,7 @@ impl VulkanDevice {
     /// Return a compiled kernel.
     pub(crate) fn pipeline(
         &self,
-        kernel: &RecordedKernel,
+        kernel: &CachedKernel,
         workgroup_size: u32,
     ) -> Result<vk::Pipeline, GpuError> {
         let key = (kernel.id(), workgroup_size);
@@ -188,9 +188,12 @@ unsafe impl Device for VulkanDevice {
         KernelFormat::SpirV
     }
 
-    fn compile(&self, kernel: &RecordedKernel) -> Result<(), GpuError> {
+    fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
         // The size used for a launch can be different, but this checks that the kernel is valid.
-        let workgroup_size = kernel.tile_threads().unwrap_or(ELEMENTS_WORKGROUP_SIZE);
+        let workgroup_size = kernel
+            .kernel()
+            .tile_threads()
+            .unwrap_or(ELEMENTS_WORKGROUP_SIZE);
         self.pipeline(kernel, workgroup_size as u32)?;
         Ok(())
     }

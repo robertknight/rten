@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use rten_gpu::RecordedKernel;
-use rten_gpu::testing::recorded_kernel;
+use rten_gpu::CachedKernel;
+use rten_gpu::testing::cached_kernel;
 use rten_gpu_kernel::KernelTemplate;
 
 use super::matmul::AttentionTile;
@@ -30,7 +30,7 @@ const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Col
 pub(crate) fn kernel_variants(
     matmuls: &[TileMatMul],
     attention: TileMatMul,
-) -> Vec<Arc<RecordedKernel>> {
+) -> Vec<Arc<CachedKernel>> {
     let activations = UnaryOp::ALL.map(UnaryOp::without_args);
     let identity = UnaryOp::Identity;
 
@@ -207,9 +207,6 @@ pub(crate) fn kernel_variants(
     kernels
 }
 
-fn add<K: KernelTemplate>(
-    kernels: &mut Vec<Arc<RecordedKernel>>,
-    ops: impl IntoIterator<Item = K>,
-) {
-    kernels.extend(ops.into_iter().map(|op| recorded_kernel(&op)));
+fn add<K: KernelTemplate>(kernels: &mut Vec<Arc<CachedKernel>>, ops: impl IntoIterator<Item = K>) {
+    kernels.extend(ops.into_iter().map(|op| cached_kernel(&op)));
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params};
 
 use crate::{
-    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, RecordedKernel,
+    BufferPool, BufferSlice, CachedKernel, DataType, Device, Encoder, GpuError, Grid, KernelCall,
     Tensor, kernel,
 };
 
@@ -49,8 +49,8 @@ mod cpu;
 pub use cpu::CpuDevice;
 
 /// Return the recorded kernel for a template, after recording it if this is the first use.
-pub fn recorded_kernel<K: KernelTemplate>(template: &K) -> Arc<RecordedKernel> {
-    kernel::recorded_kernel(template)
+pub fn cached_kernel<K: KernelTemplate>(template: &K) -> Arc<CachedKernel> {
+    kernel::cached_kernel(template)
 }
 
 inputs! {

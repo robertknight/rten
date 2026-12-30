@@ -1,6 +1,7 @@
 //! Records the operations that kernels use.
 
 use std::cell::{Cell, RefCell, RefMut};
+use std::fmt;
 use std::marker::PhantomData;
 
 use crate::args::params::Param;
@@ -56,7 +57,13 @@ impl Stored<'_> {
 
 /// Implements [`Kernel::from_template`], without depending on the type of the template. This way it
 /// is only compiled once.
-pub(crate) fn record_kernel(record: Box<dyn FnOnce(&Recorder) + '_>, params: ParamType) -> Kernel {
+pub(crate) fn record_kernel(
+    record: Box<dyn FnOnce(&Recorder) + '_>,
+    name: Identifier,
+    template: &dyn fmt::Debug,
+    split_rows: bool,
+    params: ParamType,
+) -> Kernel {
     let recorder = Recorder::default();
     record(&recorder);
     let mut param_names = Vec::new();
@@ -66,6 +73,10 @@ pub(crate) fn record_kernel(record: Box<dyn FnOnce(&Recorder) + '_>, params: Par
     let output = recorder.output.into_inner().expect("kernel has no output");
     let (input_slots, inputs) = recorder.inputs.into_inner().into_iter().unzip();
     let mut kernel = Kernel {
+        name,
+        description: format!("{template:?}"),
+        split_rows,
+        params,
         kind,
         values: recorder.values.into_inner(),
         inputs,

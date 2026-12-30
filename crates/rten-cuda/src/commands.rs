@@ -7,8 +7,8 @@ use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use rten_gpu::util::{HostMemory, Staging, Timer};
 use rten_gpu::{
-    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, Commands, GpuError, Grid,
-    RecordedKernel, checked_len,
+    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, CachedKernel, Commands, GpuError,
+    Grid, checked_len,
 };
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
@@ -169,7 +169,7 @@ impl<'a> CudaCommands<'a> {
     /// each block.
     fn launch(
         &mut self,
-        kernel: &RecordedKernel,
+        kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: [u32; 3],
@@ -256,7 +256,7 @@ unsafe impl Commands for CudaCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &RecordedKernel,
+        kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,
@@ -282,7 +282,10 @@ unsafe impl Commands for CudaCommands<'_> {
             Grid::Tiles(count) => {
                 let blocks = to_int(checked_len(&count).ok_or(TOO_LARGE)?)? as u32;
                 let grid = count.map(|size| size as u32);
-                let block_size = kernel.tile_threads().expect("kernel should compute tiles");
+                let block_size = kernel
+                    .kernel()
+                    .tile_threads()
+                    .expect("kernel should compute tiles");
                 self.launch(kernel, buffers, params, grid, blocks, block_size)
             }
         }

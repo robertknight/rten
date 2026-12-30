@@ -9,7 +9,7 @@ use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
 use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{
-    Buffer, Commands, Device, GpuError, KernelFormat, KernelId, Language, RecordedKernel,
+    Buffer, CachedKernel, Commands, Device, GpuError, KernelFormat, KernelId, Language,
 };
 
 use crate::commands::{CudaCommands, Queue};
@@ -264,7 +264,7 @@ impl CudaDevice {
     }
 
     /// Return a compiled kernel. The device's context must be bound.
-    pub(crate) fn kernel(&self, kernel: &RecordedKernel) -> Result<cuda::CUfunction, GpuError> {
+    pub(crate) fn kernel(&self, kernel: &CachedKernel) -> Result<cuda::CUfunction, GpuError> {
         let existing = self.kernels.lock().unwrap().get(&kernel.id()).copied();
         if let Some(function) = existing {
             return Ok(function);
@@ -272,7 +272,7 @@ impl CudaDevice {
         // Unlock the map, so that other threads can use and compile kernels at the same time.
         let source = PRELUDE.to_string() + &kernel.source(Language::Cuda)?;
         dump_shader(kernel, ShaderCode::Source(Language::Cuda, &source))?;
-        let function = Module::compile(source, self.arch)?.function(kernel.name())?;
+        let function = Module::compile(source, self.arch)?.function(kernel.kernel().name())?;
         self.kernels.lock().unwrap().insert(kernel.id(), function);
         Ok(function)
     }
@@ -317,7 +317,7 @@ unsafe impl Device for CudaDevice {
         KernelFormat::Source(Language::Cuda)
     }
 
-    fn compile(&self, kernel: &RecordedKernel) -> Result<(), GpuError> {
+    fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
         self.context.bind()?;
         self.kernel(kernel)?;
         Ok(())

@@ -9,7 +9,7 @@ use crate::KernelFormat;
 
 use crate::util::Timer;
 use crate::{
-    Buffer, BufferPool, BufferSlice, Commands, DataType, Device, GpuError, Grid, RecordedKernel,
+    Buffer, BufferPool, BufferSlice, CachedKernel, Commands, DataType, Device, GpuError, Grid,
 };
 
 /// Runs kernels on the CPU by interpreting them, for use in tests when there is no GPU.
@@ -58,7 +58,7 @@ unsafe impl Device for CpuDevice {
         KernelFormat::Recorded
     }
 
-    fn compile(&self, _kernel: &RecordedKernel) -> Result<(), GpuError> {
+    fn compile(&self, _kernel: &CachedKernel) -> Result<(), GpuError> {
         Ok(())
     }
 
@@ -98,7 +98,7 @@ unsafe impl Commands for CpuCommands {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &RecordedKernel,
+        kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,
@@ -110,7 +110,8 @@ unsafe impl Commands for CpuCommands {
 
         self.timer.begin_command(|| Ok(Instant::now()))?;
         let (output, inputs) = buffers.split_last().expect("kernel should have an output");
-        let (output_dtype, input_dtypes) = kernel.dtypes().split_last().unwrap();
+        let dtypes: Vec<_> = kernel.dtypes().collect();
+        let (output_dtype, input_dtypes) = dtypes.split_last().unwrap();
         let load_data = |slice: &BufferSlice, dtype: &DataType| match dtype {
             DataType::Float32 => Data::Floats(load(slice).map(f32::from_bits).collect()),
             DataType::Int32 => Data::Ints(load(slice).map(|x| x as i32).collect()),

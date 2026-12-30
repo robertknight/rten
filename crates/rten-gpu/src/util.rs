@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::{GpuError, Language, RecordedKernel};
+use crate::{CachedKernel, GpuError, Language};
 
 /// The code of a kernel that a device compiles.
 pub enum ShaderCode<'a> {
@@ -15,7 +15,7 @@ pub enum ShaderCode<'a> {
 ///
 /// Devices should call this before compiling a kernel, so that the code is available if this
 /// fails. The directory is created if needed. Existing files are replaced.
-pub fn dump_shader(kernel: &RecordedKernel, code: ShaderCode) -> Result<(), GpuError> {
+pub fn dump_shader(kernel: &CachedKernel, code: ShaderCode) -> Result<(), GpuError> {
     let Some(dir) = std::env::var_os("RTEN_DUMP_GPU_SHADERS") else {
         return Ok(());
     };
@@ -34,7 +34,11 @@ pub fn dump_shader(kernel: &RecordedKernel, code: ShaderCode) -> Result<(), GpuE
     };
     let dir = Path::new(&dir);
     // Variants of a kernel have the same name.
-    let path = dir.join(format!("{}_{}.{extension}", kernel.name(), kernel.id()));
+    let path = dir.join(format!(
+        "{}_{}.{extension}",
+        kernel.kernel().name(),
+        kernel.id()
+    ));
     std::fs::create_dir_all(dir)
         .and_then(|_| std::fs::write(&path, content))
         .map_err(|err| GpuError::Framework(format!("failed to write {}: {err}", path.display())))

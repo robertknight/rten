@@ -1,24 +1,31 @@
 //! Recorded kernels, and the operations that backends use them for.
 
-use crate::args::inputs::Slots;
-use crate::args::params::Fields;
-use crate::args::{Identifier, InputSlot, InputValues, Inputs, ParamPosition, Params};
+use crate::args::{Identifier, InputSlot, InputValues, Inputs, ParamPosition, ParamType, Params};
 use crate::backend::{ElementType, Language, LaunchGrid};
 use crate::check;
 use crate::codegen;
 #[cfg(feature = "interpreter")]
 use crate::interpreter::{self, Buffers};
 use crate::ir::{Buffer, Kind, Loop, Value, ValueId};
-use crate::recorder::{KernelBuilder, Recorder, Stored, record_kernel};
+use crate::recorder::{KernelBuilder, Recorder, record_kernel};
 use crate::size::Size;
 use crate::template::KernelTemplate;
 
-/// A recorded kernel.
+/// A recorded variant of a kernel.
 ///
 /// Values are stored in the order they were created, so operands precede the values that use
 /// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kernel {
+    pub(crate) name: Identifier,
+
+    /// Describes the variant, for use in errors.
+    pub(crate) description: String,
+    pub(crate) split_rows: bool,
+
+    /// The type of the kernel's parameters.
+    pub(crate) params: ParamType,
+
     pub(crate) kind: Kind,
     pub(crate) values: Vec<Value>,
 
@@ -47,21 +54,36 @@ impl Kernel {
     ///
     /// Panics if the kernel is invalid.
     pub fn from_template<K: KernelTemplate>(template: &K) -> Kernel {
-        Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| template.record(k, inputs, p))
-    }
-
-    /// Record a kernel that is described by a function. See [`KernelTemplate::record`].
-    pub(crate) fn record<I: Inputs, P: Params>(
-        f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
-    ) -> Kernel {
         let record = |recorder: &Recorder| {
-            f(
+            template.record(
                 KernelBuilder::new(recorder),
-                I::slots(),
-                P::fields(ParamPosition::START),
+                K::Inputs::slots(),
+                K::Params::fields(ParamPosition::START),
             );
         };
-        record_kernel(Box::new(record), P::TYPE)
+        record_kernel(
+            Box::new(record),
+            const { Identifier::new(K::NAME) },
+            template,
+            K::SPLIT_ROWS,
+            K::Params::TYPE,
+        )
+    }
+
+    /// Return the name of the function in the kernel's source. This is the same for all variants.
+    pub fn name(&self) -> &'static str {
+        self.name.as_str()
+    }
+
+    /// Return a description of the template which the kernel was recorded from.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// Return true if using more threads for long rows is expected to be faster. See
+    /// [`KernelTemplate::SPLIT_ROWS`].
+    pub fn split_rows(&self) -> bool {
+        self.split_rows
     }
 
     /// Return the values for the inputs that the kernel loads, in the order that its arguments
@@ -113,18 +135,13 @@ impl Kernel {
         check::check_launch(self, params, buffer_lens, grid)
     }
 
-    /// Return the source of this kernel.
+    /// Return the source of this kernel, including the definition of its parameters. See
+    /// [`Language`] for the other definitions it needs.
     ///
     /// The kernel's arguments are the inputs that it loads in the order they were declared, the
-    /// output, and a struct containing parameters whose type is `params_type`. In CUDA these are
-    /// followed by the grid.
-    pub fn write(
-        &self,
-        language: Language,
-        name: Identifier,
-        params_type: Identifier,
-    ) -> Result<String, String> {
-        codegen::source::write_kernel(self, language, name, params_type)
+    /// output, and a struct containing parameters. In CUDA these are followed by the grid.
+    pub fn write(&self, language: Language) -> Result<String, String> {
+        codegen::source::write_kernel(self, language)
     }
 
     /// Return the code of a SPIR-V 1.6 shader which runs this kernel.
@@ -169,7 +186,27 @@ impl Kernel {
 mod tests {
     use std::panic::catch_unwind;
 
-    use crate::{Kernel, inputs};
+    use crate::args::{Identifier, Inputs, ParamPosition, Params};
+    use crate::recorder::{Recorder, record_kernel};
+    use crate::{Fields, Kernel, KernelBuilder, Slots, Stored, inputs};
+
+    impl Kernel {
+        /// Record a kernel that is described by a function, so that tests don't need to define a
+        /// template.
+        pub(crate) fn record<I: Inputs, P: Params>(
+            f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
+        ) -> Kernel {
+            let record = |recorder: &Recorder| {
+                f(
+                    KernelBuilder::new(recorder),
+                    I::slots(),
+                    P::fields(ParamPosition::START),
+                );
+            };
+            let name = Identifier::new("test_kernel");
+            record_kernel(Box::new(record), name, &name, false, P::TYPE)
+        }
+    }
 
     inputs! {
         struct TestInputs<T> {

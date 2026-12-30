@@ -17,15 +17,15 @@ use objc2_metal::{
 
 use rten_gpu::util::{ShaderCode, dump_shader};
 use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, Commands, Device, GpuError, Grid, KernelFormat, KernelId,
-    Language, RecordedKernel,
+    Buffer, BufferPool, BufferSlice, CachedKernel, Commands, Device, GpuError, Grid, KernelFormat,
+    KernelId, Language,
 };
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
 
 /// Maximum number of SIMD groups that work together on a row, for kernels where
-/// [`RecordedKernel::split_rows`] is true.
+/// `Kernel::split_rows` is true.
 const MAX_ROW_SIMD_GROUPS: usize = 8;
 
 /// Number of operations to record before starting to run them.
@@ -86,7 +86,7 @@ impl fmt::Debug for MetalDevice {
 const PRELUDE: &str = include_str!("prelude.metal");
 
 /// Return the source of a kernel.
-fn kernel_source(kernel: &RecordedKernel) -> Result<String, GpuError> {
+fn kernel_source(kernel: &CachedKernel) -> Result<String, GpuError> {
     Ok(PRELUDE.to_string() + &kernel.source(Language::Metal)?)
 }
 
@@ -127,7 +127,7 @@ impl MetalDevice {
     }
 
     /// Return a library that contains a kernel.
-    fn library(&self, kernel: &RecordedKernel) -> Result<Library, GpuError> {
+    fn library(&self, kernel: &CachedKernel) -> Result<Library, GpuError> {
         let existing = self.libraries.lock().unwrap().get(&kernel.id()).cloned();
         if let Some(library) = existing {
             return Ok(library);
@@ -145,7 +145,7 @@ impl MetalDevice {
     ///
     /// `workgroup_size` is zero if the kernel doesn't depend on the number of threads in
     /// each threadgroup.
-    fn pipeline(&self, kernel: &RecordedKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
+    fn pipeline(&self, kernel: &CachedKernel, workgroup_size: u32) -> Result<Pipeline, GpuError> {
         let key = (kernel.id(), workgroup_size);
         let existing = self.pipelines.lock().unwrap().get(&key).cloned();
         if let Some(pipeline) = existing {
@@ -164,7 +164,10 @@ impl MetalDevice {
             );
         }
         let function = library
-            .newFunctionWithName_constantValues_error(&NSString::from_str(kernel.name()), &values)
+            .newFunctionWithName_constantValues_error(
+                &NSString::from_str(kernel.kernel().name()),
+                &values,
+            )
             .map_err(framework_error)?;
         let pipeline = self
             .device
@@ -190,7 +193,7 @@ unsafe impl Device for MetalDevice {
         KernelFormat::Source(Language::Metal)
     }
 
-    fn compile(&self, kernel: &RecordedKernel) -> Result<(), GpuError> {
+    fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
         self.library(kernel)?;
         Ok(())
     }
@@ -350,7 +353,7 @@ unsafe impl Commands for MetalCommands<'_> {
 
     unsafe fn dispatch(
         &mut self,
-        kernel: &RecordedKernel,
+        kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,
@@ -360,7 +363,7 @@ unsafe impl Commands for MetalCommands<'_> {
         let (size, group_threads) = match grid {
             Grid::Elements(size) => (size, None),
             Grid::Rows { count, row_len } => {
-                let simd_groups = if kernel.split_rows() {
+                let simd_groups = if kernel.kernel().split_rows() {
                     (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS)
                 } else {
                     1
@@ -368,7 +371,10 @@ unsafe impl Commands for MetalCommands<'_> {
                 ([count, 1, 1], Some(simd_groups * SIMD_WIDTH))
             }
             Grid::Tiles(count) => {
-                let threads = kernel.tile_threads().expect("kernel should compute tiles");
+                let threads = kernel
+                    .kernel()
+                    .tile_threads()
+                    .expect("kernel should compute tiles");
                 (count, Some(threads))
             }
         };

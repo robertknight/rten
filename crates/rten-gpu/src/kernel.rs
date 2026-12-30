@@ -1,7 +1,7 @@
-//! Recorded variants of kernels, which are described by a [`KernelTemplate`].
+//! A cache of recorded kernels, which are described by a [`KernelTemplate`].
 //!
 //! Variants are recorded when they are first used. Backends get the source from a
-//! [`RecordedKernel`], and compile it.
+//! [`CachedKernel`], and compile it.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -10,17 +10,16 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_gpu_kernel::KernelTemplate;
-use rten_gpu_kernel::args::{Identifier, ParamStruct, ParamType, Params};
 use rten_gpu_kernel::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
+use rten_gpu_kernel::{Kernel, KernelTemplate};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
 use crate::tensor::DataType;
 
-/// Identifies a [`RecordedKernel`].
+/// Identifies a [`CachedKernel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelId(u64);
 
@@ -30,70 +29,27 @@ impl fmt::Display for KernelId {
     }
 }
 
-/// A recorded variant of a kernel.
-pub struct RecordedKernel {
+/// A kernel in the process-wide cache.
+///
+/// Backends use the [`id`](Self::id) to look up the code that they compiled for it.
+pub struct CachedKernel {
     id: KernelId,
-    name: Identifier,
-
-    /// Describes the variant, for use in errors.
-    description: String,
-
-    params_type: Identifier,
-
-    /// Definition of `params_type` and the types that it uses.
-    params_source: String,
-    split_rows: bool,
-
-    /// Types of elements in each input that the kernel loads, and the output.
-    dtypes: Vec<DataType>,
-    kernel: rten_gpu_kernel::Kernel,
+    kernel: Kernel,
 }
 
-impl fmt::Debug for RecordedKernel {
+impl fmt::Debug for CachedKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.description)
+        f.write_str(self.kernel.description())
     }
 }
 
-impl RecordedKernel {
-    fn record<K: KernelTemplate>(template: &K) -> RecordedKernel {
-        RecordedKernel::new(
-            rten_gpu_kernel::Kernel::from_template(template),
-            const { Identifier::new(K::NAME) },
-            template,
-            K::Params::NAME,
-            K::Params::TYPE,
-            K::SPLIT_ROWS,
-        )
-    }
-
-    /// Create a `RecordedKernel` for a recorded kernel.
-    ///
-    /// This is separate from [`record`](Self::record) so that it is only compiled once.
-    fn new(
-        kernel: rten_gpu_kernel::Kernel,
-        name: Identifier,
-        template: &dyn fmt::Debug,
-        params_type: Identifier,
-        params: ParamType,
-        split_rows: bool,
-    ) -> RecordedKernel {
+impl CachedKernel {
+    /// Create a `CachedKernel` with a new ID.
+    fn new(kernel: Kernel) -> CachedKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let types = kernel.input_types().chain([kernel.output_type()]);
-        let dtypes = types.map(|ty| match ty {
-            ElementType::F32 => DataType::Float32,
-            ElementType::I32 => DataType::Int32,
-        });
-        let dtypes = dtypes.collect();
-        RecordedKernel {
+        CachedKernel {
             id: KernelId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-            name,
-            description: format!("{template:?}"),
-            params_type,
-            params_source: params.definitions(),
-            split_rows,
-            dtypes,
             kernel,
         }
     }
@@ -103,53 +59,31 @@ impl RecordedKernel {
         self.id
     }
 
-    /// Return the name of the function in the kernel's source.
-    pub fn name(&self) -> &'static str {
-        self.name.as_str()
+    pub fn kernel(&self) -> &Kernel {
+        &self.kernel
     }
 
-    /// Return true if using more threads for long rows is expected to be faster, because the
-    /// kernel reads them several times.
-    pub fn split_rows(&self) -> bool {
-        self.split_rows
-    }
-
-    /// Return the number of threads which compute each tile, for kernels which are launched
-    /// with [`Grid::Tiles`]. This is `None` for other kernels.
-    pub fn tile_threads(&self) -> Option<usize> {
-        self.kernel.tile_threads()
-    }
-
-    /// Return the source of the kernel. See [`Language`] for the definitions it needs.
+    /// Return the source of the kernel. See [`Kernel::write`].
     pub fn source(&self, language: Language) -> Result<String, GpuError> {
-        let kernel = self
-            .kernel
-            .write(language, self.name, self.params_type)
-            .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))?;
-        Ok(format!("{}{kernel}", self.params_source))
+        (self.kernel.write(language)).map_err(|err| self.write_error(err))
     }
 
     /// Return the code of a SPIR-V shader which runs the kernel.
     ///
-    /// See [`rten_gpu_kernel::Kernel::write_spirv`] for how to use this. The push constants for the
-    /// parameters are the bytes of the kernel's parameter struct.
+    /// See [`Kernel::write_spirv`] for how to use this. The push constants for the parameters are
+    /// the bytes of the kernel's parameter struct.
     #[cfg(feature = "spirv")]
     pub fn spirv(&self) -> Result<Vec<u32>, GpuError> {
-        self.kernel
-            .write_spirv()
-            .map_err(|err| GpuError::Framework(format!("failed to write {self:?}: {err}")))
+        (self.kernel.write_spirv()).map_err(|err| self.write_error(err))
     }
 
     /// Return the type of elements in each input that the kernel loads, and the output.
-    pub(crate) fn dtypes(&self) -> &[DataType] {
-        &self.dtypes
-    }
-
-    /// Return the values for the inputs that the kernel loads.
-    ///
-    /// Panics if one of them is missing.
-    pub(crate) fn bind_inputs<T: Copy>(&self, inputs: &[Option<T>]) -> impl Iterator<Item = T> {
-        self.kernel.bind_inputs(inputs)
+    pub(crate) fn dtypes(&self) -> impl Iterator<Item = DataType> + '_ {
+        let types = (self.kernel.input_types()).chain([self.kernel.output_type()]);
+        types.map(|ty| match ty {
+            ElementType::F32 => DataType::Float32,
+            ElementType::I32 => DataType::Int32,
+        })
     }
 
     /// Check that the kernel only accesses elements which are inside its buffers.
@@ -187,6 +121,10 @@ impl RecordedKernel {
             .map_err(|err| self.launch_error(err))
     }
 
+    fn write_error(&self, details: String) -> GpuError {
+        GpuError::Framework(format!("failed to write {self:?}: {details}"))
+    }
+
     fn launch_error(&self, details: String) -> GpuError {
         GpuError::Framework(format!("invalid launch of {self:?}: {details}"))
     }
@@ -203,7 +141,7 @@ fn launch_grid(grid: Grid) -> LaunchGrid {
 /// The parts of [`KernelTemplate`] which are needed to look up kernels, without the
 /// template's type.
 ///
-/// This allows [`recorded_kernel`] to be compiled once, instead of for every template.
+/// This allows [`cached_kernel`] to be compiled once, instead of for every template.
 pub(crate) trait DynKernelTemplate: Any {
     fn hash_value(&self) -> u64;
 
@@ -212,7 +150,7 @@ pub(crate) trait DynKernelTemplate: Any {
 
     fn to_key(&self) -> Box<dyn Any + Send>;
 
-    fn record_kernel(&self) -> RecordedKernel;
+    fn to_kernel(&self) -> Kernel;
 }
 
 impl<K: KernelTemplate> DynKernelTemplate for K {
@@ -230,15 +168,15 @@ impl<K: KernelTemplate> DynKernelTemplate for K {
         Box::new(self.clone())
     }
 
-    fn record_kernel(&self) -> RecordedKernel {
-        RecordedKernel::record(self)
+    fn to_kernel(&self) -> Kernel {
+        Kernel::from_template(self)
     }
 }
 
 /// Return the recorded kernel for a template, after recording it if this is the first use.
-pub(crate) fn recorded_kernel(template: &dyn DynKernelTemplate) -> Arc<RecordedKernel> {
+pub(crate) fn cached_kernel(template: &dyn DynKernelTemplate) -> Arc<CachedKernel> {
     /// Kernels for each type of template and hash of its value.
-    type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<RecordedKernel>)>>;
+    type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<CachedKernel>)>>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
     let mut cache = CACHE.lock().unwrap();
@@ -248,7 +186,7 @@ pub(crate) fn recorded_kernel(template: &dyn DynKernelTemplate) -> Arc<RecordedK
     if let Some((_, kernel)) = variants.iter().find(|(key, _)| template.is_equal(&**key)) {
         return kernel.clone();
     }
-    let kernel = Arc::new(template.record_kernel());
+    let kernel = Arc::new(CachedKernel::new(template.to_kernel()));
     variants.push((template.to_key(), kernel.clone()));
     kernel
 }
@@ -256,9 +194,11 @@ pub(crate) fn recorded_kernel(template: &dyn DynKernelTemplate) -> Arc<RecordedK
 #[cfg(test)]
 mod tests {
     use rten_gpu_kernel::args::Params;
-    use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params};
+    use rten_gpu_kernel::{
+        Fields, Kernel, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params,
+    };
 
-    use super::{RecordedKernel, recorded_kernel};
+    use super::{CachedKernel, cached_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
 
     inputs! {
@@ -345,7 +285,7 @@ mod tests {
             is_valid,
         } in cases
         {
-            let kernel = RecordedKernel::record(&Sum { scale: 1 });
+            let kernel = CachedKernel::new(Kernel::from_template(&Sum { scale: 1 }));
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
@@ -360,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recorded_kernel() {
+    fn test_cached_kernel() {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         struct OtherSum {
             scale: i8,
@@ -381,11 +321,11 @@ mod tests {
             }
         }
 
-        let sum = |scale| recorded_kernel(&Sum { scale }).id();
+        let sum = |scale| cached_kernel(&Sum { scale }).id();
         assert_eq!(sum(1), sum(1));
         assert_ne!(sum(1), sum(2));
 
         // Types of kernel with equal fields are different.
-        assert_ne!(recorded_kernel(&OtherSum { scale: 1 }).id(), sum(1));
+        assert_ne!(cached_kernel(&OtherSum { scale: 1 }).id(), sum(1));
     }
 }

@@ -33,7 +33,7 @@ pub use device::{
     BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, KernelFormat,
 };
 pub use encoder::{BufferPool, Encoder, InputTensors, KernelCall};
-pub use kernel::{KernelId, RecordedKernel};
+pub use kernel::{CachedKernel, KernelId};
 pub use rten_gpu_kernel::backend::Language;
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
 
