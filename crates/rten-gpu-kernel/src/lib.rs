@@ -1,13 +1,33 @@
-//! Portable library for writing GPU kernels.
+//! Portable library for writing GPU kernels in Rust.
 //!
-//! This applies the idea behind portable SIMD to GPUs. Kernels are written using operations on
-//! [`Varying`] values, which have an element for each thread of a workgroup. The number of threads
-//! is not known to the kernel, like the width of vectors in rten-simd.
+//! RTen runs models on GPUs using Metal, CUDA and Vulkan, which each need kernels in a different
+//! language. This crate allows kernels to be written once in Rust, and translated to Metal or CUDA
+//! source code, or to SPIR-V for Vulkan.
 //!
-//! Kernels are Rust functions which are called once to record the operations they use. Values
-//! which are known when recording, such as whether an optional input is present, can be used with
-//! ordinary Rust control flow to create variants of a kernel. The recorded [`Kernel`] can be
-//! translated to source code or SPIR-V for each backend, or run on the CPU for testing.
+//! A kernel is written as a Rust function that describes the operations the GPU should perform.
+//! This function runs on the CPU, and the operations are recorded and translated to code for the
+//! GPU:
+//!
+//! 1. A kernel is defined by a type that implements [`KernelTemplate`]. The type's fields are the
+//!    template's arguments, such as whether an optional input is present. As with templates in C++,
+//!    each combination of arguments produces a different variant of the kernel. Values that can
+//!    change without needing a new variant, such as the sizes of inputs, are parameters instead.
+//! 2. [`Kernel::from_template`] records a variant, by calling the template's
+//!    [`record`](KernelTemplate::record) method once. The method works with [`Uniform`] values,
+//!    which are the same for all threads in a workgroup, and [`Varying`] values, which can differ.
+//!    These stand for values that will exist when the kernel runs. Using them in an expression
+//!    doesn't calculate anything, but adds an operation to the [`Kernel`]. Ordinary Rust control
+//!    flow, such as `if`, chooses which operations are recorded.
+//! 3. [`Kernel::to_source`] or `Kernel::to_spirv` generates code from the recorded operations.
+//!
+//! Kernels describe what to compute for each row, element or matrix, using operations such as
+//! reductions and matrix multiplications. They can't use barriers or shared memory directly. This
+//! is less flexible than the GPU's own language, but allows the generated code to suit each type of
+//! GPU, and accesses to memory to be checked before a kernel is launched. See
+//! [Guarantees](#guarantees).
+//!
+//! This crate doesn't use the GPU itself. The rten-gpu crate launches kernels, using a backend such
+//! as rten-metal to compile them. The kernels for RTen's operators are in rten-gpu-ops.
 //!
 //! # Example
 //!
@@ -78,10 +98,8 @@
 //!
 //! # Writing kernels
 //!
-//! Kernels are defined by implementing [`KernelTemplate`], which gives a kernel a name and can
-//! describe several variants of it. [`Kernel::from_template`] records one of these.
-//!
-//! A kernel starts with a [`KernelBuilder`], and declares which kind of values it computes:
+//! The `record` method of a [`KernelTemplate`] starts with a [`KernelBuilder`], and declares which
+//! kind of values it computes:
 //!
 //! - [`rows`], as in the example. Each row is computed by one workgroup, so it can use reductions.
 //! - A [`grid`] of elements which don't depend on each other. These kernels can also load and
