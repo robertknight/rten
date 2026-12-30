@@ -44,7 +44,10 @@ pub fn simd_gemv<I: Isa, const NR_REGS: usize>(
             let a_elts = ops.splat(a_elt);
 
             // Pre-fetch the current row for the next column tile.
-            ops.prefetch(unsafe { b_ptr.add(k * b_row_stride + b_tile.start + NR_REGS + v_len) });
+            //
+            // Safety: `k < b.rows()` and `b_tile.end <= b.cols()`, so the
+            // pointer is at most one past the end of `b`.
+            ops.prefetch(unsafe { b_ptr.add(k * b_row_stride + b_tile.end) });
 
             for i in 0..NR_REGS {
                 let b_elts = unsafe {
