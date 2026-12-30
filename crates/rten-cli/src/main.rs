@@ -405,7 +405,7 @@ fn run_model(
 
                 let compare_result = match (output, expected) {
                     (Value::FloatTensor(actual), Value::FloatTensor(expected)) => {
-                        compare_tensors(actual.view(), expected.view(), |x, y| (x - y).abs())
+                        compare_tensors(actual.view(), expected.view(), abs_diff)
                     }
                     _ => {
                         eprintln!("  Unable to compare outputs. Unsupported tensor types.");
@@ -424,8 +424,21 @@ fn run_model(
 }
 
 struct CompareMetrics {
-    /// Maximum absolute difference between any corresponding pair of elements.
+    /// Maximum absolute difference between any corresponding pair of elements,
+    /// or NaN if the difference is NaN for any pair.
     max_diff: f32,
+}
+
+/// Return the absolute difference between two values.
+///
+/// This is zero if both values are NaN or the same infinity, and NaN if only one
+/// value is NaN.
+fn abs_diff(x: f32, y: f32) -> f32 {
+    if x == y || (x.is_nan() && y.is_nan()) {
+        0.
+    } else {
+        (x - y).abs()
+    }
 }
 
 /// Compute metrics for the difference between elements of `actual` and
@@ -440,7 +453,10 @@ fn compare_tensors<T: Copy + Debug>(
     let mut max_diff = 0.0f32;
     for (x, y) in actual.iter().zip(expected.iter()) {
         let diff = diff(*x, *y);
-        max_diff = max_diff.max(diff);
+        // `f32::max` is not used because it ignores NaNs.
+        if diff.is_nan() || diff > max_diff {
+            max_diff = diff;
+        }
     }
     CompareMetrics { max_diff }
 }
@@ -676,5 +692,65 @@ fn main() {
         println!();
         eprintln!("Model run failed: {}", err);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rten_tensor::Tensor;
+    use rten_tensor::prelude::*;
+
+    use super::{abs_diff, compare_tensors};
+
+    #[test]
+    fn test_compare_tensors() {
+        #[derive(Debug)]
+        struct Case {
+            actual: [f32; 3],
+            expected: [f32; 3],
+            max_diff: f32,
+        }
+
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let cases = [
+            Case {
+                actual: [1., 2., 3.],
+                expected: [1., 4., 2.],
+                max_diff: 2.,
+            },
+            // NaN in only one tensor
+            Case {
+                actual: [1., nan, 3.],
+                expected: [1., 2., 5.],
+                max_diff: nan,
+            },
+            Case {
+                actual: [1., 2., 3.],
+                expected: [nan, 2., 5.],
+                max_diff: nan,
+            },
+            // Matching special values
+            Case {
+                actual: [nan, inf, -inf],
+                expected: [nan, inf, -inf],
+                max_diff: 0.,
+            },
+            Case {
+                actual: [inf, 0., 0.],
+                expected: [-inf, 0., 0.],
+                max_diff: inf,
+            },
+        ];
+
+        for case in cases {
+            let [actual, expected] = [case.actual, case.expected].map(Tensor::from);
+            let metrics = compare_tensors(actual.view(), expected.view(), abs_diff);
+            assert_eq!(
+                metrics.max_diff.to_bits(),
+                case.max_diff.to_bits(),
+                "{case:?} got {}",
+                metrics.max_diff
+            );
+        }
     }
 }
