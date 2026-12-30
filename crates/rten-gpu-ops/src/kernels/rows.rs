@@ -108,8 +108,6 @@ pub(crate) struct ArgMax {
 
 impl KernelTemplate for ArgMax {
     const NAME: &'static str = "arg_max";
-    const SPLIT_ROWS: bool = true;
-
     type Inputs = UnaryInputs;
     type Params = ReduceParams;
 
@@ -291,8 +289,6 @@ impl Softmax {
 
 impl KernelTemplate for Softmax {
     const NAME: &'static str = "softmax";
-    const SPLIT_ROWS: bool = true;
-
     type Inputs = SoftmaxInputs;
     type Params = SoftmaxParams;
 

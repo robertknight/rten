@@ -61,7 +61,6 @@ pub(crate) fn record_kernel(
     record: Box<dyn FnOnce(&Recorder) + '_>,
     name: Identifier,
     template: &dyn fmt::Debug,
-    split_rows: bool,
     params: ParamType,
 ) -> Kernel {
     let recorder = Recorder::default();
@@ -75,7 +74,6 @@ pub(crate) fn record_kernel(
     let mut kernel = Kernel {
         name,
         description: format!("{template:?}"),
-        split_rows,
         params,
         kind,
         values: recorder.values.into_inner(),

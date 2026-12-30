@@ -21,7 +21,6 @@ pub struct Kernel {
 
     /// The `Debug` representation of the template, which identifies the variant.
     pub(crate) description: String,
-    pub(crate) split_rows: bool,
 
     /// The type of the kernel's parameters.
     pub(crate) params: ParamType,
@@ -68,7 +67,6 @@ impl Kernel {
             Box::new(record),
             const { Identifier::new(K::NAME) },
             template,
-            K::SPLIT_ROWS,
             K::Params::TYPE,
         )
     }
@@ -83,12 +81,6 @@ impl Kernel {
     /// This identifies the variant in errors and other output for debugging.
     pub fn description(&self) -> &str {
         &self.description
-    }
-
-    /// Return true if using more threads for long rows is expected to be faster. See
-    /// [`KernelTemplate::SPLIT_ROWS`].
-    pub fn split_rows(&self) -> bool {
-        self.split_rows
     }
 
     /// Return the values for the inputs that the kernel loads, in the order that its arguments
@@ -209,7 +201,7 @@ mod tests {
                 );
             };
             let name = Identifier::new("test_kernel");
-            record_kernel(Box::new(record), name, &name, false, P::TYPE)
+            record_kernel(Box::new(record), name, &name, P::TYPE)
         }
     }
 

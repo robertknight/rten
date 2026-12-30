@@ -25,12 +25,6 @@ pub trait KernelTemplate: Clone + fmt::Debug + Eq + Hash + Send + 'static {
     /// Parameters of the kernel. Define these using [`params!`](crate::params).
     type Params: ParamStruct;
 
-    /// Whether to use more threads for long rows, if the kernel processes rows.
-    ///
-    /// This reduces the number of rows which are processed at the same time, so that they stay
-    /// in the cache if the kernel reads them several times. Backends can ignore this.
-    const SPLIT_ROWS: bool = false;
-
     /// Record the operations in the kernel. `inputs` and `p` contain the kernel's inputs and
     /// parameters.
     ///

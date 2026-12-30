@@ -24,8 +24,7 @@ use rten_gpu::{
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
 
-/// Maximum number of SIMD groups that work together on a row, for kernels where
-/// `Kernel::split_rows` is true.
+/// Maximum number of SIMD groups that work together on a row.
 const MAX_ROW_SIMD_GROUPS: usize = 8;
 
 /// Number of operations to record before starting to run them.
@@ -363,11 +362,10 @@ unsafe impl Commands for MetalCommands<'_> {
         let (size, group_threads) = match grid {
             Grid::Elements(size) => (size, None),
             Grid::Rows { count, row_len } => {
-                let simd_groups = if kernel.kernel().split_rows() {
-                    (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS)
-                } else {
-                    1
-                };
+                // Use more threads for long rows. This keeps the GPU busy if there are few rows.
+                // Otherwise fewer rows are processed at the same time, so that they stay in the
+                // cache if the kernel reads them several times.
+                let simd_groups = (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS);
                 ([count, 1, 1], Some(simd_groups * SIMD_WIDTH))
             }
             Grid::Tiles(count) => {

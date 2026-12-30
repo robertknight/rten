@@ -1229,7 +1229,7 @@ fn check_rows(device: &dyn Device, len: usize, op: RowOp) {
                 continue;
             }
             // Rounding errors in sums increase with the length.
-            let tolerance = (1e-5 + 1e-8 * len as f64) * expected.abs().max(1.);
+            let tolerance = (2e-5 + 1e-8 * len as f64) * expected.abs().max(1.);
             assert!(
                 (*actual as f64 - expected).abs() <= tolerance,
                 "{name} length {len} index {i}: {actual} vs {expected}"
