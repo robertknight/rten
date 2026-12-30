@@ -12,9 +12,7 @@
 //! # Example
 //!
 //! ```
-//! use rten_gpu_kernel::args::Params;
-//! use rten_gpu_kernel::backend::LaunchGrid;
-//! use rten_gpu_kernel::interpreter::Buffers;
+//! use rten_gpu_kernel::backend::Language;
 //! use rten_gpu_kernel::{
 //!     Fields, Kernel, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params,
 //! };
@@ -62,15 +60,20 @@
 //!     }
 //! }
 //!
+//! // Record a variant of the kernel, and generate Metal code for it.
 //! let kernel = Kernel::from_template(&Normalize { use_max: false });
-//!
-//! // Run the kernel on the CPU.
-//! let params = NormalizeParams { row_len: 4 };
-//! let mut out = [0.; 8];
-//! let inputs = NormalizeInputs { a: &[1., 2., 3., 4., 1., 1., 1., 1.][..] };
-//! let mut buffers = Buffers::new(&kernel, inputs, &mut out);
-//! kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 32 /* threads */).unwrap();
-//! assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
+//! let source = kernel.to_source(Language::Metal).unwrap();
+//! assert!(source.contains("kernel void normalize("));
+//! #
+//! # use rten_gpu_kernel::args::Params;
+//! # use rten_gpu_kernel::backend::LaunchGrid;
+//! # use rten_gpu_kernel::interpreter::Buffers;
+//! # let params = NormalizeParams { row_len: 4 };
+//! # let mut out = [0.; 8];
+//! # let inputs = NormalizeInputs { a: &[1., 2., 3., 4., 1., 1., 1., 1.][..] };
+//! # let mut buffers = Buffers::new(&kernel, inputs, &mut out);
+//! # kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 32).unwrap();
+//! # assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.25, 0.25, 0.25, 0.25]);
 //! ```
 //!
 //! # Writing kernels
