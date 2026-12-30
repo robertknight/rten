@@ -198,7 +198,7 @@ fn add_masks(
 }
 
 fn check_outputs(node: &OpBuilder) -> Result<()> {
-    if node.n_outputs > 3 {
+    if node.outputs.len() > 3 {
         return unsupported("output for attention scores is not supported");
     }
     Ok(())

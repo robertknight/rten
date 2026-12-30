@@ -23,7 +23,7 @@ use crate::accel::einsum::EinsumMatMul;
 use crate::accel::support::{MIN_HEAVY_CONV_WEIGHTS, MIN_HEAVY_WEIGHTS, OpSupport, to_2d};
 use crate::accel::{AcceleratorError, HostValues, RunOpError};
 use crate::graph::{Constant, Dimension, Graph, NodeId, OperatorNode, TypedConstant};
-use crate::operator::{OpError, Operator};
+use crate::operator::{OpError, Operator, OutputMask};
 use crate::ops;
 use crate::ops::conv_transpose::conv_transpose_output_size_and_padding;
 use crate::ops::generate::ArithmeticSeq;
@@ -183,7 +183,7 @@ impl InputValues<'_, '_> {
 pub struct OpBuilder<'a> {
     graph: &'a Graph,
     operands: Vec<Option<GpuInput>>,
-    pub n_outputs: usize,
+    pub outputs: OutputMask,
     inputs: Vec<GpuInput>,
     cpu_inputs: Vec<NodeId>,
     support: OpSupport,
@@ -332,7 +332,7 @@ pub fn convert_op(graph: &Graph, op_node: &OperatorNode) -> Result<GpuOp> {
             .iter()
             .map(|id| id.map(|id| GpuInput { id, perm: None }))
             .collect(),
-        n_outputs: op_node.output_ids().len(),
+        outputs: op_node.output_mask(),
         inputs: Vec::new(),
         cpu_inputs: Vec::new(),
         support: OpSupport::Light,
@@ -561,6 +561,8 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         GroupQueryAttention(op) => group_query_attention(op, node),
         MultiHeadAttention(op) => multi_head_attention(op, node),
         RotaryEmbeddingMicrosoft(op) => rotary_embedding_microsoft(op, node),
+        SimplifiedLayerNormalization(op) => layer_norm(op.axis, op.epsilon, true, node),
+        SkipSimplifiedLayerNormalization(op) => skip_rms_norm(op.epsilon, node),
     }
     unsupported("operator not supported")
 }
@@ -1108,6 +1110,7 @@ fn layer_norm(
     rms: bool,
     node: &mut OpBuilder,
 ) -> Result<EncodeFn> {
+    check_norm_outputs(node)?;
     let (x, scale, bias) = (
         node.float(0)?,
         node.optional_float(1)?,
@@ -1130,6 +1133,49 @@ fn layer_norm(
     }))
 }
 
+/// Check that the mean and standard deviation outputs of a normalization operator are unused.
+fn check_norm_outputs(node: &OpBuilder) -> Result<()> {
+    if node.outputs.is_used(1) || node.outputs.is_used(2) {
+        return unsupported("mean and standard deviation outputs are not supported");
+    }
+    Ok(())
+}
+
+/// Compute `rms_norm(x + skip + bias) * scale`.
+#[cfg(feature = "contrib")]
+fn skip_rms_norm(epsilon: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
+    check_norm_outputs(node)?;
+    let (x, skip, scale, bias) = (
+        node.float(0)?,
+        node.float(1)?,
+        node.float(2)?,
+        node.optional_float(3)?,
+    );
+    Ok(Box::new(move |inputs, encoder| {
+        let can_overwrite = [x, skip].map(|input| inputs.can_overwrite[input.0]);
+        let [x, skip, scale] = [x, skip, scale].map(|input| inputs.tensor(input));
+        let bias = bias.map(|bias| inputs.tensor(bias));
+
+        // Check shapes before overwriting inputs, as the CPU uses them if this fails.
+        if x.shape() != skip.shape() {
+            return unsupported("inputs have different shapes");
+        }
+        let is_row =
+            |param: &GpuTensor| x.shape().last().is_some_and(|len| param.shape() == [*len]);
+        if !is_row(scale) || !bias.is_none_or(is_row) {
+            return unsupported("scale or bias has unsupported shape");
+        }
+
+        let mut sum = encoder.binary_overwrite(BinaryOp::Add, x, skip, can_overwrite)?;
+        if let Some(bias) = bias {
+            sum = encoder.binary_overwrite(BinaryOp::Add, &sum, bias, [true, false])?;
+        }
+        let result = encoder.layer_norm(&sum, 1, Some(scale), None, epsilon, true)?;
+        // The last output is the sum. The second and third are not used.
+        Ok(vec![result, sum.clone(), sum.clone(), sum])
+    }))
+}
+
 fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, scale, bias) = (node.float(0)?, node.float(1)?, node.float(2)?);
     let epsilon = op.epsilon.unwrap_or(1e-5);
@@ -1140,7 +1186,7 @@ fn instance_norm(op: &ops::InstanceNormalization, node: &mut OpBuilder) -> Resul
 }
 
 fn batch_norm(epsilon: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
-    if node.n_outputs != 1 {
+    if node.outputs.len() != 1 {
         return unsupported("training mode is not supported");
     }
     let x = node.float(0)?;
@@ -1669,7 +1715,7 @@ fn slice(node: &mut OpBuilder) -> Result<EncodeFn> {
 }
 
 fn split(op: &ops::Split, node: &mut OpBuilder) -> Result<EncodeFn> {
-    let n_outputs = node.n_outputs;
+    let n_outputs = node.outputs.len();
     if op
         .num_outputs
         .is_some_and(|num_outputs| num_outputs as usize != n_outputs)

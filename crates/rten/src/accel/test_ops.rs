@@ -753,6 +753,8 @@ pub fn op_cases() -> Vec<Case> {
     cases.extend(elementwise_op_cases());
     cases.extend(indexing_op_cases());
     cases.extend(attention_op_cases());
+    #[cfg(feature = "contrib")]
+    cases.extend(contrib_norm_op_cases());
     cases
 }
 
@@ -831,6 +833,17 @@ impl CaseList {
         inputs: &[Option<Expr>],
         n_outputs: usize,
     ) {
+        self.add_op_with_outputs(name, op, inputs, &vec![true; n_outputs]);
+    }
+
+    /// Variant of [`add_op`](Self::add_op) where only some of the operator's outputs are used.
+    fn add_op_with_outputs<Op: Operator + Send + Sync>(
+        &mut self,
+        name: &'static str,
+        op: Op,
+        inputs: &[Option<Expr>],
+        is_used: &[bool],
+    ) {
         // Create a graph which computes the inputs, then add the operator.
         let input_exprs: Vec<Expr> = inputs.iter().flatten().cloned().collect();
         let mut graph = Expr::make_graph([self.x.clone()], &input_exprs);
@@ -840,10 +853,10 @@ impl CaseList {
             .iter()
             .map(|input| input.as_ref().and_then(|_| ids.next()))
             .collect();
-        let output_ids: Vec<NodeId> = (0..n_outputs)
-            .map(|_| graph.add_value(None, None, None).unwrap())
+        let outputs: Vec<Option<NodeId>> = (is_used.iter())
+            .map(|used| used.then(|| graph.add_value(None, None, None).unwrap()))
             .collect();
-        let outputs: Vec<Option<NodeId>> = output_ids.iter().copied().map(Some).collect();
+        let output_ids: Vec<NodeId> = outputs.iter().copied().flatten().collect();
         graph
             .add_op(None, Arc::new(op), &input_ids, &outputs)
             .unwrap();
@@ -1092,6 +1105,36 @@ fn indexing_op_cases() -> Vec<Case> {
         cases.add("TopK", &[output.output(0), output.output(1)]);
     }
 
+    cases.cases
+}
+
+/// Create graphs which test ONNX Runtime's normalization operators.
+#[cfg(feature = "contrib")]
+fn contrib_norm_op_cases() -> Vec<Case> {
+    let mut cases = CaseList::new();
+    let x = cases.x.clone();
+    let vector = || Some(constant_floats(&[N_COLS]));
+
+    let op = ops::SimplifiedLayerNormalization {
+        axis: -1,
+        epsilon: Some(1e-5),
+    };
+    let inputs = [Some(x.clone()), vector()];
+    cases.add_op("SimplifiedLayerNormalization", op, &inputs, 1);
+
+    for (name, bias, is_used) in [
+        ("SkipSimplifiedLayerNormalization", None, &[true][..]),
+        (
+            "SkipSimplifiedLayerNormalization with bias and sum",
+            vector(),
+            &[true, false, false, true],
+        ),
+    ] {
+        let op = ops::SkipSimplifiedLayerNormalization { epsilon: 1e-5 };
+        let skip = x.unary(ops::Exp {});
+        let inputs = [Some(x.clone()), Some(skip), vector(), bias];
+        cases.add_op_with_outputs(name, op, &inputs, is_used);
+    }
     cases.cases
 }
 
