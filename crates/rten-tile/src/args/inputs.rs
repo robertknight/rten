@@ -1,6 +1,6 @@
 //! Inputs that are passed to kernels.
 
-use crate::identifier::Identifier;
+use super::identifier::Identifier;
 
 /// Identifies one of a kernel's inputs.
 ///

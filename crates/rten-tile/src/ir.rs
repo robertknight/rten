@@ -1,8 +1,8 @@
 //! Representation of recorded kernels.
 
-use crate::identifier::Identifier;
-use crate::inputs::{InputSlot, InputValues};
-use crate::params::Param;
+use crate::args::Identifier;
+use crate::args::params::Param;
+use crate::kernel::Kernel;
 use crate::size::Size;
 
 /// The maximum number of threads in a workgroup.
@@ -595,33 +595,6 @@ pub(crate) enum Kind {
     Matrices(Matrices),
 }
 
-/// A recorded kernel.
-///
-/// Values are stored in the order they were created, so operands precede the values that use
-/// them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Kernel {
-    pub(crate) kind: Kind,
-    pub(crate) values: Vec<Value>,
-
-    /// The inputs that the kernel loads, in the order they were declared.
-    pub(crate) inputs: Vec<Buffer>,
-
-    /// The slot for each entry in `inputs`.
-    pub(crate) input_slots: Vec<InputSlot>,
-    pub(crate) output: Buffer,
-    pub(crate) loops: Vec<Loop>,
-
-    /// The value that is stored for each row, if the output's access is `RowValue`.
-    pub(crate) row_value: Option<ValueId>,
-
-    /// Sizes that the kernel divides by.
-    pub(crate) divisors: Vec<Size>,
-
-    /// The expression for each 4-byte value of the parameters in the kernel's source.
-    pub(crate) param_names: Vec<String>,
-}
-
 /// Types of values in kernels.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ValueType {
@@ -632,38 +605,6 @@ pub(crate) enum ValueType {
 }
 
 impl Kernel {
-    /// Return the values for the inputs that the kernel loads, in the order that its arguments
-    /// have.
-    ///
-    /// Panics if one of them is missing.
-    pub fn bind_inputs<T>(
-        &self,
-        inputs: &(impl InputValues<T> + ?Sized),
-    ) -> impl Iterator<Item = T> {
-        self.input_slots.iter().map(|slot| {
-            let value = inputs.values().nth(slot.index()).flatten();
-            value.unwrap_or_else(|| panic!("missing input {}", slot.name()))
-        })
-    }
-
-    /// Return the number of threads in each workgroup, if each one computes a tile of a matrix.
-    pub fn tile_threads(&self) -> Option<usize> {
-        match &self.kind {
-            Kind::Matrices(matrices) => Some(matrices.layout.threads()),
-            Kind::Rows | Kind::Grid { .. } => None,
-        }
-    }
-
-    /// Return the type of elements in each input, in the order that the kernel's arguments have.
-    pub fn input_types(&self) -> impl Iterator<Item = ElementType> + '_ {
-        self.inputs.iter().map(|input| input.element)
-    }
-
-    /// Return the type of elements in the output.
-    pub fn output_type(&self) -> ElementType {
-        self.output.element
-    }
-
     /// Return true if several threads can store to the same element of the output.
     ///
     /// Stores must be atomic in this case.

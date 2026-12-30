@@ -17,86 +17,69 @@ mod matrix;
 use builder::{Array, Builder, BuiltIn, F32, I32, Type, U32, Value, Variable};
 use matrix::MatrixState;
 
+use crate::args::params::Param;
 use crate::ir::{
-    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kernel, Kind, LoopBody, Op, ReduceOp,
-    StoreValue, Stride, ValueId,
+    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kind, LoopBody, Op, ReduceOp, StoreValue,
+    Stride, ValueId,
 };
-use crate::params::Param;
+use crate::kernel::Kernel;
 use crate::size::Size;
 
 /// Number of dimensions in the size of a launch.
 const GRID_DIMS: usize = 3;
 
-impl Kernel {
-    /// Return the code of a SPIR-V 1.6 shader which runs this kernel.
-    ///
-    /// The shader uses:
-    ///
-    /// - Storage buffers in descriptor set 0. The bindings are the inputs that the kernel loads in
-    ///   the order they were declared, followed by the output. The device must have enabled robust buffer access.
-    /// - An array of push constants with 4-byte elements. This contains the index of the first
-    ///   element to use in each buffer, the size of the launch in 3 dimensions, and then the
-    ///   parameters. If the kernel processes rows, the first dimension is the number of rows.
-    /// - A specialization constant with an ID of zero, which is the number of threads in each
-    ///   workgroup. If the kernel computes tiles of matrices, this must be
-    ///   [`tile_threads`](Self::tile_threads).
-    ///
-    /// Kernels which compute tiles need a workgroup for each one. Others need enough workgroups to
-    /// have a thread for each element or one for each row. These are numbered along the first
-    /// dimension and then the second, and those which aren't needed do nothing.
-    pub fn write_spirv(&self) -> Result<Vec<u32>, String> {
-        // Kernels which use this expect a specific rounding of each operation.
-        let exact = (self.values.iter()).any(|value| matches!(value.op, Op::MulAdd(..)));
-        let mut code = Builder::new(exact);
+/// Implements [`Kernel::write_spirv`].
+pub(crate) fn write_kernel(kernel: &Kernel) -> Result<Vec<u32>, String> {
+    // Kernels which use this expect a specific rounding of each operation.
+    let exact = (kernel.values.iter()).any(|value| matches!(value.op, Op::MulAdd(..)));
+    let mut code = Builder::new(exact);
 
-        let buffers: Vec<_> = self.inputs.iter().chain([&self.output]).collect();
-        let params_start = buffers.len() + GRID_DIMS;
-        let push_constants = code.push_constants((params_start + self.param_names.len()) as u32);
-        let grid =
-            [0, 1, 2].map(|dim| load_constant(&mut code, push_constants, buffers.len() + dim));
-        let is_output = |index| index == buffers.len() - 1;
-        let mut buffers: Vec<_> = (buffers.iter().enumerate())
-            .map(|(index, buffer)| {
-                let element = match buffer.element {
-                    // Atomic operations on floats are an optional feature of devices.
-                    _ if is_output(index) && self.has_atomic_output() => U32,
-                    ElementType::F32 => F32,
-                    ElementType::I32 => I32,
-                };
-                BoundBuffer {
-                    array: code.buffer(index as u32, element, is_output(index)),
-                    start: load_constant(&mut code, push_constants, index),
-                }
-            })
-            .collect();
+    let buffers: Vec<_> = kernel.inputs.iter().chain([&kernel.output]).collect();
+    let params_start = buffers.len() + GRID_DIMS;
+    let push_constants = code.push_constants((params_start + kernel.param_names.len()) as u32);
+    let grid = [0, 1, 2].map(|dim| load_constant(&mut code, push_constants, buffers.len() + dim));
+    let is_output = |index| index == buffers.len() - 1;
+    let mut buffers: Vec<_> = (buffers.iter().enumerate())
+        .map(|(index, buffer)| {
+            let element = match buffer.element {
+                // Atomic operations on floats are an optional feature of devices.
+                _ if is_output(index) && kernel.has_atomic_output() => U32,
+                ElementType::F32 => F32,
+                ElementType::I32 => I32,
+            };
+            BoundBuffer {
+                array: code.buffer(index as u32, element, is_output(index)),
+                start: load_constant(&mut code, push_constants, index),
+            }
+        })
+        .collect();
 
-        let uses = self.find_uses();
-        let writer = Writer {
-            kernel: self,
-            thread_index: code.built_in(BuiltIn::LocalInvocationIndex),
-            output: buffers.pop().unwrap(),
-            inputs: buffers,
-            params: Params {
-                push_constants,
-                start: params_start,
-                loaded: Vec::new(),
-            },
-            used: uses.iter().map(|uses| !uses.is_empty()).collect(),
-            values: vec![None; self.values.len()],
-            position: Vec::new(),
-            row: None,
-            row_position: None,
-            range_positions: HashMap::new(),
-            axis_positions: Vec::new(),
-            matrix: None,
-            partial: Vec::new(),
-            code,
-        };
-        match self.kind {
-            Kind::Rows => Ok(writer.write_row_kernel(grid[0])),
-            Kind::Grid { .. } => Ok(writer.write_grid_kernel(grid)),
-            Kind::Matrices(_) => writer.write_matrix_kernel(),
-        }
+    let uses = kernel.find_uses();
+    let writer = Writer {
+        kernel,
+        thread_index: code.built_in(BuiltIn::LocalInvocationIndex),
+        output: buffers.pop().unwrap(),
+        inputs: buffers,
+        params: Params {
+            push_constants,
+            start: params_start,
+            loaded: Vec::new(),
+        },
+        used: uses.iter().map(|uses| !uses.is_empty()).collect(),
+        values: vec![None; kernel.values.len()],
+        position: Vec::new(),
+        row: None,
+        row_position: None,
+        range_positions: HashMap::new(),
+        axis_positions: Vec::new(),
+        matrix: None,
+        partial: Vec::new(),
+        code,
+    };
+    match kernel.kind {
+        Kind::Rows => Ok(writer.write_row_kernel(grid[0])),
+        Kind::Grid { .. } => Ok(writer.write_grid_kernel(grid)),
+        Kind::Matrices(_) => writer.write_matrix_kernel(),
     }
 }
 

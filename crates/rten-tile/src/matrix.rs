@@ -1,16 +1,19 @@
 //! Types for writing kernels that compute matrices.
 
-use crate::indexed::IndexedInput;
-use crate::inputs::InputSlot;
+use crate::args::InputSlot;
+use crate::args::params::Param;
+use crate::element::Element;
+use crate::grid::IndexedInput;
+use crate::io::{Input, Output};
 use crate::ir::{
-    Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_LANES, MatMul, Matrices, MatrixLayout, Op,
-    SUBGROUP_SIZE, Stride, ValueId,
+    Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_LANES, MatMul, Matrices, Op, SUBGROUP_SIZE,
+    ValueId,
 };
-use crate::params::Param;
-use crate::record::{
-    Chunk, Element, Input, KernelBuilder, Output, Recorder, Scalar, Tile, zip_dims,
-};
+use crate::recorder::{Chunk, KernelBuilder, Recorder, zip_dims};
 use crate::size::Size;
+use crate::tile::{Scalar, Tile};
+
+pub use crate::ir::{MatrixLayout, Stride};
 
 impl<'r> KernelBuilder<'r> {
     /// Declare that the kernel computes a batch of matrices, which are divided into tiles.

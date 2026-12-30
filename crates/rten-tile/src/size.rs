@@ -2,7 +2,7 @@
 
 use std::ops::{Add, Mul};
 
-use crate::params::Param;
+use crate::args::params::Param;
 
 /// Maximum number of products in a [`Size`].
 const MAX_TERMS: usize = 2;
@@ -238,7 +238,7 @@ impl<T: Into<Size>> Add<T> for Param<u32> {
 #[cfg(test)]
 mod tests {
     use super::{Factor, Size};
-    use crate::params::{Param, ParamPosition, Params};
+    use crate::args::params::{Param, ParamPosition, Params};
 
     #[test]
     fn test_size() {

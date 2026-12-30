@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use crate::identifier::Identifier;
+use super::identifier::Identifier;
 
 /// Position of a value in a kernel's parameters.
 ///

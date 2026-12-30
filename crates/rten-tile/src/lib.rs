@@ -89,36 +89,40 @@
 //!   is written at most once, or using atomic stores. There are no data races, unless the output
 //!   overlaps an input whose elements are in different positions. The caller must check for this.
 
-mod identifier;
-mod indexed;
-mod inputs;
+mod args;
+mod backend;
+mod check;
+mod codegen;
+mod element;
+mod grid;
 #[cfg(feature = "interpreter")]
 mod interpreter;
+mod io;
 mod ir;
-mod launch;
+mod kernel;
 mod matrix;
-mod params;
-mod record;
+mod recorder;
+mod rows;
 mod size;
-mod source;
-#[cfg(feature = "spirv")]
-mod spirv;
+mod tile;
 
-pub use identifier::Identifier;
-pub use indexed::{BlockOutput, IndexedInput, IndexedOutput};
-pub use inputs::{InputSlot, InputValues, Inputs, NoInputs, Slots};
+pub use args::inputs::{NoInputs, Slots};
+pub use args::params::{Fields, Param};
+pub use args::{
+    Identifier, InputSlot, InputValues, Inputs, ParamPosition, ParamStruct, ParamType, Params,
+};
+pub use backend::{ElementType, Language, LaunchGrid};
+pub use element::{Element, Number, Ordered, ParamValue};
+pub use grid::{BlockDim, BlockOutput, Coord, Grid, IndexedInput, IndexedOutput};
 #[cfg(feature = "interpreter")]
 pub use interpreter::{Buffers, InputData, OutputData};
-pub use ir::{BlockDim, Coord, ElementType, Kernel, MatrixLayout, Stride};
-pub use launch::LaunchGrid;
+pub use io::{Input, Output};
+pub use kernel::Kernel;
 pub use matrix::{
-    DepthStep, DepthSteps, LeftTile, MatrixGrid, Product, RightTile, ScoreMatrix, Scores,
-    StepProduct,
+    DepthStep, DepthSteps, LeftTile, MatrixGrid, MatrixLayout, Product, RightTile, ScoreMatrix,
+    Scores, StepProduct, Stride,
 };
-pub use params::{Fields, Param, ParamPosition, ParamStruct, ParamType, Params};
-pub use record::{
-    Chunk, Element, Grid, Input, InputValue, IntoTile, KernelBuilder, Number, Ordered, Output,
-    OutputValue, ParamValue, Recorder, Rows, Scalar, Stored, Tile,
-};
+pub use recorder::{Chunk, KernelBuilder, Recorder, Stored};
+pub use rows::{InputValue, OutputValue, Rows};
 pub use size::Size;
-pub use source::Language;
+pub use tile::{IntoTile, Scalar, Tile};

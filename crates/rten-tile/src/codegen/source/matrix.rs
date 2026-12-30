@@ -5,9 +5,10 @@
 
 use super::{Language, Writer, buffer_name, write_unary};
 use crate::ir::{
-    Access, Axis, BLOCK, Kernel, Kind, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
-    UnaryOp, Value, ValueType,
+    Access, Axis, BLOCK, Kind, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride, UnaryOp,
+    Value, ValueType,
 };
+use crate::kernel::Kernel;
 
 /// Return the name of the variable that contains the position in a dimension.
 pub(super) fn axis_name(axis: Axis) -> &'static str {

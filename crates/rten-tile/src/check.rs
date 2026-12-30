@@ -1,34 +1,13 @@
 //! Checks the arguments of kernels when they are launched.
 
+use crate::args::params::Param;
+use crate::backend::LaunchGrid;
 use crate::ir::{
-    Access, Axis, BLOCK, Coord, Extent, Kernel, Kind, Loads, LoopBody, MAX_LANES, Matrices,
-    MatrixLayout, Split, Stride,
+    Access, Axis, BLOCK, Coord, Extent, Kind, Loads, LoopBody, MAX_LANES, Matrices, MatrixLayout,
+    Split, Stride,
 };
-use crate::params::Param;
+use crate::kernel::Kernel;
 use crate::size::{Factor, Size};
-/// How the work done by a kernel is divided when it is launched.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum LaunchGrid {
-    /// Number of rows. Each is computed by one workgroup.
-    Rows(usize),
-
-    /// Width, height and depth of a grid where each thread computes one element. The depth is
-    /// the product of all dimensions after the first two.
-    Elements([usize; 3]),
-
-    /// Number of tiles in the columns and rows of each output matrix, and number of matrices.
-    /// Each tile is computed by one workgroup.
-    Tiles([usize; 3]),
-}
-
-impl LaunchGrid {
-    pub(crate) fn is_empty(self) -> bool {
-        match self {
-            LaunchGrid::Rows(count) => count == 0,
-            LaunchGrid::Elements(size) | LaunchGrid::Tiles(size) => size.contains(&0),
-        }
-    }
-}
 
 /// Parameters of a kernel, and the size of the grid it is launched with.
 pub(crate) struct LaunchParams<'a> {
@@ -71,80 +50,73 @@ pub(crate) fn get_size(params: &LaunchParams, size: Size) -> Result<u32, String>
     })
 }
 
-impl Kernel {
-    /// Check that accesses to buffers are in bounds if the kernel is launched with these
-    /// arguments, and that elements of the output are only written once.
-    ///
-    /// Elements of an [`IndexedOutput`](crate::IndexedOutput) can be written several times. Each
-    /// store checks that its position is in bounds.
-    ///
-    /// `params` contains the bytes of the kernel's parameters. `buffer_lens` contains the number of
-    /// elements in each input, in the order that the kernel's arguments have, and the output.
-    pub fn check_launch(
-        &self,
-        params: &[u8],
-        buffer_lens: impl IntoIterator<Item = usize>,
-        grid: LaunchGrid,
-    ) -> Result<(), String> {
-        if grid.is_empty() {
-            return Ok(());
-        }
-        let params = &self.launch_params(params, grid)?;
-        let n_rows = self.check_grid(params, grid)?;
+/// Implements [`Kernel::check_launch`].
+pub(crate) fn check_launch(
+    kernel: &Kernel,
+    params: &[u8],
+    buffer_lens: impl IntoIterator<Item = usize>,
+    grid: LaunchGrid,
+) -> Result<(), String> {
+    if grid.is_empty() {
+        return Ok(());
+    }
+    let params = &kernel.launch_params(params, grid)?;
+    let n_rows = kernel.check_grid(params, grid)?;
 
-        match &self.kind {
-            Kind::Rows => {}
-            Kind::Grid { splits, .. } => {
-                for split in splits {
-                    // Adding the first position must not overflow.
-                    self.split_end(params, split)?;
-                }
-            }
-            Kind::Matrices(matrices) => self.check_matrices(params, matrices)?,
-        }
-        for info in &self.loops {
-            // Adding the number of lanes to an index must not overflow.
-            if let Extent::Row(row_len) = info.extent
-                && get_param(params, row_len)? > u32::MAX - MAX_LANES as u32
-            {
-                return Err("rows are too long".to_string());
+    match &kernel.kind {
+        Kind::Rows => {}
+        Kind::Grid { splits, .. } => {
+            for split in splits {
+                // Adding the first position must not overflow.
+                kernel.split_end(params, split)?;
             }
         }
-
-        for size in &self.divisors {
-            if get_size(params, *size)? == 0 {
-                return Err("size used as a divisor is zero".to_string());
-            }
+        Kind::Matrices(matrices) => kernel.check_matrices(params, matrices)?,
+    }
+    for info in &kernel.loops {
+        // Adding the number of lanes to an index must not overflow.
+        if let Extent::Row(row_len) = info.extent
+            && get_param(params, row_len)? > u32::MAX - MAX_LANES as u32
+        {
+            return Err("rows are too long".to_string());
         }
-
-        if let Access::Grid { .. } | Access::Block { .. } = &self.output.access {
-            check_no_overlap(self.strided_dims(params, &self.output.access)?)?;
-        }
-        let mut buffer_lens = buffer_lens.into_iter();
-        for buffer in self.inputs.iter().chain([&self.output]) {
-            let name = buffer.name;
-            let available = buffer_lens
-                .next()
-                .ok_or_else(|| format!("missing buffer {name}"))?;
-            // Kernels can use empty inputs if they check positions, but don't load anything.
-            if buffer.loads != Some(Loads::Always)
-                && let Access::Indexed { .. } | Access::Block { .. } = &buffer.access
-                && (self.strided_dims(params, &buffer.access)?.iter()).any(|(size, _)| *size == 0)
-            {
-                continue;
-            }
-            let len = self
-                .access_len(params, &buffer.access, n_rows)
-                .map_err(|err| format!("buffer {name} {err}"))?;
-            // Indices are computed using `u32`.
-            let available = (available as u64).min(u64::from(u32::MAX));
-            if len.is_none_or(|len| len > available) {
-                return Err(format!("buffer {name} is too small"));
-            }
-        }
-        Ok(())
     }
 
+    for size in &kernel.divisors {
+        if get_size(params, *size)? == 0 {
+            return Err("size used as a divisor is zero".to_string());
+        }
+    }
+
+    if let Access::Grid { .. } | Access::Block { .. } = &kernel.output.access {
+        check_no_overlap(kernel.strided_dims(params, &kernel.output.access)?)?;
+    }
+    let mut buffer_lens = buffer_lens.into_iter();
+    for buffer in kernel.inputs.iter().chain([&kernel.output]) {
+        let name = buffer.name;
+        let available = buffer_lens
+            .next()
+            .ok_or_else(|| format!("missing buffer {name}"))?;
+        // Kernels can use empty inputs if they check positions, but don't load anything.
+        if buffer.loads != Some(Loads::Always)
+            && let Access::Indexed { .. } | Access::Block { .. } = &buffer.access
+            && (kernel.strided_dims(params, &buffer.access)?.iter()).any(|(size, _)| *size == 0)
+        {
+            continue;
+        }
+        let len = kernel
+            .access_len(params, &buffer.access, n_rows)
+            .map_err(|err| format!("buffer {name} {err}"))?;
+        // Indices are computed using `u32`.
+        let available = (available as u64).min(u64::from(u32::MAX));
+        if len.is_none_or(|len| len > available) {
+            return Err(format!("buffer {name} is too small"));
+        }
+    }
+    Ok(())
+}
+
+impl Kernel {
     /// Check that the sizes of matrices are supported.
     fn check_matrices(&self, params: &LaunchParams, matrices: &Matrices) -> Result<(), String> {
         let matmuls = matrices.matmul.iter().chain(&matrices.scores);
@@ -460,8 +432,7 @@ fn check_no_overlap(dims: Vec<(u64, u64)>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::LaunchGrid;
-    use crate::{Kernel, Params, inputs, params};
+    use crate::{Kernel, LaunchGrid, Params, inputs, params};
 
     inputs! {
         struct TestInputs<T> {

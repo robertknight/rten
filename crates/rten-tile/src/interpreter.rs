@@ -1,11 +1,13 @@
 //! Runs kernels on the CPU for testing.
 
-use crate::inputs::InputValues;
+use crate::args::InputValues;
+use crate::backend::LaunchGrid;
+use crate::check::{LaunchParams, get_param, get_size, get_stride};
 use crate::ir::{
-    Access, Axis, BinaryOp, ElementType, Extent, Kernel, Kind, Literal, LoopBody, MAX_LANES,
-    MatMul, Op, ReduceOp, StoreValue, UnaryOp, ValueId,
+    Access, Axis, BinaryOp, ElementType, Extent, Kind, Literal, LoopBody, MAX_LANES, MatMul, Op,
+    ReduceOp, StoreValue, UnaryOp, ValueId,
 };
-use crate::launch::{LaunchGrid, LaunchParams, get_param, get_size, get_stride};
+use crate::kernel::Kernel;
 
 /// The element that is being computed.
 #[derive(Copy, Clone, Default)]
@@ -124,52 +126,49 @@ impl<'a> Buffers<'a> {
 /// Values of a kernel. Entries are `None` if they have not been computed.
 type Values = Vec<Option<Literal>>;
 
-impl Kernel {
-    /// Run the kernel on the CPU, using tiles with a given number of lanes. This does nothing if
-    /// the grid is empty.
-    ///
-    /// `params` contains the bytes of the kernel's parameters.
-    pub fn run(
-        &self,
-        params: &[u8],
-        buffers: &mut Buffers,
-        grid: LaunchGrid,
-        lanes: usize,
-    ) -> Result<(), String> {
-        assert!((1..=MAX_LANES).contains(&lanes));
-        let inputs = buffers.inputs.clone();
-        if inputs.len() != self.inputs.len() {
-            return Err("wrong number of inputs".to_string());
-        }
-        for (data, input) in inputs.iter().zip(&self.inputs) {
-            match (data, input.element) {
-                (InputData::F32(_), ElementType::F32) | (InputData::I32(_), ElementType::I32) => {}
-                _ => return Err(format!("input {} has wrong type", input.name)),
-            }
-        }
-        let output = &mut buffers.output;
-        match (&output, self.output.element) {
-            (OutputData::F32(_), ElementType::F32) | (OutputData::I32(_), ElementType::I32) => {}
-            _ => return Err(format!("output {} has wrong type", self.output.name)),
-        }
-        let buffer_lens = inputs.iter().map(|data| data.len()).chain([output.len()]);
-        self.check_launch(params, buffer_lens, grid)?;
-        if grid.is_empty() {
-            return Ok(());
-        }
-        let params = &self.launch_params(params, grid)?;
-        let n_rows = match grid {
-            LaunchGrid::Rows(count) => count,
-            LaunchGrid::Elements(_) => 1,
-            LaunchGrid::Tiles([.., matrices]) => matrices,
-        };
-        let mut interpreter = Interpreter::new(self, params, inputs, lanes)?;
-        for row in 0..n_rows {
-            interpreter.run_row(output, row as u32);
-        }
-        Ok(())
+/// Implements [`Kernel::run`].
+pub(crate) fn run_kernel(
+    kernel: &Kernel,
+    params: &[u8],
+    buffers: &mut Buffers,
+    grid: LaunchGrid,
+    lanes: usize,
+) -> Result<(), String> {
+    assert!((1..=MAX_LANES).contains(&lanes));
+    let inputs = buffers.inputs.clone();
+    if inputs.len() != kernel.inputs.len() {
+        return Err("wrong number of inputs".to_string());
     }
+    for (data, input) in inputs.iter().zip(&kernel.inputs) {
+        match (data, input.element) {
+            (InputData::F32(_), ElementType::F32) | (InputData::I32(_), ElementType::I32) => {}
+            _ => return Err(format!("input {} has wrong type", input.name)),
+        }
+    }
+    let output = &mut buffers.output;
+    match (&output, kernel.output.element) {
+        (OutputData::F32(_), ElementType::F32) | (OutputData::I32(_), ElementType::I32) => {}
+        _ => return Err(format!("output {} has wrong type", kernel.output.name)),
+    }
+    let buffer_lens = inputs.iter().map(|data| data.len()).chain([output.len()]);
+    kernel.check_launch(params, buffer_lens, grid)?;
+    if grid.is_empty() {
+        return Ok(());
+    }
+    let params = &kernel.launch_params(params, grid)?;
+    let n_rows = match grid {
+        LaunchGrid::Rows(count) => count,
+        LaunchGrid::Elements(_) => 1,
+        LaunchGrid::Tiles([.., matrices]) => matrices,
+    };
+    let mut interpreter = Interpreter::new(kernel, params, inputs, lanes)?;
+    for row in 0..n_rows {
+        interpreter.run_row(output, row as u32);
+    }
+    Ok(())
+}
 
+impl Kernel {
     /// Return the strides that are used to compute the indices of elements, given their position.
     fn access_strides(&self, params: &LaunchParams, access: &Access) -> Result<Vec<u32>, String> {
         match access {
