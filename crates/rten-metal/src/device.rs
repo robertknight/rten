@@ -304,8 +304,13 @@ impl MetalCommands<'_> {
 
     fn wait(&mut self) -> Result<f64, GpuError> {
         let mut result = Ok(0.);
-        for (commands, label) in self.command_buffers.drain(..) {
+        for (commands, _) in &self.command_buffers {
             commands.waitUntilCompleted();
+        }
+        // The GPU can run independent commands in a different order than they were submitted.
+        self.command_buffers
+            .sort_by(|(a, _), (b, _)| a.GPUStartTime().total_cmp(&b.GPUStartTime()));
+        for (commands, label) in self.command_buffers.drain(..) {
             if commands.status() == MTLCommandBufferStatus::Error {
                 let details = commands
                     .error()
