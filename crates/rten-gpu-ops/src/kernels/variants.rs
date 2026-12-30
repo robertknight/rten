@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use rten_gpu::RecordedKernel;
 use rten_gpu::testing::recorded_kernel;
-use rten_gpu::{KernelTemplate, RecordedKernel};
+use rten_gpu_kernel::KernelTemplate;
 
 use super::matmul::AttentionTile;
 use super::{

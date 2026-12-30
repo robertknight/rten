@@ -6,8 +6,8 @@
 //! To run kernels:
 //!
 //! 1. Connect to a [`Device`] and upload data using `device.tensor(...)`.
-//! 2. Define a kernel by implementing [`KernelTemplate`]. This describes the kernel using
-//!    [`rten_gpu_kernel`], and is translated to the language that the device uses.
+//! 2. Define a kernel by implementing [`KernelTemplate`](rten_gpu_kernel::KernelTemplate).
+//!    Backends translate this to the language that the device uses.
 //! 3. Create an [`Encoder`]. Allocate tensors for outputs with [`Encoder::alloc`] and
 //!    record kernels with [`Encoder::dispatch`].
 //! 4. Call [`Encoder::read`] to wait for the kernels to complete and get the results.
@@ -33,7 +33,7 @@ pub use device::{
     BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, KernelFormat,
 };
 pub use encoder::{BufferPool, Encoder, InputTensors, KernelCall};
-pub use kernel::{KernelId, KernelTemplate, RecordedKernel};
+pub use kernel::{KernelId, RecordedKernel};
 pub use rten_gpu_kernel::backend::Language;
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
 

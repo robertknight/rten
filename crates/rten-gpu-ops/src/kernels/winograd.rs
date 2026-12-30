@@ -2,9 +2,10 @@
 //!
 //! See [`crate::winograd`].
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::grid::BlockDim;
-use rten_gpu_kernel::{Fields, KernelBuilder, Size, Slots, Stored, Varying, inputs, params};
+use rten_gpu_kernel::{
+    Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, Varying, inputs, params,
+};
 
 use super::elementwise::{apply_unary, load_args};
 use super::images::image_dims;

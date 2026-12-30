@@ -1,8 +1,7 @@
 //! Sorting.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::grid::IndexedInput;
-use rten_gpu_kernel::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
+use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params};
 
 inputs! {
     /// Inputs of [`Sort`].

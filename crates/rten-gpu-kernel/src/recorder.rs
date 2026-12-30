@@ -38,7 +38,7 @@ pub struct Recorder {
 /// Declares what a kernel computes.
 ///
 /// This is passed to the function which describes a kernel, which must call one of the methods
-/// that consume it. See [`Kernel::record`].
+/// that consume it. See [`KernelTemplate::record`](crate::KernelTemplate::record).
 pub struct KernelBuilder<'r> {
     recorder: &'r Recorder,
 }
@@ -54,8 +54,8 @@ impl Stored<'_> {
     }
 }
 
-/// Implements [`Kernel::record`], without depending on the type of the kernel. This way it is only
-/// compiled once.
+/// Implements [`Kernel::from_template`], without depending on the type of the template. This way it
+/// is only compiled once.
 pub(crate) fn record_kernel(record: Box<dyn FnOnce(&Recorder) + '_>, params: ParamType) -> Kernel {
     let recorder = Recorder::default();
     record(&recorder);

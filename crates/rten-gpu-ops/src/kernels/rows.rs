@@ -1,9 +1,8 @@
 //! Operations on rows.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::rows::InputValue;
 use rten_gpu_kernel::{
-    Chunk, Fields, Input, KernelBuilder, Slots, Stored, Varying, inputs, params,
+    Chunk, Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying, inputs, params,
 };
 
 #[cfg(test)]
@@ -338,7 +337,6 @@ impl KernelTemplate for Softmax {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu::KernelTemplate;
     use rten_gpu_kernel::Kernel;
     use rten_gpu_kernel::args::Params;
     use rten_gpu_kernel::backend::LaunchGrid;
@@ -399,9 +397,7 @@ mod tests {
             bias_outer_strides: [0, row_len as u32, 0, 0],
         };
         for op in Softmax::all() {
-            let kernel = Kernel::record::<SoftmaxInputs, SoftmaxParams>(|k, inputs, p| {
-                op.record(k, inputs, p)
-            });
+            let kernel = Kernel::from_template(&op);
             let expected = reference(&op, &a, &expanded_bias, row_len);
             for threads in [1, 7, 32, 256] {
                 let mut result = vec![0.; a.len()];
@@ -438,9 +434,7 @@ mod tests {
             (ReduceOp::L2, [30f32.sqrt(), 5.]),
             (ReduceOp::Max, [4., 4.]),
         ] {
-            let kernel = Kernel::record::<UnaryInputs, ReduceParams>(|k, inputs, p| {
-                Reduce { op }.record(k, inputs, p)
-            });
+            let kernel = Kernel::from_template(&Reduce { op });
             let mut result = [0.; 2];
             let mut buffers = Buffers::new(&kernel, UnaryInputs { a: &a[..] }, &mut result);
             let params = ReduceParams { row_len: 4 };
@@ -459,9 +453,7 @@ mod tests {
             [NEG_INF, NEG_INF, -4., NEG_INF, -5.],
             [NEG_INF; 5],
         ];
-        let kernel = Kernel::record::<UnaryInputs, ReduceParams>(|k, inputs, p| {
-            ArgMax { min: false }.record(k, inputs, p)
-        });
+        let kernel = Kernel::from_template(&ArgMax { min: false });
         for threads in [1, 2, 32] {
             let mut result = [-1; 4];
             let mut buffers = Buffers::with_types(
@@ -516,9 +508,7 @@ mod tests {
                 }));
             }
 
-            let kernel = Kernel::record::<LayerNormInputs, LayerNormParams>(|k, inputs, p| {
-                op.record(k, inputs, p)
-            });
+            let kernel = Kernel::from_template(&op);
             let param_len = if op.is_instance_norm {
                 channels
             } else {
@@ -604,8 +594,7 @@ mod tests {
             flush_nans: false,
             log: false,
         };
-        let kernel =
-            Kernel::record::<SoftmaxInputs, SoftmaxParams>(|k, inputs, p| op.record(k, inputs, p));
+        let kernel = Kernel::from_template(&op);
         for case in cases {
             let params = SoftmaxParams {
                 row_len: case.row_len,

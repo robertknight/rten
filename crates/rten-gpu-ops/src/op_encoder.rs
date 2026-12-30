@@ -1,7 +1,8 @@
 use rten_gpu::{
     BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, KernelCall,
-    KernelTemplate, Tensor,
+    Tensor,
 };
+use rten_gpu_kernel::KernelTemplate;
 
 use crate::elementwise::UnaryOp;
 use crate::matmul::MatMulOptions;

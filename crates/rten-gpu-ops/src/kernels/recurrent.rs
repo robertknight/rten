@@ -1,10 +1,9 @@
 //! Recurrent neural networks.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::args::InputSlot;
 use rten_gpu_kernel::grid::{Coord, Grid, IndexedInput};
 use rten_gpu_kernel::{
-    Fields, KernelBuilder, Recorder, Size, Slots, Stored, Varying, inputs, params,
+    Fields, KernelBuilder, KernelTemplate, Recorder, Size, Slots, Stored, Varying, inputs, params,
 };
 
 use super::elementwise::sigmoid;

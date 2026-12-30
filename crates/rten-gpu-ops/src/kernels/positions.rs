@@ -1,11 +1,10 @@
 //! Operations which use the positions of elements, or load elements from positions that they
 //! compute.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::grid::{Coord, IndexedInput};
 use rten_gpu_kernel::{
-    Fields, Input, KernelBuilder, NoInputs, Param, Recorder, Size, Slots, Stored, Varying, inputs,
-    params,
+    Fields, Input, KernelBuilder, KernelTemplate, NoInputs, Param, Recorder, Size, Slots, Stored,
+    Varying, inputs, params,
 };
 
 use super::elementwise::{GatherInputs, UnaryInputs};

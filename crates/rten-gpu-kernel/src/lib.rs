@@ -15,7 +15,9 @@
 //! use rten_gpu_kernel::args::Params;
 //! use rten_gpu_kernel::backend::LaunchGrid;
 //! use rten_gpu_kernel::interpreter::Buffers;
-//! use rten_gpu_kernel::{Kernel, inputs, params};
+//! use rten_gpu_kernel::{
+//!     Fields, Kernel, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params,
+//! };
 //!
 //! inputs! {
 //!     struct NormalizeInputs<T> {
@@ -29,16 +31,40 @@
 //!     }
 //! }
 //!
-//! // Divide each row by its sum.
-//! let kernel = Kernel::record::<NormalizeInputs, NormalizeParams>(|k, inputs, p| {
-//!     let rows = k.rows(p.row_len);
-//!     let a = rows.input(inputs.a);
-//!     let out = rows.output();
+//! /// Divides each row by its sum, or by its largest element.
+//! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+//! struct Normalize {
+//!     use_max: bool,
+//! }
 //!
-//!     let sum = rows.sum(|c| a.load(c));
-//!     out.store(|c| a.load(c) / sum)
-//! });
+//! impl KernelTemplate for Normalize {
+//!     const NAME: &'static str = "normalize";
+//!     type Inputs = NormalizeInputs;
+//!     type Params = NormalizeParams;
 //!
+//!     fn record<'r>(
+//!         &self,
+//!         k: KernelBuilder<'r>,
+//!         inputs: Slots<Self::Inputs>,
+//!         p: Fields<Self::Params>,
+//!     ) -> Stored<'r> {
+//!         let rows = k.rows(p.row_len);
+//!         let a = rows.input(inputs.a);
+//!         let out = rows.output();
+//!
+//!         // This chooses which operation is part of the kernel. It isn't evaluated on the GPU.
+//!         let divisor = if self.use_max {
+//!             rows.max(|c| a.load(c))
+//!         } else {
+//!             rows.sum(|c| a.load(c))
+//!         };
+//!         out.store(|c| a.load(c) / divisor)
+//!     }
+//! }
+//!
+//! let kernel = Kernel::from_template(&Normalize { use_max: false });
+//!
+//! // Run the kernel on the CPU.
 //! let params = NormalizeParams { row_len: 4 };
 //! let mut out = [0.; 8];
 //! let inputs = NormalizeInputs { a: &[1., 2., 3., 4., 1., 1., 1., 1.][..] };
@@ -49,9 +75,12 @@
 //!
 //! # Writing kernels
 //!
+//! Kernels are defined by implementing [`KernelTemplate`], which gives a kernel a name and can
+//! describe several variants of it. [`Kernel::from_template`] records one of these.
+//!
 //! A kernel starts with a [`KernelBuilder`], and declares which kind of values it computes:
 //!
-//! - [`rows`], as above. Each row is computed by one workgroup, so it can use reductions.
+//! - [`rows`], as in the example. Each row is computed by one workgroup, so it can use reductions.
 //! - A [`grid`] of elements which don't depend on each other. These kernels can also load and
 //!   store elements at positions that they compute.
 //! - Matrices, using the [`matrix`] module. Each workgroup computes a tile of a matrix, which can
@@ -115,6 +144,7 @@ pub mod matrix;
 mod recorder;
 pub mod rows;
 mod size;
+mod template;
 mod value;
 
 pub use args::inputs::{NoInputs, Slots};
@@ -123,4 +153,5 @@ pub use io::{Input, Output};
 pub use kernel::Kernel;
 pub use recorder::{Chunk, KernelBuilder, Recorder, Stored};
 pub use size::Size;
+pub use template::KernelTemplate;
 pub use value::{Uniform, Varying};

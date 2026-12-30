@@ -1,11 +1,10 @@
 //! Matrix multiplication.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::args::InputSlot;
 use rten_gpu_kernel::matrix::{MatrixGrid, MatrixLayout, Stride};
 use rten_gpu_kernel::{
-    Chunk, Fields, Input, KernelBuilder, Param, Recorder, Size, Slots, Stored, Uniform, Varying,
-    inputs, params,
+    Chunk, Fields, Input, KernelBuilder, KernelTemplate, Param, Recorder, Size, Slots, Stored,
+    Uniform, Varying, inputs, params,
 };
 
 use super::elementwise::{apply_unary, load_args};

@@ -6,11 +6,11 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use rten_gpu_kernel::{Fields, KernelBuilder, Size, Slots, Stored, inputs, params};
+use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params};
 
 use crate::{
-    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, KernelTemplate,
-    RecordedKernel, Tensor, kernel,
+    BufferPool, BufferSlice, DataType, Device, Encoder, GpuError, Grid, KernelCall, RecordedKernel,
+    Tensor, kernel,
 };
 
 /// Define a test for each function in this module.

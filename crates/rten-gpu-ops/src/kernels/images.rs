@@ -1,10 +1,10 @@
 //! Operations on batches of images.
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::args::InputSlot;
 use rten_gpu_kernel::grid::{BlockDim, Coord, Grid, IndexedInput};
 use rten_gpu_kernel::{
-    Fields, KernelBuilder, Output, Param, Recorder, Size, Slots, Stored, Varying, inputs, params,
+    Fields, KernelBuilder, KernelTemplate, Output, Param, Recorder, Size, Slots, Stored, Varying,
+    inputs, params,
 };
 
 use super::elementwise::{UnaryInputs, apply_unary, load_args};

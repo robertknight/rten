@@ -1,7 +1,7 @@
 //! Methods of [`OpEncoder`] which record operations.
 
-use rten_gpu::{DataType, DimVec, GpuError, Grid, KernelTemplate, Tensor, checked_len};
-use rten_gpu_kernel::NoInputs;
+use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, checked_len};
+use rten_gpu_kernel::{KernelTemplate, NoInputs};
 
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryOp};
 use crate::kernels::{

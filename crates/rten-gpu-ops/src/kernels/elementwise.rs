@@ -3,11 +3,10 @@
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_gpu::KernelTemplate;
 use rten_gpu_kernel::grid::IndexedInput;
 use rten_gpu_kernel::{
-    Fields, Input, KernelBuilder, NoInputs, Param, Recorder, Size, Slots, Stored, Uniform, Varying,
-    inputs, params,
+    Fields, Input, KernelBuilder, KernelTemplate, NoInputs, Param, Recorder, Size, Slots, Stored,
+    Uniform, Varying, inputs, params,
 };
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
@@ -515,7 +514,6 @@ fn sin_cos(x: Floats, quadrant: f32) -> Floats {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu::KernelTemplate;
     use rten_gpu_kernel::Kernel;
     use rten_gpu_kernel::args::Params;
     use rten_gpu_kernel::backend::LaunchGrid;
@@ -540,9 +538,7 @@ mod tests {
             op: BinaryOp::Sub,
             activation: UnaryOp::Neg,
         };
-        let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
-            op.record(k, inputs, p)
-        });
+        let kernel = Kernel::from_template(&op);
         let mut result = [0.; 6];
         let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
         kernel
@@ -583,9 +579,7 @@ mod tests {
             op: BinaryOp::Pow,
             activation: UnaryOp::Identity,
         };
-        let kernel = Kernel::record::<BinaryInputs, ElementwiseParams>(|k, inputs, p| {
-            op.record(k, inputs, p)
-        });
+        let kernel = Kernel::from_template(&op);
         let mut result = [0.; 8];
         let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
         kernel

@@ -11,6 +11,7 @@ use crate::interpreter::{self, Buffers};
 use crate::ir::{Buffer, Kind, Loop, Value, ValueId};
 use crate::recorder::{KernelBuilder, Recorder, Stored, record_kernel};
 use crate::size::Size;
+use crate::template::KernelTemplate;
 
 /// A recorded kernel.
 ///
@@ -40,19 +41,17 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Record the operations used by a kernel.
-    ///
-    /// `f` declares what the kernel computes using the [`KernelBuilder`], and returns the result of
-    /// storing the output. `I` and `P` are the types of the kernel's inputs and parameters. `f` is
-    /// called with the slots of the inputs and the fields of the parameters.
+    /// Record the variant of a kernel that a template describes.
     ///
     /// The recorded kernel doesn't have inputs which are never loaded.
     ///
-    /// The kernel should write every element of its output. Any elements not written by the kernel
-    /// will have whatever value they had before the kernel ran.
-    ///
     /// Panics if the kernel is invalid.
-    pub fn record<I: Inputs, P: Params>(
+    pub fn from_template<K: KernelTemplate>(template: &K) -> Kernel {
+        Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| template.record(k, inputs, p))
+    }
+
+    /// Record a kernel that is described by a function. See [`KernelTemplate::record`].
+    pub(crate) fn record<I: Inputs, P: Params>(
         f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
     ) -> Kernel {
         let record = |recorder: &Recorder| {

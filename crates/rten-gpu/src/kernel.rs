@@ -1,63 +1,24 @@
-//! Kernels that are written using rten-gpu-kernel.
+//! Recorded variants of kernels, which are described by a [`KernelTemplate`].
 //!
-//! Each kernel is described by a type that implements [`KernelTemplate`]. Variants of it are
-//! recorded when they are first used. Backends get the source from a [`RecordedKernel`], and compile
-//! it.
+//! Variants are recorded when they are first used. Backends get the source from a
+//! [`RecordedKernel`], and compile it.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use rten_gpu_kernel::args::{Identifier, Inputs, ParamStruct, ParamType, Params};
+use rten_gpu_kernel::KernelTemplate;
+use rten_gpu_kernel::args::{Identifier, ParamStruct, ParamType, Params};
 use rten_gpu_kernel::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
-use rten_gpu_kernel::{Fields, KernelBuilder, Slots, Stored};
 
 use crate::GpuError;
 use crate::device::{BufferSlice, Grid};
 use crate::tensor::DataType;
-
-/// A template for a kernel, which is written using rten-gpu-kernel.
-///
-/// The fields of the type are the template's arguments. Each combination of values that is used is
-/// recorded and compiled separately, so use [`Params`](Self::Params) instead for anything that can
-/// be supplied when launching the kernel.
-pub trait KernelTemplate: Clone + fmt::Debug + Eq + Hash + Send + 'static {
-    /// Name of the function in the kernel's source. This must be a valid [`Identifier`].
-    const NAME: &'static str;
-
-    /// Inputs of the kernel. Define these using [`rten_gpu_kernel::inputs!`], or use
-    /// [`rten_gpu_kernel::NoInputs`].
-    type Inputs: Inputs;
-
-    /// Parameters of the kernel. Define these using [`rten_gpu_kernel::params!`].
-    type Params: ParamStruct;
-
-    /// Whether to use more threads for long rows, if the kernel processes rows.
-    ///
-    /// This reduces the number of rows which are processed at the same time, so that they stay
-    /// in the cache if the kernel reads them several times. Backends can ignore this.
-    const SPLIT_ROWS: bool = false;
-
-    /// Record the operations in the kernel. `inputs` and `p` contain the kernel's inputs and
-    /// parameters.
-    ///
-    /// If a variant doesn't load an input, a tensor isn't needed for it.
-    ///
-    /// The kernel should write every element of its output. Any elements not written by the kernel
-    /// will have whatever value they had before the kernel ran. This will either be a fixed but
-    /// unspecified value, for newly allocated buffers, or the result of some previous operation.
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r>;
-}
 
 /// Identifies a [`RecordedKernel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,11 +57,8 @@ impl fmt::Debug for RecordedKernel {
 
 impl RecordedKernel {
     fn record<K: KernelTemplate>(template: &K) -> RecordedKernel {
-        let kernel = rten_gpu_kernel::Kernel::record::<K::Inputs, K::Params>(|k, inputs, p| {
-            template.record(k, inputs, p)
-        });
         RecordedKernel::new(
-            kernel,
+            rten_gpu_kernel::Kernel::from_template(template),
             const { Identifier::new(K::NAME) },
             template,
             K::Params::NAME,
@@ -298,9 +256,9 @@ pub(crate) fn recorded_kernel(template: &dyn DynKernelTemplate) -> Arc<RecordedK
 #[cfg(test)]
 mod tests {
     use rten_gpu_kernel::args::Params;
-    use rten_gpu_kernel::{Fields, KernelBuilder, Slots, Stored, inputs, params};
+    use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params};
 
-    use super::{KernelTemplate, RecordedKernel, recorded_kernel};
+    use super::{RecordedKernel, recorded_kernel};
     use crate::device::{Buffer, BufferSlice, Grid};
 
     inputs! {

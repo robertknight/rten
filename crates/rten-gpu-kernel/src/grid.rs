@@ -18,7 +18,9 @@
 //!
 //! ```
 //! use rten_gpu_kernel::grid::IndexedInput;
-//! use rten_gpu_kernel::{Kernel, Size, inputs, params};
+//! use rten_gpu_kernel::{
+//!     Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params,
+//! };
 //!
 //! inputs! {
 //!     struct RepeatInputs<T> {
@@ -32,21 +34,37 @@
 //!     }
 //! }
 //!
-//! // Repeat each element twice.
-//! let kernel = Kernel::record::<RepeatInputs, RepeatParams>(|k, inputs, p| {
-//!     let r = k.recorder();
-//!     let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-//!     let [x, _, _] = grid.coords();
-//!     let dims = [[p.len.into(), 1.into()]];
-//!     let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &[], dims);
-//!     let out = grid.output([1, 0, 0]);
-//!     out.store(|_| a.load_clamped([x.position(r) / 2]))
-//! });
+//! /// Repeats each element twice.
+//! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+//! struct Repeat;
+//!
+//! impl KernelTemplate for Repeat {
+//!     const NAME: &'static str = "repeat";
+//!     type Inputs = RepeatInputs;
+//!     type Params = RepeatParams;
+//!
+//!     fn record<'r>(
+//!         &self,
+//!         k: KernelBuilder<'r>,
+//!         inputs: Slots<Self::Inputs>,
+//!         p: Fields<Self::Params>,
+//!     ) -> Stored<'r> {
+//!         let r = k.recorder();
+//!         let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
+//!         let [x, _, _] = grid.coords();
+//!         let dims = [[p.len.into(), 1.into()]];
+//!         let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &[], dims);
+//!         let out = grid.output([1, 0, 0]);
+//!         out.store(|_| a.load_clamped([x.position(r) / 2]))
+//!     }
+//! }
 //! #
+//! # use rten_gpu_kernel::Kernel;
 //! # use rten_gpu_kernel::args::Params;
 //! # use rten_gpu_kernel::backend::LaunchGrid;
 //! # use rten_gpu_kernel::interpreter::Buffers;
 //! # let mut out = [0.; 6];
+//! # let kernel = Kernel::from_template(&Repeat);
 //! # let mut buffers = Buffers::new(&kernel, RepeatInputs { a: &[1., 2., 3.][..] }, &mut out);
 //! # let params = RepeatParams { len: 3 };
 //! # let grid = LaunchGrid::Elements([6, 1, 1]);

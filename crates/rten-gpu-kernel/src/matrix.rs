@@ -13,7 +13,7 @@
 //!
 //! ```
 //! use rten_gpu_kernel::matrix::{MatrixLayout, Stride};
-//! use rten_gpu_kernel::{Kernel, inputs, params};
+//! use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params};
 //!
 //! inputs! {
 //!     struct MatMulInputs<T> {
@@ -32,29 +32,46 @@
 //!     }
 //! }
 //!
-//! let layout = MatrixLayout::Threads {
-//!     tile: [8, 8],
-//!     thread_tile: [4, 4],
-//! };
-//! let kernel = Kernel::record::<MatMulInputs, MatMulParams>(|k, inputs, p| {
-//!     let grid = k.matrices([p.rows, p.cols], [], layout);
-//!     let a = grid.left_input(inputs.a, p.depth, p.a_strides.map(Stride::Param), []);
-//!     let b = grid.right_input(inputs.b, p.depth, p.b_strides.map(Stride::Param), []);
-//!     let out = grid.output();
+//! /// Multiplies two matrices.
+//! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+//! struct MatMul;
 //!
-//!     let product = grid.depth_steps(p.depth, 8).sum(|step| {
-//!         let a = step.pack_left(|c| a.load(c));
-//!         let b = step.pack_right(|c| b.load(c));
-//!         a.matmul(b)
-//!     });
-//!     out.store(|c| product.load(c))
-//! });
+//! impl KernelTemplate for MatMul {
+//!     const NAME: &'static str = "matmul";
+//!     type Inputs = MatMulInputs;
+//!     type Params = MatMulParams;
+//!
+//!     fn record<'r>(
+//!         &self,
+//!         k: KernelBuilder<'r>,
+//!         inputs: Slots<Self::Inputs>,
+//!         p: Fields<Self::Params>,
+//!     ) -> Stored<'r> {
+//!         let layout = MatrixLayout::Threads {
+//!             tile: [8, 8],
+//!             thread_tile: [4, 4],
+//!         };
+//!         let grid = k.matrices([p.rows, p.cols], [], layout);
+//!         let a = grid.left_input(inputs.a, p.depth, p.a_strides.map(Stride::Param), []);
+//!         let b = grid.right_input(inputs.b, p.depth, p.b_strides.map(Stride::Param), []);
+//!         let out = grid.output();
+//!
+//!         let product = grid.depth_steps(p.depth, 8).sum(|step| {
+//!             let a = step.pack_left(|c| a.load(c));
+//!             let b = step.pack_right(|c| b.load(c));
+//!             a.matmul(b)
+//!         });
+//!         out.store(|c| product.load(c))
+//!     }
+//! }
 //! #
+//! # use rten_gpu_kernel::Kernel;
 //! # use rten_gpu_kernel::args::Params;
 //! # use rten_gpu_kernel::backend::LaunchGrid;
 //! # use rten_gpu_kernel::interpreter::Buffers;
 //! # let mut out = [0.; 4];
 //! # let inputs = MatMulInputs { a: &[1., 2., 3., 4.][..], b: &[5., 6., 7., 8.] };
+//! # let kernel = Kernel::from_template(&MatMul);
 //! # let mut buffers = Buffers::new(&kernel, inputs, &mut out);
 //! # let strides = [2, 1];
 //! # let params =

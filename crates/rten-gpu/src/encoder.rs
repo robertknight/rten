@@ -2,12 +2,13 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
+use rten_gpu_kernel::KernelTemplate;
 use rten_gpu_kernel::args::{InputValues, Inputs, Params};
 use smallvec::SmallVec;
 
 use crate::GpuError;
 use crate::device::{BlasMatMul, Buffer, BufferSlice, Commands, Device, Grid};
-use crate::kernel::{DynKernelTemplate, KernelTemplate, recorded_kernel};
+use crate::kernel::{DynKernelTemplate, recorded_kernel};
 use crate::tensor::{Batch, DataType, Element, Tensor, as_bytes, checked_len};
 
 /// A tensor for each input of a kernel.

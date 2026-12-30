@@ -6,8 +6,8 @@ use super::identifier::Identifier;
 
 /// Position of a value in a kernel's parameters.
 ///
-/// Only [`Kernel::record`](crate::Kernel::record) creates the first position, so that kernels can
-/// only use values from their own parameters.
+/// Only [`Kernel::from_template`](crate::Kernel::from_template) creates the first position, so that
+/// kernels can only use values from their own parameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ParamPosition(usize);
 

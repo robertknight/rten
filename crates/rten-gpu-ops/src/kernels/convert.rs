@@ -1,9 +1,9 @@
 //! Elementwise operations where the inputs or outputs are integers.
 
-use rten_gpu::{DataType, KernelTemplate};
+use rten_gpu::DataType;
 use rten_gpu_kernel::element::{Element, Ordered};
 use rten_gpu_kernel::grid::Grid;
-use rten_gpu_kernel::{Fields, Input, KernelBuilder, Slots, Stored, Varying};
+use rten_gpu_kernel::{Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying};
 
 use super::elementwise::{BinaryInputs, ElementwiseParams, UnaryInputs};
 use crate::elementwise::{CompareOp, LogicalOp};
