@@ -365,14 +365,13 @@ impl OpEncoder<'_> {
     /// Apply an operation to each element of a tensor.
     pub fn unary(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
         let out = self.alloc(a.shape())?;
-        let expr = Expression::unary(op, a);
-        expr.check_output(&out)?;
+        let expr = Expression::unary(op, a, &out)?;
         self.defer(Computation::Elementwise(expr), &out)?;
         Ok(out)
     }
 
     fn unary_into(&mut self, op: UnaryOp, a: &Tensor, out: &Tensor) -> Result<(), GpuError> {
-        Expression::unary(op, a).with_kernel(out, |call, grid| self.dispatch_call(call, out, grid))
+        Expression::unary(op, a, out)?.with_kernel(|call, grid| self.dispatch_call(call, out, grid))
     }
 
     /// Compute [`binary`](Self::binary) where the content of inputs may not be needed
@@ -447,7 +446,6 @@ impl OpEncoder<'_> {
         };
         let a_op = find_pending(a, can_overwrite[0]);
         let b_op = find_pending(b, can_overwrite[1]);
-        let [a, b] = [a.broadcast(&out_shape)?, b.broadcast(&out_shape)?];
 
         // Combine as many operations as possible.
         for (a_op, b_op) in [(a_op, b_op), (a_op, None), (None, b_op)] {
@@ -459,19 +457,15 @@ impl OpEncoder<'_> {
                 Some(Computation::Elementwise(expr)) => Value::Expression(expr),
                 _ => Value::Tensor(tensor),
             };
-            let Some(expr) = Expression::binary(op, value(&a, a_op), value(&b, b_op)) else {
-                continue;
-            };
             let PendingOp { out, label, .. } = &self.pending[first];
             let (out, label) = (out.clone(), *label);
-            if expr.check_output(&out).is_err() {
+            let Ok(expr) = Expression::binary(op, value(a, a_op), value(b, b_op), &out) else {
                 continue;
+            };
+            // Remove the later operation first, so that the index of the other is still valid.
+            for index in [a_op.max(b_op), a_op.min(b_op)].into_iter().flatten() {
+                self.pending.remove(index);
             }
-            let mut index = 0;
-            self.pending.retain(|_| {
-                index += 1;
-                Some(index - 1) != a_op && Some(index - 1) != b_op
-            });
             let computation = Computation::Elementwise(expr);
             self.defer_op(PendingOp::new(computation, out.clone(), label))?;
             return Ok(Some(out));
@@ -484,8 +478,7 @@ impl OpEncoder<'_> {
     pub fn binary(&mut self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(a.shape(), b.shape())?;
         let out = self.alloc(&out_shape)?;
-        let expr = Expression::tensors(op, &a.broadcast(&out_shape)?, &b.broadcast(&out_shape)?);
-        expr.check_output(&out)?;
+        let expr = Expression::binary(op, Value::Tensor(a), Value::Tensor(b), &out)?;
         self.defer(Computation::Elementwise(expr), &out)?;
         Ok(out)
     }

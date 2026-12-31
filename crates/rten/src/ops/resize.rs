@@ -190,6 +190,15 @@ fn nearest_resize(
     assert!(n_init == output.len());
 }
 
+/// Return the number of output rows that each thread should compute.
+fn row_chunk_size(rows: usize) -> usize {
+    rows.div_ceil(
+        std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1),
+    )
+}
+
 /// Resize a group of channels in a CHW tensor using bilinear resizing.
 ///
 /// `inv_scale` contains the `[y, x]` scale factors mapping output coords to
@@ -204,11 +213,7 @@ fn bilinear_resize(
     let [_, in_rows, in_cols] = input.shape();
     let [inv_scale_y, inv_scale_x] = inv_scale;
 
-    let row_chunk = rows.div_ceil(
-        std::thread::available_parallelism()
-            .map(|c| c.get())
-            .unwrap_or(1),
-    );
+    let row_chunk = row_chunk_size(rows);
 
     let n_init = output
         .axis_chunks_mut(1, row_chunk)
@@ -326,11 +331,7 @@ fn bicubic_resize(
     let y_samples = cubic_samples(inv_scale_y, coord_mode, coeff_a, in_rows, rows);
     let x_samples = cubic_samples(inv_scale_x, coord_mode, coeff_a, in_cols, cols);
 
-    let row_chunk = rows.div_ceil(
-        std::thread::available_parallelism()
-            .map(|c| c.get())
-            .unwrap_or(1),
-    );
+    let row_chunk = row_chunk_size(rows);
 
     let n_init = output
         .axis_chunks_mut(1, row_chunk)
@@ -1217,20 +1218,22 @@ mod tests {
             for transpose in [false, true] {
                 let mut image = image.clone();
                 let mut expected = case.expected.clone();
-                let (mut sizes, mut scales) = ([0; 2], [0.; 2]);
-                match case.target {
-                    Target::Size(size) => sizes = size,
-                    Target::Scale(scale) => scales = scale,
-                }
+                let mut order = [0, 1];
                 if transpose {
                     image.transpose();
                     expected.transpose();
-                    sizes.reverse();
-                    scales.reverse();
+                    order.reverse();
                 }
+                let (sizes, scales);
                 let target = match case.target {
-                    Target::Size(_) => ResizeTarget::Sizes(sizes.as_slice().into()),
-                    Target::Scale(_) => ResizeTarget::Scales(scales.as_slice().into()),
+                    Target::Size(size) => {
+                        sizes = order.map(|axis| size[axis]);
+                        ResizeTarget::Sizes(sizes.as_slice().into())
+                    }
+                    Target::Scale(scale) => {
+                        scales = order.map(|axis| scale[axis]);
+                        ResizeTarget::Scales(scales.as_slice().into())
+                    }
                 };
 
                 let result = resize(

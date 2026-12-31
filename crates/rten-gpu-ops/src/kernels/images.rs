@@ -3,8 +3,8 @@
 use rten_gpu_kernel::args::InputSlot;
 use rten_gpu_kernel::grid::{BlockDim, Coord, Grid, IndexedInput};
 use rten_gpu_kernel::{
-    Fields, KernelBuilder, KernelTemplate, Output, Param, Recorder, Size, Slots, Stored, Varying,
-    inputs, params,
+    Fields, KernelBuilder, KernelTemplate, Output, Param, Recorder, Size, Slots, Stored, Uniform,
+    Varying, inputs, params,
 };
 
 use super::elementwise::{UnaryInputs, apply_unary, load_args};
@@ -53,7 +53,7 @@ params! {
         pub offset_y: f32,
         pub offset_x: f32,
 
-        /// Coefficient for cubic interpolation. See [`Interpolation::Cubic`].
+        /// Coefficient for cubic interpolation. See [`Interpolation::Cubic`](crate::Interpolation::Cubic).
         pub cubic_coeff: f32,
     }
 
@@ -415,22 +415,13 @@ impl KernelTemplate for DepthwiseConv {
     }
 }
 
-/// Interpolate between two values.
-fn lerp<'r>(
-    a: Varying<'r, f32>,
-    b: Varying<'r, f32>,
-    weight: Varying<'r, f32>,
-) -> Varying<'r, f32> {
-    a * (1.0 - weight) + b * weight
-}
-
 /// Compute the sum of `values` multiplied by `weights`.
-fn weighted_sum<'r, const N: usize>(
-    values: [Varying<'r, f32>; N],
-    weights: [Varying<'r, f32>; N],
+fn weighted_sum<'r>(
+    values: impl IntoIterator<Item = Varying<'r, f32>>,
+    weights: &[Varying<'r, f32>],
 ) -> Varying<'r, f32> {
     std::iter::zip(values, weights)
-        .map(|(value, weight)| value * weight)
+        .map(|(value, weight)| value * *weight)
         .reduce(|sum, x| sum + x)
         .unwrap()
 }
@@ -460,57 +451,56 @@ impl KernelTemplate for Resize {
         let a = image_input(inputs.a, grid, image, in_size);
         let out = image_output(grid, out_size);
 
-        if self.cubic {
-            return out.store(|_| {
-                let coeff = r.param(p.cubic_coeff);
-                // Return the input positions to combine, and their weights.
-                let samples = |out: Coord, size: Size, scale, offset| {
-                    let [scale, offset] = [scale, offset].map(|param| r.param(param));
-                    let max = (r.size_value(size) - r.constant(1)).to_f32();
-                    let position = out.position(r).to_f32() * scale + offset;
-                    let start = position.floor();
-                    let frac = position - start;
-                    let positions = [-1.0, 0.0, 1.0, 2.0]
-                        .map(|offset| (start + offset).max(0.0).min(max).to_u32());
-
-                    // Weights for positions which are at most 1 away, and between 1 and 2 away.
-                    let near = |dist: Varying<'r, f32>| {
-                        let [two, three] = [2.0, 3.0].map(|x| r.constant(x));
-                        (dist * (coeff + two) - (coeff + three)) * dist * dist + 1.0
-                    };
-                    let far =
-                        |dist: Varying<'r, f32>| (((dist - 5.0) * dist + 8.0) * dist - 4.0) * coeff;
-                    let weights = [
-                        far(frac + 1.0),
-                        near(frac),
-                        near(1.0 - frac),
-                        far(2.0 - frac),
-                    ];
-                    (positions, weights)
-                };
-                let (ys, y_weights) = samples(y, in_size[0], p.scale_y, p.offset_y);
-                let (xs, x_weights) = samples(x, in_size[1], p.scale_x, p.offset_x);
-                let rows = ys.map(|y| weighted_sum(xs.map(|x| a.load_clamped([y, x])), x_weights));
-                weighted_sum(rows, y_weights)
-            });
-        }
-
         out.store(|_| {
-            // Return the input positions to interpolate between, and the weight of the second one.
-            let positions = |out: Coord, size: Size, scale, offset| {
+            // Return the input positions to combine along one dimension, and their weights.
+            let samples = |out: Coord, size: Size, scale, offset| {
                 let [scale, offset] = [scale, offset].map(|param| r.param(param));
                 let max = (r.size_value(size) - r.constant(1)).to_f32();
                 let position = out.position(r).to_f32() * scale + offset;
-                let position = position.max(0.0).min(max);
-                let start = position.to_u32();
-                ([start, start + 1], position - start.to_f32())
+                if self.cubic {
+                    let (positions, weights) = cubic_samples(position, max, r.param(p.cubic_coeff));
+                    (positions.to_vec(), weights.to_vec())
+                } else {
+                    let position = position.max(0.0).min(max);
+                    let start = position.to_u32();
+                    let weight = position - start.to_f32();
+                    (vec![start, start + 1], vec![1.0 - weight, weight])
+                }
             };
-            let ([y0, y1], weight_y) = positions(y, in_size[0], p.scale_y, p.offset_y);
-            let ([x0, x1], weight_x) = positions(x, in_size[1], p.scale_x, p.offset_x);
-            let load_row = |y| lerp(a.load_clamped([y, x0]), a.load_clamped([y, x1]), weight_x);
-            lerp(load_row(y0), load_row(y1), weight_y)
+            let (ys, y_weights) = samples(y, in_size[0], p.scale_y, p.offset_y);
+            let (xs, x_weights) = samples(x, in_size[1], p.scale_x, p.offset_x);
+            let load_row = |y| {
+                let values = xs.iter().map(|x| a.load_clamped([y, *x]));
+                weighted_sum(values, &x_weights)
+            };
+            weighted_sum(ys.into_iter().map(load_row), &y_weights)
         })
     }
+}
+
+/// Return the input positions to combine for cubic interpolation, and their weights.
+///
+/// `max` is the last position in the input and `coeff` is described by [`Interpolation::Cubic`](crate::Interpolation::Cubic).
+fn cubic_samples<'r>(
+    position: Varying<'r, f32>,
+    max: Uniform<'r, f32>,
+    coeff: Uniform<'r, f32>,
+) -> ([Varying<'r, u32>; 4], [Varying<'r, f32>; 4]) {
+    let start = position.floor();
+    let frac = position - start;
+    let positions = [-1.0, 0.0, 1.0, 2.0].map(|offset| (start + offset).max(0.0).min(max).to_u32());
+
+    // Weights for positions which are at most 1 away, and between 1 and 2 away.
+    let near =
+        |dist: Varying<'r, f32>| ((dist - 1.0) * coeff + dist * 2.0 - 3.0) * dist * dist + 1.0;
+    let far = |dist: Varying<'r, f32>| (((dist - 5.0) * dist + 8.0) * dist - 4.0) * coeff;
+    let weights = [
+        far(frac + 1.0),
+        near(frac),
+        near(1.0 - frac),
+        far(2.0 - frac),
+    ];
+    (positions, weights)
 }
 
 /// Sample images at positions in `coords`, using bilinear interpolation.

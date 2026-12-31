@@ -4,7 +4,7 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::expression::Expression;
+use crate::expression::{Expression, Value};
 use crate::kernels::{
     DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams, Softmax, SoftmaxInputs, SoftmaxParams,
 };
@@ -328,7 +328,9 @@ impl PendingOp {
                 };
                 enc.dispatch(&KernelCall::new(&kernel, inputs, &params), out, *grid)
             }
-            Computation::Elementwise(expr) => expr.record(enc, out),
+            Computation::Elementwise(expr) => {
+                expr.with_kernel(|call, grid| enc.dispatch(call, out, grid))
+            }
             Computation::MatMul {
                 a,
                 b,
@@ -358,9 +360,10 @@ impl PendingOp {
                 let Some(mask) = mask else {
                     return Ok(());
                 };
-                let mut sum = Expression::tensors(BinaryOp::Add, out, mask);
+                let (product, mask) = (Value::Tensor(out), Value::Tensor(mask));
+                let mut sum = Expression::binary(BinaryOp::Add, product, mask, out)?;
                 sum.push_unary(activation);
-                sum.with_kernel(out, |call, grid| {
+                sum.with_kernel(|call, grid| {
                     // Safety: Each thread reads and then writes one element of the output.
                     unsafe { enc.dispatch_in_place(call, out, grid) }
                 })
