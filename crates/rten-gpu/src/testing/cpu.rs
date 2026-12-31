@@ -5,12 +5,8 @@ use std::time::Instant;
 
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
 
-use crate::KernelFormat;
-
-use crate::util::Timer;
-use crate::{
-    Buffer, BufferPool, BufferSlice, CachedKernel, Commands, DataType, Device, GpuError, Grid,
-};
+use crate::backend::{Buffer, BufferSlice, CachedKernel, Commands, KernelFormat, Timer};
+use crate::{BufferPool, DataType, Device, GpuError, Grid};
 
 /// Runs kernels on the CPU by interpreting them, for use in tests when there is no GPU.
 ///

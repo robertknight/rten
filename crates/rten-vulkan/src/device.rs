@@ -4,8 +4,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
-use rten_gpu::util::{ShaderCode, dump_shader};
-use rten_gpu::{Buffer, CachedKernel, Commands, Device, GpuError, KernelFormat, KernelId};
+use rten_gpu::backend::{
+    Buffer, CachedKernel, Commands, KernelFormat, KernelId, ShaderCode, dump_shader,
+};
+use rten_gpu::{Device, GpuError};
 
 use crate::commands::{ELEMENTS_WORKGROUP_SIZE, Queue, VulkanCommands};
 use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, vk_error};

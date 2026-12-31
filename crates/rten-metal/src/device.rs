@@ -15,11 +15,11 @@ use objc2_metal::{
     MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
-use rten_gpu::util::{ShaderCode, dump_shader};
-use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, CachedKernel, Commands, Device, GpuError, Grid, KernelFormat,
-    KernelId, Language,
+use rten_gpu::backend::{
+    Buffer, BufferSlice, CachedKernel, Commands, KernelFormat, KernelId, Language, ShaderCode,
+    dump_shader,
 };
+use rten_gpu::{BufferPool, Device, GpuError, Grid};
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;

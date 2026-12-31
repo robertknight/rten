@@ -1,17 +1,15 @@
 //! Tests which each backend should pass, and a [`CpuDevice`] for testing without a GPU.
 //!
-//! The tests are for the parts of [`Device`] and [`Commands`](crate::Commands) which run kernels that
-//! are written using rten-gpu-kernel. The results of operations are tested by rten-gpu-ops.
+//! The tests are for the parts of [`Device`] and [`Commands`](crate::backend::Commands) which run
+//! kernels that are written using rten-gpu-kernel. The results of operations are tested by rten-gpu-ops.
 
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params};
 
-use crate::{
-    BufferPool, BufferSlice, CachedKernel, DataType, Device, Encoder, GpuError, Grid, KernelCall,
-    Tensor, kernel,
-};
+use crate::backend::{BufferSlice, CachedKernel};
+use crate::{BufferPool, DataType, Device, Encoder, GpuError, Grid, KernelCall, Tensor, kernel};
 
 /// Define a test for each function in this module.
 ///
@@ -389,7 +387,7 @@ pub fn test_read(device: &dyn Device) {
 }
 
 /// Test that new buffers contain zeros. Devices can use other values, so this is not one of the
-/// tests that [`device_tests`](crate::device_tests) defines by default.
+/// tests that [`device_tests`] defines by default.
 pub fn test_alloc_zeros(device: &dyn Device) {
     // Fill and free a buffer first, as the device may use the same memory again.
     let byte_len = 1 << 20;

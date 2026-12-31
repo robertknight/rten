@@ -1,7 +1,7 @@
-//! A cache of recorded kernels, which are described by a [`KernelTemplate`].
+//! Calls of kernels, and a cache of the kernels that have been recorded.
 //!
-//! Variants are recorded when they are first used. Backends get the source from a
-//! [`CachedKernel`], and compile it.
+//! Kernels are described by a [`KernelTemplate`]. Variants are recorded when they are first used.
+//! Backends get the source from a [`CachedKernel`], and compile it.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -10,14 +10,73 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use rten_gpu_kernel::args::{InputValues, Inputs, Params};
 use rten_gpu_kernel::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
 use rten_gpu_kernel::{Kernel, KernelTemplate};
+use smallvec::SmallVec;
 
 use crate::GpuError;
-use crate::device::{BufferSlice, Grid};
-use crate::tensor::DataType;
+use crate::backend::BufferSlice;
+use crate::tensor::{DataType, Tensor};
+
+/// A tensor for each input of a kernel.
+pub type InputTensors<'t, K> = <<K as KernelTemplate>::Inputs as Inputs>::Values<&'t Tensor>;
+
+/// A kernel, with the inputs and parameters to run it with.
+///
+/// This doesn't depend on the type of the kernel, so code which uses it is only compiled once.
+pub struct KernelCall<'a> {
+    pub(crate) template: &'a dyn DynKernelTemplate,
+
+    /// The tensor for each input, or `None` for optional inputs which are missing.
+    pub(crate) inputs: SmallVec<Option<&'a Tensor>, 5>,
+
+    /// The bytes of the kernel's parameters.
+    pub(crate) params: &'a [u8],
+}
+
+impl<'a> KernelCall<'a> {
+    pub fn new<K: KernelTemplate>(
+        template: &'a K,
+        inputs: InputTensors<'a, K>,
+        params: &'a K::Params,
+    ) -> KernelCall<'a> {
+        KernelCall {
+            template,
+            inputs: inputs.values().collect(),
+            params: params.as_bytes(),
+        }
+    }
+
+    /// Return the tensors that are used as inputs.
+    pub fn inputs(&self) -> impl Iterator<Item = &'a Tensor> + '_ {
+        self.inputs.iter().copied().flatten()
+    }
+}
+
+/// Describes how the work done by a kernel is divided.
+///
+/// A grid is empty if any of its sizes are zero, except for `row_len`. Kernels
+/// don't run if the grid is empty, so it must cover everything that they write.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Grid {
+    /// Each thread computes one element of a grid with this width, height and
+    /// depth.
+    Elements([usize; 3]),
+
+    /// A group of threads works together on each row. Rows can have a length of
+    /// zero.
+    Rows { count: usize, row_len: usize },
+
+    /// A group of threads computes each tile in a batch of matrices.
+    ///
+    /// This contains the number of tiles in the columns and rows of each matrix, and the
+    /// number of matrices. The number of threads is
+    /// [`Kernel::tile_threads`](rten_gpu_kernel::Kernel::tile_threads).
+    Tiles([usize; 3]),
+}
 
 /// Identifies a [`CachedKernel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -198,8 +257,8 @@ mod tests {
         Fields, Kernel, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params,
     };
 
-    use super::{CachedKernel, cached_kernel};
-    use crate::device::{Buffer, BufferSlice, Grid};
+    use super::{CachedKernel, Grid, cached_kernel};
+    use crate::backend::{Buffer, BufferSlice};
 
     inputs! {
         struct SumInputs<T> {

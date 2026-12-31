@@ -7,9 +7,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 
+use rten_gpu::backend::{KernelFormat, Language};
 use rten_gpu::{
-    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelCall, KernelFormat,
-    Language, Tensor,
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelCall, Tensor,
 };
 use rten_gpu_kernel::NoInputs;
 
@@ -3591,7 +3591,7 @@ fn bench_conv_transpose() {
 
 /// Return all variants of kernels that the device supports.
 #[cfg(any(feature = "test-metal", feature = "test-vulkan"))]
-fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::CachedKernel>> {
+fn all_kernels() -> Vec<std::sync::Arc<rten_gpu::backend::CachedKernel>> {
     let options = MatMulOptions::for_format(device().kernel_format());
     kernel_variants(tile_matmuls(), options.method.attention_tiles())
 }

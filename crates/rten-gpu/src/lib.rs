@@ -15,49 +15,25 @@
 //! Tensors are strided views of buffers, so operations which only change the
 //! layout, such as [`Tensor::permute`], don't use the GPU.
 //!
-//! Backends such as rten-metal, rten-cuda and rten-vulkan implement the [`Device`] and [`Commands`]
-//! traits, which compile and run kernels. They can also support a BLAS library
-//! ([`BlasMatMul`]).
+//! Backends such as rten-metal, rten-cuda and rten-vulkan implement the [`Device`] and
+//! [`Commands`](backend::Commands) traits, which compile and run kernels. They can also support a
+//! BLAS library ([`BlasMatMul`](blas::BlasMatMul)).
 
-use std::fmt;
-
+mod buffer_pool;
 mod device;
 mod encoder;
+mod error;
 mod kernel;
 mod tensor;
+
+pub mod backend;
+pub mod blas;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-pub mod util;
 
-pub use device::{
-    BlasLayout, BlasMatMul, BlasMatrix, Buffer, BufferSlice, Commands, Device, Grid, KernelFormat,
-};
-pub use encoder::{BufferPool, Encoder, InputTensors, KernelCall};
-pub use kernel::{CachedKernel, KernelId};
-pub use rten_gpu_kernel::backend::Language;
+pub use buffer_pool::BufferPool;
+pub use device::Device;
+pub use encoder::Encoder;
+pub use error::GpuError;
+pub use kernel::{Grid, InputTensors, KernelCall};
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};
-
-/// Errors running operations on the GPU.
-#[derive(Clone, Debug, PartialEq)]
-pub enum GpuError {
-    /// The shapes or other arguments of an operation are invalid.
-    InvalidArgument(&'static str),
-
-    /// The operation is valid, but not supported.
-    Unsupported(&'static str),
-
-    /// The backend's framework reported an error or is not available.
-    Framework(String),
-}
-
-impl fmt::Display for GpuError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidArgument(details) => write!(f, "invalid argument: {details}"),
-            Self::Unsupported(details) => write!(f, "unsupported: {details}"),
-            Self::Framework(details) => write!(f, "GPU error: {details}"),
-        }
-    }
-}
-
-impl std::error::Error for GpuError {}

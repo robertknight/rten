@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ash::{khr, vk};
-use rten_gpu::util::HostMemory;
-use rten_gpu::{Buffer, GpuError};
+use rten_gpu::GpuError;
+use rten_gpu::backend::{Buffer, HostMemory};
 
 /// Maximum size of push constants, which contain the arguments for kernels.
 ///

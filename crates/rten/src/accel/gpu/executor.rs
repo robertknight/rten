@@ -545,7 +545,8 @@ impl Drop for GpuRun<'_> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rten_gpu::{Buffer, CachedKernel, Commands, Device, GpuError, KernelFormat};
+    use rten_gpu::backend::{Buffer, CachedKernel, Commands, KernelFormat};
+    use rten_gpu::{Device, GpuError};
     use rten_tensor::Tensor;
     use rten_tensor::prelude::*;
     use rten_tensor::rng::XorShiftRng;

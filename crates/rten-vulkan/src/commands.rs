@@ -2,10 +2,8 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use ash::vk;
-use rten_gpu::util::{HostMemory, Staging, Timer};
-use rten_gpu::{
-    Buffer, BufferPool, BufferSlice, CachedKernel, Commands, GpuError, Grid, checked_len,
-};
+use rten_gpu::backend::{Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, Timer};
+use rten_gpu::{BufferPool, GpuError, Grid, checked_len};
 
 use crate::context::{
     Context, HostBuffer, MAX_BUFFERS, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error,

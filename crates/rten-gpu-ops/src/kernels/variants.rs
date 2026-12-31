@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rten_gpu::CachedKernel;
+use rten_gpu::backend::CachedKernel;
 use rten_gpu::testing::cached_kernel;
 use rten_gpu_kernel::KernelTemplate;
 

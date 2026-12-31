@@ -1,8 +1,8 @@
 //! Matrix multiplication.
 
-use rten_gpu::{
-    BlasLayout, BlasMatMul, BlasMatrix, Encoder, GpuError, Grid, KernelCall, KernelFormat, Tensor,
-};
+use rten_gpu::backend::KernelFormat;
+use rten_gpu::blas::{BlasLayout, BlasMatMul, BlasMatrix};
+use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 use rten_gpu_kernel::backend::Language;
 use rten_gpu_kernel::matrix::MatrixLayout;
 

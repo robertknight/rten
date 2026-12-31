@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::util::{HostMemory, Staging, Timer};
-use rten_gpu::{
-    BlasMatMul, BlasMatrix, Buffer, BufferPool, BufferSlice, CachedKernel, Commands, GpuError,
-    Grid, checked_len,
-};
+use rten_gpu::backend::{Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, Timer};
+use rten_gpu::blas::{BlasMatMul, BlasMatrix};
+use rten_gpu::{BufferPool, GpuError, Grid, checked_len};
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
 

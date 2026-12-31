@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
 use cudarc::nvrtc::sys as nvrtc;
-use rten_gpu::util::{ShaderCode, dump_shader};
-use rten_gpu::{
-    Buffer, CachedKernel, Commands, Device, GpuError, KernelFormat, KernelId, Language,
+use rten_gpu::backend::{
+    Buffer, CachedKernel, Commands, KernelFormat, KernelId, Language, ShaderCode, dump_shader,
 };
+use rten_gpu::{Device, GpuError};
 
 use crate::commands::{CudaCommands, Queue};
 
@@ -357,7 +357,8 @@ unsafe impl Device for CudaDevice {
 mod tests {
     use std::sync::LazyLock;
 
-    use rten_gpu::{BlasLayout, BlasMatMul, BlasMatrix, BufferPool, Device, Encoder};
+    use rten_gpu::blas::{BlasLayout, BlasMatMul, BlasMatrix};
+    use rten_gpu::{BufferPool, Device, Encoder};
 
     use super::CudaDevice;
 

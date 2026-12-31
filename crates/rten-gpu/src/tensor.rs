@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use smallvec::SmallVec;
 
 use crate::GpuError;
-use crate::device::{Buffer, BufferSlice};
+use crate::backend::{Buffer, BufferSlice};
 
 /// Identifies the type of elements in a [`Tensor`].
 #[derive(Copy, Clone, Debug, PartialEq)]
