@@ -1838,21 +1838,18 @@ impl_read_op!(Resize, |attrs: &Attrs| {
     attrs.require_min_opset("Resize", 11)?;
 
     attrs.check_eq("antialias", 0)?;
-    attrs.check_eq("cubic_coeff_a", -0.75)?;
-
     attrs.check_eq("exclude_outside", 0)?;
     attrs.check_eq("extrapolation_value", 0.)?;
     attrs.check_eq("keep_aspect_ratio_policy", "stretch")?;
 
+    let coeff_a = attrs.get_as("cubic_coeff_a").unwrap_or(-0.75);
     let mode = attrs
         .get("mode")
         .map(|v| {
             v.as_string_enum(|val| match val {
                 "nearest" => Some(ResizeMode::Nearest),
                 "linear" => Some(ResizeMode::Linear),
-                // Cubic resize mode is not currently implemented, fall back
-                // to linear. This may degrade accuracy.
-                "cubic" => Some(ResizeMode::Linear),
+                "cubic" => Some(ResizeMode::Cubic { coeff_a }),
                 _ => None,
             })
         })
@@ -2181,7 +2178,8 @@ mod tests {
     #[cfg(feature = "contrib")]
     use crate::operator::Operator;
     use crate::ops::{
-        ArgMax, ConstantOfShape, Conv, GridSample, Padding, ResizeMode, RotaryEmbedding, Upsample,
+        ArgMax, ConstantOfShape, Conv, GridSample, Padding, Resize, ResizeMode, RotaryEmbedding,
+        Upsample,
     };
     #[cfg(feature = "contrib")]
     use crate::ops::{
@@ -2432,6 +2430,45 @@ mod tests {
                     panic!("expected {:?} but got {:?}", expected, result.map(|_| ()))
                 }
             }
+        })
+    }
+
+    #[test]
+    fn test_read_resize_cubic() {
+        #[derive(Debug)]
+        struct Case {
+            cubic_coeff_a: Option<f32>,
+            expected: f32,
+        }
+
+        let cases = [
+            Case {
+                cubic_coeff_a: None,
+                expected: -0.75,
+            },
+            Case {
+                cubic_coeff_a: Some(-0.5),
+                expected: -0.5,
+            },
+        ];
+
+        cases.test_each(|case| {
+            let reg = OnnxOpRegistry::with_all_ops();
+            let mut node = create_node("Resize").with_attr("mode", "cubic".to_string());
+            if let Some(coeff) = case.cubic_coeff_a {
+                node = node.with_attr("cubic_coeff_a", coeff);
+            }
+
+            let op = reg
+                .read_op(&node, &FakeOpLoadContext::default())
+                .unwrap()
+                .op;
+
+            let resize = op.downcast_ref::<Resize>().unwrap();
+            let ResizeMode::Cubic { coeff_a } = resize.mode else {
+                panic!("expected cubic mode, got {:?}", resize.mode);
+            };
+            assert_eq!(coeff_a, case.expected);
         })
     }
 

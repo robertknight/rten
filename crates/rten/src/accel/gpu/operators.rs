@@ -1583,6 +1583,9 @@ enum ResizeTarget {
 }
 
 fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    if matches!(op.mode, ops::ResizeMode::Cubic { .. }) {
+        return unsupported("cubic resize");
+    }
     let x = node.float(0)?;
     let target = match node.constant_floats(2) {
         Some(scales) if !scales.is_empty() => ResizeTarget::Scales(scales.to_vec()),
