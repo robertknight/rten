@@ -16,8 +16,13 @@ use crate::op_encoder::OpEncoder;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::pending::{Computation, PendingOp, ScoreInputs};
 
-/// Maximum number of dimensions in elementwise operations.
-pub const MAX_DIMS: usize = 5;
+/// Maximum number of dimensions in elementwise operations, after merging adjacent ones where
+/// possible.
+pub const MAX_DIMS: usize = 6;
+
+/// Maximum number of batch dimensions in matrix multiplications and attention, after merging
+/// adjacent ones where possible.
+pub const MAX_BATCH_DIMS: usize = 3;
 
 /// Operations applied to each position of a sliding window.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

@@ -2,7 +2,7 @@
 
 use rten_gpu_kernel::params;
 
-use crate::ops::MAX_DIMS;
+use crate::ops::MAX_BATCH_DIMS;
 
 params! {
     /// Parameters for kernels which apply a sliding window to an image.
@@ -39,9 +39,9 @@ params! {
         pub b_strides: [u32; 2],
 
         /// Shape and strides of batch dimensions, innermost first.
-        pub batch_shape: [u32; MAX_DIMS - 2],
-        pub a_batch_strides: [u32; MAX_DIMS - 2],
-        pub b_batch_strides: [u32; MAX_DIMS - 2],
+        pub batch_shape: [u32; MAX_BATCH_DIMS],
+        pub a_batch_strides: [u32; MAX_BATCH_DIMS],
+        pub b_batch_strides: [u32; MAX_BATCH_DIMS],
     }
 
     /// Parameters for attention.
@@ -70,11 +70,11 @@ params! {
         pub bias_strides: [u32; 2],
 
         /// Shape and strides of batch dimensions, innermost first.
-        pub batch_shape: [u32; MAX_DIMS - 2],
-        pub q_batch_strides: [u32; MAX_DIMS - 2],
-        pub k_batch_strides: [u32; MAX_DIMS - 2],
-        pub v_batch_strides: [u32; MAX_DIMS - 2],
-        pub bias_batch_strides: [u32; MAX_DIMS - 2],
+        pub batch_shape: [u32; MAX_BATCH_DIMS],
+        pub q_batch_strides: [u32; MAX_BATCH_DIMS],
+        pub k_batch_strides: [u32; MAX_BATCH_DIMS],
+        pub v_batch_strides: [u32; MAX_BATCH_DIMS],
+        pub bias_batch_strides: [u32; MAX_BATCH_DIMS],
     }
 }
 

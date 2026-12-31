@@ -505,6 +505,42 @@ fn test_activation() {
     assert!(max_diff(&result.unwrap(), &expected) < 1e-5);
 }
 
+/// Test copying a tensor with the maximum number of dimensions, where none can be merged.
+#[test]
+fn test_max_dims() {
+    let device = device();
+    let shape = [2, 3, 4, 2, 3, 2];
+    let data = values(shape.iter().product(), 1);
+    let reversed = device
+        .tensor(&data, &shape)
+        .unwrap()
+        .permute(&[5, 4, 3, 2, 1, 0])
+        .unwrap();
+
+    let result = eval(device, |enc| enc.contiguous(&reversed)).unwrap();
+
+    let mut expected = Vec::new();
+    for out_index in 0..data.len() {
+        // Convert the position in the output to a position in the input.
+        let (mut rest, mut index, mut stride) = (out_index, 0, data.len());
+        for size in shape {
+            stride /= size;
+            index += (rest % size) * stride;
+            rest /= size;
+        }
+        expected.push(data[index]);
+    }
+    assert_eq!(result, expected);
+
+    let too_many = device
+        .tensor(&values(128, 1), &[2; 7])
+        .unwrap()
+        .permute(&[6, 5, 4, 3, 2, 1, 0])
+        .unwrap();
+    let result = eval(device, |enc| enc.contiguous(&too_many));
+    assert!(matches!(result, Err(GpuError::Unsupported(_))));
+}
+
 /// Test a binary operation with transposed and broadcast inputs.
 #[test]
 fn test_binary() {

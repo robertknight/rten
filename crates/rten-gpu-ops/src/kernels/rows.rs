@@ -389,8 +389,8 @@ mod tests {
         let params = SoftmaxParams {
             row_len: row_len as u32,
             bias_stride: 1,
-            outer_shape: [rows as u32, matrices as u32, 1, 1],
-            bias_outer_strides: [0, row_len as u32, 0, 0],
+            outer_shape: [rows as u32, matrices as u32, 1, 1, 1],
+            bias_outer_strides: [0, row_len as u32, 0, 0, 0],
         };
         for op in Softmax::all() {
             let kernel = Kernel::from_template(&op);
@@ -538,14 +538,14 @@ mod tests {
     fn test_softmax_launch() {
         struct Case {
             row_len: u32,
-            outer_shape: [u32; 4],
+            outer_shape: [u32; 5],
             bias_stride: u32,
             n_rows: usize,
             error: Option<&'static str>,
         }
         let valid = Case {
             row_len: 5,
-            outer_shape: [2, 1, 1, 1],
+            outer_shape: [2, 1, 1, 1, 1],
             bias_stride: 1,
             n_rows: 2,
             error: None,
@@ -570,7 +570,7 @@ mod tests {
             },
             Case {
                 error: Some("divisor is zero"),
-                outer_shape: [2, 1, 0, 1],
+                outer_shape: [2, 1, 0, 1, 1],
                 ..valid
             },
             Case {
@@ -596,7 +596,7 @@ mod tests {
                 row_len: case.row_len,
                 bias_stride: case.bias_stride,
                 outer_shape: case.outer_shape,
-                bias_outer_strides: [0; 4],
+                bias_outer_strides: [0; 5],
             };
             let mut result = [0.; 10];
             let inputs = SoftmaxInputs {

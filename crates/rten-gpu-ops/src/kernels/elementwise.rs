@@ -528,10 +528,10 @@ mod tests {
         let a = [1., 2., 3., 4., 5., 6.];
         let b = [10., 20.];
         let params = ElementwiseParams {
-            shape: [3, 2, 1, 1, 1],
-            a_strides: [2, 1, 0, 0, 0],
-            b_strides: [0, 1, 0, 0, 0],
-            out_strides: [1, 3, 0, 0, 0],
+            shape: [3, 2, 1, 1, 1, 1],
+            a_strides: [2, 1, 0, 0, 0, 0],
+            b_strides: [0, 1, 0, 0, 0, 0],
+            out_strides: [1, 3, 0, 0, 0, 0],
             args: [0.; 2],
         };
         let op = Binary {
@@ -567,9 +567,9 @@ mod tests {
         ];
         let a = cases.map(|(x, _, _)| x);
         let b = cases.map(|(_, y, _)| y);
-        let strides = [1, 0, 0, 0, 0];
+        let strides = [1, 0, 0, 0, 0, 0];
         let params = ElementwiseParams {
-            shape: [8, 1, 1, 1, 1],
+            shape: [8, 1, 1, 1, 1, 1],
             a_strides: strides,
             b_strides: strides,
             out_strides: strides,
