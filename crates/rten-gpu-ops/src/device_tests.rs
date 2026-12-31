@@ -18,8 +18,8 @@ use crate::kernels::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, kernel_va
 use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
 use crate::params::{MatMulParams, WindowParams};
 use crate::{
-    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, RecurrentInputs, ReduceOp,
-    ResizeAxis, UnaryOp, Window,
+    BinaryOp, CompareOp, Direction, Interpolation, LogicalOp, OpEncoder, PoolOp, RecurrentInputs,
+    ReduceOp, ResizeAxis, UnaryOp, Window,
 };
 
 /// Connect to the device to test.
@@ -2879,7 +2879,7 @@ fn test_grid_sample() {
 }
 
 #[test]
-fn test_resize_linear() {
+fn test_resize() {
     let device = device();
     let axis = |out_size, scale, offset| ResizeAxis {
         out_size,
@@ -2902,30 +2902,56 @@ fn test_resize_linear() {
             .tensor(&data, &[channels, batch, in_h, in_w])
             .and_then(|x| x.permute(&[1, 0, 2, 3]))
             .unwrap();
-        let result = eval(device, |enc| enc.resize_linear(&x, axes)).unwrap();
 
-        // Return the indices of the elements to combine, and the weight of the second.
-        let coords = |axis: ResizeAxis, i: usize, in_size: usize| {
+        // Return the indices of the elements to combine, and their weights.
+        let linear = |axis: ResizeAxis, i: usize, in_size: usize| {
             let coord = (i as f32 * axis.scale + axis.offset).clamp(0., (in_size - 1) as f32);
             let start = coord as usize;
-            (start, (start + 1).min(in_size - 1), coord.fract())
+            let end = (start + 1).min(in_size - 1);
+            vec![(start, 1. - coord.fract()), (end, coord.fract())]
         };
-        let mut expected = Vec::new();
-        for image in 0..batch * channels {
-            let image = image % channels * batch + image / channels;
-            for y in 0..axes[0].out_size {
-                let (y0, y1, weight_y) = coords(axes[0], y, in_h);
-                for x in 0..axes[1].out_size {
-                    let (x0, x1, weight_x) = coords(axes[1], x, in_w);
-                    let row = |y| {
-                        let row = &data[(image * in_h + y) * in_w..];
-                        row[x0] * (1. - weight_x) + row[x1] * weight_x
+        let coeff = -0.6;
+        let cubic = |axis: ResizeAxis, i: usize, in_size: usize| {
+            let coord = i as f32 * axis.scale + axis.offset;
+            let start = coord.floor() as i32;
+            (start - 1..=start + 2)
+                .map(|pos| {
+                    let dist = (coord - pos as f32).abs();
+                    let weight = if dist <= 1. {
+                        (coeff + 2.) * dist.powi(3) - (coeff + 3.) * dist.powi(2) + 1.
+                    } else {
+                        coeff * (dist.powi(3) - 5. * dist.powi(2) + 8. * dist - 4.)
                     };
-                    expected.push(row(y0) * (1. - weight_y) + row(y1) * weight_y);
+                    (pos.clamp(0, in_size as i32 - 1) as usize, weight)
+                })
+                .collect()
+        };
+        type Samples<'a> = &'a dyn Fn(ResizeAxis, usize, usize) -> Vec<(usize, f32)>;
+        let modes: [(Interpolation, Samples); 2] = [
+            (Interpolation::Linear, &linear),
+            (Interpolation::Cubic { coeff }, &cubic),
+        ];
+        for (interpolation, samples) in modes {
+            let result = eval(device, |enc| enc.resize(&x, axes, interpolation)).unwrap();
+            let mut expected = Vec::new();
+            for image in 0..batch * channels {
+                let image = image % channels * batch + image / channels;
+                for y in 0..axes[0].out_size {
+                    for x in 0..axes[1].out_size {
+                        let mut sum = 0.;
+                        for (in_y, weight_y) in samples(axes[0], y, in_h) {
+                            for (in_x, weight_x) in samples(axes[1], x, in_w) {
+                                let value = data[(image * in_h + in_y) * in_w + in_x];
+                                sum += value * weight_y * weight_x;
+                            }
+                        }
+                        expected.push(sum);
+                    }
                 }
             }
+            let name = format!("{in_h}x{in_w} {axes:?} {interpolation:?}");
+            check_values(&name, &result, &expected);
         }
-        check_values(&format!("{in_h}x{in_w} {axes:?}"), &result, &expected);
     }
 
     let x = device.tensor(&[1f32; 4], &[1, 1, 2, 2]).unwrap();
@@ -2936,7 +2962,7 @@ fn test_resize_linear() {
         (&x, [valid, axis(2, 1., f32::INFINITY)]),
         (&empty, [valid, valid]),
     ] {
-        let result = eval(device, |enc| enc.resize_linear(x, axes));
+        let result = eval(device, |enc| enc.resize(x, axes, Interpolation::Linear));
         assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
     }
 }

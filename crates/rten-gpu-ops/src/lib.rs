@@ -28,5 +28,5 @@ mod winograd;
 
 pub use elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
 pub use op_encoder::OpEncoder;
-pub use ops::{PoolOp, ReduceOp, ResizeAxis, Window};
+pub use ops::{Interpolation, PoolOp, ReduceOp, ResizeAxis, Window};
 pub use recurrent::{Direction, RecurrentInputs};

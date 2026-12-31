@@ -8,7 +8,7 @@ use crate::kernels::{
     ArgMax, BatchNorm, BatchNormInputs, BatchNormParams, BinaryInputs, Col2Im, Col2ImInputs,
     Compare, Convert, ElementwiseParams, Fill, FillParams, Gather, GatherInputs, GatherParams,
     GridSample, GridSampleInputs, GridSampleParams, LayerNorm, LayerNormInputs, LayerNormParams,
-    Logical, LpNorm, Pool, Reduce, ReduceParams, ResizeLinear, ResizeParams, Select, SelectInputs,
+    Logical, LpNorm, Pool, Reduce, ReduceParams, Resize, ResizeParams, Select, SelectInputs,
     SelectParams, Softmax, SoftmaxInputs, SoftmaxParams, Unary, UnaryInputs,
 };
 use crate::matmul::Bias;
@@ -99,12 +99,22 @@ pub(crate) const DEPTHWISE_MAX_TILED_KERNEL: usize = 7;
 /// How one dimension of an input is resized.
 ///
 /// Element `i` of the output is sampled from coordinate `i * scale + offset` of the
-/// input, after clamping it to the range of valid coordinates.
+/// input. The elements at the edges of the input are used for coordinates outside it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ResizeAxis {
     pub out_size: usize,
     pub scale: f32,
     pub offset: f32,
+}
+
+/// How [`OpEncoder::resize`] computes values between elements of the input.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Interpolation {
+    Linear,
+    Cubic {
+        /// Coefficient which controls the shape of the curve. This is usually -0.75 or -0.5.
+        coeff: f32,
+    },
 }
 
 impl WindowParams {
@@ -1366,11 +1376,15 @@ impl OpEncoder<'_> {
         Ok(out)
     }
 
-    /// Resize the last two dimensions of an `[N, C, H, W]` input using bilinear
-    /// interpolation.
+    /// Resize the last two dimensions of an `[N, C, H, W]` input.
     ///
     /// `axes` describes how to resize the height and width.
-    pub fn resize_linear(&mut self, a: &Tensor, axes: [ResizeAxis; 2]) -> Result<Tensor, GpuError> {
+    pub fn resize(
+        &mut self,
+        a: &Tensor,
+        axes: [ResizeAxis; 2],
+        interpolation: Interpolation,
+    ) -> Result<Tensor, GpuError> {
         let &[batch, channels, in_h, in_w] = a.shape() else {
             return Err(GpuError::InvalidArgument("resize input is not 4D"));
         };
@@ -1394,9 +1408,16 @@ impl OpEncoder<'_> {
             scale_x: x.scale,
             offset_y: y.offset,
             offset_x: x.offset,
+            cubic_coeff: match interpolation {
+                Interpolation::Linear => 0.,
+                Interpolation::Cubic { coeff } => coeff,
+            },
+        };
+        let op = Resize {
+            cubic: matches!(interpolation, Interpolation::Cubic { .. }),
         };
         let grid = Grid::Elements([x.out_size, y.out_size, batch * channels]);
-        self.dispatch(&ResizeLinear, UnaryInputs { a: &a }, &out, &params, grid)?;
+        self.dispatch(&op, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }
 }

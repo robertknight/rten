@@ -20,7 +20,7 @@ pub(crate) use elementwise::{
 };
 pub(crate) use images::{
     Col2Im, Col2ImInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams, GridSample,
-    GridSampleInputs, GridSampleParams, Im2Col, Pool, ResizeLinear, ResizeParams,
+    GridSampleInputs, GridSampleParams, Im2Col, Pool, Resize, ResizeParams,
 };
 pub(crate) use matmul::{
     AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,

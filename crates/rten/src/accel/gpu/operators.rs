@@ -10,8 +10,8 @@ use std::borrow::Cow;
 
 use rten_gpu::{DataType as GpuDataType, Element as GpuElement, GpuError, Tensor as GpuTensor};
 use rten_gpu_ops::{
-    BinaryOp, CompareOp, Direction, LogicalOp, OpEncoder, PoolOp, RecurrentInputs, ReduceOp,
-    ResizeAxis, UnaryOp, Window,
+    BinaryOp, CompareOp, Direction, Interpolation, LogicalOp, OpEncoder, PoolOp, RecurrentInputs,
+    ReduceOp, ResizeAxis, UnaryOp, Window,
 };
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
@@ -1583,9 +1583,6 @@ enum ResizeTarget {
 }
 
 fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
-    if matches!(op.mode, ops::ResizeMode::Cubic { .. }) {
-        return unsupported("cubic resize");
-    }
     let x = node.float(0)?;
     let target = match node.constant_floats(2) {
         Some(scales) if !scales.is_empty() => ResizeTarget::Scales(scales.to_vec()),
@@ -1605,11 +1602,16 @@ fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
                 calc_output_size(x.shape(), ops::ResizeTarget::Sizes(sizes))?
             }
         };
-        if matches!(mode, ops::ResizeMode::Linear) {
+        let interpolation = match mode {
+            ops::ResizeMode::Nearest => None,
+            ops::ResizeMode::Linear => Some(Interpolation::Linear),
+            ops::ResizeMode::Cubic { coeff_a } => Some(Interpolation::Cubic { coeff: coeff_a }),
+        };
+        if let Some(interpolation) = interpolation {
             let (&[batch, channels, ..], &[out_batch, out_channels, _, _]) =
                 (x.shape(), geometry.sizes.as_slice())
             else {
-                return unsupported("linear resize is only supported for 4D inputs");
+                return unsupported("linear and cubic resizes are only supported for 4D inputs");
             };
             if [batch, channels] != [out_batch, out_channels] {
                 return unsupported("only the last two dimensions can be resized");
@@ -1628,7 +1630,7 @@ fn resize(op: &ops::Resize, node: &mut OpBuilder) -> Result<EncodeFn> {
                     offset,
                 }
             });
-            return Ok(encoder.resize_linear(x, axes)?);
+            return Ok(encoder.resize(x, axes, interpolation)?);
         }
 
         let mut result = x.clone();

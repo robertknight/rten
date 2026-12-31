@@ -665,30 +665,47 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
-    for (name, coord_mode, sizes) in [
+    let linear = ops::ResizeMode::Linear;
+    for (name, mode, coord_mode, sizes) in [
         (
             "Linear resize",
+            linear,
             ops::CoordTransformMode::HalfPixel,
             [1, 2, 7, 11],
         ),
         (
             "Linear resize, PyTorch half pixel",
+            linear,
             ops::CoordTransformMode::PytorchHalfPixel,
             [1, 2, 1, 11],
         ),
         (
             "Linear resize, asymmetric",
+            linear,
             ops::CoordTransformMode::Asymmetric,
             [1, 2, 7, 2],
         ),
         (
             "Linear resize, align corners",
+            linear,
             ops::CoordTransformMode::AlignCorners,
             [1, 2, 1, 11],
         ),
+        (
+            "Cubic resize",
+            ops::ResizeMode::Cubic { coeff_a: -0.75 },
+            ops::CoordTransformMode::HalfPixel,
+            [1, 2, 7, 11],
+        ),
+        (
+            "Cubic resize, align corners",
+            ops::ResizeMode::Cubic { coeff_a: -0.5 },
+            ops::CoordTransformMode::AlignCorners,
+            [1, 2, 7, 2],
+        ),
     ] {
         let resize = ops::Resize {
-            mode: ops::ResizeMode::Linear,
+            mode,
             coord_mode,
             nearest_mode: ops::NearestMode::default(),
         };

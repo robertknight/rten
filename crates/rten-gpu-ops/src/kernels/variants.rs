@@ -10,7 +10,7 @@ use super::matmul::AttentionTile;
 use super::{
     ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
     Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
-    LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, ResizeLinear,
+    LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, Resize,
     ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul, TileSize,
     TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput,
     WinogradOutput, WinogradWeights, all_flags,
@@ -94,7 +94,7 @@ pub(crate) fn kernel_variants(
         [false, true].map(|has_bias| Col2Im { has_bias }),
     );
     add(&mut kernels, PoolOp::ALL.map(|op| Pool { op }));
-    add(&mut kernels, [ResizeLinear]);
+    add(&mut kernels, [false, true].map(|cubic| Resize { cubic }));
     add(&mut kernels, [GridSample]);
     let conv = DepthwiseConv {
         tiled_kernel: None,
