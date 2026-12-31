@@ -8,6 +8,7 @@ use crate::size::Size;
 /// The maximum number of threads in a workgroup.
 pub(crate) const MAX_THREADS: usize = 1024;
 
+/// Position of a [`Value`] in [`Kernel::values`].
 pub(crate) type ValueId = usize;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -29,6 +30,7 @@ impl Literal {
     }
 }
 
+/// An operator with one operand. Operands are floats unless specified otherwise.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum UnaryOp {
     Neg,
@@ -36,6 +38,8 @@ pub(crate) enum UnaryOp {
     Ceil,
     Exp,
     Floor,
+
+    /// Compute the natural logarithm.
     Log,
 
     /// Round to the nearest integer. Ties are rounded to an even one.
@@ -54,34 +58,47 @@ pub(crate) enum UnaryOp {
     ToInt,
 }
 
+/// An operator with two operands.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum BinaryOp {
     Add,
     Sub,
     Mul,
     Div,
+
+    /// Compute the remainder of dividing unsigned integers.
     Rem,
+
+    /// Compute the minimum of floats. The result is not specified if either is NaN.
     Min,
+
+    /// Compute the maximum of floats. The result is not specified if either is NaN.
     Max,
+
+    /// Compute the first float to the power of the second. The result is not specified if the first
+    /// is negative.
     Pow,
     Greater,
     Less,
     Equal,
+
+    /// Compute the logical "and" of booleans.
     And,
 }
 
+/// An operator which combines the values from each iteration of a loop.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ReduceOp {
-    /// Sum of floats.
+    /// Add floats.
     Sum,
 
-    /// Product of floats.
+    /// Multiply floats.
     Product,
 
-    /// Maximum of floats.
+    /// Compute the maximum of floats.
     Max,
 
-    /// Minimum of unsigned integers.
+    /// Compute the minimum of unsigned integers.
     Min,
 }
 
@@ -97,63 +114,91 @@ impl ReduceOp {
     }
 }
 
+/// An operation which computes a [`Value`].
+///
+/// Operands are given by their [`ValueId`]. Values are described below as they are for one element,
+/// although kernels can compute several elements at once using vectors.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
+    /// Create a constant.
     Literal(Literal),
+
+    /// Calculate a size or stride from constants and the kernel's `u32` parameters.
+    ///
     /// This is boxed because it is much larger than other operations.
     Size(Box<Size>),
+
+    /// Get the value of an `f32` parameter.
     FloatParam(Param<f32>),
 
-    /// The row that the workgroup processes.
+    /// Get the index of the row that the workgroup computes, in kernels which compute
+    /// [`Kind::Rows`].
     Row,
 
-    /// Position of the element in the workgroup's row.
+    /// Get the position of the current element in the workgroup's row.
     RowPosition,
 
-    /// The matrix that the workgroup computes part of.
+    /// Get the index in the batch of the matrix that the workgroup computes part of, in kernels
+    /// which compute [`Kind::Matrices`].
     Matrix,
 
-    /// Position of the element in a dimension of [`Kind::Grid`].
+    /// Get the position of the current element in a dimension of [`Kind::Grid`]. Dimension zero is
+    /// the innermost.
     Position(usize),
 
-    /// Position of the element in a dimension of a matrix.
+    /// Get the position of the current element in a dimension of a matrix. The matrix is the output,
+    /// or an operand of a matrix multiplication.
     AxisPosition(Axis),
 
-    /// Position in the loop with this index, whose extent is a range.
+    /// Get the integer that a loop over an [`Extent::Range`] is currently visiting, given the
+    /// loop's position in [`Kernel::loops`].
     RangeIndex(usize),
 
-    /// An element of the result of [`Matrices::matmul`].
+    /// Get the current element of the matrix that [`Matrices::matmul`] computes.
     Product,
 
-    /// An element of the result of [`Matrices::scores`].
+    /// Get the current element of the matrix that [`Matrices::scores`] computes.
     Scores,
+
+    /// Apply an operator to one value.
     Unary(UnaryOp, ValueId),
+
+    /// Apply an operator to two values, which have the same type.
     Binary(BinaryOp, ValueId, ValueId),
 
-    /// Compute `x * y + z` with a single rounding.
+    /// Compute `x * y + z` for floats, with a single rounding.
     MulAdd(ValueId, ValueId, ValueId),
+
+    /// Choose between two values of the same type, using a boolean.
     Select {
         condition: ValueId,
         if_true: ValueId,
         if_false: ValueId,
     },
 
-    /// Load elements of an input, given its position in [`Kernel::inputs`].
+    /// Load the current element of an input, given the input's position in [`Kernel::inputs`].
+    ///
+    /// The input's [`Access`] determines where this is in the buffer.
     Load(usize),
 
-    /// Load an element of an input, given its index in the buffer.
-    ///
-    /// `otherwise` contains a condition, and the value to use instead if it is false.
+    /// Load an element of an input from an index that the kernel computes.
     LoadAt {
+        /// Position of the input in [`Kernel::inputs`].
         input: usize,
+
+        /// Index of the element in the buffer.
         index: ValueId,
+
+        /// A condition, and the value to use instead of loading the element if it is false.
         otherwise: Option<(ValueId, ValueId)>,
     },
 
-    /// The result of the loop with this position in [`Kernel::loops`].
+    /// Run a loop which combines values from the workgroup's whole row into one, given the loop's
+    /// position in [`Kernel::loops`]. All threads in the workgroup get the same value.
     Reduce(usize),
 
-    /// The result of a loop over a range, which is different for each thread.
+    /// Run a loop over an [`Extent::Range`] which combines values into one, given the loop's
+    /// position in [`Kernel::loops`]. Each thread computes a separate value.
     ReduceRange(usize),
 }
 
