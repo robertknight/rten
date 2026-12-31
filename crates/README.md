@@ -9,7 +9,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | Crate | Description |
 | --- | --- |
 | [rten-base](rten-base/) | Common utilities shared by other RTen crates |
-| [rten-gpu](rten-gpu/) | Infrastructure for describing kernels and running them on GPUs |
+| [rten-gpu](rten-gpu/) | Runs kernels on GPUs, using a backend for each type of GPU |
 | [rten-gpu-kernel](rten-gpu-kernel/) | Portable library for writing GPU kernels |
 | [rten-gpu-ops](rten-gpu-ops/) | Machine learning operations for GPUs |
 | [rten-metal](rten-metal/) | Runs kernels on Apple GPUs using Metal |

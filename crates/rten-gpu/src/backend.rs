@@ -1,6 +1,20 @@
-//! Interfaces that are implemented by each backend, and utilities for implementing them.
+//! Interfaces that each backend implements, and utilities for implementing them.
 //!
-//! A backend implements [`Device`](crate::Device), [`Buffer`] and [`Commands`].
+//! A backend implements these traits:
+//!
+//! - [`Device`](crate::Device) is a connection to a GPU. It allocates buffers, and chooses the
+//!   [`KernelFormat`] of the kernels that it runs.
+//! - [`Buffer`] is memory that the GPU can access.
+//! - [`Commands`] records commands and submits them to the GPU. Its main method is
+//!   [`dispatch`](Commands::dispatch), which runs a kernel.
+//!
+//! Kernels are passed to a backend as a [`CachedKernel`], which can generate the code for each
+//! format. The backend compiles this code when the kernel is first used, and stores the result using
+//! its [`KernelId`].
+//!
+//! The other types help with parts that several backends have in common: copying data to the GPU
+//! ([`Staging`]), measuring the time spent on commands ([`Timer`]) and writing the code of kernels
+//! to files for debugging ([`dump_shader`]).
 
 use std::any::Any;
 use std::fmt::Debug;

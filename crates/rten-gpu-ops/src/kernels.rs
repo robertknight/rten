@@ -1,4 +1,8 @@
 //! Kernels for each operation.
+//!
+//! Each kernel is a [`KernelTemplate`](rten_gpu_kernel::KernelTemplate). They are grouped by how they
+//! compute the output: [`rows`] has the kernels where a group of threads computes each row, and in
+//! [`positions`] the output depends on the positions of elements.
 
 pub(crate) mod convert;
 pub(crate) mod elementwise;
