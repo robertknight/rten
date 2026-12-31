@@ -1035,7 +1035,18 @@ fn indexing_op_cases() -> Vec<Case> {
     };
     for axis in [0, 1] {
         let output = x.binary(ops::GatherElements { axis }, arg_max(axis));
+        let updates = output.unary(ops::Neg {});
         cases.add("GatherElements", &[output]);
+
+        let args = [arg_max(axis), updates];
+        let result = one(DataType::Float);
+        let op = ops::ScatterElements {
+            axis,
+            reduction: None,
+        };
+        cases.add("ScatterElements", &[x.apply(op, &args, &result)]);
+        let op = ops::Scatter { axis };
+        cases.add("Scatter", &[x.apply(op, &args, &result)]);
     }
 
     let indices =

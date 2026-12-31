@@ -22,8 +22,8 @@ inputs! {
         pub lengths: T,
     }
 
-    /// Inputs of [`ScatterNd`].
-    pub(crate) struct ScatterNdInputs<T> {
+    /// Inputs of [`ScatterElements`] and [`ScatterNd`].
+    pub(crate) struct ScatterInputs<T> {
         pub indices: T,
         pub updates: T,
     }
@@ -96,6 +96,21 @@ params! {
 
         /// Distance from the output's position to the first element to add.
         pub offset: u32,
+    }
+
+    /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
+    pub(crate) struct ScatterElementsParams {
+        /// Shape of the indices and updates.
+        pub shape: [u32; MAX_DIMS],
+        pub indices_strides: [u32; MAX_DIMS],
+        pub updates_strides: [u32; MAX_DIMS],
+
+        /// Strides of the output, which are zero for the indexed dimension.
+        pub out_strides: [u32; MAX_DIMS],
+
+        /// Size and stride of the output's indexed dimension.
+        pub axis_size: u32,
+        pub axis_stride: u32,
     }
 
     pub(crate) struct ScatterNdParams {
@@ -409,6 +424,40 @@ impl KernelTemplate for WindowSum {
     }
 }
 
+/// Replace elements of the output, whose positions in one dimension are given by a tensor. Other
+/// elements are not changed.
+///
+/// Negative positions are relative to the end of the dimension. Updates whose position is out of
+/// range are ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScatterElements;
+
+impl KernelTemplate for ScatterElements {
+    const NAME: &'static str = "scatter_elements";
+    type Inputs = ScatterInputs;
+    type Params = ScatterElementsParams;
+
+    fn record<'r>(
+        &self,
+        k: KernelBuilder<'r>,
+        inputs: Slots<Self::Inputs>,
+        p: Fields<Self::Params>,
+    ) -> Stored<'r> {
+        let r = k.recorder();
+        let grid = k.grid(p.shape);
+        let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
+        let updates: Input = grid.input(inputs.updates, p.updates_strides);
+        let strides = p.out_strides.map(Size::from);
+        let outer: Vec<_> = std::iter::zip(grid.coords(), strides).collect();
+        let size = p.axis_size;
+        let out = grid.indexed_output(&outer, &[[size.into(), p.axis_stride.into()]]);
+        out.store(|c| {
+            let position = resolve_index(r, indices.load(c), size);
+            (vec![position], updates.load(c))
+        })
+    }
+}
+
 /// Replace slices of the output, whose positions in the first dimensions are given by a tensor.
 /// Other elements are not changed.
 ///
@@ -422,7 +471,7 @@ pub(crate) struct ScatterNd {
 
 impl KernelTemplate for ScatterNd {
     const NAME: &'static str = "scatter_nd";
-    type Inputs = ScatterNdInputs;
+    type Inputs = ScatterInputs;
     type Params = ScatterNdParams;
 
     fn record<'r>(

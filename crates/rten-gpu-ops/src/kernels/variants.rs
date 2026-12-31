@@ -18,7 +18,7 @@ use super::matmul::{
 };
 use super::positions::{
     DiagonalPart, FillDiagonal, GatherElements, OneHot, Range, ReverseSequence, RotaryEmbedding,
-    ScatterNd, Triangle, WindowSum,
+    ScatterElements, ScatterNd, Triangle, WindowSum,
 };
 use super::recurrent::{GruStep, LstmStep};
 use super::rows::{ArgMax, LayerNorm, LpNorm, Reduce, Softmax};
@@ -79,6 +79,7 @@ pub(crate) fn kernel_variants(
     add(&mut kernels, [GatherElements]);
     add(&mut kernels, [OneHot]);
     add(&mut kernels, [ReverseSequence]);
+    add(&mut kernels, [ScatterElements]);
     add(
         &mut kernels,
         (1..=MAX_DIMS).map(|index_len| ScatterNd { index_len }),

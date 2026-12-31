@@ -81,6 +81,87 @@ fn test_gather_elements() {
 }
 
 #[test]
+fn test_scatter_elements() {
+    let device = device();
+    let shape = [4, 5, 6];
+    let data = values(120, 1);
+    let a = device.tensor(&data, &shape).unwrap();
+    // The indices are smaller than the input in the other dimensions.
+    let index_shape = [3, 4, 5];
+    let updates = values(60, 2);
+    let update_tensor = device.tensor(&updates, &index_shape).unwrap();
+    for dim in 0..3 {
+        let size = shape[dim] as i32;
+        // Some indices are negative or out of range.
+        let indices: Vec<i32> = (0..60)
+            .map(|i| {
+                let position = [i / 20, i / 5 % 4, i % 5];
+                let index = (position[dim] * 2 + position[(dim + 1) % 3]) % (size + 1);
+                if i % 2 == 0 { index } else { index - size - 1 }
+            })
+            .collect();
+        let index_tensor = device.tensor(&indices, &index_shape).unwrap();
+        let result = eval(device, |enc| {
+            enc.scatter_elements(&a, &index_tensor, &update_tensor, dim)
+        })
+        .unwrap();
+
+        // Several updates can have the same index, so the result can be any of them.
+        let mut expected: Vec<Vec<f32>> = vec![Vec::new(); data.len()];
+        for (i, (&index, &update)) in indices.iter().zip(&updates).enumerate() {
+            let index = if index < 0 { index + size } else { index };
+            if (0..size).contains(&index) {
+                let mut position = [i / 20, i / 5 % 4, i % 5];
+                position[dim] = index as usize;
+                expected[(position[0] * 5 + position[1]) * 6 + position[2]].push(update);
+            }
+        }
+        for (i, (value, updates)) in result.iter().zip(&expected).enumerate() {
+            let is_expected = if updates.is_empty() {
+                *value == data[i]
+            } else {
+                updates.contains(value)
+            };
+            assert!(is_expected, "dimension {dim} index {i}: {value}");
+        }
+    }
+
+    // Inputs which are not contiguous.
+    let a = device.tensor(&[1f32, 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
+    let a = a.permute(&[1, 0]).unwrap();
+    let indices = device.tensor(&[1, 0, 0, 1], &[2, 2]).unwrap();
+    let indices = indices.permute(&[1, 0]).unwrap();
+    let updates = device.tensor(&[10f32, 20., 30., 40.], &[2, 2]).unwrap();
+    let updates = updates.permute(&[1, 0]).unwrap();
+    let result = eval(device, |enc| {
+        enc.scatter_elements(&a, &indices, &updates, 1)
+    })
+    .unwrap();
+    assert_eq!(result, [30., 10., 20., 40., 3., 6.]);
+
+    // There are no updates.
+    let [no_indices, no_updates] = [&indices, &updates].map(|x| x.slice(0, 0, 0).unwrap());
+    let result = eval(device, |enc| {
+        enc.scatter_elements(&a, &no_indices, &no_updates, 1)
+    })
+    .unwrap();
+    assert_eq!(result, [1., 4., 2., 5., 3., 6.]);
+
+    // The indices are larger than the input, the dimension is invalid, or the shapes of the indices
+    // and updates are different.
+    for (a, updates, dim) in [
+        (&a.slice(0, 0, 1).unwrap(), &updates, 1),
+        (&a, &updates, 2),
+        (&a, &no_updates, 1),
+    ] {
+        let result = eval(device, |enc| {
+            enc.scatter_elements(a, &indices, updates, dim)
+        });
+        assert!(matches!(result, Err(GpuError::InvalidArgument(_))));
+    }
+}
+
+#[test]
 fn test_scatter_nd() {
     let device = device();
     let shape = [3, 4, 5];

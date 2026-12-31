@@ -5,7 +5,8 @@ use rten_gpu::{GpuError, Grid, Tensor};
 use crate::kernels::elementwise::{Gather, GatherInputs, GatherParams};
 use crate::kernels::positions::{
     GatherElements, GatherElementsParams, ReverseSequence, ReverseSequenceInputs,
-    ReverseSequenceParams, ScatterNd, ScatterNdInputs, ScatterNdParams,
+    ReverseSequenceParams, ScatterElements, ScatterElementsParams, ScatterInputs, ScatterNd,
+    ScatterNdParams,
 };
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
@@ -109,6 +110,60 @@ impl OpEncoder<'_> {
         Ok(out)
     }
 
+    /// Copy a tensor, and replace an element for each index. This is at the same position as the
+    /// index in all dimensions except `dim`.
+    ///
+    /// `updates` contains the new elements, and has the same shape as `indices`. This can be smaller
+    /// than the shape of `a`.
+    ///
+    /// Negative indices are relative to the end of the dimension. Updates whose index is out of
+    /// range are ignored. If several updates are for the same element, the result is an unspecified
+    /// one of them.
+    pub fn scatter_elements(
+        &mut self,
+        a: &Tensor,
+        indices: &Tensor,
+        updates: &Tensor,
+        dim: usize,
+    ) -> Result<Tensor, GpuError> {
+        let shape = indices.shape();
+        let is_valid = dim < a.ndim()
+            && shape.len() == a.ndim()
+            && updates.shape() == shape
+            && (0..a.ndim()).all(|i| i == dim || shape[i] <= a.shape()[i]);
+        if !is_valid {
+            return Err(GpuError::InvalidArgument("invalid scatter_elements inputs"));
+        }
+
+        let out = self.unary(UnaryOp::Identity, a)?;
+        if out.is_empty() || updates.is_empty() {
+            return Ok(out);
+        }
+        let mut outer_strides = out.strides().to_vec();
+        outer_strides[dim] = 0;
+        let (shape, [indices_strides, updates_strides, out_strides]) = merge_dims(
+            shape,
+            [indices.strides(), updates.strides(), &outer_strides],
+        )?;
+        let params = ScatterElementsParams {
+            shape,
+            indices_strides,
+            updates_strides,
+            out_strides,
+            axis_size: to_u32(a.shape()[dim])?,
+            axis_stride: to_u32(out.strides()[dim])?,
+        };
+        let grid = elementwise_grid(&shape);
+        self.dispatch(
+            &ScatterElements,
+            ScatterInputs { indices, updates },
+            &out,
+            &params,
+            grid,
+        )?;
+        Ok(out)
+    }
+
     /// Copy a tensor, and replace slices of it.
     ///
     /// The last dimension of `indices` contains positions in the first dimensions of `a`. The
@@ -157,7 +212,7 @@ impl OpEncoder<'_> {
         let grid = Grid::Elements([slice_len, outer_shape.iter().product(), 1]);
         self.dispatch(
             &ScatterNd { index_len },
-            ScatterNdInputs {
+            ScatterInputs {
                 indices: &indices,
                 updates: &updates,
             },

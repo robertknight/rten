@@ -546,6 +546,13 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         Reshape(op) => reshape(op, node),
         Resize(op) => resize(op, node),
         ReverseSequence(op) => reverse_sequence(op, node),
+        Scatter(op) => scatter_elements(op.axis, node),
+        ScatterElements(op) => {
+            if op.reduction.is_some() {
+                return unsupported("reduction is not supported");
+            }
+            scatter_elements(op.axis, node)
+        },
         ScatterND(op) => scatter_nd(op, node),
         Slice(_) => slice(node),
         Split(op) => split(op, node),
@@ -1504,6 +1511,17 @@ fn gather_nd(batch_dims: usize, node: &mut OpBuilder) -> Result<EncodeFn> {
         }
         let x = encoder.reshape(x, &[&[entries], entry_shape].concat())?;
         Ok(encoder.gather(&x, 0, &resolved, out_shape)?)
+    }))
+}
+
+fn scatter_elements(axis: isize, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    let indices = node.tensor(1, DataType::Int32)?;
+    let updates = node.float(2)?;
+    Ok(one_output(move |inputs, encoder| {
+        let [x, indices, updates] = [x, indices, updates].map(|input| inputs.tensor(input));
+        let axis = ops::resolve_axis(x.ndim(), axis)?;
+        Ok(encoder.scatter_elements(x, indices, updates, axis)?)
     }))
 }
 
