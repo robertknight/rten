@@ -22,7 +22,7 @@ impl<T> Clone for Input<'_, T> {
 }
 
 impl<'r, T> Input<'r, T> {
-    /// Load the elements for part of the workgroup's row or grid.
+    /// Load the elements for part of the workgroup's row, grid or matrix.
     pub fn load(&self, chunk: Chunk) -> Varying<'r, T> {
         assert_eq!(
             self.recorder.input_extent(self.index),
@@ -33,7 +33,7 @@ impl<'r, T> Input<'r, T> {
     }
 }
 
-/// An output with the same shape as the workgroup's row or grid.
+/// An output with the same shape as the workgroup's row, grid or matrix.
 pub struct Output<'r, T = f32> {
     pub(crate) recorder: &'r Recorder,
     pub(crate) element: PhantomData<T>,

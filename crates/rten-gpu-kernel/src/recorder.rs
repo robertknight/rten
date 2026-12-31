@@ -67,7 +67,7 @@ pub(crate) fn record_kernel(
     record(&recorder);
     let mut param_names = Vec::new();
     params.add_names("params", &mut param_names);
-    // `f` can only return a value after setting the kind and output.
+    // Templates can only return `Stored` after setting the kind and output.
     let kind = recorder.kind.into_inner().expect("kernel has no kind");
     let output = recorder.output.into_inner().expect("kernel has no output");
     let (input_slots, inputs) = recorder.inputs.into_inner().into_iter().unzip();
@@ -373,9 +373,18 @@ impl Recorder {
 
     /// Record a loop which can be inside another one. `body` is called with the loop's ID.
     fn record_nested(&self, extent: Extent, body: impl FnOnce(LoopId) -> LoopBody) -> LoopId {
-        let id = self.start_loop(extent);
+        let parent = self.current_loop.get();
+        let id = LoopId(self.loops.borrow().len());
+        self.loops.borrow_mut().push(Loop {
+            parent,
+            extent,
+            // This is replaced after recording the body.
+            body: LoopBody::Store(Vec::new()),
+        });
+        self.current_loop.set(Some(id));
         let body = body(id);
-        self.finish_loop(body);
+        self.loops.borrow_mut()[id.0].body = body;
+        self.current_loop.set(parent);
         id
     }
 
@@ -387,28 +396,6 @@ impl Recorder {
             self.current_loop.get().is_none(),
             "loops and reductions can't be used inside loops"
         );
-    }
-
-    /// Start recording the body of a loop, and return its ID.
-    fn start_loop(&self, extent: Extent) -> LoopId {
-        let parent = self.current_loop.get();
-        let id = LoopId(self.loops.borrow().len());
-        self.loops.borrow_mut().push(Loop {
-            parent,
-            extent,
-            // This is replaced after recording the body.
-            body: LoopBody::Store(Vec::new()),
-        });
-        self.current_loop.set(Some(id));
-        id
-    }
-
-    /// Set the body of the innermost loop which is being recorded, and continue with its parent.
-    fn finish_loop(&self, body: LoopBody) {
-        let id = self.current_loop.get().expect("should be in a loop");
-        let current = &mut self.loops.borrow_mut()[id.0];
-        current.body = body;
-        self.current_loop.set(current.parent);
     }
 
     /// Return the elements that chunks of an input contain, or `None` if it isn't loaded in chunks.

@@ -3,10 +3,10 @@
 //! The position of an element in each dimension is in the variable given by [`axis_name`], and
 //! the start of the current tile or step is in the variable `first_{name}`.
 
-use super::{Language, Writer, buffer_name, write_unary};
+use super::{Language, Writer, buffer_name, type_name, write_unary};
 use crate::ir::{
     Access, Axis, BLOCK, Kind, LoopBody, LoopId, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
-    UnaryOp, Value, ValueId, ValueType,
+    UnaryOp, Value, ValueId,
 };
 use crate::kernel::Kernel;
 
@@ -215,34 +215,30 @@ impl Writer<'_> {
                 &format!("{size} < {tile_size}u ? 0u : min(start_{dim}, {size} - {tile_size}u)"),
             );
         }
-        if let MatrixLayout::Threads {
-            thread_tile: [rows, cols],
-            ..
-        } = self.layout()
-        {
-            let threads_per_row = threads_per_row(self.layout());
-            self.declare(
-                "thread_row",
-                &format!("thread_index / {threads_per_row}u * {rows}u"),
-            );
-            self.declare(
-                "thread_col",
-                &format!("thread_index % {threads_per_row}u * {cols}u"),
-            );
-        }
-        let Some(matmul) = self.kernel.used_matmul() else {
-            if let MatrixLayout::SplitDepth { thread_cols, .. } = self.layout() {
-                self.write_split_threads(false, thread_cols);
-            }
-            return Ok(());
-        };
+        let matmul = self.kernel.used_matmul();
         match self.layout() {
             MatrixLayout::Threads { thread_tile, .. } => {
-                self.write_shared_matmul(matmul, thread_tile)
+                let [rows, cols] = thread_tile;
+                let threads_per_row = threads_per_row(self.layout());
+                self.declare(
+                    "thread_row",
+                    &format!("thread_index / {threads_per_row}u * {rows}u"),
+                );
+                self.declare(
+                    "thread_col",
+                    &format!("thread_index % {threads_per_row}u * {cols}u"),
+                );
+                match matmul {
+                    Some(matmul) => self.write_shared_matmul(matmul, thread_tile),
+                    None => Ok(()),
+                }
             }
             MatrixLayout::Blocks {
                 blocks, subgroups, ..
             } => {
+                let Some(matmul) = matmul else {
+                    return Ok(());
+                };
                 if self.language != Language::Metal {
                     return Err(format!(
                         "matrix blocks are not supported in {:?}",
@@ -256,8 +252,19 @@ impl Writer<'_> {
                 }
             }
             MatrixLayout::SplitDepth {
-                thread_cols, parts, ..
-            } => self.write_split_matmul(matmul, thread_cols, parts),
+                cols,
+                thread_cols,
+                parts,
+            } => {
+                let sizes = [cols, thread_cols, parts];
+                match matmul {
+                    Some(matmul) => self.write_split_matmul(matmul, sizes),
+                    None => {
+                        self.write_split_threads(false, sizes);
+                        Ok(())
+                    }
+                }
+            }
         }
     }
 
@@ -682,12 +689,7 @@ impl Writer<'_> {
 
         let thread_len = Self::line_len(n_blocks);
         for id in &stored {
-            let ty = match kernel.value_type(*id) {
-                ValueType::F32 => "float",
-                ValueType::I32 => "int",
-                ValueType::U32 => "uint",
-                ValueType::Bool => "bool",
-            };
+            let ty = type_name(kernel.value_type(*id));
             self.line(&format!("{ty} line{}[{thread_len}];", id.0));
         }
         self.open_unrolled("j", thread_len);
@@ -1154,10 +1156,11 @@ impl Writer<'_> {
     }
 
     /// Declare the columns and part of the depth that a thread computes, if the depth is split.
-    fn write_split_threads(&mut self, columns_contiguous: bool, thread_cols: usize) {
-        let MatrixLayout::SplitDepth { cols, parts, .. } = self.layout() else {
-            unreachable!("depth is not split");
-        };
+    ///
+    /// `sizes` contains the number of columns in each tile, the number that each thread computes,
+    /// and the number of parts.
+    fn write_split_threads(&mut self, columns_contiguous: bool, sizes: [usize; 3]) {
+        let [tile_cols, thread_cols, parts] = sizes;
         // Threads which are next to each other load contiguous elements if possible.
         let (part, col) = if columns_contiguous {
             (
@@ -1165,7 +1168,7 @@ impl Writer<'_> {
                 format!("thread_index / {parts}u"),
             )
         } else {
-            let threads_per_row = cols / thread_cols;
+            let threads_per_row = tile_cols / thread_cols;
             (
                 format!("thread_index / {threads_per_row}u"),
                 format!("thread_index % {threads_per_row}u"),
@@ -1176,19 +1179,14 @@ impl Writer<'_> {
     }
 
     /// Write a matrix multiplication where each thread computes part of the sum for some of the
-    /// columns in a row.
-    fn write_split_matmul(
-        &mut self,
-        matmul: &MatMul,
-        thread_cols: usize,
-        parts: usize,
-    ) -> Result<(), String> {
+    /// columns in a row. `sizes` is described by [`write_split_threads`](Self::write_split_threads).
+    fn write_split_matmul(&mut self, matmul: &MatMul, sizes: [usize; 3]) -> Result<(), String> {
         /// Number of contiguous elements that each thread loads, if columns are contiguous.
         const DEPTH_VEC: usize = 4;
 
-        let [_, tile_cols] = self.layout().tile();
+        let [tile_cols, thread_cols, parts] = sizes;
         let columns_contiguous = self.kernel.contiguous_dim(matmul.right) == Some(0);
-        self.write_split_threads(columns_contiguous, thread_cols);
+        self.write_split_threads(columns_contiguous, sizes);
         self.line(&format!("float product[{thread_cols}];"));
         self.open_unrolled("c", thread_cols);
         self.line("product[c] = 0.0f;");

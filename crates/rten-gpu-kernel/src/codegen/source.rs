@@ -47,7 +47,7 @@ pub(crate) fn write_kernel(kernel: &Kernel, language: Language) -> Result<String
     for op in &reductions {
         let array = format!(
             "{} {}[{MAX_SUBGROUPS}];",
-            reduce_type(*op),
+            type_name(op.identity().value_type()),
             partial_name(*op)
         );
         if !partial_arrays.contains(&array) {
@@ -159,11 +159,13 @@ fn reduce_name(op: ReduceOp) -> &'static str {
     }
 }
 
-/// Return the type of values in a reduction.
-fn reduce_type(op: ReduceOp) -> &'static str {
-    match op {
-        ReduceOp::Sum | ReduceOp::Product | ReduceOp::Max => "float",
-        ReduceOp::Min => "uint",
+/// Return the name of a type.
+fn type_name(ty: ValueType) -> &'static str {
+    match ty {
+        ValueType::F32 => "float",
+        ValueType::I32 => "int",
+        ValueType::U32 => "uint",
+        ValueType::Bool => "bool",
     }
 }
 
@@ -189,7 +191,8 @@ fn write_combine(op: ReduceOp, x: &str, y: &str, language: Language) -> String {
 /// Return a function which combines a value from each thread in a workgroup.
 fn reduce_function(op: ReduceOp, language: Language) -> String {
     let name = reduce_name(op);
-    let (ty, partial) = (reduce_type(op), partial_name(op));
+    let ty = type_name(op.identity().value_type());
+    let partial = partial_name(op);
     let identity = write_literal(op.identity()).unwrap();
     let combined = write_combine(op, "result", &format!("{partial}[i]"), language);
     let combined = strip_parens(&combined);
@@ -292,30 +295,25 @@ fn write_unary(op: UnaryOp, x: &str, language: Language) -> String {
 
 fn write_binary(op: BinaryOp, x: &str, y: &str, language: Language) -> String {
     let is_cuda = language == Language::Cuda;
-    let function = match op {
-        BinaryOp::Min if is_cuda => "fminf",
-        BinaryOp::Min => "min",
-        BinaryOp::Max if is_cuda => "fmaxf",
-        BinaryOp::Max => "max",
-        BinaryOp::Pow if is_cuda => "powf",
-        BinaryOp::Pow => "pow",
-        _ => {
-            let symbol = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Rem => "%",
-                BinaryOp::Greater => ">",
-                BinaryOp::Less => "<",
-                BinaryOp::Equal => "==",
-                BinaryOp::And => "&&",
-                BinaryOp::Min | BinaryOp::Max | BinaryOp::Pow => unreachable!(),
-            };
-            return format!("({x} {symbol} {y})");
-        }
-    };
-    format!("{function}({}, {})", strip_parens(x), strip_parens(y))
+    let infix = |symbol: &str| format!("({x} {symbol} {y})");
+    let call = |function: &str| format!("{function}({}, {})", strip_parens(x), strip_parens(y));
+    match op {
+        BinaryOp::Add => infix("+"),
+        BinaryOp::Sub => infix("-"),
+        BinaryOp::Mul => infix("*"),
+        BinaryOp::Div => infix("/"),
+        BinaryOp::Rem => infix("%"),
+        BinaryOp::Greater => infix(">"),
+        BinaryOp::Less => infix("<"),
+        BinaryOp::Equal => infix("=="),
+        BinaryOp::And => infix("&&"),
+        BinaryOp::Min if is_cuda => call("fminf"),
+        BinaryOp::Min => call("min"),
+        BinaryOp::Max if is_cuda => call("fmaxf"),
+        BinaryOp::Max => call("max"),
+        BinaryOp::Pow if is_cuda => call("powf"),
+        BinaryOp::Pow => call("pow"),
+    }
 }
 
 /// Writes the statements of a kernel.
@@ -660,10 +658,7 @@ impl<'a> Writer<'a> {
                 let [index, condition, default] =
                     [index, condition, default].map(|id| strip_parens(operand(*id)));
                 let element = format!("{}[{index}]", buffer_name(input));
-                let ty = match input.element {
-                    ElementType::F32 => "float",
-                    ElementType::I32 => "int",
-                };
+                let ty = type_name(self.kernel.value_type(id));
                 let start = format!("= {default};");
                 let condition = format!("if ({condition})");
                 let variable = self.new_variable();
@@ -689,8 +684,9 @@ impl<'a> Writer<'a> {
             unreachable!("loop is not a reduction");
         };
         let result = self.new_variable();
+        let ty = type_name(op.identity().value_type());
         let initial = write_literal(op.identity())?;
-        self.line(&format!("{} {result} = {initial};", reduce_type(op)));
+        self.line(&format!("{ty} {result} = {initial};"));
         self.start_loop(loop_id)?;
         let combined = write_combine(op, &result, &self.expressions[&id], self.language);
         self.line(&format!("{result} = {};", strip_parens(&combined)));

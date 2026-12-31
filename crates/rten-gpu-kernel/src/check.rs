@@ -50,6 +50,16 @@ pub(crate) fn get_size(params: &LaunchParams, size: Size) -> Result<u32, String>
     })
 }
 
+/// Return the values of pairs of sizes and strides.
+fn get_dims(params: &LaunchParams, dims: &[[Param<u32>; 2]]) -> Result<Vec<(u64, u64)>, String> {
+    dims.iter()
+        .map(|dim| {
+            let [size, stride] = dim.map(|x| get_param(params, x));
+            Ok((u64::from(size?), u64::from(stride?)))
+        })
+        .collect()
+}
+
 /// Implements [`Kernel::check_launch`].
 pub(crate) fn check_launch(
     kernel: &Kernel,
@@ -239,10 +249,7 @@ impl Kernel {
                 .collect(),
             Access::Indexed { outer, batch, dims } => {
                 let mut result = outer_dims(outer)?;
-                for dim in batch {
-                    let [size, stride] = dim.map(|x| get_param(params, x));
-                    result.push((u64::from(size?), u64::from(stride?)));
-                }
+                result.extend(get_dims(params, batch)?);
                 for dim in dims {
                     let [size, stride] = dim.map(|x| get_size(params, x));
                     result.push((u64::from(size?), u64::from(stride?)));
@@ -319,13 +326,6 @@ impl Kernel {
         access: &Access,
         n_rows: u32,
     ) -> Result<Option<u64>, String> {
-        let to_dims = |dims: &mut dyn Iterator<Item = (Param<u32>, Param<u32>)>| {
-            dims.map(|(size, stride)| {
-                let [size, stride] = [size, stride].map(|x| get_param(params, x));
-                Ok((u64::from(size?), u64::from(stride?)))
-            })
-            .collect::<Result<Vec<_>, String>>()
-        };
         match access {
             Access::Rows { row_len, .. } => {
                 Ok(u64::from(get_param(params, *row_len)?).checked_mul(u64::from(n_rows)))
@@ -351,7 +351,7 @@ impl Kernel {
                         return Ok(Some(0));
                     }
                 }
-                let mut dims = to_dims(&mut batch.iter().map(|[size, stride]| (*size, *stride)))?;
+                let mut dims = get_dims(params, batch)?;
                 for (size, stride) in sizes.into_iter().zip(strides) {
                     let size = get_param(params, size)?;
                     dims.push((u64::from(size), u64::from(get_stride(params, *stride)?)));
@@ -370,8 +370,9 @@ impl Kernel {
                 outer,
                 ..
             } => {
-                let outer = outer.iter().map(|[size, stride]| (*size, *stride));
-                strided_len(&to_dims(&mut outer.chain([(*row_len, *stride)]))?)
+                let mut dims = get_dims(params, outer)?;
+                dims.extend(get_dims(params, &[[*row_len, *stride]])?);
+                strided_len(&dims)
             }
             Access::Grid { .. } | Access::Indexed { .. } | Access::Block { .. } => {
                 strided_len(&self.strided_dims(params, access)?)

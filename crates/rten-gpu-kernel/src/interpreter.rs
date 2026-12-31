@@ -224,7 +224,8 @@ struct Interpreter<'a> {
     product: Vec<f32>,
     scores: Vec<f32>,
 
-    /// Number of iterations of each loop, except for those which depend on other values.
+    /// Number of iterations of each loop, or zero for loops over ranges and operands, which don't
+    /// use this.
     loop_lens: Vec<u32>,
 
     /// Values which are computed by each iteration of a loop.
@@ -325,7 +326,7 @@ impl<'a> Interpreter<'a> {
             let id = self.row_values[index];
             self.values[id.0] = Some(match self.kernel.values[id.0].op {
                 Op::RowIndex | Op::MatrixIndex => Literal::U32(row),
-                Op::ReduceRow(loop_id) => self.run_loop(loop_id, output),
+                Op::ReduceRow(loop_id) => self.reduce_row(loop_id),
                 _ => self.eval(id, Position::default()),
             });
         }
@@ -337,9 +338,10 @@ impl<'a> Interpreter<'a> {
             self.product = self.multiply(matmul, [rows, self.depth, cols]);
         }
         // Reductions were computed above, so only loops which store values remain.
-        for loop_id in self.kernel.loop_ids() {
-            if let LoopBody::Store(_) = self.kernel.loops[loop_id.0].body {
-                self.run_loop(loop_id, output);
+        let kernel = self.kernel;
+        for loop_id in kernel.loop_ids() {
+            if let LoopBody::Store(stores) = &kernel.loops[loop_id.0].body {
+                self.run_store_loop(loop_id, stores, output);
             }
         }
         if let Some(id) = self.kernel.row_value {
@@ -347,56 +349,57 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Run a loop and return its result, which is not meaningful if it doesn't have one.
-    fn run_loop(&mut self, loop_id: LoopId, output: &mut OutputData) -> Literal {
-        let kernel = self.kernel;
-        let info = &kernel.loops[loop_id.0];
-        // The result of loops which aren't reductions is not used.
-        let op = match info.body {
-            LoopBody::Reduce(op, _) => op,
-            _ => ReduceOp::Sum,
+    /// Return the result of a reduction over a row.
+    fn reduce_row(&mut self, loop_id: LoopId) -> Literal {
+        let LoopBody::Reduce(op, id) = self.kernel.loops[loop_id.0].body else {
+            unreachable!("loop is not a reduction");
         };
         let mut results = vec![op.identity(); self.threads];
+        for index in 0..self.loop_lens[loop_id.0] {
+            let position = Position {
+                index,
+                ..Default::default()
+            };
+            self.eval_loop(loop_id, position);
+            let result = &mut results[index as usize % self.threads];
+            *result = op.combine(*result, self.values[id.0].unwrap());
+        }
+        (results.into_iter()).fold(op.identity(), |result, value| op.combine(result, value))
+    }
+
+    /// Run a loop whose body stores values in the output.
+    fn run_store_loop(&mut self, loop_id: LoopId, stores: &[StoreValue], output: &mut OutputData) {
+        let kernel = self.kernel;
         for i in 0..self.loop_lens[loop_id.0] {
             let mut position = Position {
                 index: i,
                 ..Default::default()
             };
-            if info.extent == Extent::MatrixTile {
+            if kernel.loops[loop_id.0].extent == Extent::MatrixTile {
                 let [_, cols] = self.matrix_size;
                 (position.row, position.col) = (i / cols, i % cols);
             }
             self.eval_loop(loop_id, position);
             let values = &self.values;
-            let result = &mut results[i as usize % self.threads];
-            match &info.body {
-                LoopBody::Reduce(op, id) => *result = op.combine(*result, values[id.0].unwrap()),
-                LoopBody::Store(stores) => {
-                    for StoreValue {
-                        index,
-                        condition,
-                        value,
-                    } in stores
-                    {
-                        if condition.is_some_and(|id| !bool_value(values, id)) {
-                            continue;
-                        }
-                        let index = match index {
-                            Some(index) => u32_value(values, *index) as usize,
-                            None => {
-                                let strides = &self.strides[kernel.inputs.len()];
-                                self.element_index(&kernel.output.access, strides, position)
-                            }
-                        };
-                        output.store(index, values[value.0].unwrap());
+            for StoreValue {
+                index,
+                condition,
+                value,
+            } in stores
+            {
+                if condition.is_some_and(|id| !bool_value(values, id)) {
+                    continue;
+                }
+                let index = match index {
+                    Some(index) => u32_value(values, *index) as usize,
+                    None => {
+                        let strides = &self.strides[kernel.inputs.len()];
+                        self.element_index(&kernel.output.access, strides, position)
                     }
-                }
-                LoopBody::Operand(_) | LoopBody::Softmax { .. } => {
-                    unreachable!("operands are computed when they are used")
-                }
+                };
+                output.store(index, values[value.0].unwrap());
             }
         }
-        (results.into_iter()).fold(op.identity(), |result, value| op.combine(result, value))
     }
 
     /// Compute the values of a loop for one element.

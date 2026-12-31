@@ -744,7 +744,8 @@ impl Kernel {
         }
     }
 
-    /// Return the dimension that is contiguous in the first buffer that an operand loads from.
+    /// Return the dimension that is contiguous in a buffer that an operand loads from, or `None` if
+    /// there isn't one. If there are several buffers like this, the first is used.
     pub(crate) fn contiguous_dim(&self, loop_id: LoopId) -> Option<usize> {
         self.values.iter().find_map(|value| match value.op {
             Op::Load(index) if value.parent == Some(loop_id) => match &self.inputs[index].access {
@@ -808,12 +809,8 @@ impl Kernel {
         for loop_id in self.loop_ids() {
             if let LoopBody::Store(stores) = &self.loops[loop_id.0].body {
                 for store in stores {
-                    let StoreValue {
-                        index: position,
-                        condition,
-                        value,
-                    } = *store;
-                    for id in [position, condition, Some(value)].into_iter().flatten() {
+                    let ids = [store.index, store.condition, Some(store.value)];
+                    for id in ids.into_iter().flatten() {
                         uses[id.0].push(Some(loop_id));
                     }
                 }
