@@ -201,8 +201,9 @@ impl ReduceOp {
 
 /// Runs a kernel with specific arguments.
 ///
-/// Everything that depends on parameters is evaluated when this is created, so that running the
-/// kernel can't fail.
+/// Sizes and parameters are evaluated when this is created, so errors in them are reported before
+/// running the kernel. The launch must have been checked by [`Kernel::check_launch`]. Running the
+/// kernel panics if the kernel is invalid, which would be a bug in the recorder.
 struct Interpreter<'a> {
     kernel: &'a Kernel,
     inputs: Vec<InputData<'a>>,
@@ -264,7 +265,9 @@ impl<'a> Interpreter<'a> {
         let loop_lens = (kernel.loops.iter())
             .map(|info| match info.extent {
                 Extent::Row(row_len) => get_param(params, row_len),
-                Extent::Grid => Ok(grid.iter().product()),
+                Extent::Grid => (grid.iter())
+                    .try_fold(1u32, |len, size| len.checked_mul(*size))
+                    .ok_or_else(|| "grid is too large".to_string()),
                 Extent::MatrixTile => Ok(matrix_size.into_iter().product()),
                 Extent::Range(_) | Extent::Operand(..) => Ok(0),
             })
@@ -277,7 +280,13 @@ impl<'a> Interpreter<'a> {
         let mut values: Values = vec![None; kernel.values.len()];
         let mut loop_values = vec![Vec::new(); kernel.loops.len()];
         let mut row_values = Vec::new();
+        let uses = kernel.find_uses();
         for id in kernel.value_ids() {
+            // Skip unused values, because launches aren't checked for errors in them, such as
+            // divisors which are zero.
+            if uses[id.0].is_empty() {
+                continue;
+            }
             let value = &kernel.values[id.0];
             match value.op {
                 Op::Literal(literal) => values[id.0] = Some(literal),
@@ -660,12 +669,19 @@ fn u32_value(values: &Values, id: ValueId) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Buffers, InputData, OutputData};
+    use crate::args::Params;
     use crate::backend::LaunchGrid;
-    use crate::{Kernel, Size, inputs};
+    use crate::{Kernel, Size, inputs, params};
 
     inputs! {
         struct TestInputs<T> {
             a: T,
+        }
+    }
+
+    params! {
+        struct TestParams {
+            divisor: u32,
         }
     }
 
@@ -690,5 +706,44 @@ mod tests {
 
         let err = run(OutputData::F32(&mut [0.; 3])).unwrap_err();
         assert!(err.contains("result has wrong type"), "{err}");
+    }
+
+    #[test]
+    fn test_unused_division_by_zero() {
+        let kernel = Kernel::record::<TestInputs, TestParams>(|k, inputs, p| {
+            let r = k.recorder();
+            let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
+            let [x, ..] = grid.coords();
+            let a = grid.input::<f32>(inputs.a, [1, 0, 0]);
+            let out = grid.output([1, 0, 0]);
+            out.store(|c| {
+                let _unused = x.position(r) / r.param(p.divisor);
+                a.load(c)
+            })
+        });
+        let a: &[f32] = &[1., 2., 3.];
+        let mut result = [0.; 3];
+        let mut buffers = Buffers::new(&kernel, TestInputs { a }, &mut result);
+        let params = TestParams { divisor: 0 };
+        let grid = LaunchGrid::Elements([3, 1, 1]);
+        kernel
+            .run(params.as_bytes(), &mut buffers, grid, 2)
+            .unwrap();
+        assert_eq!(result, [1., 2., 3.]);
+    }
+
+    #[test]
+    fn test_grid_too_large() {
+        let kernel = Kernel::record::<TestInputs, [u32; 0]>(|k, _, _| {
+            let r = k.recorder();
+            let grid = k.grid([Size::LAUNCH, Size::LAUNCH, 1.into()]);
+            let out = grid.indexed_output(&[], &[[1.into(), 1.into()]]);
+            out.store(|_| (vec![r.constant(0).to_varying()], 1.0))
+        });
+        let mut result = [0.];
+        let mut buffers = Buffers::new(&kernel, TestInputs { a: &[][..] }, &mut result);
+        let grid = LaunchGrid::Elements([1 << 16, 1 << 16, 1]);
+        let err = kernel.run(&[], &mut buffers, grid, 2).unwrap_err();
+        assert!(err.contains("grid is too large"), "{err}");
     }
 }

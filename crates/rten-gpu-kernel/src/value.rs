@@ -301,7 +301,7 @@ impl BitAnd for Varying<'_, bool> {
     }
 }
 
-impl<'r, T: Element> Uniform<'r, T> {
+impl<'r, T: Ordered> Uniform<'r, T> {
     /// Return whether this is greater than `other`.
     pub fn gt(self, other: T) -> Uniform<'r, bool> {
         self.binary(BinaryOp::Greater, self.recorder.constant(other))
