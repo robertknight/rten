@@ -315,7 +315,7 @@ impl<'a> Interpreter<'a> {
         for index in 0..self.row_values.len() {
             let id = self.row_values[index];
             self.values[id.0] = Some(match self.kernel.values[id.0].op {
-                Op::Row | Op::Matrix => Literal::U32(row),
+                Op::RowIndex | Op::MatrixIndex => Literal::U32(row),
                 Op::ReduceRow(loop_id) => self.run_loop(loop_id, output),
                 _ => self.eval(id, Position::default()),
             });
@@ -469,9 +469,9 @@ impl<'a> Interpreter<'a> {
         let kernel = self.kernel;
         let op = &kernel.values[id.0].op;
         match *op {
-            Op::Position(dim) => return Literal::U32(self.grid_position(dim, position.index)),
+            Op::GridPosition(dim) => return Literal::U32(self.grid_position(dim, position.index)),
             Op::ReduceRange(loop_id) => return self.eval_range(loop_id, position),
-            Op::AxisPosition(axis) => return Literal::U32(position.axis(axis)),
+            Op::MatrixPosition(axis) => return Literal::U32(position.axis(axis)),
             Op::Product => return Literal::F32(self.product[position.index as usize]),
             Op::Scores => {
                 let index = position.row * self.depth + position.k;
@@ -484,8 +484,8 @@ impl<'a> Interpreter<'a> {
             Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) => {
                 unreachable!("constants are evaluated in advance")
             }
-            Op::Position(_)
-            | Op::AxisPosition(_)
+            Op::GridPosition(_)
+            | Op::MatrixPosition(_)
             | Op::ReduceRange(_)
             | Op::Product
             | Op::Scores => unreachable!("handled above"),
@@ -497,7 +497,7 @@ impl<'a> Interpreter<'a> {
             Op::LoadAt { input, index } | Op::LoadOr { input, index, .. } => {
                 self.load(input, u32_value(values, index) as usize)
             }
-            Op::Row | Op::Matrix | Op::ReduceRow(_) => {
+            Op::RowIndex | Op::MatrixIndex | Op::ReduceRow(_) => {
                 unreachable!("these are computed for each row, not inside loops")
             }
             Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x.0] {

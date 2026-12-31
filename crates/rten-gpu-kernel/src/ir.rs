@@ -138,22 +138,22 @@ pub(crate) enum Op {
 
     /// Get the index of the row that the workgroup computes, in kernels which compute
     /// [`Kind::Rows`].
-    Row,
+    RowIndex,
 
     /// Get the position of the current element in the workgroup's row.
     RowPosition,
 
     /// Get the index in the batch of the matrix that the workgroup computes part of, in kernels
     /// which compute [`Kind::Matrices`].
-    Matrix,
+    MatrixIndex,
 
     /// Get the position of the current element in a dimension of [`Kind::Grid`]. Dimension zero is
     /// the innermost.
-    Position(usize),
+    GridPosition(usize),
 
     /// Get the position of the current element in a dimension of a matrix. The matrix is the output,
     /// or an operand of a matrix multiplication.
-    AxisPosition(Axis),
+    MatrixPosition(Axis),
 
     /// Get the integer that a loop over an [`Extent::Range`] is currently visiting.
     RangeIndex(LoopId),
@@ -225,11 +225,11 @@ impl Op {
             Op::Literal(_)
             | Op::Size(_)
             | Op::FloatParam(_)
-            | Op::Row
+            | Op::RowIndex
             | Op::RowPosition
-            | Op::Matrix
-            | Op::Position(_)
-            | Op::AxisPosition(_)
+            | Op::MatrixIndex
+            | Op::GridPosition(_)
+            | Op::MatrixPosition(_)
             | Op::RangeIndex(_)
             | Op::Product
             | Op::Scores
@@ -769,11 +769,11 @@ impl Kernel {
         match &self.values[id.0].op {
             Op::Literal(literal) => literal.value_type(),
             Op::Size(_)
-            | Op::Row
+            | Op::RowIndex
             | Op::RowPosition
-            | Op::Matrix
-            | Op::Position(_)
-            | Op::AxisPosition(_)
+            | Op::MatrixIndex
+            | Op::GridPosition(_)
+            | Op::MatrixPosition(_)
             | Op::RangeIndex(_) => ValueType::U32,
             Op::FloatParam(_) | Op::Product | Op::Scores | Op::MulAdd(..) => ValueType::F32,
             Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => match self.loops[loop_id.0].body {

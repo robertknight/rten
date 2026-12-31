@@ -431,10 +431,12 @@ impl Writer<'_> {
                 let bits = self.param(param);
                 self.code.bitcast(bits, F32)
             }
-            Op::Row | Op::Matrix => self.row.expect("kernel should process rows or matrices"),
+            Op::RowIndex | Op::MatrixIndex => {
+                self.row.expect("kernel should process rows or matrices")
+            }
             Op::RowPosition => self.row_position.expect("value should be inside a row"),
-            Op::Position(dim) => self.position[dim],
-            Op::AxisPosition(axis) => self.axis_position(axis),
+            Op::GridPosition(dim) => self.position[dim],
+            Op::MatrixPosition(axis) => self.axis_position(axis),
             Op::RangeIndex(loop_id) => self.range_positions[&loop_id],
             Op::Product => self.product_element(),
             Op::Scores => self.score_element(),

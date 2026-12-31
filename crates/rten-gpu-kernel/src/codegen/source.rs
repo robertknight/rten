@@ -348,11 +348,11 @@ impl<'a> Writer<'a> {
             Op::Literal(_)
             | Op::Size(_)
             | Op::FloatParam(_)
-            | Op::Row
+            | Op::RowIndex
             | Op::RowPosition
-            | Op::Matrix
-            | Op::Position(_)
-            | Op::AxisPosition(_)
+            | Op::MatrixIndex
+            | Op::GridPosition(_)
+            | Op::MatrixPosition(_)
             | Op::RangeIndex(_) => true,
             // Load values before anything is stored, in case an input overlaps the output.
             Op::Load(_)
@@ -586,12 +586,12 @@ impl<'a> Writer<'a> {
             Op::Literal(literal) => write_literal(*literal)?,
             Op::Size(size) => self.write_size(**size),
             Op::FloatParam(param) => self.write_param(*param),
-            Op::Position(dim) => grid_position(*dim),
+            Op::GridPosition(dim) => grid_position(*dim),
             Op::RangeIndex(loop_id) => format!("n{}", loop_id.0),
-            Op::Row => "row".to_string(),
+            Op::RowIndex => "row".to_string(),
             Op::RowPosition => "i".to_string(),
-            Op::Matrix => "tile.z".to_string(),
-            Op::AxisPosition(axis) => matrix::axis_name(*axis).to_string(),
+            Op::MatrixIndex => "tile.z".to_string(),
+            Op::MatrixPosition(axis) => matrix::axis_name(*axis).to_string(),
             Op::Product => self.product_element(),
             Op::Scores => self.score_element(),
             Op::Unary(UnaryOp::ToUint, x) if self.kernel.value_type(*x) == ValueType::F32 => {

@@ -651,7 +651,7 @@ impl Writer<'_> {
         let mut uses_depth = vec![false; kernel.values.len()];
         for id in kernel.value_ids() {
             uses_depth[id.0] = match &kernel.values[id.0].op {
-                Op::AxisPosition(axis) => *axis == axes[1 - dim],
+                Op::MatrixPosition(axis) => *axis == axes[1 - dim],
                 Op::Load(_) | Op::LoadAt { .. } | Op::LoadOr { .. } | Op::Scores => true,
                 op => op.operands().into_iter().any(|id| uses_depth[id.0]),
             };
@@ -659,7 +659,7 @@ impl Writer<'_> {
         let is_constant = |id: ValueId| {
             matches!(
                 kernel.values[id.0].op,
-                Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) | Op::AxisPosition(_)
+                Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) | Op::MatrixPosition(_)
             )
         };
         let line_values: Vec<_> = (kernel.value_ids())

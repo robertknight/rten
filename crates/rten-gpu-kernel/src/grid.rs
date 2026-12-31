@@ -251,7 +251,7 @@ impl Coord {
                     Some(Extent::Grid),
                     "coordinates can only be used inside loops over a grid"
                 );
-                r.varying(Op::Position(dim))
+                r.varying(Op::GridPosition(dim))
             }
             Coord::Part { split, part } => {
                 let Split { dim, first, shape } = r.split(split);

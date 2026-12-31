@@ -165,7 +165,7 @@ impl Recorder {
             _ => unreachable!("chunk is not part of a matrix"),
         };
         assert!(axes.contains(&axis), "chunk doesn't have this dimension");
-        self.varying(Op::AxisPosition(axis))
+        self.varying(Op::MatrixPosition(axis))
     }
 }
 
@@ -181,7 +181,7 @@ pub struct MatrixGrid<'r> {
 impl<'r> MatrixGrid<'r> {
     /// Return the index of the matrix that the workgroup computes part of.
     fn index(self) -> Uniform<'r, u32> {
-        self.recorder.uniform(Op::Matrix)
+        self.recorder.uniform(Op::MatrixIndex)
     }
 
     /// Declare the left operand of a matrix multiplication, which has `depth` columns.

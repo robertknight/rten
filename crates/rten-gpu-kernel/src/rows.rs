@@ -32,7 +32,7 @@ pub struct Rows<'r> {
 impl<'r> Rows<'r> {
     /// Return the index of the row that the workgroup computes.
     fn index(self) -> Uniform<'r, u32> {
-        self.recorder.uniform(Op::Row)
+        self.recorder.uniform(Op::RowIndex)
     }
 
     /// Return how to access rows which don't have gaps between them.
