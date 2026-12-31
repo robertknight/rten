@@ -12,14 +12,14 @@
 //!    results.
 
 mod algorithms;
-#[cfg(test)]
-mod device_tests;
 mod fusion;
 mod kernels;
 mod op_encoder;
 mod ops;
 mod options;
 mod shape;
+#[cfg(test)]
+mod tests;
 
 pub use op_encoder::OpEncoder;
 pub use options::{
