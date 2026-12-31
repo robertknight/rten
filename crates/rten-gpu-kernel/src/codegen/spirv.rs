@@ -477,7 +477,7 @@ impl Writer<'_> {
                 });
                 self.code.get(result)
             }
-            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => self.write_reduce(loop_id),
+            Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => self.write_reduce(loop_id),
         }
     }
 

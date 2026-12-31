@@ -199,7 +199,7 @@ pub(crate) enum Op {
 
     /// Run a loop which combines values from the workgroup's whole row into one. All threads in the
     /// workgroup get the same value.
-    Reduce(LoopId),
+    ReduceRow(LoopId),
 
     /// Run a loop over an [`Extent::Range`] which combines values into one. Each thread computes a
     /// separate value.
@@ -221,7 +221,7 @@ impl Op {
             | Op::Product
             | Op::Scores
             | Op::Load(_)
-            | Op::Reduce(_)
+            | Op::ReduceRow(_)
             | Op::ReduceRange(_) => vec![],
             Op::LoadAt {
                 index, otherwise, ..
@@ -764,7 +764,7 @@ impl Kernel {
             | Op::AxisPosition(_)
             | Op::RangeIndex(_) => ValueType::U32,
             Op::FloatParam(_) | Op::Product | Op::Scores | Op::MulAdd(..) => ValueType::F32,
-            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => match self.loops[loop_id.0].body {
+            Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => match self.loops[loop_id.0].body {
                 LoopBody::Reduce(op, _) => op.identity().value_type(),
                 _ => unreachable!("loop is not a reduction"),
             },
@@ -825,7 +825,7 @@ impl Kernel {
                         uses[start.0].push(value.parent);
                     }
                 }
-                Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => {
+                Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => {
                     if let Extent::Range(count) = self.loops[loop_id.0].extent {
                         uses[count.0].push(value.parent);
                     }

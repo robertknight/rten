@@ -104,7 +104,7 @@ impl<'r> Rows<'r> {
                 self.recorder.check_scope(value.id);
                 LoopBody::Reduce(op, value.id)
             });
-        self.recorder.uniform(Op::Reduce(loop_id))
+        self.recorder.uniform(Op::ReduceRow(loop_id))
     }
 
     /// Return the sum of the values that `f` returns for each element in the row.

@@ -316,7 +316,7 @@ impl<'a> Interpreter<'a> {
             let id = self.row_values[index];
             self.values[id.0] = Some(match self.kernel.values[id.0].op {
                 Op::Row | Op::Matrix => Literal::U32(row),
-                Op::Reduce(loop_id) => self.run_loop(loop_id, output),
+                Op::ReduceRow(loop_id) => self.run_loop(loop_id, output),
                 _ => self.eval(id, Position::default()),
             });
         }
@@ -496,7 +496,7 @@ impl<'a> Interpreter<'a> {
                 ..
             } if !bool_value(values, condition) => values[value.0].unwrap(),
             Op::LoadAt { input, index, .. } => self.load(input, u32_value(values, index) as usize),
-            Op::Row | Op::Matrix | Op::Reduce(_) => {
+            Op::Row | Op::Matrix | Op::ReduceRow(_) => {
                 unreachable!("these are computed for each row, not inside loops")
             }
             Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x.0] {

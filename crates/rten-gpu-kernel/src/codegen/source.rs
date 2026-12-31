@@ -357,7 +357,7 @@ impl<'a> Writer<'a> {
             // Load values before anything is stored, in case an input overlaps the output.
             Op::Load(_)
             | Op::LoadAt { .. }
-            | Op::Reduce(_)
+            | Op::ReduceRow(_)
             | Op::ReduceRange(_)
             | Op::Product
             | Op::Scores => false,
@@ -669,7 +669,9 @@ impl<'a> Writer<'a> {
                 self.line(&format!("{condition} {{ {variable} = {element}; }}"));
                 return Ok(variable);
             }
-            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => return self.write_reduce(*loop_id),
+            Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => {
+                return self.write_reduce(*loop_id);
+            }
         };
         if self.is_inline[id.0] {
             return Ok(expression);
