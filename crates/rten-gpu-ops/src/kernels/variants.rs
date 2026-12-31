@@ -8,14 +8,15 @@ use rten_gpu_kernel::KernelTemplate;
 
 use super::matmul::AttentionTile;
 use super::{
-    ArgMax, BatchNorm, BiasType, Binary, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
-    Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col, LayerNorm, Logical,
-    LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce, Resize,
-    ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul, TileSize,
-    TiledAttention, TiledConv, TiledMatMul, Triangle, Unary, WindowSum, WinogradInput,
+    ArgMax, BatchNorm, BiasType, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
+    Elementwise, Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col,
+    LayerNorm, Logical, LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce,
+    Resize, ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul,
+    TileSize, TiledAttention, TiledConv, TiledMatMul, Triangle, WindowSum, WinogradInput,
     WinogradOutput, WinogradWeights, all_flags,
 };
 use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
+use crate::expression::{Operand, Step};
 use crate::ops::{DEPTHWISE_MAX_TILED_KERNEL, MAX_DIMS, PoolOp, ReduceOp};
 
 const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
@@ -35,13 +36,20 @@ pub(crate) fn kernel_variants(
     let identity = UnaryOp::Identity;
 
     let mut kernels = Vec::new();
-    add(&mut kernels, activations.map(|op| Unary { op }));
-    for op in BinaryOp::ALL {
-        add(
-            &mut kernels,
-            activations.map(|activation| Binary { op, activation }),
-        );
-    }
+    let unary = |op| Step::Unary(op, Operand::Input(0));
+    let binary = |op| Step::Binary(op, Operand::Input(0), Operand::Input(1));
+    let elementwise = |n_inputs, step| Elementwise {
+        n_inputs,
+        steps: vec![step],
+    };
+    add(
+        &mut kernels,
+        activations.map(|op| elementwise(1, unary(op))),
+    );
+    add(
+        &mut kernels,
+        BinaryOp::ALL.map(|op| elementwise(2, binary(op))),
+    );
     add(&mut kernels, [Select]);
     add(&mut kernels, [Fill]);
     add(&mut kernels, [Gather]);

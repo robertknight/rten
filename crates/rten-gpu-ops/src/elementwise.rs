@@ -139,7 +139,7 @@ impl UnaryOp<()> {
 
 impl<T> UnaryOp<T> {
     /// Replace each argument with the result of a function.
-    fn map<U>(self, mut f: impl FnMut(T) -> U) -> UnaryOp<U> {
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> UnaryOp<U> {
         match self {
             Self::Identity => UnaryOp::Identity,
             Self::Erf => UnaryOp::Erf,

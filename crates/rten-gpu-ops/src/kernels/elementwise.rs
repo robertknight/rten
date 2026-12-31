@@ -10,6 +10,7 @@ use rten_gpu_kernel::{
 };
 
 use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
+use crate::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
 use crate::ops::MAX_DIMS;
 
 inputs! {
@@ -22,6 +23,15 @@ inputs! {
     pub(crate) struct BinaryInputs<T> {
         pub a: T,
         pub b: T,
+    }
+
+    /// Inputs of [`Elementwise`].
+    pub(crate) struct ElementwiseInputs<T> {
+        pub a: Option<T>,
+        pub b: Option<T>,
+        pub c: Option<T>,
+        pub d: Option<T>,
+        pub e: Option<T>,
     }
 
     /// Inputs of [`Select`].
@@ -52,11 +62,18 @@ params! {
     pub(crate) struct ElementwiseParams {
         pub shape: [u32; MAX_DIMS],
         pub out_strides: [u32; MAX_DIMS],
+        pub input_strides: [[u32; MAX_DIMS]; MAX_INPUTS],
+
+        /// Arguments of the steps which have any, in order.
+        pub args: [f32; MAX_ARGS],
+    }
+
+    /// Shapes and strides are described by [`ElementwiseParams`].
+    pub(crate) struct BinaryParams {
+        pub shape: [u32; MAX_DIMS],
+        pub out_strides: [u32; MAX_DIMS],
         pub a_strides: [u32; MAX_DIMS],
         pub b_strides: [u32; MAX_DIMS],
-
-        /// Additional parameters used by some unary operations. See [`UnaryOp::args`].
-        pub args: [f32; N_ARGS],
     }
 
     /// Shapes and strides are described by [`ElementwiseParams`].
@@ -92,15 +109,18 @@ params! {
 
 type Floats<'r> = Varying<'r, f32>;
 
-/// Apply an operation to each element.
+/// Apply a sequence of operations to each group of corresponding elements in the inputs.
+///
+/// The result is the value of the last step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Unary {
-    pub op: UnaryOp<()>,
+pub(crate) struct Elementwise {
+    pub n_inputs: usize,
+    pub steps: Vec<Step<()>>,
 }
 
-impl KernelTemplate for Unary {
-    const NAME: &'static str = "unary";
-    type Inputs = UnaryInputs;
+impl KernelTemplate for Elementwise {
+    const NAME: &'static str = "elementwise";
+    type Inputs = ElementwiseInputs;
     type Params = ElementwiseParams;
 
     fn record<'r>(
@@ -111,40 +131,31 @@ impl KernelTemplate for Unary {
     ) -> Stored<'r> {
         let r = k.recorder();
         let grid = k.grid(p.shape);
-        let a = grid.input(inputs.a, p.a_strides);
+        let slots = [inputs.a, inputs.b, inputs.c, inputs.d, inputs.e];
+        let inputs: Vec<Input<f32>> = std::iter::zip(slots, p.input_strides)
+            .take(self.n_inputs)
+            .map(|(slot, strides)| grid.input(slot, strides))
+            .collect();
         let out = grid.output(p.out_strides);
-        let op = load_args(r, self.op, p.args);
-        out.store(|c| apply_unary(op, a.load(c)))
-    }
-}
-
-/// Apply an operation to pairs of elements, followed by a unary operation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Binary {
-    pub op: BinaryOp,
-    pub activation: UnaryOp<()>,
-}
-
-impl KernelTemplate for Binary {
-    const NAME: &'static str = "binary";
-    type Inputs = BinaryInputs;
-    type Params = ElementwiseParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(p.shape);
-        let a = grid.input(inputs.a, p.a_strides);
-        let b = grid.input(inputs.b, p.b_strides);
-        let out = grid.output(p.out_strides);
-        let activation = load_args(r, self.activation, p.args);
+        let mut args = p.args.into_iter();
+        let steps: Vec<Step<Uniform<f32>>> = (self.steps.iter())
+            .map(|step| step.map(|()| r.param(args.next().unwrap())))
+            .collect();
         out.store(|c| {
-            let value = apply_binary(self.op, a.load(c), b.load(c));
-            apply_unary(activation, value)
+            let inputs: Vec<Floats> = inputs.iter().map(|input| input.load(c)).collect();
+            let mut results: Vec<Floats> = Vec::new();
+            for step in steps {
+                let value = |operand| match operand {
+                    Operand::Input(index) => inputs[index],
+                    Operand::Step(index) => results[index],
+                };
+                let result = match step {
+                    Step::Unary(op, x) => apply_unary(op, value(x)),
+                    Step::Binary(op, x, y) => apply_binary(op, value(x), value(y)),
+                };
+                results.push(result);
+            }
+            *results.last().unwrap()
         })
     }
 }
@@ -519,8 +530,22 @@ mod tests {
     use rten_gpu_kernel::backend::LaunchGrid;
     use rten_gpu_kernel::interpreter::Buffers;
 
-    use super::{Binary, BinaryInputs, ElementwiseParams};
+    use super::{Elementwise, ElementwiseInputs, ElementwiseParams};
     use crate::elementwise::{BinaryOp, UnaryOp};
+    use crate::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
+    use crate::ops::MAX_DIMS;
+
+    const NO_STRIDES: [u32; MAX_DIMS] = [0; MAX_DIMS];
+
+    fn inputs<'a>(a: &'a [f32], b: &'a [f32]) -> ElementwiseInputs<&'a [f32]> {
+        ElementwiseInputs {
+            a: Some(a),
+            b: Some(b),
+            c: None,
+            d: None,
+            e: None,
+        }
+    }
 
     #[test]
     fn test_binary_strides() {
@@ -529,18 +554,26 @@ mod tests {
         let b = [10., 20.];
         let params = ElementwiseParams {
             shape: [3, 2, 1, 1, 1, 1],
-            a_strides: [2, 1, 0, 0, 0, 0],
-            b_strides: [0, 1, 0, 0, 0, 0],
+            input_strides: [
+                [2, 1, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                NO_STRIDES,
+                NO_STRIDES,
+                NO_STRIDES,
+            ],
             out_strides: [1, 3, 0, 0, 0, 0],
-            args: [0.; 2],
+            args: [0.; MAX_ARGS],
         };
-        let op = Binary {
-            op: BinaryOp::Sub,
-            activation: UnaryOp::Neg,
+        let op = Elementwise {
+            n_inputs: 2,
+            steps: vec![
+                Step::Binary(BinaryOp::Sub, Operand::Input(0), Operand::Input(1)),
+                Step::Unary(UnaryOp::Neg, Operand::Step(0)),
+            ],
         };
         let kernel = Kernel::from_template(&op);
         let mut result = [0.; 6];
-        let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
+        let mut buffers = Buffers::new(&kernel, inputs(&a, &b), &mut result);
         kernel
             .run(
                 params.as_bytes(),
@@ -570,18 +603,21 @@ mod tests {
         let strides = [1, 0, 0, 0, 0, 0];
         let params = ElementwiseParams {
             shape: [8, 1, 1, 1, 1, 1],
-            a_strides: strides,
-            b_strides: strides,
+            input_strides: [strides; MAX_INPUTS],
             out_strides: strides,
-            args: [0.; 2],
+            args: [0.; MAX_ARGS],
         };
-        let op = Binary {
-            op: BinaryOp::Pow,
-            activation: UnaryOp::Identity,
+        let op = Elementwise {
+            n_inputs: 2,
+            steps: vec![Step::Binary(
+                BinaryOp::Pow,
+                Operand::Input(0),
+                Operand::Input(1),
+            )],
         };
         let kernel = Kernel::from_template(&op);
         let mut result = [0.; 8];
-        let mut buffers = Buffers::new(&kernel, BinaryInputs { a: &a[..], b: &b }, &mut result);
+        let mut buffers = Buffers::new(&kernel, inputs(&a, &b), &mut result);
         kernel
             .run(
                 params.as_bytes(),

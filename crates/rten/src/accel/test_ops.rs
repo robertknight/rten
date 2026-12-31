@@ -719,6 +719,12 @@ pub fn op_cases() -> Vec<Case> {
             )],
         );
     }
+    // Operations which can run as one kernel. `x` is computed on the GPU and used twice.
+    let x = a.unary(ops::Exp {});
+    let scale = floats(&[N_COLS]);
+    let snake = (x.clone() * scale.clone()).unary(ops::Sin {});
+    let snake = snake.binary(ops::Pow {}, Expr::constant(Tensor::from(2f32)));
+    add_case("Snake activation", &[&a], &[x + snake * scale]);
     add_case(
         "Gather last axis",
         &[&b],

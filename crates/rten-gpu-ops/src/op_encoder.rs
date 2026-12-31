@@ -89,7 +89,7 @@ impl<'a> OpEncoder<'a> {
     }
 
     /// Implements [`dispatch`](Self::dispatch), without depending on the type of the kernel.
-    fn dispatch_call(
+    pub(crate) fn dispatch_call(
         &mut self,
         call: &KernelCall,
         output: &Tensor,

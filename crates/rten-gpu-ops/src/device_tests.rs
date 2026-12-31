@@ -1609,6 +1609,181 @@ fn test_attention_mask() {
     }
 }
 
+/// Test combining sequences of elementwise operations.
+#[test]
+fn test_combine_elementwise() {
+    struct Case<'a> {
+        name: &'a str,
+
+        /// Function which records operations. It must use the provided functions for operations
+        /// that can overwrite their inputs.
+        compute: &'a dyn Fn(&mut Ops) -> Result<Tensor, GpuError>,
+
+        /// Number of kernels that should be used.
+        n_kernels: usize,
+    }
+
+    /// Records operations which can be combined if `combine` is true.
+    struct Ops<'a, 'b> {
+        enc: &'a mut OpEncoder<'b>,
+        combine: bool,
+
+        /// Number of operations. This is used as a label for each one, to count the kernels.
+        n_ops: u32,
+    }
+
+    impl Ops<'_, '_> {
+        fn next_label(&mut self) {
+            self.enc.set_label(Some(self.n_ops));
+            self.n_ops += 1;
+        }
+
+        fn unary(&mut self, op: UnaryOp, x: &Tensor) -> Result<Tensor, GpuError> {
+            self.next_label();
+            if self.combine {
+                self.enc.unary_overwrite(op, x)
+            } else {
+                self.enc.unary(op, x)
+            }
+        }
+
+        fn binary(
+            &mut self,
+            op: BinaryOp,
+            x: &Tensor,
+            y: &Tensor,
+            can_overwrite: [bool; 2],
+        ) -> Result<Tensor, GpuError> {
+            self.next_label();
+            let can_overwrite = can_overwrite.map(|overwrite| overwrite && self.combine);
+            self.enc.binary_overwrite(op, x, y, can_overwrite)
+        }
+    }
+
+    use BinaryOp::{Add, Div, Mul, Sub};
+
+    let device = device();
+    let x = test_tensor(device, &[2, 3, 20], 1);
+    let y = test_tensor(device, &[2, 3, 20], 2);
+    let transposed = test_tensor(device, &[20, 3, 2], 3)
+        .permute(&[2, 1, 0])
+        .unwrap();
+    let channels = device.tensor(&[0.5f32, 1.5, 2.], &[1, 3, 1]).unwrap();
+    let row = test_tensor(device, &[1, 1, 20], 4);
+    let scalar = device.tensor(&[2f32], &[]).unwrap();
+    let clip = UnaryOp::Clip {
+        min: -0.5,
+        max: 0.4,
+    };
+
+    let cases = [
+        Case {
+            name: "snake activation",
+            compute: &|ops| {
+                let z = ops.binary(Mul, &channels, &x, [false, false])?;
+                let z = ops.unary(UnaryOp::Sin, &z)?;
+                let z = ops.binary(BinaryOp::Pow, &z, &scalar, [true, false])?;
+                let z = ops.binary(Div, &z, &channels, [true, false])?;
+                ops.binary(Add, &x, &z, [false, true])
+            },
+            n_kernels: 1,
+        },
+        Case {
+            name: "both inputs, with arguments",
+            compute: &|ops| {
+                let a = ops.unary(clip, &x)?;
+                let b = ops.binary(Mul, &y, &transposed, [false, false])?;
+                let b = ops.unary(UnaryOp::LeakyRelu { alpha: 0.1 }, &b)?;
+                let c = ops.binary(Sub, &a, &b, [true, true])?;
+                ops.unary(UnaryOp::Elu { alpha: 0.7 }, &c)
+            },
+            n_kernels: 1,
+        },
+        Case {
+            name: "result is used twice",
+            compute: &|ops| {
+                let a = ops.unary(UnaryOp::Exp, &x)?;
+                let b = ops.binary(Mul, &a, &y, [false, false])?;
+                ops.binary(Sub, &b, &a, [true, true])
+            },
+            n_kernels: 2,
+        },
+        Case {
+            name: "result is combined with itself",
+            compute: &|ops| {
+                let a = ops.unary(UnaryOp::Exp, &x)?;
+                ops.binary(Mul, &a, &a, [true, true])
+            },
+            n_kernels: 2,
+        },
+        Case {
+            name: "result is broadcast",
+            compute: &|ops| {
+                let a = ops.unary(UnaryOp::Exp, &row)?;
+                ops.binary(Mul, &a, &x, [true, false])
+            },
+            n_kernels: 2,
+        },
+        Case {
+            name: "result has fewer dimensions",
+            compute: &|ops| {
+                let a = ops.unary(UnaryOp::Exp, &row.squeeze(0)?)?;
+                ops.binary(Mul, &a, &row, [true, false])
+            },
+            n_kernels: 2,
+        },
+        Case {
+            name: "too many inputs",
+            compute: &|ops| {
+                let mut sum = ops.unary(UnaryOp::Exp, &x)?;
+                for i in 0..7 {
+                    let input = test_tensor(device, &[20], 10 + i);
+                    sum = ops.binary(Add, &sum, &input, [true, false])?;
+                }
+                Ok(sum)
+            },
+            n_kernels: 2,
+        },
+        Case {
+            name: "too many arguments",
+            compute: &|ops| {
+                let mut result = ops.unary(clip, &x)?;
+                for _ in 0..8 {
+                    result = ops.unary(clip, &result)?;
+                }
+                Ok(result)
+            },
+            n_kernels: 2,
+        },
+    ];
+
+    for Case {
+        name,
+        compute,
+        n_kernels,
+    } in cases
+    {
+        let run = |combine| {
+            let mut enc = OpEncoder::new(device, BufferPool::new()).unwrap();
+            let result = compute(&mut Ops {
+                enc: &mut enc,
+                combine,
+                n_ops: 0,
+            })
+            .unwrap();
+            enc.finish().unwrap();
+            let n_kernels = enc.take_timings().len();
+            let mut data = Vec::new();
+            enc.read(&result, &mut data).unwrap();
+            (data, n_kernels)
+        };
+        let (actual, actual_kernels) = run(true);
+        let (expected, _) = run(false);
+        check_values(name, &actual, &expected);
+        assert_eq!(actual_kernels, n_kernels, "{name}");
+    }
+}
+
 /// Test adding a tensor to the output of an operation, which can be combined with it.
 #[test]
 fn test_addend() {
@@ -1710,21 +1885,13 @@ fn test_addend() {
                 out_size: [size, size + 1],
             };
             let bias = use_bias.then_some(&bias);
-            check(
-                "conv",
-                [true, false],
-                groups == 1 || bias.is_none(),
-                &|enc| Ok([enc.conv(&x, &weights, bias, groups, &window)?, x.clone()]),
-            );
-            check(
-                "two convs",
-                [true, true],
-                groups == 1 || bias.is_none(),
-                &|enc| {
-                    let y = enc.conv(&x, &weights, bias, groups, &window)?;
-                    Ok([y.clone(), enc.conv(&y, &weights, bias, groups, &window)?])
-                },
-            );
+            check("conv", [true, false], true, &|enc| {
+                Ok([enc.conv(&x, &weights, bias, groups, &window)?, x.clone()])
+            });
+            check("two convs", [true, true], true, &|enc| {
+                let y = enc.conv(&x, &weights, bias, groups, &window)?;
+                Ok([y.clone(), enc.conv(&y, &weights, bias, groups, &window)?])
+            });
         },
     );
 }

@@ -3,13 +3,14 @@
 use rten_gpu::{DataType, DimVec, GpuError, Grid, Tensor, checked_len};
 use rten_gpu_kernel::{KernelTemplate, NoInputs};
 
-use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, N_ARGS, UnaryOp};
+use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
+use crate::expression::{Expression, Value};
 use crate::kernels::{
-    ArgMax, BatchNorm, BatchNormInputs, BatchNormParams, BinaryInputs, Col2Im, Col2ImInputs,
-    Compare, Convert, ElementwiseParams, Fill, FillParams, Gather, GatherInputs, GatherParams,
+    ArgMax, BatchNorm, BatchNormInputs, BatchNormParams, BinaryInputs, BinaryParams, Col2Im,
+    Col2ImInputs, Compare, Convert, Fill, FillParams, Gather, GatherInputs, GatherParams,
     GridSample, GridSampleInputs, GridSampleParams, LayerNorm, LayerNormInputs, LayerNormParams,
     Logical, LpNorm, Pool, Reduce, ReduceParams, Resize, ResizeParams, Select, SelectInputs,
-    SelectParams, Softmax, SoftmaxInputs, SoftmaxParams, Unary, UnaryInputs,
+    SelectParams, Softmax, SoftmaxInputs, SoftmaxParams, UnaryInputs,
 };
 use crate::matmul::Bias;
 use crate::op_encoder::OpEncoder;
@@ -222,7 +223,7 @@ pub(crate) fn binary_params(
     out: &Tensor,
     a: &Tensor,
     b: &Tensor,
-) -> Result<(ElementwiseParams, Grid), GpuError> {
+) -> Result<(BinaryParams, Grid), GpuError> {
     let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
         out.shape(),
         [
@@ -231,12 +232,11 @@ pub(crate) fn binary_params(
             &b.broadcast_strides(out.shape())?,
         ],
     )?;
-    let params = ElementwiseParams {
+    let params = BinaryParams {
         shape,
         out_strides,
         a_strides,
         b_strides,
-        args: [0.; N_ARGS],
     };
     Ok((params, elementwise_grid(&shape)))
 }
@@ -365,37 +365,23 @@ impl OpEncoder<'_> {
     /// Apply an operation to each element of a tensor.
     pub fn unary(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
         let out = self.alloc(a.shape())?;
-        self.unary_into(op, a, &out)?;
+        let expr = Expression::unary(op, a);
+        expr.check_output(&out)?;
+        self.defer(Computation::Elementwise(expr), &out)?;
         Ok(out)
     }
 
     fn unary_into(&mut self, op: UnaryOp, a: &Tensor, out: &Tensor) -> Result<(), GpuError> {
-        let (shape, [out_strides, a_strides]) =
-            merge_dims(out.shape(), [out.strides(), a.strides()])?;
-        let params = ElementwiseParams {
-            shape,
-            out_strides,
-            a_strides,
-            b_strides: [0; MAX_DIMS],
-            args: op.args(),
-        };
-        self.dispatch(
-            &Unary {
-                op: op.without_args(),
-            },
-            UnaryInputs { a },
-            out,
-            &params,
-            elementwise_grid(&shape),
-        )
+        Expression::unary(op, a).with_kernel(out, |call, grid| self.dispatch_call(call, out, grid))
     }
 
     /// Compute [`binary`](Self::binary) where the content of inputs may not be needed
     /// afterwards.
     ///
     /// This can overwrite an input if its entry in `can_overwrite` is true, and any tensors
-    /// which share its buffer. An addition can be combined with the operation that computes
-    /// this input.
+    /// which share its buffer. It is faster if this can be combined with the operation that
+    /// computes this input. That is possible if it is an elementwise operation, or for some
+    /// additions.
     pub fn binary_overwrite(
         &mut self,
         op: BinaryOp,
@@ -427,7 +413,70 @@ impl OpEncoder<'_> {
                 return Ok(out.clone());
             }
         }
+        if let Some(out) = self.combine_elementwise(op, a, b, can_overwrite)? {
+            return Ok(out);
+        }
         self.binary(op, a, b)
+    }
+
+    /// Combine a binary operation with pending elementwise operations that compute its inputs, and
+    /// which have the same output shape.
+    ///
+    /// Returns `None` if this is not possible.
+    fn combine_elementwise(
+        &mut self,
+        op: BinaryOp,
+        a: &Tensor,
+        b: &Tensor,
+        can_overwrite: [bool; 2],
+    ) -> Result<Option<Tensor>, GpuError> {
+        let out_shape = broadcast_shapes(a.shape(), b.shape())?;
+        // An operation can't be combined if its output is also used as a tensor.
+        if a.shares_buffer(b) {
+            return Ok(None);
+        }
+        let find_pending = |x: &Tensor, can_overwrite: bool| {
+            let is_match = |op: &PendingOp| {
+                op.computes(x) && matches!(op.computation, Computation::Elementwise(_))
+            };
+            if can_overwrite && x.shape() == out_shape {
+                self.pending.iter().position(is_match)
+            } else {
+                None
+            }
+        };
+        let a_op = find_pending(a, can_overwrite[0]);
+        let b_op = find_pending(b, can_overwrite[1]);
+        let [a, b] = [a.broadcast(&out_shape)?, b.broadcast(&out_shape)?];
+
+        // Combine as many operations as possible.
+        for (a_op, b_op) in [(a_op, b_op), (a_op, None), (None, b_op)] {
+            let Some(first) = a_op.into_iter().chain(b_op).min() else {
+                continue;
+            };
+            let value = |tensor, op: Option<usize>| match op.map(|op| &self.pending[op].computation)
+            {
+                Some(Computation::Elementwise(expr)) => Value::Expression(expr),
+                _ => Value::Tensor(tensor),
+            };
+            let Some(expr) = Expression::binary(op, value(&a, a_op), value(&b, b_op)) else {
+                continue;
+            };
+            let PendingOp { out, label, .. } = &self.pending[first];
+            let (out, label) = (out.clone(), *label);
+            if expr.check_output(&out).is_err() {
+                continue;
+            }
+            let mut index = 0;
+            self.pending.retain(|_| {
+                index += 1;
+                Some(index - 1) != a_op && Some(index - 1) != b_op
+            });
+            let computation = Computation::Elementwise(expr);
+            self.defer_op(PendingOp::new(computation, out.clone(), label))?;
+            return Ok(Some(out));
+        }
+        Ok(None)
     }
 
     /// Apply an operation to pairs of elements from two tensors, which are
@@ -435,15 +484,9 @@ impl OpEncoder<'_> {
     pub fn binary(&mut self, op: BinaryOp, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(a.shape(), b.shape())?;
         let out = self.alloc(&out_shape)?;
-        let (params, grid) = binary_params(&out, a, b)?;
-        let computation = Computation::Binary {
-            op,
-            a: a.clone(),
-            b: b.clone(),
-            params,
-            grid,
-        };
-        self.defer(computation, &out)?;
+        let expr = Expression::tensors(op, &a.broadcast(&out_shape)?, &b.broadcast(&out_shape)?);
+        expr.check_output(&out)?;
+        self.defer(Computation::Elementwise(expr), &out)?;
         Ok(out)
     }
 
@@ -502,7 +545,7 @@ impl OpEncoder<'_> {
     }
 
     /// Apply an operation which returns integers to pairs of elements.
-    fn binary_int<K: KernelTemplate<Inputs = BinaryInputs, Params = ElementwiseParams>>(
+    fn binary_int<K: KernelTemplate<Inputs = BinaryInputs, Params = BinaryParams>>(
         &mut self,
         op: &K,
         a: &Tensor,

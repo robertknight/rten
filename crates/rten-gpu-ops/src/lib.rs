@@ -15,6 +15,7 @@ mod conv;
 #[cfg(test)]
 mod device_tests;
 mod elementwise;
+mod expression;
 mod kernels;
 mod matmul;
 mod op_encoder;

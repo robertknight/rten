@@ -14,9 +14,9 @@ mod winograd;
 
 pub(crate) use convert::{Compare, Convert, Logical};
 pub(crate) use elementwise::{
-    BatchNorm, BatchNormInputs, BatchNormParams, Binary, BinaryInputs, ElementwiseParams, Fill,
-    FillParams, Gather, GatherInputs, GatherParams, Select, SelectInputs, SelectParams, Unary,
-    UnaryInputs,
+    BatchNorm, BatchNormInputs, BatchNormParams, BinaryInputs, BinaryParams, Elementwise,
+    ElementwiseInputs, ElementwiseParams, Fill, FillParams, Gather, GatherInputs, GatherParams,
+    Select, SelectInputs, SelectParams, UnaryInputs,
 };
 pub(crate) use images::{
     Col2Im, Col2ImInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams, GridSample,

@@ -5,7 +5,7 @@ use rten_gpu_kernel::element::{Element, Ordered};
 use rten_gpu_kernel::grid::Grid;
 use rten_gpu_kernel::{Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying};
 
-use super::elementwise::{BinaryInputs, ElementwiseParams, UnaryInputs};
+use super::elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
 use crate::elementwise::{CompareOp, LogicalOp};
 use crate::ops::MAX_DIMS;
 
@@ -54,7 +54,7 @@ impl Convert {
 impl KernelTemplate for Convert {
     const NAME: &'static str = "convert";
     type Inputs = UnaryInputs;
-    type Params = ElementwiseParams;
+    type Params = BinaryParams;
 
     fn record<'r>(
         &self,
@@ -79,7 +79,7 @@ impl KernelTemplate for Convert {
 fn record_convert<A: Element, B: Element>(
     k: KernelBuilder<'_>,
     inputs: Slots<UnaryInputs>,
-    p: Fields<ElementwiseParams>,
+    p: Fields<BinaryParams>,
     f: fn(Varying<A>) -> Varying<B>,
 ) -> Stored<'_> {
     let grid = k.grid(p.shape);
@@ -101,7 +101,7 @@ impl Compare {
     fn record_with_type<'r, T: Ordered>(
         &self,
         inputs: Slots<BinaryInputs>,
-        p: Fields<ElementwiseParams>,
+        p: Fields<BinaryParams>,
         grid: Grid<'r, MAX_DIMS>,
     ) -> Stored<'r> {
         let a: Input<T> = grid.input(inputs.a, p.a_strides);
@@ -122,7 +122,7 @@ impl Compare {
 impl KernelTemplate for Compare {
     const NAME: &'static str = "compare";
     type Inputs = BinaryInputs;
-    type Params = ElementwiseParams;
+    type Params = BinaryParams;
 
     fn record<'r>(
         &self,
@@ -148,7 +148,7 @@ pub(crate) struct Logical {
 impl KernelTemplate for Logical {
     const NAME: &'static str = "logical";
     type Inputs = BinaryInputs;
-    type Params = ElementwiseParams;
+    type Params = BinaryParams;
 
     fn record<'r>(
         &self,

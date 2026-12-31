@@ -4,12 +4,11 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::conv::{Conv, conv};
 use crate::elementwise::{BinaryOp, UnaryOp};
+use crate::expression::Expression;
 use crate::kernels::{
-    Binary, BinaryInputs, DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams,
-    ElementwiseParams, Softmax, SoftmaxInputs, SoftmaxParams,
+    DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams, Softmax, SoftmaxInputs, SoftmaxParams,
 };
 use crate::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
-use crate::ops::binary_params;
 use crate::params::{AttentionParams, MatMulParams, WindowParams};
 
 /// Matrices which are multiplied to compute scores in attention.
@@ -39,13 +38,6 @@ pub(crate) enum Computation {
         flush_nans: bool,
         params: AttentionParams,
     },
-    Binary {
-        op: BinaryOp,
-        a: Tensor,
-        b: Tensor,
-        params: ElementwiseParams,
-        grid: Grid,
-    },
     Conv {
         input: Tensor,
         weights: Tensor,
@@ -65,6 +57,7 @@ pub(crate) enum Computation {
         params: WindowParams,
         grid: Grid,
     },
+    Elementwise(Expression),
     MatMul {
         a: Tensor,
         b: Tensor,
@@ -87,7 +80,8 @@ pub(crate) struct PendingOp {
     /// A contiguous tensor.
     pub out: Tensor,
 
-    /// Operation to apply to the output.
+    /// Operation to apply to the output. For [`Computation::Elementwise`] this is always the
+    /// identity, as activations become part of the expression.
     pub activation: UnaryOp,
 
     pub label: Option<u32>,
@@ -110,6 +104,7 @@ impl PendingOp {
 
     /// Return the tensors that this operation reads.
     pub fn inputs(&self) -> impl Iterator<Item = &Tensor> {
+        let mut expr_inputs: &[Tensor] = &[];
         let inputs = match &self.computation {
             Computation::AttentionWeights { scores, bias, .. } => {
                 [Some(&scores.q), Some(&scores.k), bias.as_ref(), None]
@@ -117,7 +112,6 @@ impl PendingOp {
             Computation::Attention { q, k, v, bias, .. } => {
                 [Some(q), Some(k), Some(v), bias.as_ref()]
             }
-            Computation::Binary { a, b, .. } => [Some(a), Some(b), None, None],
             Computation::Conv {
                 input,
                 weights,
@@ -131,6 +125,10 @@ impl PendingOp {
                 bias,
                 ..
             } => [Some(input), Some(weights), bias.as_ref(), None],
+            Computation::Elementwise(expr) => {
+                expr_inputs = expr.inputs();
+                [None; 4]
+            }
             Computation::MatMul {
                 a, b, bias, addend, ..
             } => {
@@ -138,7 +136,7 @@ impl PendingOp {
                 [Some(a), Some(b), bias, addend.as_ref()]
             }
         };
-        inputs.into_iter().flatten()
+        inputs.into_iter().flatten().chain(expr_inputs)
     }
 
     /// Return true if this must run before a later operation that reads `inputs` and
@@ -155,20 +153,22 @@ impl PendingOp {
     }
 
     /// Apply an activation to the output, if `tensor` has the same elements as the output
-    /// and there is no activation yet.
+    /// and the operation supports it.
     ///
     /// Returns true if successful.
     pub fn set_activation(&mut self, activation: UnaryOp, tensor: &Tensor) -> bool {
-        let is_attention = matches!(
-            self.computation,
-            Computation::Attention { .. } | Computation::AttentionWeights { .. }
-        );
-        if is_attention || self.activation != UnaryOp::Identity || !tensor.has_same_data(&self.out)
-        {
+        if !tensor.has_same_data(&self.out) {
             return false;
         }
-        self.activation = activation;
-        true
+        match &mut self.computation {
+            Computation::Attention { .. } | Computation::AttentionWeights { .. } => false,
+            Computation::Elementwise(expr) => expr.push_unary(activation),
+            _ if self.activation != UnaryOp::Identity => false,
+            _ => {
+                self.activation = activation;
+                true
+            }
+        }
     }
 
     /// Add `other` to the output, if `tensor` has the same elements as the output, this is
@@ -282,27 +282,6 @@ impl PendingOp {
                 };
                 attention(enc, options, &op)
             }
-            Computation::Binary {
-                op,
-                a,
-                b,
-                params,
-                grid,
-            } => {
-                let params = ElementwiseParams {
-                    args: activation.args(),
-                    ..*params
-                };
-                let binary = Binary {
-                    op: *op,
-                    activation: activation.without_args(),
-                };
-                enc.dispatch(
-                    &KernelCall::new(&binary, BinaryInputs { a, b }, &params),
-                    out,
-                    *grid,
-                )
-            }
             Computation::Conv {
                 input,
                 weights,
@@ -349,6 +328,7 @@ impl PendingOp {
                 };
                 enc.dispatch(&KernelCall::new(&kernel, inputs, &params), out, *grid)
             }
+            Computation::Elementwise(expr) => expr.record(enc, out),
             Computation::MatMul {
                 a,
                 b,
@@ -378,23 +358,12 @@ impl PendingOp {
                 let Some(mask) = mask else {
                     return Ok(());
                 };
-                let (params, grid) = binary_params(&self.out, &self.out, mask)?;
-                let params = ElementwiseParams {
-                    args: activation.args(),
-                    ..params
-                };
-                let add = Binary {
-                    op: BinaryOp::Add,
-                    activation: activation.without_args(),
-                };
-                // Safety: Each thread reads and then writes one element of the output.
-                unsafe {
-                    enc.dispatch_in_place(
-                        &KernelCall::new(&add, BinaryInputs { a: out, b: mask }, &params),
-                        out,
-                        grid,
-                    )
-                }
+                let mut sum = Expression::tensors(BinaryOp::Add, out, mask);
+                sum.push_unary(activation);
+                sum.with_kernel(out, |call, grid| {
+                    // Safety: Each thread reads and then writes one element of the output.
+                    unsafe { enc.dispatch_in_place(call, out, grid) }
+                })
             }
         }
     }

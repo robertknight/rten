@@ -367,6 +367,15 @@ impl Tensor {
         Arc::ptr_eq(&self.buffer, &other.buffer)
     }
 
+    /// Return true if two tensors have the same shape, and contain the same elements of a buffer in
+    /// the same positions.
+    pub fn is_same(&self, other: &Tensor) -> bool {
+        self.shares_buffer(other)
+            && self.offset == other.offset
+            && self.shape == other.shape
+            && self.strides == other.strides
+    }
+
     /// Return true if two tensors contain the same elements of a buffer, in the same order.
     ///
     /// Their shapes can be different. This returns false if either is not contiguous.
