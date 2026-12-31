@@ -15,11 +15,7 @@ use crate::shape::{broadcast_shapes, elementwise_grid, merge_dims};
 
 /// Return the parameters and grid for an operation on pairs of elements from `a` and `b`,
 /// which are broadcast to the shape of `out`.
-pub(crate) fn binary_params(
-    out: &Tensor,
-    a: &Tensor,
-    b: &Tensor,
-) -> Result<(BinaryParams, Grid), GpuError> {
+fn binary_params(out: &Tensor, a: &Tensor, b: &Tensor) -> Result<(BinaryParams, Grid), GpuError> {
     let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
         out.shape(),
         [

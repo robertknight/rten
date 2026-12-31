@@ -71,8 +71,12 @@ impl OpEncoder<'_> {
         let can_combine = |op: &PendingOp| {
             matches!(
                 &op.computation,
-                Computation::MatMul { bias: None, addend, .. }
-                    if op.activation == UnaryOp::Identity && (addend.is_none() || bias.is_none())
+                Computation::MatMul {
+                    bias: None,
+                    addend,
+                    activation: UnaryOp::Identity,
+                    ..
+                } if addend.is_none() || bias.is_none()
             )
         };
         if let Some(bias) = bias {

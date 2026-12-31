@@ -6,6 +6,7 @@ use crate::algorithms::matmul::Bias;
 use crate::fusion::pending::{Computation, PendingOp, ScoreInputs};
 use crate::kernels::params::{AttentionParams, MatMulParams};
 use crate::op_encoder::OpEncoder;
+use crate::options::UnaryOp;
 use crate::shape::{broadcast_shapes, matrix_strides, merge_dims, split_last_dims, to_u32};
 
 /// Return parameters for computing `softmax(q @ k * alpha + bias) @ v`.
@@ -197,6 +198,7 @@ impl OpEncoder<'_> {
             b: b.clone(),
             bias,
             addend: None,
+            activation: UnaryOp::Identity,
             params: MatMulParams {
                 alpha,
                 rows: to_u32(*rows)?,

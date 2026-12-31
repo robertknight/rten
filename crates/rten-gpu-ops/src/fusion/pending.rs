@@ -42,6 +42,9 @@ pub(crate) enum Computation {
         weights: Tensor,
         bias: Option<Tensor>,
         addend: Option<Tensor>,
+
+        /// Operation to apply to the output.
+        activation: UnaryOp,
         batch: u32,
         groups: u32,
         params: WindowParams,
@@ -50,6 +53,9 @@ pub(crate) enum Computation {
         input: Tensor,
         weights: Tensor,
         bias: Option<Tensor>,
+
+        /// Operation to apply to the output.
+        activation: UnaryOp,
 
         /// Size of the kernel, if threads compute tiles of the output.
         tiled_kernel: Option<usize>,
@@ -65,6 +71,9 @@ pub(crate) enum Computation {
         /// This has the same shape as the output. If it is not contiguous, it is added by a
         /// separate command.
         addend: Option<Tensor>,
+
+        /// Operation to apply to the output.
+        activation: UnaryOp,
         params: MatMulParams,
     },
 }
@@ -78,11 +87,6 @@ pub(crate) struct PendingOp {
 
     /// A contiguous tensor.
     pub out: Tensor,
-
-    /// Operation to apply to the output. For [`Computation::Elementwise`] this is always the
-    /// identity, as activations become part of the expression.
-    pub activation: UnaryOp,
-
     pub label: Option<u32>,
 }
 
@@ -91,7 +95,6 @@ impl PendingOp {
         PendingOp {
             computation,
             out,
-            activation: UnaryOp::Identity,
             label,
         }
     }
@@ -155,17 +158,21 @@ impl PendingOp {
     /// and the operation supports it.
     ///
     /// Returns true if successful.
-    pub fn set_activation(&mut self, activation: UnaryOp, tensor: &Tensor) -> bool {
+    pub fn set_activation(&mut self, new_activation: UnaryOp, tensor: &Tensor) -> bool {
         if !tensor.has_same_data(&self.out) {
             return false;
         }
         match &mut self.computation {
             Computation::Attention { .. } | Computation::AttentionWeights { .. } => false,
-            Computation::Elementwise(expr) => expr.push_unary(activation),
-            _ if self.activation != UnaryOp::Identity => false,
-            _ => {
-                self.activation = activation;
-                true
+            Computation::Elementwise(expr) => expr.push_unary(new_activation),
+            Computation::Conv { activation, .. }
+            | Computation::ConvDepthwise { activation, .. }
+            | Computation::MatMul { activation, .. } => {
+                let can_set = *activation == UnaryOp::Identity;
+                if can_set {
+                    *activation = new_activation;
+                }
+                can_set
             }
         }
     }
@@ -177,8 +184,7 @@ impl PendingOp {
     /// computes `other`.
     pub fn set_addend(&mut self, other: &Tensor, tensor: &Tensor) -> bool {
         // The shape of `self.out` can be different, as some dimensions may have been merged.
-        if self.activation != UnaryOp::Identity
-            || !tensor.has_same_data(&self.out)
+        if !tensor.has_same_data(&self.out)
             || other.shape() != tensor.shape()
             || !other.is_contiguous()
             || other.shares_buffer(&self.out)
@@ -186,9 +192,16 @@ impl PendingOp {
             return false;
         }
         match &mut self.computation {
-            Computation::Conv { addend, .. } | Computation::MatMul { addend, .. }
-                if addend.is_none() =>
-            {
+            Computation::Conv {
+                addend: addend @ None,
+                activation: UnaryOp::Identity,
+                ..
+            }
+            | Computation::MatMul {
+                addend: addend @ None,
+                activation: UnaryOp::Identity,
+                ..
+            } => {
                 *addend = Some(other.with_shape(self.out.shape()));
                 true
             }
@@ -204,15 +217,13 @@ impl PendingOp {
     /// Returns true if successful. In that case this operation must run after the one that
     /// computes `mask`.
     pub fn set_mask(&mut self, mask: &Tensor, scores: &Tensor) -> bool {
-        if self.activation != UnaryOp::Identity
-            || !scores.has_same_data(&self.out)
-            || mask.shares_buffer(&self.out)
-        {
+        if !scores.has_same_data(&self.out) || mask.shares_buffer(&self.out) {
             return false;
         }
         let Computation::MatMul {
             bias: None,
             addend: addend @ None,
+            activation: UnaryOp::Identity,
             ..
         } = &mut self.computation
         else {
@@ -233,7 +244,7 @@ impl PendingOp {
 
     /// Record the kernels for this operation.
     pub fn record(&self, enc: &mut Encoder, options: MatMulOptions) -> Result<(), GpuError> {
-        let (out, activation) = (&self.out, self.activation);
+        let out = &self.out;
         match &self.computation {
             Computation::AttentionWeights {
                 scores: ScoreInputs { q, k, params },
@@ -286,6 +297,7 @@ impl PendingOp {
                 weights,
                 bias,
                 addend,
+                activation,
                 batch,
                 groups,
                 params,
@@ -296,7 +308,7 @@ impl PendingOp {
                     out,
                     bias: bias.as_ref(),
                     addend: addend.as_ref(),
-                    activation,
+                    activation: *activation,
                     batch: *batch,
                     groups: *groups,
                     params: *params,
@@ -307,6 +319,7 @@ impl PendingOp {
                 input,
                 weights,
                 bias,
+                activation,
                 tiled_kernel,
                 params,
                 grid,
@@ -335,6 +348,7 @@ impl PendingOp {
                 b,
                 bias,
                 addend,
+                activation,
                 params,
             } => {
                 // A mask which was not combined with a softmax must be added separately.
@@ -351,7 +365,7 @@ impl PendingOp {
                     activation: if mask.is_some() {
                         UnaryOp::Identity
                     } else {
-                        activation
+                        *activation
                     },
                     params: *params,
                 };
@@ -361,7 +375,7 @@ impl PendingOp {
                 };
                 let (product, mask) = (Value::Tensor(out), Value::Tensor(mask));
                 let mut sum = Expression::binary(BinaryOp::Add, product, mask, out)?;
-                sum.push_unary(activation);
+                sum.push_unary(*activation);
                 sum.with_kernel(|call, grid| {
                     // Safety: Each thread reads and then writes one element of the output.
                     unsafe { enc.dispatch_in_place(call, out, grid) }

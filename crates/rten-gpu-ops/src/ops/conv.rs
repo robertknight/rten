@@ -7,7 +7,7 @@ use crate::fusion::pending::Computation;
 use crate::kernels::images::{Col2Im, Col2ImInputs, DEPTHWISE_MAX_TILED_KERNEL, DEPTHWISE_TILE};
 use crate::kernels::params::WindowParams;
 use crate::op_encoder::OpEncoder;
-use crate::options::{BinaryOp, Window};
+use crate::options::{BinaryOp, UnaryOp, Window};
 use crate::shape::to_u32;
 
 impl OpEncoder<'_> {
@@ -79,6 +79,7 @@ impl OpEncoder<'_> {
                 input: a,
                 weights,
                 bias,
+                activation: UnaryOp::Identity,
                 tiled_kernel: is_tiled.then_some(kernel_w),
                 params,
                 grid: Grid::Elements(grid),
@@ -111,6 +112,7 @@ impl OpEncoder<'_> {
             weights,
             bias,
             addend: None,
+            activation: UnaryOp::Identity,
             batch: to_u32(batch)?,
             groups: to_u32(groups)?,
             params,
