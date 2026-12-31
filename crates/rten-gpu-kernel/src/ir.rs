@@ -259,7 +259,7 @@ impl Op {
 pub(crate) struct Value {
     pub op: Op,
 
-    /// The loop this was computed in, or `None` if it is the same for all threads.
+    /// The loop this was computed in, or `None` if it was computed outside any loop.
     pub parent: Option<LoopId>,
 }
 
