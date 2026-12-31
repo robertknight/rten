@@ -1412,7 +1412,7 @@ impl Operator for TopK {
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
-        Some(OutputTypeList::from_slice(&[
+        Some(OutputTypeList::from([
             OutputType::CopyFromInput(0),
             OutputType::Fixed(ValueType::Tensor(DataType::Int32)),
         ]))

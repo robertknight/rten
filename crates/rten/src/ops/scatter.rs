@@ -92,7 +92,7 @@ pub fn scatter_elements<
 
     // Trim the non-axis dimensions of the output to match indices, so that
     // we iterate over matching 1D lanes.
-    let slice_ranges: SmallVec<[SliceItem; 4]> = (0..output.ndim())
+    let slice_ranges: SmallVec<SliceItem, 4> = (0..output.ndim())
         .map(|d| {
             if d == axis {
                 SliceItem::full_range()
@@ -271,9 +271,9 @@ pub fn scatter_nd<
         ));
     }
 
-    let mut expected_update_shape: SmallVec<[usize; 5]> = SmallVec::new();
-    expected_update_shape.extend_from_slice(&indices.shape()[..indices.ndim() - 1]);
-    expected_update_shape.extend_from_slice(&data.shape()[k..data.ndim()]);
+    let mut expected_update_shape: SmallVec<usize, 5> = SmallVec::new();
+    expected_update_shape.extend(&indices.shape()[..indices.ndim() - 1]);
+    expected_update_shape.extend(&data.shape()[k..data.ndim()]);
     if updates.shape() != expected_update_shape.as_slice() {
         return Err(OpError::invalid_value(
             "`updates` does not have expected shape",

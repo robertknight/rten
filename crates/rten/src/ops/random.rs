@@ -401,7 +401,7 @@ impl Operator for Dropout {
     // we can't check condition (1).
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
-        Some(OutputTypeList::from_slice(&[
+        Some(OutputTypeList::from([
             OutputType::CopyFromInput(0),
             OutputType::Fixed(ValueType::Tensor(DataType::Int32)),
         ]))

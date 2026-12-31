@@ -30,12 +30,12 @@ impl InferShapes for Gemm {
             return Err(InferShapesError::IncorrectRank);
         }
 
-        let mut a_shape: SmallVec<[_; 2]> = a_shape.collect();
+        let mut a_shape: SmallVec<_, 2> = a_shape.collect();
         if self.transpose_a {
             a_shape.reverse();
         }
 
-        let mut b_shape: SmallVec<[_; 2]> = b_shape.collect();
+        let mut b_shape: SmallVec<_, 2> = b_shape.collect();
         if self.transpose_b {
             b_shape.reverse();
         }

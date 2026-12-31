@@ -51,7 +51,7 @@ fn matmul_nbits(
         })?;
 
     let batch_len = batch_dims.iter().product();
-    let out_shape: SmallVec<[usize; 4]> = batch_dims
+    let out_shape: SmallVec<usize, 4> = batch_dims
         .iter()
         .copied()
         .chain([rows, b_mat.cols()])

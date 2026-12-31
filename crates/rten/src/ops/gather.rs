@@ -62,7 +62,7 @@ pub fn gather<T: Copy + Default>(
 ) -> Result<Tensor<T>, OpError> {
     let axis = resolve_axis(input.ndim(), axis)?;
 
-    let full_range = |ndim: usize| -> SmallVec<[SliceItem; 4]> {
+    let full_range = |ndim: usize| -> SmallVec<SliceItem, 4> {
         (0..ndim).map(|_| SliceItem::full_range()).collect()
     };
 
@@ -399,7 +399,7 @@ pub fn gather_nd<T: Clone + Default>(
             }
         } else {
             for (out_slice, idx) in out_slices.zip(idx_slices) {
-                let slice_items: SmallVec<[SliceItem; 4]> = idx
+                let slice_items: SmallVec<SliceItem, 4> = idx
                     .iter()
                     .zip(input.shape())
                     .map(|(&index, &size)| {

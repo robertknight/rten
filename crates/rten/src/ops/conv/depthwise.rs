@@ -308,7 +308,7 @@ impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default + Sen
 
         // Map of kernel X position to `(in_range, out_range)` of column ranges that
         // are used in the inner loop.
-        let col_range_for_kernel_x: SmallVec<[_; 7]> = (0..k_w)
+        let col_range_for_kernel_x: SmallVec<_, 7> = (0..k_w)
             .map(|k_x| {
                 let (min_out_x, max_out_x) =
                     min_max_out_x_coords(k_x, in_w, pad_left, stride_w, dilation_x, out_w);

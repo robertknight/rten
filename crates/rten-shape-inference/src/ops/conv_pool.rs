@@ -119,8 +119,8 @@ impl InferShapes for Conv<'_> {
             return Err(InferShapesError::IncorrectRank);
         }
 
-        let data_shape: SmallVec<[_; 4]> = data_dims.collect();
-        let weight_shape: SmallVec<[_; 4]> = weight_dims.collect();
+        let data_shape: SmallVec<_, 4> = data_dims.collect();
+        let weight_shape: SmallVec<_, 4> = weight_dims.collect();
         let spatial_dims = data_shape.len() - 2;
 
         let pad_h = self
@@ -233,8 +233,8 @@ impl InferShapes for ConvTranspose<'_> {
             return Err(InferShapesError::IncorrectRank);
         }
 
-        let data_shape: SmallVec<[_; 4]> = data_dims.collect();
-        let weight_shape: SmallVec<[_; 4]> = weight_dims.collect();
+        let data_shape: SmallVec<_, 4> = data_dims.collect();
+        let weight_shape: SmallVec<_, 4> = weight_dims.collect();
         let spatial_dims = data_shape.len() - 2;
 
         // Output channels = weights.size(1) * groups. Weights are laid out as
@@ -305,7 +305,7 @@ impl InferShapes for Pool<'_> {
 
         let spatial_dims = data_dims.len() - 2;
 
-        let data_shape: SmallVec<[_; 4]> = data_dims.collect();
+        let data_shape: SmallVec<_, 4> = data_dims.collect();
 
         let pad_h = self
             .padding

@@ -302,7 +302,7 @@ impl InferShapes for ReductionOp<'_> {
         };
 
         let ndim = data_dims.len();
-        let mut axes: SmallVec<[usize; 4]> = if let Some(axes_input) = inputs.get(1) {
+        let mut axes: SmallVec<usize, 4> = if let Some(axes_input) = inputs.get(1) {
             // The `axes` input is present, so its value must be known to
             // determine which dims are reduced.
             let Some(Constant::Vector(axes)) = axes_input.to_constant() else {
@@ -376,7 +376,7 @@ pub(crate) fn resolve_axis(ndim: usize, axis: i32) -> Result<usize, InferShapesE
 fn resolve_axes<'a, I: ExactSizeIterator<Item = &'a i32>>(
     ndim: usize,
     axes: I,
-) -> Result<SmallVec<[usize; 4]>, InferShapesError> {
+) -> Result<SmallVec<usize, 4>, InferShapesError> {
     let mut resolved_axes = SmallVec::with_capacity(axes.len());
     for axis in axes {
         let resolved = resolve_axis(ndim, *axis)?;

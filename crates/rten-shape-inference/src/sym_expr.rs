@@ -64,13 +64,13 @@ pub enum SymExpr {
 ///
 /// Yields nodes in pre-order (parent before children, left before right).
 struct SymExprIter<'a> {
-    stack: SmallVec<[&'a SymExpr; 4]>,
+    stack: SmallVec<&'a SymExpr, 4>,
 }
 
 impl<'a> SymExprIter<'a> {
     fn new(root: &'a SymExpr) -> Self {
         Self {
-            stack: SmallVec::from_slice(&[root]),
+            stack: SmallVec::from(&[root]),
         }
     }
 }

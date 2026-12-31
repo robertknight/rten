@@ -197,7 +197,7 @@ impl<
 
 /// Dynamically sized array of [`SliceItem`]s, which avoids allocating in the
 /// common case where the length is small.
-pub type DynSliceItems = SmallVec<[SliceItem; 5]>;
+pub type DynSliceItems = SmallVec<SliceItem, 5>;
 
 /// Convert a slice of indices into [`SliceItem`]s.
 ///

@@ -113,8 +113,8 @@ fn checked_product(shape: &[usize]) -> Option<usize> {
 fn expand_output_shape(
     input_shape: &[usize],
     shape: &NdTensorView<i32, 1>,
-) -> Result<SmallVec<[usize; 4]>, OpError> {
-    let shape_vec: SmallVec<[usize; 4]> = shape
+) -> Result<SmallVec<usize, 4>, OpError> {
+    let shape_vec: SmallVec<usize, 4> = shape
         .iter()
         .map(|el| usize::try_from(*el))
         .collect::<Result<_, _>>()
@@ -333,7 +333,7 @@ fn resolve_shape(
     input_shape: &[usize],
     shape: &NdTensorView<i32, 1>,
     allow_zero: bool,
-) -> Result<SmallVec<[usize; 4]>, OpError> {
+) -> Result<SmallVec<usize, 4>, OpError> {
     // If exactly one of the new shape's dimensions is -1, infer the size
     // from the input length and the sizes of the other dimensions.
     let mut unspecified_dim = None;
@@ -721,7 +721,7 @@ pub fn unsqueeze<T: Clone>(
     input: CowTensor<T>,
     axes: &NdTensorView<i32, 1>,
 ) -> Result<Tensor<T>, OpError> {
-    let mut resolved_axes: SmallVec<[usize; 4]> = SmallVec::with_capacity(axes.len());
+    let mut resolved_axes: SmallVec<usize, 4> = SmallVec::with_capacity(axes.len());
     for axis in axes.iter() {
         let resolved = resolve_axis(input.ndim() + axes.len(), *axis as isize)?;
         resolved_axes.push(resolved);

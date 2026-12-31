@@ -192,13 +192,13 @@ pub enum Padding {
     /// Apply a given amount of padding to each side of the input. Paddings
     /// are specified in the order `[start, end]` for 1D padding,
     /// `[top, left, bottom, right]` for 2D and so on.
-    Fixed(SmallVec<[usize; 4]>),
+    Fixed(SmallVec<usize, 4>),
 }
 
 impl Padding {
     /// Return fixed zero padding for an N-dimensional shape.
     pub fn zero<const N: usize>() -> Padding {
-        Padding::Fixed(SmallVec::from_elem(0, N * 2))
+        Padding::Fixed(std::iter::repeat_n(0, N * 2).collect())
     }
 
     /// Expand padding for a 1D operation to 2D.
@@ -282,7 +282,7 @@ fn resolve_axis(ndim: usize, axis: isize) -> Result<usize, OpError> {
 pub fn resolve_axes<'a, I: ExactSizeIterator<Item = &'a i32>>(
     ndim: usize,
     axes: I,
-) -> Result<SmallVec<[usize; 4]>, OpError> {
+) -> Result<SmallVec<usize, 4>, OpError> {
     let mut resolved_axes = SmallVec::with_capacity(axes.len());
     for axis in axes {
         let resolved = resolve_axis(ndim, *axis as isize)?;

@@ -455,10 +455,10 @@ pub fn average_pool(
 
 #[derive(Debug)]
 pub struct AveragePool {
-    pub kernel_size: SmallVec<[usize; 2]>,
+    pub kernel_size: SmallVec<usize, 2>,
     pub padding: Padding,
     pub count_include_pad: bool,
-    pub strides: SmallVec<[usize; 2]>,
+    pub strides: SmallVec<usize, 2>,
     pub ceil_mode: bool,
 }
 
@@ -521,7 +521,7 @@ fn global_pool<T: Clone + Send + Sync>(
 
     let batch = input.size(0);
     let chan = input.size(1);
-    let mut out_shape: SmallVec<[usize; 4]> = [batch, chan].into_iter().collect();
+    let mut out_shape: SmallVec<usize, 4> = [batch, chan].into_iter().collect();
     out_shape.resize(input.ndim(), 1);
 
     let n_elem = input.shape().iter().skip(2).product();
@@ -624,9 +624,9 @@ pub fn max_pool(
 
 #[derive(Debug)]
 pub struct MaxPool {
-    pub kernel_size: SmallVec<[usize; 2]>,
+    pub kernel_size: SmallVec<usize, 2>,
     pub padding: Padding,
-    pub strides: SmallVec<[usize; 2]>,
+    pub strides: SmallVec<usize, 2>,
     pub ceil_mode: bool,
 }
 

@@ -456,7 +456,7 @@ pub enum OutputType {
 }
 
 /// List of type rules for each operator output.
-pub type OutputTypeList = SmallVec<[OutputType; 1]>;
+pub type OutputTypeList = SmallVec<OutputType, 1>;
 
 /// Context passed to [`Operator::output_types`].
 pub struct OutputTypesContext {
@@ -468,7 +468,7 @@ pub struct OutputTypesContext {
 ///
 /// This avoids allocations in the common case where an operator produces
 /// exactly one output.
-pub type OutputList = SmallVec<[Value; 1]>;
+pub type OutputList = SmallVec<Value, 1>;
 
 /// Owned input values which an operator should modify in-place.
 ///
@@ -476,7 +476,7 @@ pub type OutputList = SmallVec<[Value; 1]>;
 /// [`Operator::run_in_place`].
 #[derive(Debug)]
 pub struct InPlaceInputs {
-    inputs: SmallVec<[(usize, Value); 1]>,
+    inputs: SmallVec<(usize, Value), 1>,
 }
 
 impl InPlaceInputs {
@@ -522,7 +522,7 @@ impl FromIterator<(usize, Value)> for InPlaceInputs {
 
 impl IntoIterator for InPlaceInputs {
     type Item = (usize, Value);
-    type IntoIter = smallvec::IntoIter<[(usize, Value); 1]>;
+    type IntoIter = smallvec::IntoIter<(usize, Value), 1>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.inputs.into_iter()
@@ -637,7 +637,7 @@ pub trait Operator: Any + Debug {
     }
 
     /// Return the IDs of inputs which can be pre-packed using [`prepack`](Operator::prepack).
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         SmallVec::new()
     }
 
@@ -692,7 +692,7 @@ impl dyn Operator + Send + Sync {
 /// Trait for operators which contain subgraphs, such as `If`, `Loop` etc.
 pub trait SubgraphOperator: Operator {
     /// Return a list of subgraphs used by this operator.
-    fn subgraphs(&self) -> SmallVec<[&Graph; 2]>;
+    fn subgraphs(&self) -> SmallVec<&Graph, 2>;
 
     /// Execute the operator with the given inputs and captured values.
     ///

@@ -9,8 +9,8 @@ use crate::value::ValueView;
 /// Inline capacity for chains of associative+commutative operands.
 const SMALL_VEC_CAP: usize = 4;
 
-type PatternVec<'a> = SmallVec<[&'a Pattern; SMALL_VEC_CAP]>;
-type NodeIdVec = SmallVec<[NodeId; SMALL_VEC_CAP]>;
+type PatternVec<'a> = SmallVec<&'a Pattern, SMALL_VEC_CAP>;
+type NodeIdVec = SmallVec<NodeId, SMALL_VEC_CAP>;
 
 /// Tells [`SymbolMap::transaction`] what to do with the symbol bindings added
 /// during the transaction body.
@@ -275,7 +275,7 @@ fn match_pattern_set(
     symbols: &mut SymbolMap,
 ) -> bool {
     debug_assert_eq!(patterns.len(), nodes.len());
-    let mut used = SmallVec::<[bool; SMALL_VEC_CAP]>::from_elem(false, nodes.len());
+    let mut used: SmallVec<bool, SMALL_VEC_CAP> = std::iter::repeat_n(false, nodes.len()).collect();
     match_pattern_set_recursive(patterns, nodes, &mut used, graph, symbols)
 }
 

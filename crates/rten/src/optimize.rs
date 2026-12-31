@@ -357,7 +357,7 @@ impl GraphMutator {
         let Some(consumer_ids) = self.graph.get_consumers(old_value_id) else {
             return;
         };
-        let consumer_ids: SmallVec<[NodeId; 1]> = SmallVec::from_slice(consumer_ids);
+        let consumer_ids: SmallVec<NodeId, 1> = SmallVec::from(consumer_ids);
 
         for op_id in consumer_ids {
             self.graph.replace_input(op_id, old_value_id, new_value_id);
@@ -371,12 +371,12 @@ impl GraphMutator {
         &mut self,
         replacements: Vec<(NodeId, Constant)>,
     ) -> Result<(), DuplicateNodeName> {
-        let consumer_ids: Vec<SmallVec<[NodeId; 1]>> = replacements
+        let consumer_ids: Vec<SmallVec<NodeId, 1>> = replacements
             .iter()
             .map(|(value_id, _)| {
                 self.graph
                     .get_consumers(*value_id)
-                    .map(SmallVec::from_slice)
+                    .map(SmallVec::from)
                     .unwrap_or_default()
             })
             .collect();

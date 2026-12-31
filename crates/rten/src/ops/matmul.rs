@@ -375,7 +375,7 @@ where
         .as_deref()
         .or(if a_rows > 1 { packed_b } else { None });
 
-    let a_mats: SmallVec<[_; 1]> = a_broadcast
+    let a_mats: SmallVec<_, 1> = a_broadcast
         .inner_iter::<2>()
         .map(|mat| {
             if let Some(packed) = prepacked_a {
@@ -386,7 +386,7 @@ where
         })
         .collect();
 
-    let b_mats: SmallVec<[_; 1]> = b_broadcast
+    let b_mats: SmallVec<_, 1> = b_broadcast
         .inner_iter::<2>()
         .map(|mat| {
             if let Some(packed) = prepacked_b {
@@ -444,7 +444,7 @@ impl Operator for MatMul {
         matmul::<f32, f32, f32>(ctx.pool(), a, b, packed_b).into_op_result()
     }
 
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         [1].into()
     }
 
@@ -527,7 +527,7 @@ impl Operator for FusedMatMul {
         matmul_fused(ctx.pool(), a, b, packed_b, bias, self.alpha).into_op_result()
     }
 
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         [1].into()
     }
 
@@ -723,7 +723,7 @@ impl Operator for MatMulInteger {
         }
     }
 
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         [1].into()
     }
 
@@ -843,7 +843,7 @@ impl Operator for MatMulIntegerToFloat {
         cast_scale(ctx.pool(), output, scale).into_op_result()
     }
 
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         self.matmul.prepack_inputs()
     }
 

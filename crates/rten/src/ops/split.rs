@@ -158,10 +158,7 @@ impl Operator for Split {
     }
 
     fn output_types(&self, ctx: &OutputTypesContext) -> Option<OutputTypeList> {
-        Some(OutputTypeList::from_elem(
-            OutputType::CopyFromInput(0),
-            ctx.num_outputs,
-        ))
+        Some(std::iter::repeat_n(OutputType::CopyFromInput(0), ctx.num_outputs).collect())
     }
 
     fn as_infer_shapes(&self) -> Option<&dyn InferShapes> {

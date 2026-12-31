@@ -34,7 +34,7 @@ impl Operator for Einsum {
 
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
-        let mut typed_inputs: SmallVec<[TensorView; 2]> = SmallVec::with_capacity(inputs.len());
+        let mut typed_inputs: SmallVec<TensorView, 2> = SmallVec::with_capacity(inputs.len());
         for i in 0..inputs.len() {
             typed_inputs.push(inputs.require_as(i)?);
         }

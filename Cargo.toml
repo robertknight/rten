@@ -47,5 +47,5 @@ rustc-hash = "2.1.2"
 serde = { version = "1" }
 serde_derive = { version = "1" }
 serde_json = { version = "1" }
-smallvec = { version = "1.10.0", features = ["union", "const_generics", "const_new"] }
+smallvec = "2.0.0"
 typeid = "1.0.3"

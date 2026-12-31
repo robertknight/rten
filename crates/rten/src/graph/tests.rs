@@ -9,7 +9,7 @@ use rten_tensor::test_util::{expect_equal, expect_equal_with_tolerance};
 use rten_tensor::{Tensor, TensorView};
 use rten_testing::TestCases;
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use super::{CachedPlan, CaptureEnv, PlanOptions};
 use crate::graph::{
@@ -1384,7 +1384,7 @@ impl Operator for Split {
         let left_split_len = input.len() / 2;
         let left_split = Tensor::from_vec(input.iter().take(left_split_len).copied().collect());
         let right_split = Tensor::from_vec(input.iter().skip(left_split_len).copied().collect());
-        Ok(smallvec![left_split.into(), right_split.into()])
+        Ok(SmallVec::from([left_split.into(), right_split.into()]))
     }
 
     fn as_infer_shapes(&self) -> Option<&dyn InferShapes> {
@@ -1734,8 +1734,8 @@ impl Operator for Subgraph {
 }
 
 impl SubgraphOperator for Subgraph {
-    fn subgraphs(&self) -> SmallVec<[&Graph; 2]> {
-        SmallVec::from_slice(&[&self.graph])
+    fn subgraphs(&self) -> SmallVec<&Graph, 2> {
+        SmallVec::from(&[&self.graph])
     }
 
     fn run_subgraph<'a>(
@@ -2127,7 +2127,7 @@ impl Operator for MatMulExpectPacked {
         None
     }
 
-    fn prepack_inputs(&self) -> SmallVec<[usize; 1]> {
+    fn prepack_inputs(&self) -> SmallVec<usize, 1> {
         [1].into()
     }
 

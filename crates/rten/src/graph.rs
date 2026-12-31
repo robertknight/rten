@@ -285,7 +285,7 @@ pub struct Graph {
     source_ids: FxHashMap<NodeId, NodeId>,
 
     /// Map of value node to operator nodes that consume the value as an input.
-    consumer_ids: FxHashMap<NodeId, SmallVec<[NodeId; 1]>>,
+    consumer_ids: FxHashMap<NodeId, SmallVec<NodeId, 1>>,
 
     /// Default inputs for a graph run.
     input_ids: Vec<NodeId>,
@@ -1094,8 +1094,7 @@ impl Graph {
             // operator reports it can modify. For commutative ops we can swap
             // inputs around, so we pick the largest input.
             let in_place_inputs = op_node.operator().in_place_inputs();
-            let in_place_candidates: SmallVec<[(usize, NodeId); 2]> = if in_place_inputs.is_empty()
-            {
+            let in_place_candidates: SmallVec<(usize, NodeId), 2> = if in_place_inputs.is_empty() {
                 SmallVec::new()
             } else if op_node.operator().is_commutative() {
                 // Commutative ops declare a single in-place input, but any
@@ -1162,7 +1161,7 @@ impl Graph {
             };
 
             // Take the in-place inputs as owned values.
-            let in_place_taken: SmallVec<[(usize, NodeId, Value); 2]> = if run_in_place {
+            let in_place_taken: SmallVec<(usize, NodeId, Value), 2> = if run_in_place {
                 in_place_candidates
                     .iter()
                     .map(|&(pos, id)| (pos, id, take_value(id).expect("input is available")))
@@ -1188,7 +1187,7 @@ impl Graph {
             });
 
             // Collect all or remaining inputs for the operator
-            let mut op_inputs: SmallVec<[Option<ValueView>; 4]> =
+            let mut op_inputs: SmallVec<Option<ValueView>, 4> =
                 SmallVec::with_capacity(op_node.input_ids().len());
             for (pos, node_id) in op_node.input_ids().iter().enumerate() {
                 if in_place_taken
@@ -1263,7 +1262,7 @@ impl Graph {
             let op_result = if !in_place_taken.is_empty() {
                 // Record the metadata of the in-place inputs before they are
                 // moved into the operator, for use in error messages.
-                let in_place_metas: SmallVec<[(usize, ValueMeta); 2]> = in_place_taken
+                let in_place_metas: SmallVec<(usize, ValueMeta), 2> = in_place_taken
                     .iter()
                     .map(|(pos, _id, value)| (*pos, value.to_meta()))
                     .collect();
