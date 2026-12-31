@@ -960,28 +960,22 @@ fn pool(
         let x = inputs.tensor(x);
         let is_1d = x.ndim() == 3;
         let x = expand_1d_to_2d(x)?;
-        let window = conv_window(
-            x.shape(),
-            kernel_size,
-            &padding,
-            &strides,
-            &[1, 1],
-            round_mode,
-        )?;
-        // The divisor for windows that extend past the end padding
-        // is not the kernel size.
-        if ceil_mode && op == PoolOp::AverageWithPadding {
-            let floor_window = conv_window(
+        let calc_window = |round_mode| {
+            conv_window(
                 x.shape(),
                 kernel_size,
                 &padding,
                 &strides,
                 &[1, 1],
-                RoundMode::Floor,
-            )?;
-            if window != floor_window {
-                return unsupported("`ceil_mode` with partial windows is not supported");
-            }
+                round_mode,
+            )
+        };
+        let window = calc_window(round_mode)?;
+        // The divisor for windows that extend past the end padding
+        // is not the kernel size.
+        if ceil_mode && op == PoolOp::AverageWithPadding && window != calc_window(RoundMode::Floor)?
+        {
+            return unsupported("`ceil_mode` with partial windows is not supported");
         }
         let result = encoder.pool(op, &x, kernel_size, &window)?;
         Ok(if is_1d { result.squeeze(2)? } else { result })
