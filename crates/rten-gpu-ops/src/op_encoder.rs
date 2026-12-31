@@ -4,9 +4,8 @@ use rten_gpu::{
 };
 use rten_gpu_kernel::KernelTemplate;
 
-use crate::elementwise::UnaryOp;
-use crate::matmul::MatMulOptions;
-use crate::pending::{Computation, PendingOp};
+use crate::algorithms::matmul::MatMulOptions;
+use crate::fusion::pending::{Computation, PendingOp};
 
 /// Maximum number of operations to keep in [`OpEncoder::pending`].
 ///
@@ -153,24 +152,6 @@ impl<'a> OpEncoder<'a> {
         }
         self.encoder.set_label(self.label);
         Ok(())
-    }
-
-    /// Apply an operation to each element of a tensor whose content is not needed
-    /// afterwards.
-    ///
-    /// This is the same as [`unary`](Self::unary), except that it can overwrite `a` and
-    /// any tensors which share its buffer. It is faster if it can be combined with the
-    /// operation that computes `a`. This requires that no other operations have used `a`,
-    /// and few were recorded in between.
-    pub fn unary_overwrite(&mut self, op: UnaryOp, a: &Tensor) -> Result<Tensor, GpuError> {
-        let is_combined = self
-            .pending
-            .iter_mut()
-            .any(|pending| pending.set_activation(op, a));
-        if is_combined {
-            return Ok(a.clone());
-        }
-        self.unary(op, a)
     }
 
     /// Set the label for operations recorded after this call.

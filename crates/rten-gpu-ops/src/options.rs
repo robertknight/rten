@@ -1,4 +1,6 @@
-//! Definitions of elementwise operations, which are shared by all backends.
+//! Types which choose the operation to run, or are part of its arguments.
+
+use rten_gpu::Tensor;
 
 /// Number of arguments that are passed to kernels for unary operations.
 pub const N_ARGS: usize = 2;
@@ -251,6 +253,124 @@ pub enum LogicalOp {
 impl LogicalOp {
     #[cfg(test)]
     pub(crate) const ALL: [LogicalOp; 3] = [Self::And, Self::Or, Self::Xor];
+}
+
+/// Operations which reduce a sequence of elements to one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReduceOp {
+    Mean,
+    Sum,
+    /// Square root of the sum of squares.
+    L2,
+    Max,
+    Min,
+    Product,
+    /// Sum of absolute values.
+    L1,
+    SumSquare,
+    /// Logarithm of the sum.
+    LogSum,
+    /// Logarithm of the sum of exponentials.
+    LogSumExp,
+}
+
+impl ReduceOp {
+    #[cfg(test)]
+    pub(crate) const ALL: [ReduceOp; 10] = [
+        Self::Mean,
+        Self::Sum,
+        Self::L2,
+        Self::Max,
+        Self::Min,
+        Self::Product,
+        Self::L1,
+        Self::SumSquare,
+        Self::LogSum,
+        Self::LogSumExp,
+    ];
+}
+
+/// Operations applied to each position of a sliding window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PoolOp {
+    Max,
+    /// Mean of the elements in the window that are inside the input.
+    Average,
+    /// Mean of all the elements in the window, including padding.
+    AverageWithPadding,
+}
+
+impl PoolOp {
+    #[cfg(test)]
+    pub(crate) const ALL: [PoolOp; 3] = [Self::Max, Self::Average, Self::AverageWithPadding];
+}
+
+/// How a sliding window is moved over the last two dimensions of an input.
+///
+/// Values for each dimension are in the order `[y, x]`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Window {
+    /// Distance between positions of the window. Operations fail if this is zero.
+    pub strides: [usize; 2],
+    pub dilations: [usize; 2],
+
+    /// Padding before the start of each dimension.
+    pub pad_start: [usize; 2],
+
+    /// Size of the output.
+    pub out_size: [usize; 2],
+}
+
+/// How one dimension of an input is resized.
+///
+/// Element `i` of the output is sampled from coordinate `i * scale + offset` of the
+/// input. The elements at the edges of the input are used for coordinates outside it.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ResizeAxis {
+    pub out_size: usize,
+    pub scale: f32,
+    pub offset: f32,
+}
+
+/// How [`OpEncoder::resize`](crate::OpEncoder::resize) computes values between elements of the input.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Interpolation {
+    Linear,
+    Cubic {
+        /// Coefficient which controls the shape of the curve. This is usually -0.75 or -0.5.
+        coeff: f32,
+    },
+}
+
+/// Order in which a recurrent operation processes a sequence.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Direction {
+    Forward,
+    Reverse,
+    Bidirectional,
+}
+
+/// Inputs which are the same for all recurrent operations.
+#[derive(Copy, Clone)]
+pub struct RecurrentInputs<'a> {
+    pub direction: Direction,
+
+    /// Tensor with shape `[T, N, I]`, where `T` is the sequence length and `N` is the batch size.
+    pub input: &'a Tensor,
+
+    /// Tensor with shape `[D, G * H, I]`, where `D` is the number of directions, `G` is the number
+    /// of gates and `H` is the hidden size.
+    pub weights: &'a Tensor,
+
+    /// Tensor with shape `[D, G * H, H]`.
+    pub recurrent_weights: &'a Tensor,
+
+    /// Tensor with shape `[D, 2 * G * H]`. This contains the biases for the input, followed by the
+    /// recurrent ones.
+    pub bias: Option<&'a Tensor>,
+
+    /// Tensor with shape `[D, N, H]`. This is zero by default.
+    pub initial_hidden: Option<&'a Tensor>,
 }
 
 #[cfg(test)]

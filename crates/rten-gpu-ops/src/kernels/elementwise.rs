@@ -9,9 +9,9 @@ use rten_gpu_kernel::{
     Uniform, Varying, inputs, params,
 };
 
-use crate::elementwise::{BinaryOp, N_ARGS, UnaryOp};
-use crate::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
-use crate::ops::MAX_DIMS;
+use crate::fusion::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
+use crate::options::{BinaryOp, N_ARGS, UnaryOp};
+use crate::shape::MAX_DIMS;
 
 inputs! {
     /// Input of kernels which have one.
@@ -531,9 +531,9 @@ mod tests {
     use rten_gpu_kernel::interpreter::Buffers;
 
     use super::{Elementwise, ElementwiseInputs, ElementwiseParams};
-    use crate::elementwise::{BinaryOp, UnaryOp};
-    use crate::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
-    use crate::ops::MAX_DIMS;
+    use crate::fusion::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
+    use crate::options::{BinaryOp, UnaryOp};
+    use crate::shape::MAX_DIMS;
 
     const NO_STRIDES: [u32; MAX_DIMS] = [0; MAX_DIMS];
 

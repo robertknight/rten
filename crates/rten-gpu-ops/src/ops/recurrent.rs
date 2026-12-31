@@ -1,20 +1,13 @@
-//! Methods of [`OpEncoder`] for recurrent neural networks.
+//! Recurrent neural networks.
 
 use rten_gpu::{GpuError, Grid, Tensor};
 
-use crate::kernels::{
+use crate::kernels::recurrent::{
     GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,
 };
 use crate::op_encoder::OpEncoder;
-use crate::ops::to_u32;
-
-/// Order in which a recurrent operation processes a sequence.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum Direction {
-    Forward,
-    Reverse,
-    Bidirectional,
-}
+use crate::options::{Direction, RecurrentInputs};
+use crate::shape::to_u32;
 
 impl Direction {
     fn count(self) -> usize {
@@ -23,29 +16,6 @@ impl Direction {
             Direction::Bidirectional => 2,
         }
     }
-}
-
-/// Inputs which are the same for all recurrent operations.
-#[derive(Copy, Clone)]
-pub struct RecurrentInputs<'a> {
-    pub direction: Direction,
-
-    /// Tensor with shape `[T, N, I]`, where `T` is the sequence length and `N` is the batch size.
-    pub input: &'a Tensor,
-
-    /// Tensor with shape `[D, G * H, I]`, where `D` is the number of directions, `G` is the number
-    /// of gates and `H` is the hidden size.
-    pub weights: &'a Tensor,
-
-    /// Tensor with shape `[D, G * H, H]`.
-    pub recurrent_weights: &'a Tensor,
-
-    /// Tensor with shape `[D, 2 * G * H]`. This contains the biases for the input, followed by the
-    /// recurrent ones.
-    pub bias: Option<&'a Tensor>,
-
-    /// Tensor with shape `[D, N, H]`. This is zero by default.
-    pub initial_hidden: Option<&'a Tensor>,
 }
 
 /// Values used by each step of a recurrent operation.

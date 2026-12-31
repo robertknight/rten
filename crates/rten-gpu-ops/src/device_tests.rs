@@ -13,10 +13,13 @@ use rten_gpu::{
 };
 use rten_gpu_kernel::NoInputs;
 
-use crate::conv::{Conv, conv};
-use crate::kernels::{Fill, FillParams, LayerNorm, Softmax, TileMatMul, kernel_variants};
-use crate::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
-use crate::params::{MatMulParams, WindowParams};
+use crate::algorithms::conv::{Conv, conv};
+use crate::algorithms::matmul::{MatMul, MatMulMethod, MatMulOptions, matmul};
+use crate::kernels::elementwise::{Fill, FillParams};
+use crate::kernels::matmul::TileMatMul;
+use crate::kernels::params::{MatMulParams, WindowParams};
+use crate::kernels::rows::{LayerNorm, Softmax};
+use crate::kernels::variants::kernel_variants;
 use crate::{
     BinaryOp, CompareOp, Direction, Interpolation, LogicalOp, OpEncoder, PoolOp, RecurrentInputs,
     ReduceOp, ResizeAxis, UnaryOp, Window,

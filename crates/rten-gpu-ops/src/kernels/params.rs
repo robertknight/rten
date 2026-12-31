@@ -1,8 +1,10 @@
 //! Parameters which are used by several kernels.
 
+use rten_gpu::GpuError;
 use rten_gpu_kernel::params;
 
-use crate::ops::MAX_BATCH_DIMS;
+use crate::options::Window;
+use crate::shape::{MAX_BATCH_DIMS, to_u32};
 
 params! {
     /// Parameters for kernels which apply a sliding window to an image.
@@ -96,5 +98,38 @@ impl AttentionParams {
         [self.q_strides, self.k_strides, self.v_strides]
             .iter()
             .all(|strides| strides.contains(&1))
+    }
+}
+
+impl WindowParams {
+    pub fn new(
+        [in_channels, in_h, in_w]: [usize; 3],
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        window: &Window,
+    ) -> Result<WindowParams, GpuError> {
+        // Kernels can divide by the strides.
+        if window.strides.contains(&0) {
+            return Err(GpuError::InvalidArgument("stride is zero"));
+        }
+        // Kernels calculate offsets within each image as 32-bit integers.
+        to_u32(in_channels * in_h * in_w)?;
+        to_u32(window.out_size.iter().product())?;
+        Ok(WindowParams {
+            in_channels: to_u32(in_channels)?,
+            out_channels: to_u32(out_channels)?,
+            in_h: to_u32(in_h)?,
+            in_w: to_u32(in_w)?,
+            out_h: to_u32(window.out_size[0])?,
+            out_w: to_u32(window.out_size[1])?,
+            kernel_h: to_u32(kernel_size[0])?,
+            kernel_w: to_u32(kernel_size[1])?,
+            stride_y: to_u32(window.strides[0])?,
+            stride_x: to_u32(window.strides[1])?,
+            dilation_y: to_u32(window.dilations[0])?,
+            dilation_x: to_u32(window.dilations[1])?,
+            pad_top: to_u32(window.pad_start[0])?,
+            pad_left: to_u32(window.pad_start[1])?,
+        })
     }
 }

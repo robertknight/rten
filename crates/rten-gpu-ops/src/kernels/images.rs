@@ -8,9 +8,14 @@ use rten_gpu_kernel::{
 };
 
 use super::elementwise::{UnaryInputs, apply_unary, load_args};
-use crate::elementwise::{N_ARGS, UnaryOp};
-use crate::ops::{DEPTHWISE_TILE, PoolOp};
-use crate::params::WindowParams;
+use super::params::WindowParams;
+use crate::options::{N_ARGS, PoolOp, UnaryOp};
+
+/// Height and width of the tiles that each thread computes in depthwise convolutions.
+pub(crate) const DEPTHWISE_TILE: [usize; 2] = [2, 4];
+
+/// Size of the largest kernel for which depthwise convolutions use tiles.
+pub(crate) const DEPTHWISE_MAX_TILED_KERNEL: usize = 7;
 
 inputs! {
     /// Inputs of [`Col2Im`].

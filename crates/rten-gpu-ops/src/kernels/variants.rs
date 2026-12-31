@@ -6,18 +6,27 @@ use rten_gpu::backend::CachedKernel;
 use rten_gpu::testing::cached_kernel;
 use rten_gpu_kernel::KernelTemplate;
 
-use super::matmul::AttentionTile;
-use super::{
-    ArgMax, BatchNorm, BiasType, Col2Im, Compare, Convert, DepthwiseConv, DiagonalPart,
-    Elementwise, Fill, FillDiagonal, Gather, GatherElements, GridSample, GruStep, Im2Col,
-    LayerNorm, Logical, LpNorm, LstmStep, MatMulOutput, OneHot, OutputOps, Pool, Range, Reduce,
-    Resize, ReverseSequence, RotaryEmbedding, ScatterNd, Select, Softmax, Sort, TileMatMul,
-    TileSize, TiledAttention, TiledConv, TiledMatMul, Triangle, WindowSum, WinogradInput,
-    WinogradOutput, WinogradWeights, all_flags,
+use super::all_flags;
+use super::convert::{Compare, Convert, Logical};
+use super::elementwise::{BatchNorm, Elementwise, Fill, Gather, Select};
+use super::images::{
+    Col2Im, DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv, GridSample, Im2Col, Pool, Resize,
 };
-use crate::elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
-use crate::expression::{Operand, Step};
-use crate::ops::{DEPTHWISE_MAX_TILED_KERNEL, MAX_DIMS, PoolOp, ReduceOp};
+use super::matmul::{
+    AttentionTile, BiasType, MatMulOutput, OutputOps, TileMatMul, TileSize, TiledAttention,
+    TiledConv, TiledMatMul,
+};
+use super::positions::{
+    DiagonalPart, FillDiagonal, GatherElements, OneHot, Range, ReverseSequence, RotaryEmbedding,
+    ScatterNd, Triangle, WindowSum,
+};
+use super::recurrent::{GruStep, LstmStep};
+use super::rows::{ArgMax, LayerNorm, LpNorm, Reduce, Softmax};
+use super::sort::Sort;
+use super::winograd::{WinogradInput, WinogradOutput, WinogradWeights};
+use crate::fusion::expression::{Operand, Step};
+use crate::options::{BinaryOp, CompareOp, LogicalOp, PoolOp, ReduceOp, UnaryOp};
+use crate::shape::MAX_DIMS;
 
 const BIAS_TYPES: [BiasType; 3] = [BiasType::None, BiasType::Rows, BiasType::Columns];
 

@@ -8,7 +8,8 @@ use rten_gpu_kernel::{
 #[cfg(test)]
 use super::all_flags;
 use super::elementwise::UnaryInputs;
-use crate::ops::{MAX_DIMS, ReduceOp};
+use crate::options::ReduceOp;
+use crate::shape::MAX_DIMS;
 
 inputs! {
     /// Inputs of [`Softmax`].
@@ -342,7 +343,7 @@ mod tests {
         ArgMax, LayerNorm, LayerNormInputs, LayerNormParams, Reduce, ReduceParams, Softmax,
         SoftmaxInputs, SoftmaxParams, UnaryInputs,
     };
-    use crate::ops::ReduceOp;
+    use crate::options::ReduceOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
 

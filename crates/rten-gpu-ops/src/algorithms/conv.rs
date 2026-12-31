@@ -2,14 +2,16 @@
 
 use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
-use crate::elementwise::UnaryOp;
-use crate::kernels::{
-    BiasType, Im2Col, MatMulInputs, OutputOps, TileConvParams, TileMatMul, TiledConv, UnaryInputs,
+use crate::algorithms::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
+use crate::algorithms::winograd::{conv_winograd, use_winograd};
+use crate::kernels::elementwise::UnaryInputs;
+use crate::kernels::images::Im2Col;
+use crate::kernels::matmul::{
+    BiasType, MatMulInputs, OutputOps, TileConvParams, TileMatMul, TiledConv,
 };
-use crate::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
-use crate::ops::to_u32;
-use crate::params::{MatMulParams, WindowParams};
-use crate::winograd::{conv_winograd, use_winograd};
+use crate::kernels::params::{MatMulParams, WindowParams};
+use crate::options::UnaryOp;
+use crate::shape::to_u32;
 
 /// A 2D convolution.
 ///

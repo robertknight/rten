@@ -1,6 +1,6 @@
 //! Steps of Winograd convolutions.
 //!
-//! See [`crate::winograd`].
+//! See [`crate::algorithms::winograd`].
 
 use rten_gpu_kernel::grid::BlockDim;
 use rten_gpu_kernel::{
@@ -9,7 +9,7 @@ use rten_gpu_kernel::{
 
 use super::elementwise::{apply_unary, load_args};
 use super::images::image_dims;
-use crate::elementwise::{N_ARGS, UnaryOp};
+use crate::options::{N_ARGS, UnaryOp};
 
 inputs! {
     /// Input of [`WinogradWeights`].

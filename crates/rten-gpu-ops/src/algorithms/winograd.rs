@@ -8,15 +8,15 @@
 
 use rten_gpu::{Encoder, GpuError, Grid, KernelCall};
 
-use crate::conv::Conv;
-use crate::elementwise::UnaryOp;
-use crate::kernels::{
+use crate::algorithms::conv::Conv;
+use crate::algorithms::matmul::{MatMul, MatMulOptions, matmul};
+use crate::kernels::params::{MatMulParams, WindowParams};
+use crate::kernels::winograd::{
     WinogradInput, WinogradInputInputs, WinogradOutput, WinogradOutputInputs, WinogradParams,
     WinogradWeights, WinogradWeightsInputs,
 };
-use crate::matmul::{MatMul, MatMulOptions, matmul};
-use crate::ops::to_u32;
-use crate::params::{MatMulParams, WindowParams};
+use crate::options::UnaryOp;
+use crate::shape::to_u32;
 
 /// Size of tiles in the output.
 const TILE_SIZE: u32 = 4;
@@ -181,7 +181,7 @@ pub(crate) fn conv_winograd(
 #[cfg(test)]
 mod tests {
     use super::use_winograd;
-    use crate::params::WindowParams;
+    use crate::kernels::params::WindowParams;
 
     #[test]
     fn test_use_winograd() {

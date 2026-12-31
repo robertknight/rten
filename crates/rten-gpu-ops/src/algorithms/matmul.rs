@@ -6,12 +6,12 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 use rten_gpu_kernel::backend::Language;
 use rten_gpu_kernel::matrix::MatrixLayout;
 
-use crate::elementwise::UnaryOp;
-use crate::kernels::{
+use crate::kernels::matmul::{
     AttentionInputs, BiasType, MatMulInputs, MatMulOutput, MatMulOutputInputs, MatMulOutputParams,
     OutputOps, TileMatMul, TileMatMulParams, TileSize, TiledAttention, TiledMatMul,
 };
-use crate::params::{AttentionParams, MatMulParams};
+use crate::kernels::params::{AttentionParams, MatMulParams};
+use crate::options::UnaryOp;
 
 /// Minimum number of rows and columns for which matrices should have contiguous rows or columns.
 const MIN_CONTIGUOUS_SIZE: usize = 8;

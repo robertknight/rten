@@ -2,9 +2,9 @@
 
 use rten_gpu::{DimVec, GpuError, Grid, KernelCall, Tensor};
 
-use crate::elementwise::{BinaryOp, UnaryOp};
-use crate::kernels::{Elementwise, ElementwiseInputs, ElementwiseParams};
-use crate::ops::{elementwise_grid, merge_dims};
+use crate::kernels::elementwise::{Elementwise, ElementwiseInputs, ElementwiseParams};
+use crate::options::{BinaryOp, UnaryOp};
+use crate::shape::{elementwise_grid, merge_dims};
 
 /// Maximum number of tensors that an expression can read.
 ///

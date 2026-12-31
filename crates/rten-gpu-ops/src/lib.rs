@@ -11,23 +11,18 @@
 //! 3. Call [`OpEncoder::read`] to wait for the operations to complete and get the
 //!    results.
 
-mod conv;
+mod algorithms;
 #[cfg(test)]
 mod device_tests;
-mod elementwise;
-mod expression;
+mod fusion;
 mod kernels;
-mod matmul;
 mod op_encoder;
 mod ops;
-mod params;
-mod pending;
-mod positions;
-mod recurrent;
-mod sort;
-mod winograd;
+mod options;
+mod shape;
 
-pub use elementwise::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
 pub use op_encoder::OpEncoder;
-pub use ops::{Interpolation, PoolOp, ReduceOp, ResizeAxis, Window};
-pub use recurrent::{Direction, RecurrentInputs};
+pub use options::{
+    BinaryOp, CompareOp, Direction, Interpolation, LogicalOp, PoolOp, RecurrentInputs, ReduceOp,
+    ResizeAxis, UnaryOp, Window,
+};

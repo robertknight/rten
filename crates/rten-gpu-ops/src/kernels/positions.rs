@@ -8,7 +8,7 @@ use rten_gpu_kernel::{
 };
 
 use super::elementwise::{GatherInputs, UnaryInputs};
-use crate::ops::MAX_DIMS;
+use crate::shape::MAX_DIMS;
 
 inputs! {
     /// Inputs of [`OneHot`].

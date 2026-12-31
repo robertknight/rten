@@ -6,8 +6,8 @@ use rten_gpu_kernel::grid::Grid;
 use rten_gpu_kernel::{Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying};
 
 use super::elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
-use crate::elementwise::{CompareOp, LogicalOp};
-use crate::ops::MAX_DIMS;
+use crate::options::{CompareOp, LogicalOp};
+use crate::shape::MAX_DIMS;
 
 /// Convert each element, or copy it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
