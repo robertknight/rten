@@ -666,9 +666,9 @@ fn make_outer_offsets(
     // If the inner views are empty, the tensor must have zero-length
     // storage. Zero the outer strides so that `outer_offsets` always yields
     // zero - the only valid storage offset.
-    let zero_strides: SmallVec<[usize; 5]>;
+    let zero_strides: SmallVec<usize, 5>;
     let outer_strides = if inner_data_len == 0 {
-        zero_strides = SmallVec::from_elem(0, outer_dims);
+        zero_strides = std::iter::repeat_n(0, outer_dims).collect();
         zero_strides.as_ref()
     } else {
         outer_strides
@@ -702,10 +702,10 @@ impl<L: Layout + Clone> InnerIterBase<L> {
         let parent_shape = parent_layout.shape();
         let parent_strides = parent_layout.strides();
 
-        let parent_dims: SmallVec<[usize; 5]> = parent_shape.iter().collect();
+        let parent_dims: SmallVec<usize, 5> = parent_shape.iter().collect();
         let (outer_shape, inner_shape) = parent_dims.as_ref().split_at(outer_dims);
 
-        let parent_strides: SmallVec<[usize; 5]> = parent_strides.iter().collect();
+        let parent_strides: SmallVec<usize, 5> = parent_strides.iter().collect();
         let (outer_strides, inner_strides) = parent_strides.as_ref().split_at(outer_dims);
 
         let inner_layout = make_inner_layout(inner_shape, inner_strides);

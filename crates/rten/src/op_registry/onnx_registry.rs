@@ -1518,9 +1518,9 @@ impl_read_op!(Max);
 
 struct PoolAttrs {
     ceil_mode: bool,
-    kernel_size: SmallVec<[usize; 2]>,
+    kernel_size: SmallVec<usize, 2>,
     padding: Padding,
-    strides: SmallVec<[usize; 2]>,
+    strides: SmallVec<usize, 2>,
 }
 
 fn get_common_pool_attrs(attrs: &Attrs) -> Result<PoolAttrs, ReadOpError> {
@@ -1530,7 +1530,7 @@ fn get_common_pool_attrs(attrs: &Attrs) -> Result<PoolAttrs, ReadOpError> {
     })?;
 
     let ceil_mode = attrs.get_as("ceil_mode").unwrap_or(false);
-    let kernel_size: SmallVec<[_; 2]> = attrs
+    let kernel_size: SmallVec<_, 2> = attrs
         .get("kernel_shape")
         .map(|v| v.cast_ints())
         .transpose()?

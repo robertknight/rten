@@ -1,14 +1,14 @@
 use std::iter::FusedIterator;
 use std::ops::Range;
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 pub trait IndexArray: AsMut<[usize]> + AsRef<[usize]> + Clone {}
-impl<const N: usize> IndexArray for SmallVec<[usize; N]> {}
+impl<const N: usize> IndexArray for SmallVec<usize, N> {}
 impl<const N: usize> IndexArray for [usize; N] {}
 
 /// The index type used for dynamic-rank tensors.
-pub type DynIndex = SmallVec<[usize; 5]>;
+pub type DynIndex = SmallVec<usize, 5>;
 
 /// Iterator over a range of N-dimensional indices, where N may be known at
 /// compile time (see [`NdIndices`]) or only at runtime ([`DynIndices`]).
@@ -64,19 +64,19 @@ impl<Index: IndexArray> Indices<Index> {
     }
 }
 
-impl<const N: usize> Indices<SmallVec<[usize; N]>> {
+impl<const N: usize> Indices<SmallVec<usize, N>> {
     /// Return an iterator over all the indices where each dimension lies
     /// within the corresponding range in `ranges`.
-    pub fn from_ranges(ranges: &[Range<usize>]) -> Indices<SmallVec<[usize; N]>> {
-        let start: SmallVec<[usize; N]> = ranges.iter().map(|r| r.start).collect();
+    pub fn from_ranges(ranges: &[Range<usize>]) -> Indices<SmallVec<usize, N>> {
+        let start: SmallVec<usize, N> = ranges.iter().map(|r| r.start).collect();
         let end = ranges.iter().map(|r| r.end).collect();
         Self::from_start_and_end(start, end)
     }
 
     /// Return an iterator over all the indices where each dimension is between
     /// `0` and `shape[dim]`.
-    pub fn from_shape(shape: &[usize]) -> Indices<SmallVec<[usize; N]>> {
-        let start = smallvec![0; shape.len()];
+    pub fn from_shape(shape: &[usize]) -> Indices<SmallVec<usize, N>> {
+        let start = std::iter::repeat_n(0, shape.len()).collect();
         let end = shape.iter().copied().collect();
         Self::from_start_and_end(start, end)
     }
@@ -270,7 +270,7 @@ fn left_pad_ranges<const N: usize>(ranges: &[Range<usize>]) -> (usize, [Range<us
 
     // We use a `SmallVec` here because sadly `[elem; N]` doesn't work with
     // Range, which is a non-Copy type :(
-    let mut padded_ranges = SmallVec::<[Range<usize>; N]>::from_elem(0..1, N);
+    let mut padded_ranges: SmallVec<Range<usize>, N> = std::iter::repeat_n(0..1, N).collect();
     let pad = N - ranges.len();
     for i in 0..pad {
         padded_ranges[i] = 0..1;
@@ -316,7 +316,7 @@ impl Iterator for DynIndices {
     fn next(&mut self) -> Option<Self::Item> {
         match self.inner {
             DynIndicesInner::Small { ref mut iter, pad } => {
-                iter.next().map(|idx| SmallVec::from_slice(&idx[pad..]))
+                iter.next().map(|idx| SmallVec::from(&idx[pad..]))
             }
             DynIndicesInner::Large(ref mut inner) => inner.next(),
         }
@@ -335,7 +335,7 @@ impl Iterator for DynIndices {
     {
         match self.inner {
             DynIndicesInner::Small { iter, pad } => {
-                iter.fold(init, |acc, idx| f(acc, SmallVec::from_slice(&idx[pad..])))
+                iter.fold(init, |acc, idx| f(acc, SmallVec::from(&idx[pad..])))
             }
             DynIndicesInner::Large(inner) => inner.fold(init, f),
         }

@@ -89,7 +89,7 @@ impl Operator for If {
 }
 
 impl SubgraphOperator for If {
-    fn subgraphs(&self) -> SmallVec<[&Graph; 2]> {
+    fn subgraphs(&self) -> SmallVec<&Graph, 2> {
         [&self.then_branch, &self.else_branch].into()
     }
 
@@ -187,8 +187,8 @@ impl Operator for Loop {
 }
 
 impl SubgraphOperator for Loop {
-    fn subgraphs(&self) -> SmallVec<[&Graph; 2]> {
-        SmallVec::from_slice(&[&self.body])
+    fn subgraphs(&self) -> SmallVec<&Graph, 2> {
+        SmallVec::from(&[&self.body])
     }
 
     fn run_subgraph<'a>(
@@ -397,8 +397,8 @@ impl Operator for Scan {
 }
 
 impl SubgraphOperator for Scan {
-    fn subgraphs(&self) -> SmallVec<[&Graph; 2]> {
-        SmallVec::from_slice(&[&self.body])
+    fn subgraphs(&self) -> SmallVec<&Graph, 2> {
+        SmallVec::from(&[&self.body])
     }
 
     fn run_subgraph<'a>(

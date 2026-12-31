@@ -206,7 +206,7 @@ impl<'a> Planner<'a> {
                 continue;
             };
 
-            let all_inputs: SmallVec<[NodeId; 4]> =
+            let all_inputs: SmallVec<NodeId, 4> =
                 self.graph.operator_dependencies(op_node).collect();
 
             let all_inputs_available = all_inputs

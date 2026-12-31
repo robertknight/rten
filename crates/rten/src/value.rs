@@ -206,14 +206,14 @@ impl<'a> From<&'a DynLayout> for ValueLayout<'a> {
 macro_rules! impl_proxy_layout {
     () => {
         type Shape<'b>
-            = SmallVec<[usize; 4]>
+            = SmallVec<usize, 4>
         where
             Self: 'b;
         type Strides<'b>
-            = SmallVec<[usize; 4]>
+            = SmallVec<usize, 4>
         where
             Self: 'b;
-        type Index<'b> = SmallVec<[usize; 4]>;
+        type Index<'b> = SmallVec<usize, 4>;
         type Indices = DynIndices;
 
         fn ndim(&self) -> usize {
@@ -248,8 +248,8 @@ macro_rules! impl_proxy_layout {
 
         fn shape(&self) -> Self::Shape<'_> {
             match self.layout() {
-                ValueLayout::Tensor(layout) => SmallVec::from_slice(layout.shape()),
-                ValueLayout::Vector(len) => SmallVec::from_slice(&[len]),
+                ValueLayout::Tensor(layout) => SmallVec::from(layout.shape()),
+                ValueLayout::Vector(len) => SmallVec::from(&[len]),
             }
         }
 
@@ -262,8 +262,8 @@ macro_rules! impl_proxy_layout {
 
         fn strides(&self) -> Self::Strides<'_> {
             match self.layout() {
-                ValueLayout::Tensor(layout) => SmallVec::from_slice(layout.strides()),
-                ValueLayout::Vector(_) => SmallVec::from_slice(&[1]),
+                ValueLayout::Tensor(layout) => SmallVec::from(layout.strides()),
+                ValueLayout::Vector(_) => SmallVec::from(&[1]),
             }
         }
 

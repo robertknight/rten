@@ -393,7 +393,7 @@ pub fn copy_range_into_slice<T: Clone>(
     }
 
     // Resolve slice ranges to stepped index ranges over source view.
-    let index_ranges: SmallVec<[IndexRange; 4]> = src
+    let index_ranges: SmallVec<IndexRange, 4> = src
         .shape()
         .iter()
         .enumerate()

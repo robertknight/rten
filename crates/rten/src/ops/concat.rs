@@ -21,8 +21,8 @@ fn concatenated_shape<T: Copy>(
     first_shape: &[usize],
     inputs: &[TensorView<T>],
     axis: usize,
-) -> Result<SmallVec<[usize; 4]>, OpError> {
-    let mut out_shape = SmallVec::from_slice(first_shape);
+) -> Result<SmallVec<usize, 4>, OpError> {
+    let mut out_shape = SmallVec::from(first_shape);
 
     for other in inputs {
         let other_shape = other.shape();
@@ -54,11 +54,11 @@ fn bit_cast_inputs<'a, X>(
     inputs: &InputList<'a>,
     dtype: DataType,
     _like: TensorView<X>,
-) -> Result<SmallVec<[TensorView<'a, X>; 4]>, OpError>
+) -> Result<SmallVec<TensorView<'a, X>, 4>, OpError>
 where
     TensorView<'a, X>: TryFrom<BitsView<'a>>,
 {
-    let mut bits_inputs: SmallVec<_> = SmallVec::with_capacity(inputs.len());
+    let mut bits_inputs: SmallVec<_, _> = SmallVec::with_capacity(inputs.len());
     for input in inputs.iter().flatten() {
         let input = input
             .bit_cast_as(dtype)

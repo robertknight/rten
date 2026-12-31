@@ -32,7 +32,7 @@ fn slice_ranges(
     ends: &NdTensorView<i32, 1>,
     axes: Option<&NdTensorView<i32, 1>>,
     steps: Option<&NdTensorView<i32, 1>>,
-) -> Result<SmallVec<[SliceRange; 4]>, OpError> {
+) -> Result<SmallVec<SliceRange, 4>, OpError> {
     if let Some(axes) = axes {
         check_input!(
             axes.len() <= input_shape.len(),
@@ -59,7 +59,7 @@ fn slice_ranges(
         }
     }
 
-    let mut ranges: SmallVec<_> = input_shape
+    let mut ranges: SmallVec<_, _> = input_shape
         .iter()
         .map(|dim_size| SliceRange::new(0, Some(*dim_size as isize), 1))
         .collect();

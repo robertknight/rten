@@ -3,7 +3,7 @@
 use std::iter::repeat_n;
 use std::ops::Range;
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use crate::errors::{DimensionError, ExpandError, FromDataError, ReshapeError, SliceError};
 use crate::index_iterator::{DynIndices, NdIndices};
@@ -27,13 +27,13 @@ pub fn is_valid_permutation(ndim: usize, permutation: &[usize]) -> bool {
 pub(crate) fn merge_axes<S: SizeArray, St: SizeArray>(
     shape: &S,
     strides: &St,
-) -> SmallVec<[(usize, usize); 4]> {
+) -> SmallVec<(usize, usize), 4> {
     let last_dim = shape.len().saturating_sub(1);
     let (Some(prev_size), Some(prev_stride)) = (shape.get(last_dim), strides.get(last_dim)) else {
         return SmallVec::new();
     };
 
-    let mut merged: SmallVec<[(usize, usize); 4]> = SmallVec::with_capacity(shape.len());
+    let mut merged: SmallVec<(usize, usize), 4> = SmallVec::with_capacity(shape.len());
     merged.push((prev_size, prev_stride));
 
     for (outer_size, outer_stride) in shape.iter().zip(strides.iter()).rev().skip(1) {
@@ -681,16 +681,16 @@ pub struct DynLayout {
     /// Since we always have the same number of stride and shape dims, these
     /// are combined into one array to avoid redundantly storing separate
     /// lengths for each.
-    shape_and_strides: SmallVec<[usize; 8]>,
+    shape_and_strides: SmallVec<usize, 8>,
 }
 
 impl Clone for DynLayout {
     fn clone(&self) -> DynLayout {
         DynLayout {
             // We implement `Clone` manually here so we can clone
-            // `shape_and_strides` using `SmallVec::from_slice` instead of
-            // `SmallVec::from`. This is faster for `Copy` types.
-            shape_and_strides: SmallVec::from_slice(self.shape_and_strides.as_slice()),
+            // `shape_and_strides` using `SmallVec::from` instead of
+            // `SmallVec::clone`. This is faster for `Copy` types.
+            shape_and_strides: SmallVec::from(self.shape_and_strides.as_slice()),
         }
     }
 }
@@ -769,8 +769,8 @@ impl DynLayout {
     }
 
     /// Create a shape-and-strides array for a contiguous layout.
-    fn contiguous_shape_and_strides(shape: &[usize]) -> SmallVec<[usize; 8]> {
-        let mut strides_and_shape: SmallVec<[usize; 8]> = SmallVec::from_slice(shape);
+    fn contiguous_shape_and_strides(shape: &[usize]) -> SmallVec<usize, 8> {
+        let mut strides_and_shape: SmallVec<usize, 8> = SmallVec::from(shape);
         strides_and_shape.resize(shape.len() * 2, 0);
         let mut stride = 1;
         for i in (0..shape.len()).rev() {
@@ -1172,8 +1172,8 @@ impl MutLayout for DynLayout {
     ) -> Result<Self, FromDataError> {
         validate_layout(shape, strides, overlap)?;
         let mut shape_and_strides = SmallVec::with_capacity(shape.len() + strides.len());
-        shape_and_strides.extend_from_slice(shape);
-        shape_and_strides.extend_from_slice(strides);
+        shape_and_strides.extend(shape);
+        shape_and_strides.extend(strides);
         Ok(DynLayout { shape_and_strides })
     }
 
@@ -1197,7 +1197,7 @@ impl MutLayout for DynLayout {
         // Validate resized shape if the new shape might exceed the size or
         // offset limits.
         if size > self.size(dim) {
-            let mut shape: SmallVec<[usize; 4]> = SmallVec::from_slice(self.shape());
+            let mut shape: SmallVec<usize, 4> = SmallVec::from(self.shape());
             shape[dim] = size;
             if !is_valid_layout(&shape, self.strides()) {
                 return Err(ExpandError::TooLarge);
@@ -1239,7 +1239,8 @@ impl MutLayout for DynLayout {
                 .iter()
                 .filter(|item| matches!(item, SliceItem::Index(_)))
                 .count();
-        let mut shape_and_strides = smallvec![0; out_dims * 2];
+        let mut shape_and_strides: SmallVec<usize, 8> =
+            std::iter::repeat_n(0, out_dims * 2).collect();
         let (out_shape, out_strides) = shape_and_strides.as_mut_slice().split_at_mut(out_dims);
 
         let (_ndim, offset) =
@@ -1265,12 +1266,12 @@ impl MutLayout for DynLayout {
         assert!(axis < self.ndim());
         assert!(mid <= self.size(axis));
 
-        let mut left_shape_strides: SmallVec<[usize; 8]> = (0..self.ndim())
+        let mut left_shape_strides: SmallVec<usize, 8> = (0..self.ndim())
             .map(|i| if i == axis { mid } else { self.size(i) })
             .collect();
-        left_shape_strides.extend_from_slice(self.strides());
+        left_shape_strides.extend(self.strides());
 
-        let mut right_shape_strides: SmallVec<[usize; 8]> = (0..self.ndim())
+        let mut right_shape_strides: SmallVec<usize, 8> = (0..self.ndim())
             .map(|i| {
                 if i == axis {
                     self.size(axis) - mid
@@ -1279,7 +1280,7 @@ impl MutLayout for DynLayout {
                 }
             })
             .collect();
-        right_shape_strides.extend_from_slice(self.strides());
+        right_shape_strides.extend(self.strides());
 
         let left = DynLayout {
             shape_and_strides: left_shape_strides,

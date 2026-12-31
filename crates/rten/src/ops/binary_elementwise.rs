@@ -30,7 +30,7 @@ use crate::value::{BitCastTo, DataType, Value, ValueType, ValueView};
 /// the output shape.
 ///
 /// See https://numpy.org/doc/stable/user/basics.broadcasting.html#general-broadcasting-rules
-pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<SmallVec<[usize; 4]>> {
+pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<SmallVec<usize, 4>> {
     let a_pad = b.len().saturating_sub(a.len());
     let b_pad = a.len().saturating_sub(b.len());
 
@@ -59,7 +59,7 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<SmallVec<[usize; 4]>
 fn can_run_binary_op_in_place<L1: Layout, L2: Layout>(a: &L1, b: &L2) -> bool {
     use rten_tensor::SizeArray;
 
-    let shape: SmallVec<[usize; 5]> = a.shape().iter().collect();
+    let shape: SmallVec<usize, 5> = a.shape().iter().collect();
     b.can_broadcast_to(&shape)
 }
 

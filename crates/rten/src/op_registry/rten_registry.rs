@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rten_base::num::AsUsize;
 use rten_model_file::schema as sg;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use super::ReadOpError;
 use crate::graph::Graph;
@@ -275,7 +275,7 @@ fn padding_from_attrs(
         (sg::AutoPad::NotSet, Some(pads)) => {
             Padding::Fixed(pads.iter().map(|p| p.as_usize()).collect())
         }
-        _ => Padding::Fixed(smallvec!(0; 4)),
+        _ => Padding::Fixed(SmallVec::from([0; 4])),
     }
 }
 
@@ -437,7 +437,8 @@ impl_read_op!(
     AveragePool,
     attrs_as_average_pool_attrs,
     |attrs: sg::AveragePoolAttrs| {
-        let kernel_size: SmallVec<_> = attrs.kernel_size().iter().map(|x| x.as_usize()).collect();
+        let kernel_size: SmallVec<_, _> =
+            attrs.kernel_size().iter().map(|x| x.as_usize()).collect();
         let padding = padding_from_attrs(attrs.auto_pad(), attrs.pads());
         let strides = attrs
             .strides()
@@ -805,7 +806,8 @@ impl_read_op!(
     MaxPool,
     attrs_as_max_pool_attrs,
     |attrs: sg::MaxPoolAttrs| {
-        let kernel_size: SmallVec<_> = attrs.kernel_size().iter().map(|x| x.as_usize()).collect();
+        let kernel_size: SmallVec<_, _> =
+            attrs.kernel_size().iter().map(|x| x.as_usize()).collect();
         let padding = padding_from_attrs(attrs.auto_pad(), attrs.pads());
         let strides = attrs
             .strides()

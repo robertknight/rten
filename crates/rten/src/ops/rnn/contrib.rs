@@ -377,7 +377,7 @@ impl Operator for DynamicQuantizeLSTM {
     }
 
     fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
-        Some(OutputTypeList::from_slice(&[
+        Some(OutputTypeList::from([
             OutputType::Fixed(ValueType::Tensor(DataType::Float)),
             OutputType::Fixed(ValueType::Tensor(DataType::Float)),
             OutputType::Fixed(ValueType::Tensor(DataType::Float)),

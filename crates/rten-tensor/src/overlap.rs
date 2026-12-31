@@ -58,7 +58,7 @@ pub fn may_have_internal_overlap(shape: impl SizeArray, strides: impl SizeArray)
     //
     // Dimensions of size 1 are skipped since their only valid index is 0, so
     // they can never contribute to overlap regardless of their stride.
-    let mut stride_shape: SmallVec<[(usize, usize); 8]> = strides
+    let mut stride_shape: SmallVec<(usize, usize), 8> = strides
         .iter()
         .zip(shape.iter())
         .filter(|(_, size)| *size != 1)
