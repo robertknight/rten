@@ -11,7 +11,7 @@ use crate::args::ParamType;
 use crate::args::params::Param;
 use crate::backend::Language;
 use crate::ir::{
-    Access, BinaryOp, Buffer, ElementType, Extent, Kind, Literal, LoopBody, Op, ReduceOp,
+    Access, BinaryOp, Buffer, ElementType, Extent, Kind, Literal, LoopBody, LoopId, Op, ReduceOp,
     SUBGROUP_SIZE, Stride, UnaryOp, ValueId, ValueType,
 };
 use crate::kernel::Kernel;
@@ -381,11 +381,12 @@ impl<'a> Writer<'a> {
     fn write(mut self) -> Result<String, String> {
         self.write_values(None)?;
         self.write_matmul()?;
-        for (index, info) in self.kernel.loops.iter().enumerate() {
+        for loop_id in self.kernel.loop_ids() {
+            let info = &self.kernel.loops[loop_id.0];
             let LoopBody::Store(stores) = &info.body else {
                 continue;
             };
-            self.start_loop(index)?;
+            self.start_loop(loop_id)?;
             for store in stores {
                 let index = match store.index {
                     Some(index) => strip_parens(&self.expressions[&index]).to_string(),
@@ -435,8 +436,8 @@ impl<'a> Writer<'a> {
     }
 
     /// Write the start of a loop and the values computed inside it.
-    fn start_loop(&mut self, index: usize) -> Result<(), String> {
-        match self.kernel.loops[index].extent {
+    fn start_loop(&mut self, loop_id: LoopId) -> Result<(), String> {
+        match self.kernel.loops[loop_id.0].extent {
             Extent::Row(row_len) => {
                 let row_len = self.write_param(row_len);
                 self.line(&format!(
@@ -448,6 +449,7 @@ impl<'a> Writer<'a> {
             Extent::Range(count) => {
                 // Keep parentheses, because `<` has a higher precedence than `?`.
                 let count = &self.expressions[&count];
+                let index = loop_id.0;
                 let start = format!("for (uint n{index} = 0u; n{index} < {count}; n{index}++)");
                 self.open_block(&start);
             }
@@ -468,7 +470,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        self.write_values(Some(index))
+        self.write_values(Some(loop_id))
     }
 
     fn end_loop(&mut self, extent: Extent) {
@@ -562,9 +564,9 @@ impl<'a> Writer<'a> {
     }
 
     /// Write the values that are computed in a loop, or outside of all loops.
-    fn write_values(&mut self, parent: Option<usize>) -> Result<(), String> {
-        for id in 0..self.kernel.values.len() {
-            if self.kernel.values[id].parent == parent && self.used[id] {
+    fn write_values(&mut self, parent: Option<LoopId>) -> Result<(), String> {
+        for id in self.kernel.value_ids() {
+            if self.kernel.values[id.0].parent == parent && self.used[id.0] {
                 let expression = match self.precomputed.get(&id) {
                     Some(expression) => expression.clone(),
                     None => self.write_value(id)?,
@@ -579,12 +581,12 @@ impl<'a> Writer<'a> {
     fn write_value(&mut self, id: ValueId) -> Result<String, String> {
         let language = self.language;
         let operand = |id: ValueId| self.expressions[&id].as_str();
-        let expression = match &self.kernel.values[id].op {
+        let expression = match &self.kernel.values[id.0].op {
             Op::Literal(literal) => write_literal(*literal)?,
             Op::Size(size) => self.write_size(**size),
             Op::FloatParam(param) => self.write_param(*param),
             Op::Position(dim) => grid_position(*dim),
-            Op::RangeIndex(index) => format!("n{index}"),
+            Op::RangeIndex(loop_id) => format!("n{}", loop_id.0),
             Op::Row => "row".to_string(),
             Op::RowPosition => "i".to_string(),
             Op::Matrix => "tile.z".to_string(),
@@ -643,7 +645,7 @@ impl<'a> Writer<'a> {
                     self.declare(&variable, &element);
                     return Ok(variable);
                 };
-                if self.kernel.is_branch_free(&self.kernel.values[id]) {
+                if self.kernel.is_branch_free(&self.kernel.values[id.0]) {
                     let [index, condition, value] =
                         [index, condition, value].map(|id| operand(*id).to_string());
                     let [is_inside, element, result] = [(); 3].map(|_| self.new_variable());
@@ -667,9 +669,9 @@ impl<'a> Writer<'a> {
                 self.line(&format!("{condition} {{ {variable} = {element}; }}"));
                 return Ok(variable);
             }
-            Op::Reduce(index) | Op::ReduceRange(index) => return self.write_reduce(*index),
+            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => return self.write_reduce(*loop_id),
         };
-        if self.is_inline[id] {
+        if self.is_inline[id.0] {
             return Ok(expression);
         }
         let variable = self.new_variable();
@@ -678,17 +680,17 @@ impl<'a> Writer<'a> {
     }
 
     /// Write a reduction and return the name of the variable that contains the result.
-    fn write_reduce(&mut self, index: usize) -> Result<String, String> {
-        let LoopBody::Reduce(op, id) = self.kernel.loops[index].body else {
+    fn write_reduce(&mut self, loop_id: LoopId) -> Result<String, String> {
+        let LoopBody::Reduce(op, id) = self.kernel.loops[loop_id.0].body else {
             unreachable!("loop is not a reduction");
         };
         let result = self.new_variable();
         let initial = write_literal(op.identity())?;
         self.line(&format!("{} {result} = {initial};", reduce_type(op)));
-        self.start_loop(index)?;
+        self.start_loop(loop_id)?;
         let combined = write_combine(op, &result, &self.expressions[&id], self.language);
         self.line(&format!("{result} = {};", strip_parens(&combined)));
-        let extent = self.kernel.loops[index].extent;
+        let extent = self.kernel.loops[loop_id.0].extent;
         self.end_loop(extent);
         if let Extent::Range(_) = extent {
             return Ok(result);

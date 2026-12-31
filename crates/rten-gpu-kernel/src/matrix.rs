@@ -92,8 +92,8 @@ use crate::element::Element;
 use crate::grid::IndexedInput;
 use crate::io::{Input, Output};
 use crate::ir::{
-    Access, Axis, BLOCK, Extent, Kind, LoopBody, MAX_THREADS, MatMul, Matrices, Op, SUBGROUP_SIZE,
-    ValueId,
+    Access, Axis, BLOCK, Extent, Kind, LoopBody, LoopId, MAX_THREADS, MatMul, Matrices, Op,
+    SUBGROUP_SIZE, ValueId,
 };
 use crate::recorder::{Chunk, KernelBuilder, Recorder, zip_dims};
 use crate::size::Size;
@@ -385,13 +385,13 @@ impl<'r> DepthSteps<'r> {
 
     /// Return the matrix multiplication for a product.
     fn matmul(self, StepProduct { left, right }: StepProduct) -> MatMul {
-        let operand = |index, axes| {
-            (self.grid.recorder.loop_info(index))
+        let operand = |loop_id, axes| {
+            (self.grid.recorder.loop_info(loop_id))
                 .filter(|info| info.extent == Extent::Operand(axes))
                 .expect("operand was not created by this step")
         };
-        let left_loop = operand(left.index, [Axis::Row, self.axis]);
-        operand(right.index, [self.axis, self.cols]);
+        let left_loop = operand(left.loop_id, [Axis::Row, self.axis]);
+        operand(right.loop_id, [self.axis, self.cols]);
         let is_softmax = matches!(left_loop.body, LoopBody::Softmax { .. });
         let is_supported = match self.grid.layout {
             // The scores for each step must have the same size as a tile.
@@ -418,8 +418,8 @@ impl<'r> DepthSteps<'r> {
         MatMul {
             depth,
             depth_step: self.size,
-            left: left.index,
-            right: right.index,
+            left: left.loop_id,
+            right: right.loop_id,
         }
     }
 }
@@ -436,7 +436,7 @@ impl<'r> DepthStep<'r> {
     pub fn pack_left(self, f: impl FnOnce(Chunk) -> Varying<'r, f32>) -> LeftTile {
         let axes = [Axis::Row, self.0.axis];
         LeftTile {
-            index: self.pack(axes, LoopBody::Operand, f),
+            loop_id: self.pack(axes, LoopBody::Operand, f),
         }
     }
 
@@ -447,7 +447,7 @@ impl<'r> DepthStep<'r> {
     pub fn pack_right(self, f: impl FnOnce(Chunk) -> Varying<'r, f32>) -> RightTile {
         let axes = [self.0.axis, self.0.cols];
         RightTile {
-            index: self.pack(axes, LoopBody::Operand, f),
+            loop_id: self.pack(axes, LoopBody::Operand, f),
         }
     }
 
@@ -490,7 +490,7 @@ impl<'r> DepthStep<'r> {
         let axes = [Axis::Row, self.0.axis];
         let body = |value| LoopBody::Softmax { value, flush_nans };
         LeftTile {
-            index: self.pack(axes, body, f),
+            loop_id: self.pack(axes, body, f),
         }
     }
 
@@ -504,7 +504,7 @@ impl<'r> DepthStep<'r> {
         axes: [Axis; 2],
         body: impl FnOnce(ValueId) -> LoopBody,
         f: impl FnOnce(Chunk) -> Varying<'r, f32>,
-    ) -> usize {
+    ) -> LoopId {
         let recorder = self.0.grid.recorder;
         recorder.record_loop(Extent::Operand(axes), |chunk| {
             let value = f(chunk);
@@ -536,12 +536,12 @@ impl<'r> Scores<'r> {
 
 /// Part of the left operand of a matrix multiplication.
 pub struct LeftTile {
-    index: usize,
+    loop_id: LoopId,
 }
 
 /// Part of the right operand of a matrix multiplication.
 pub struct RightTile {
-    index: usize,
+    loop_id: LoopId,
 }
 
 /// The product of two operands for one [`DepthStep`].

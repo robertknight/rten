@@ -19,8 +19,8 @@ use matrix::MatrixState;
 
 use crate::args::params::Param;
 use crate::ir::{
-    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kind, LoopBody, Op, ReduceOp, StoreValue,
-    Stride, ValueId,
+    Access, Axis, BinaryOp, Buffer, ElementType, Extent, Kind, LoopBody, LoopId, Op, ReduceOp,
+    StoreValue, Stride, ValueId,
 };
 use crate::kernel::Kernel;
 use crate::size::Size;
@@ -137,7 +137,7 @@ struct Writer<'a> {
     row_position: Option<Value>,
 
     /// Current position in loops whose extent is a range.
-    range_positions: HashMap<usize, Value>,
+    range_positions: HashMap<LoopId, Value>,
 
     /// Position of the current element in dimensions of matrices.
     axis_positions: Vec<(Axis, Value)>,
@@ -196,7 +196,7 @@ impl Writer<'_> {
 
     /// Return the result of a value which has already been computed.
     fn value(&self, id: ValueId) -> Value {
-        self.values[id].expect("operand should be computed")
+        self.values[id.0].expect("operand should be computed")
     }
 
     /// Write a block that only runs if a condition is true.
@@ -283,14 +283,15 @@ impl Writer<'_> {
 
     /// Write the loops which store the output.
     fn write_store_loops(&mut self) {
-        for (index, info) in self.kernel.loops.iter().enumerate() {
+        for loop_id in self.kernel.loop_ids() {
+            let info = &self.kernel.loops[loop_id.0];
             if let LoopBody::Store(stores) = &info.body {
                 match info.extent {
-                    Extent::Grid => self.write_stores(index, stores),
+                    Extent::Grid => self.write_stores(loop_id, stores),
                     Extent::Row(row_len) => {
-                        self.write_row_loop(row_len, |w| w.write_stores(index, stores));
+                        self.write_row_loop(row_len, |w| w.write_stores(loop_id, stores));
                     }
-                    Extent::MatrixTile => self.write_tile(|w| w.write_stores(index, stores)),
+                    Extent::MatrixTile => self.write_tile(|w| w.write_stores(loop_id, stores)),
                     Extent::Range(_) | Extent::Operand(_) => {
                         unreachable!("loop can't contain stores")
                     }
@@ -300,8 +301,8 @@ impl Writer<'_> {
     }
 
     /// Compute the values in a loop and store them in the output.
-    fn write_stores(&mut self, loop_index: usize, stores: &[StoreValue]) {
-        self.write_values(Some(loop_index));
+    fn write_stores(&mut self, loop_id: LoopId, stores: &[StoreValue]) {
+        self.write_values(Some(loop_id));
         for store in stores {
             let index = store.index.map(|id| self.value(id));
             let value = self.value(store.value);
@@ -414,16 +415,16 @@ impl Writer<'_> {
     }
 
     /// Write the values that are computed in a loop, or outside of all loops.
-    fn write_values(&mut self, parent: Option<usize>) {
-        for id in 0..self.kernel.values.len() {
-            if self.kernel.values[id].parent == parent && self.used[id] {
-                self.values[id] = Some(self.write_value(id));
+    fn write_values(&mut self, parent: Option<LoopId>) {
+        for id in self.kernel.value_ids() {
+            if self.kernel.values[id.0].parent == parent && self.used[id.0] {
+                self.values[id.0] = Some(self.write_value(id));
             }
         }
     }
 
     fn write_value(&mut self, id: ValueId) -> Value {
-        match self.kernel.values[id].op {
+        match self.kernel.values[id.0].op {
             Op::Literal(literal) => self.code.literal(literal),
             Op::Size(ref size) => self.size(**size),
             Op::FloatParam(param) => {
@@ -434,7 +435,7 @@ impl Writer<'_> {
             Op::RowPosition => self.row_position.expect("value should be inside a row"),
             Op::Position(dim) => self.position[dim],
             Op::AxisPosition(axis) => self.axis_position(axis),
-            Op::RangeIndex(index) => self.range_positions[&index],
+            Op::RangeIndex(loop_id) => self.range_positions[&loop_id],
             Op::Product => self.product_element(),
             Op::Scores => self.score_element(),
             Op::Unary(op, x) => self.code.unary(op, self.value(x)),
@@ -463,7 +464,7 @@ impl Writer<'_> {
                     return self.load_input(input, index);
                 };
                 let [condition, value] = [condition, value].map(|id| self.value(id));
-                if self.kernel.is_branch_free(&self.kernel.values[id]) {
+                if self.kernel.is_branch_free(&self.kernel.values[id.0]) {
                     let zero = self.code.u32(0);
                     let index = self.code.select(condition, index, zero);
                     let element = self.load_input(input, index);
@@ -476,19 +477,19 @@ impl Writer<'_> {
                 });
                 self.code.get(result)
             }
-            Op::Reduce(index) | Op::ReduceRange(index) => self.write_reduce(index),
+            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => self.write_reduce(loop_id),
         }
     }
 
-    fn write_reduce(&mut self, loop_index: usize) -> Value {
-        let info = &self.kernel.loops[loop_index];
+    fn write_reduce(&mut self, loop_id: LoopId) -> Value {
+        let info = &self.kernel.loops[loop_id.0];
         let LoopBody::Reduce(op, id) = info.body else {
             unreachable!("loop is not a reduction");
         };
         let identity = self.code.literal(op.identity());
         let result = self.code.variable(identity);
         let combine = |w: &mut Self| {
-            w.write_values(Some(loop_index));
+            w.write_values(Some(loop_id));
             let previous = w.code.get(result);
             let combined = w.code.binary(combine_op(op), previous, w.value(id));
             w.code.set(result, combined);
@@ -497,7 +498,7 @@ impl Writer<'_> {
             Extent::Range(count) => {
                 let [zero, one] = [0, 1].map(|value| self.code.u32(value));
                 self.write_loop([zero, self.value(count), one], |w, position| {
-                    w.range_positions.insert(loop_index, position);
+                    w.range_positions.insert(loop_id, position);
                     combine(w);
                 });
             }

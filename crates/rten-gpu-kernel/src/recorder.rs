@@ -9,8 +9,8 @@ use crate::args::{Identifier, InputSlot, ParamType};
 use crate::element::{Element, ParamValue};
 use crate::io::{Input, Output};
 use crate::ir::{
-    Access, Buffer, Coord, Extent, Kind, Literal, Loop, LoopBody, MatMul, Matrices, Op, ReduceOp,
-    Split, StoreValue, Value, ValueId,
+    Access, Buffer, Coord, Extent, Kind, Literal, Loop, LoopBody, LoopId, MatMul, Matrices, Op,
+    ReduceOp, Split, StoreValue, Value, ValueId,
 };
 use crate::kernel::Kernel;
 use crate::size::Size;
@@ -32,8 +32,8 @@ pub struct Recorder {
     /// What the kernel computes. This is set by the methods of [`KernelBuilder`].
     kind: RefCell<Option<Kind>>,
 
-    /// Index in `loops` of the innermost loop which is being recorded, or `None` outside of loops.
-    current_loop: Cell<Option<usize>>,
+    /// The innermost loop which is being recorded, or `None` outside of loops.
+    current_loop: Cell<Option<LoopId>>,
 }
 
 /// Declares what a kernel computes.
@@ -89,11 +89,11 @@ pub(crate) fn record_kernel(
     let uses = kernel.find_uses();
     let mut divisors = Vec::new();
     for id in kernel.divisors() {
-        match &kernel.values[id].op {
+        match &kernel.values[id.0].op {
             Op::Literal(Literal::U32(value)) if *value != 0 => {}
             // Launches fail if the value of a size is zero.
             Op::Size(size) => {
-                if !uses[id].is_empty() && !divisors.contains(&**size) {
+                if !uses[id.0].is_empty() && !divisors.contains(&**size) {
                     divisors.push(**size);
                 }
             }
@@ -128,7 +128,7 @@ impl Recorder {
     /// Panics if there already is one, or if the kernel computes scores which it doesn't use.
     pub(crate) fn set_matmul(&self, matmul: MatMul) {
         let is_softmax = matches!(
-            self.loops.borrow()[matmul.left].body,
+            self.loops.borrow()[matmul.left.0].body,
             LoopBody::Softmax { .. }
         );
         let mut matrices = self.matrices_mut();
@@ -193,9 +193,9 @@ impl Recorder {
         });
     }
 
-    /// Return the loop with a given index, if it has been recorded.
-    pub(crate) fn loop_info(&self, index: usize) -> Option<Loop> {
-        self.loops.borrow().get(index).cloned()
+    /// Return a loop, if it has been recorded.
+    pub(crate) fn loop_info(&self, id: LoopId) -> Option<Loop> {
+        self.loops.borrow().get(id.0).cloned()
     }
 
     /// Check that code inside a loop is being recorded.
@@ -208,13 +208,13 @@ impl Recorder {
 
     /// Check that a value can be used by the code which is being recorded.
     pub(crate) fn check_scope(&self, id: ValueId) {
-        let parent = self.values.borrow()[id].parent;
+        let parent = self.values.borrow()[id.0].parent;
         let mut current = self.current_loop.get();
         let loops = self.loops.borrow();
         while current != parent
-            && let Some(index) = current
+            && let Some(loop_id) = current
         {
-            current = loops[index].parent;
+            current = loops[loop_id.0].parent;
         }
         assert!(
             current == parent,
@@ -222,18 +222,18 @@ impl Recorder {
         );
     }
 
-    pub(crate) fn push(&self, op: Op, parent: Option<usize>) -> ValueId {
+    pub(crate) fn push(&self, op: Op, parent: Option<LoopId>) -> ValueId {
         for operand in op.operands() {
             self.check_scope(operand);
         }
         let mut values = self.values.borrow_mut();
         let value = Value { op, parent };
         // Reuse identical values. This is possible because inputs are never modified.
-        if let Some(id) = values.iter().position(|other| *other == value) {
-            return id;
+        if let Some(index) = values.iter().position(|other| *other == value) {
+            return ValueId(index);
         }
         values.push(value);
-        values.len() - 1
+        ValueId(values.len() - 1)
     }
 
     pub(crate) fn uniform<T>(&self, op: Op) -> Uniform<'_, T> {
@@ -366,17 +366,17 @@ impl Recorder {
         &self,
         extent: Extent,
         body: impl FnOnce(Chunk) -> LoopBody,
-    ) -> usize {
+    ) -> LoopId {
         self.check_not_in_loop();
         self.record_nested(extent, |_| body(Chunk { extent }))
     }
 
-    /// Record a loop which can be inside another one. `body` is called with the loop's index.
-    fn record_nested(&self, extent: Extent, body: impl FnOnce(usize) -> LoopBody) -> usize {
-        let index = self.start_loop(extent);
-        let body = body(index);
+    /// Record a loop which can be inside another one. `body` is called with the loop's ID.
+    fn record_nested(&self, extent: Extent, body: impl FnOnce(LoopId) -> LoopBody) -> LoopId {
+        let id = self.start_loop(extent);
+        let body = body(id);
         self.finish_loop(body);
-        index
+        id
     }
 
     /// Panic if a loop is being recorded.
@@ -389,24 +389,24 @@ impl Recorder {
         );
     }
 
-    /// Start recording the body of a loop, and return its index.
-    fn start_loop(&self, extent: Extent) -> usize {
+    /// Start recording the body of a loop, and return its ID.
+    fn start_loop(&self, extent: Extent) -> LoopId {
         let parent = self.current_loop.get();
-        let index = self.loops.borrow().len();
+        let id = LoopId(self.loops.borrow().len());
         self.loops.borrow_mut().push(Loop {
             parent,
             extent,
             // This is replaced after recording the body.
             body: LoopBody::Store(Vec::new()),
         });
-        self.current_loop.set(Some(index));
-        index
+        self.current_loop.set(Some(id));
+        id
     }
 
     /// Set the body of the innermost loop which is being recorded, and continue with its parent.
     fn finish_loop(&self, body: LoopBody) {
-        let index = self.current_loop.get().expect("should be in a loop");
-        let current = &mut self.loops.borrow_mut()[index];
+        let id = self.current_loop.get().expect("should be in a loop");
+        let current = &mut self.loops.borrow_mut()[id.0];
         current.body = body;
         self.current_loop.set(current.parent);
     }
@@ -418,7 +418,7 @@ impl Recorder {
 
     /// Return a value if it is an integer that is known when recording the kernel.
     pub(crate) fn constant_value(&self, id: ValueId) -> Option<u32> {
-        match self.values.borrow()[id].op {
+        match self.values.borrow()[id.0].op {
             Op::Literal(Literal::U32(value)) => Some(value),
             _ => None,
         }
@@ -454,9 +454,9 @@ impl Recorder {
     /// Return the elements visited by the outermost loop which is being recorded.
     pub(crate) fn current_extent(&self) -> Option<Extent> {
         let loops = self.loops.borrow();
-        let mut info = &loops[self.current_loop.get()?];
+        let mut info = &loops[self.current_loop.get()?.0];
         while let Some(parent) = info.parent {
-            info = &loops[parent];
+            info = &loops[parent.0];
         }
         Some(info.extent)
     }
@@ -495,16 +495,16 @@ impl Recorder {
         self.check_in_loop();
         let count = count.into_varying(self).id;
         self.check_scope(count);
-        let index = self.record_nested(Extent::Range(count), |index| {
+        let loop_id = self.record_nested(Extent::Range(count), |loop_id| {
             let value = f(Varying {
                 recorder: self,
-                id: self.push(Op::RangeIndex(index), Some(index)),
+                id: self.push(Op::RangeIndex(loop_id), Some(loop_id)),
                 element: PhantomData,
             });
             self.check_scope(value.id);
             LoopBody::Reduce(op, value.id)
         });
-        self.varying(Op::ReduceRange(index))
+        self.varying(Op::ReduceRange(loop_id))
     }
 }
 

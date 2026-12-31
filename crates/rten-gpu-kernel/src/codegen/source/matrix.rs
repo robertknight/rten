@@ -5,8 +5,8 @@
 
 use super::{Language, Writer, buffer_name, write_unary};
 use crate::ir::{
-    Access, Axis, BLOCK, Kind, LoopBody, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride, UnaryOp,
-    Value, ValueType,
+    Access, Axis, BLOCK, Kind, LoopBody, LoopId, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
+    UnaryOp, Value, ValueId, ValueType,
 };
 use crate::kernel::Kernel;
 
@@ -115,7 +115,7 @@ struct BlockLoad<'a> {
     name: &'a str,
 
     /// The loop which computes the operand's elements.
-    loop_index: usize,
+    loop_id: LoopId,
 
     /// Position of the first element in each dimension.
     start: [&'a str; 2],
@@ -267,33 +267,33 @@ impl Writer<'_> {
     /// If `is_inside` is true, the position is known to be inside the matrix.
     fn write_operand_element(
         &mut self,
-        loop_index: usize,
+        loop_id: LoopId,
         default: &str,
         is_inside: bool,
     ) -> Result<(), String> {
-        let id = self.kernel.loops[loop_index].body.operand();
+        let id = self.kernel.loops[loop_id.0].body.operand();
         if is_inside {
-            self.write_values(Some(loop_index))?;
+            self.write_values(Some(loop_id))?;
             let value = self.expressions[&id].clone();
             self.declare("value", &value);
             return Ok(());
         }
-        let is_inside = (self.kernel.operand_axes(loop_index))
+        let is_inside = (self.kernel.operand_axes(loop_id))
             .map(|axis| format!("{} < {}", axis_name(axis), self.axis_size(axis)));
         let condition = is_inside.join(" && ");
         let uses_position = |value: &Value| {
-            value.parent == Some(loop_index) && matches!(value.op, Op::Load(_) | Op::Scores)
+            value.parent == Some(loop_id) && matches!(value.op, Op::Load(_) | Op::Scores)
         };
         if !self.kernel.values.iter().any(uses_position) {
             // Loads at computed positions are always inside the input, so avoid a branch.
-            self.write_values(Some(loop_index))?;
+            self.write_values(Some(loop_id))?;
             let value = self.expressions[&id].clone();
             self.declare("value", &format!("{condition} ? {value} : {default}"));
             return Ok(());
         }
         self.line(&format!("float value = {default};"));
         self.open_block(&format!("if ({condition})"));
-        self.write_values(Some(loop_index))?;
+        self.write_values(Some(loop_id))?;
         let statement = format!("value = {};", self.expressions[&id]);
         self.line(&statement);
         self.close_blocks(1);
@@ -373,12 +373,12 @@ impl Writer<'_> {
     /// depth of the matrix multiplication.
     fn write_shared_operand(
         &mut self,
-        loop_index: usize,
+        loop_id: LoopId,
         depth_dim: usize,
         step: usize,
     ) -> Result<(), String> {
         let [tile_rows, tile_cols] = self.layout().tile();
-        let names = self.kernel.operand_axes(loop_index).map(axis_name);
+        let names = self.kernel.operand_axes(loop_id).map(axis_name);
         let sizes = match depth_dim {
             0 => [step, tile_cols],
             _ => [tile_rows, step],
@@ -386,7 +386,7 @@ impl Writer<'_> {
         let len = format!("{}u", sizes[0] * sizes[1]);
         self.open_for("i", "thread_index", &len, self.layout().threads());
         // Threads which are next to each other load contiguous elements if possible.
-        let inner = self.kernel.contiguous_dim(loop_index).unwrap_or(1);
+        let inner = self.kernel.contiguous_dim(loop_id).unwrap_or(1);
         for (dim, op) in [(1 - inner, "/"), (inner, "%")] {
             let name = names[dim];
             self.declare(
@@ -395,7 +395,7 @@ impl Writer<'_> {
             );
             self.declare(name, &format!("first_{name} + tile_{name}"));
         }
-        self.write_operand_element(loop_index, "0.0f", false)?;
+        self.write_operand_element(loop_id, "0.0f", false)?;
         let [row, col] = names.map(|name| format!("tile_{name}"));
         self.line(&match depth_dim {
             0 => format!("right[{row} * {tile_cols}u + {col}] = value;"),
@@ -493,7 +493,7 @@ impl Writer<'_> {
     /// Return the value to multiply a row of the output by, given the sum of the exponentials
     /// for the row.
     fn row_scale(&self, matmul: &MatMul, sum: &str) -> String {
-        match self.kernel.loops[matmul.left].body {
+        match self.kernel.loops[matmul.left.0].body {
             LoopBody::Softmax {
                 flush_nans: true, ..
             } => format!("{sum} == 0.0f ? 0.0f : 1.0f / {sum}"),
@@ -640,40 +640,40 @@ impl Writer<'_> {
     /// same meaning as in [`BlockLoad`].
     fn write_line_values(
         &mut self,
-        loop_index: usize,
+        loop_id: LoopId,
         dim: usize,
         start: &str,
         n_blocks: usize,
     ) -> Result<(), String> {
         let kernel = self.kernel;
-        let axes = self.kernel.operand_axes(loop_index);
-        let in_loop = |id: usize| kernel.values[id].parent == Some(loop_index) && self.used[id];
+        let axes = self.kernel.operand_axes(loop_id);
+        let in_loop = |id: ValueId| kernel.values[id.0].parent == Some(loop_id) && self.used[id.0];
         let mut uses_depth = vec![false; kernel.values.len()];
-        for id in 0..kernel.values.len() {
-            uses_depth[id] = match &kernel.values[id].op {
+        for id in kernel.value_ids() {
+            uses_depth[id.0] = match &kernel.values[id.0].op {
                 Op::AxisPosition(axis) => *axis == axes[1 - dim],
                 Op::Load(_) | Op::LoadAt { .. } | Op::Scores => true,
-                op => op.operands().into_iter().any(|id| uses_depth[id]),
+                op => op.operands().into_iter().any(|id| uses_depth[id.0]),
             };
         }
-        let is_constant = |id: usize| {
+        let is_constant = |id: ValueId| {
             matches!(
-                kernel.values[id].op,
+                kernel.values[id.0].op,
                 Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) | Op::AxisPosition(_)
             )
         };
-        let line_values: Vec<_> = (0..kernel.values.len())
-            .filter(|id| in_loop(*id) && !uses_depth[*id])
+        let line_values: Vec<_> = (kernel.value_ids())
+            .filter(|id| in_loop(*id) && !uses_depth[id.0])
             .collect();
         // Store the values that are used by those which depend on the depth.
         let stored: Vec<_> = (line_values.iter().copied())
             .filter(|id| {
-                let is_user = |user: usize| {
+                let is_user = |user: ValueId| {
                     in_loop(user)
-                        && uses_depth[user]
-                        && kernel.values[user].op.operands().contains(id)
+                        && uses_depth[user.0]
+                        && kernel.values[user.0].op.operands().contains(id)
                 };
-                !is_constant(*id) && (0..kernel.values.len()).any(is_user)
+                !is_constant(*id) && kernel.value_ids().any(is_user)
             })
             .collect();
         if stored.is_empty() {
@@ -688,7 +688,7 @@ impl Writer<'_> {
                 ValueType::U32 => "uint",
                 ValueType::Bool => "bool",
             };
-            self.line(&format!("{ty} line{id}[{thread_len}];"));
+            self.line(&format!("{ty} line{}[{thread_len}];", id.0));
         }
         self.open_unrolled("j", thread_len);
         self.declare_line_position(axis_name(axes[dim]), start, n_blocks);
@@ -697,13 +697,13 @@ impl Writer<'_> {
             self.expressions.insert(*id, expression);
         }
         for id in &stored {
-            let statement = format!("line{id}[j] = {};", self.expressions[id]);
+            let statement = format!("line{}[j] = {};", id.0, self.expressions[id]);
             self.line(&statement);
         }
         self.close_blocks(1);
         for id in line_values {
             if !is_constant(id) {
-                self.precomputed.insert(id, format!("line{id}[j]"));
+                self.precomputed.insert(id, format!("line{}[j]", id.0));
             }
         }
         Ok(())
@@ -713,13 +713,13 @@ impl Writer<'_> {
     fn write_load_blocks(&mut self, load: BlockLoad) -> Result<(), String> {
         let BlockLoad {
             name,
-            loop_index,
+            loop_id,
             start,
             dim,
             n_blocks,
             direct,
         } = load;
-        let names = self.kernel.operand_axes(loop_index).map(axis_name);
+        let names = self.kernel.operand_axes(loop_id).map(axis_name);
         self.line(&format!("simdgroup_float8x8 {name}[{n_blocks}];"));
 
         if let Some(DirectLoad {
@@ -748,7 +748,7 @@ impl Writer<'_> {
         self.declare(names[1 - dim], &format!("{} + line", start[1 - dim]));
         self.open_unrolled("j", Self::line_len(n_blocks));
         self.declare_line_position(names[dim], start[dim], n_blocks);
-        self.write_operand_element(loop_index, "0.0f", self.is_whole())?;
+        self.write_operand_element(loop_id, "0.0f", self.is_whole())?;
         let position = match dim {
             0 => format!("offset % {BLOCK}u * {BLOCK}u + line"),
             _ => format!("line * {BLOCK}u + offset % {BLOCK}u"),
@@ -772,8 +772,8 @@ impl Writer<'_> {
 
     /// Write an expression for whether an operand's blocks are inside the matrix, in a
     /// dimension which contains several.
-    fn is_full(&self, loop_index: usize, dim: usize, start: &str, n_blocks: usize) -> String {
-        let size = self.axis_size(self.kernel.operand_axes(loop_index)[dim]);
+    fn is_full(&self, loop_id: LoopId, dim: usize, start: &str, n_blocks: usize) -> String {
+        let size = self.axis_size(self.kernel.operand_axes(loop_id)[dim]);
         format!("{start} + {}u <= {size}", n_blocks * BLOCK)
     }
 
@@ -791,7 +791,7 @@ impl Writer<'_> {
     ) -> Result<(), String> {
         let depth_name = axis_name(self.kernel.operand_axes(matmul.left)[1]);
         let first_depth = &format!("first_{depth_name}");
-        let loads = [matmul.left, matmul.right].map(|index| self.direct_load(index));
+        let loads = [matmul.left, matmul.right].map(|loop_id| self.direct_load(loop_id));
 
         // Load whole blocks directly from the inputs if possible. This leaves the end of the
         // depth dimension, and tiles that are partly outside of the matrix.
@@ -829,7 +829,7 @@ impl Writer<'_> {
             self.open_for(first_depth, start, end, BLOCK);
             self.write_load_blocks(BlockLoad {
                 name: "left",
-                loop_index: matmul.left,
+                loop_id: matmul.left,
                 start: ["first_row", first_depth],
                 dim: 0,
                 n_blocks: block_rows,
@@ -837,7 +837,7 @@ impl Writer<'_> {
             })?;
             self.write_load_blocks(BlockLoad {
                 name: "right",
-                loop_index: matmul.right,
+                loop_id: matmul.right,
                 start: [first_depth, cols],
                 dim: 1,
                 n_blocks: block_cols,
@@ -865,7 +865,7 @@ impl Writer<'_> {
         let mut operands = matmuls
             .iter()
             .flat_map(|matmul| [matmul.left, matmul.right])
-            .filter(|index| matches!(self.kernel.loops[*index].body, LoopBody::Operand(_)));
+            .filter(|loop_id| matches!(self.kernel.loops[loop_id.0].body, LoopBody::Operand(_)));
         if !self.is_whole() || operands.any(|index| self.direct_load(index).is_none()) {
             self.declare_block_array("block", n_blocks * BLOCK * BLOCK, subgroups);
         }
@@ -1081,7 +1081,7 @@ impl Writer<'_> {
             self.declare("block_col", &format!("first_col + c * {BLOCK}u"));
             self.write_load_blocks(BlockLoad {
                 name: "right",
-                loop_index: matmul.right,
+                loop_id: matmul.right,
                 start: ["first_k", "block_col"],
                 dim: 0,
                 n_blocks: step_blocks,
@@ -1104,13 +1104,13 @@ impl Writer<'_> {
 
     /// Return an expression which loads 4 elements of an operand that are next to each other in
     /// dimension `axis`, if it is an input whose elements are contiguous in that dimension.
-    fn vector_load(&self, loop_index: usize, axis: Axis) -> Option<String> {
+    fn vector_load(&self, loop_id: LoopId, axis: Axis) -> Option<String> {
         let contiguous_dim = self
             .kernel
-            .operand_axes(loop_index)
+            .operand_axes(loop_id)
             .iter()
             .position(|x| *x == axis)?;
-        let (input, strides) = self.plain_input(loop_index)?;
+        let (input, strides) = self.plain_input(loop_id)?;
         let input = &self.kernel.inputs[input];
         strides[contiguous_dim].is_contiguous().then(|| {
             let index = self.element_index(&input.access);
@@ -1120,11 +1120,11 @@ impl Writer<'_> {
 
     /// Return the index and strides of the input that contains an operand's elements, if the
     /// operand is not computed from them.
-    fn plain_input(&self, loop_index: usize) -> Option<(usize, &[Stride; 2])> {
-        let LoopBody::Operand(id) = self.kernel.loops[loop_index].body else {
+    fn plain_input(&self, loop_id: LoopId) -> Option<(usize, &[Stride; 2])> {
+        let LoopBody::Operand(id) = self.kernel.loops[loop_id.0].body else {
             return None;
         };
-        let Op::Load(input) = self.kernel.values[id].op else {
+        let Op::Load(input) = self.kernel.values[id.0].op else {
             return None;
         };
         match &self.kernel.inputs[input].access {
@@ -1135,8 +1135,8 @@ impl Writer<'_> {
 
     /// Return how to load an operand's blocks from an input using matrix instructions, if this
     /// is possible.
-    fn direct_load(&self, loop_index: usize) -> Option<DirectLoad> {
-        let (input, strides) = self.plain_input(loop_index)?;
+    fn direct_load(&self, loop_id: LoopId) -> Option<DirectLoad> {
+        let (input, strides) = self.plain_input(loop_id)?;
         let (stride, transpose) = match strides {
             [stride, Stride::Contiguous(_)] => (stride, false),
             [Stride::Contiguous(_), stride] => (stride, true),
@@ -1207,7 +1207,7 @@ impl Writer<'_> {
             ));
             let depth_axis = Axis::Depth(matmul.depth);
             let loads =
-                [matmul.left, matmul.right].map(|index| self.vector_load(index, depth_axis));
+                [matmul.left, matmul.right].map(|loop_id| self.vector_load(loop_id, depth_axis));
             if let ([Some(left), Some(right)], 1) = (loads, thread_cols) {
                 self.declare("k", "first_k");
                 self.declare("col", "first_col + thread_col");

@@ -97,14 +97,14 @@ impl<'r> Rows<'r> {
 
     /// Combine the values that `f` returns. `T` must be the type that `op` supports.
     fn reduce<T>(self, op: ReduceOp, f: impl FnOnce(Chunk) -> Varying<'r, T>) -> Uniform<'r, T> {
-        let index = self
+        let loop_id = self
             .recorder
             .record_loop(Extent::Row(self.row_len), |chunk| {
                 let value = f(chunk);
                 self.recorder.check_scope(value.id);
                 LoopBody::Reduce(op, value.id)
             });
-        self.recorder.uniform(Op::Reduce(index))
+        self.recorder.uniform(Op::Reduce(loop_id))
     }
 
     /// Return the sum of the values that `f` returns for each element in the row.

@@ -8,8 +8,13 @@ use crate::size::Size;
 /// The maximum number of threads in a workgroup.
 pub(crate) const MAX_THREADS: usize = 1024;
 
-/// Position of a [`Value`] in [`Kernel::values`].
-pub(crate) type ValueId = usize;
+/// Identifies a [`Value`]. This is its position in [`Kernel::values`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ValueId(pub usize);
+
+/// Identifies a [`Loop`]. This is its position in [`Kernel::loops`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LoopId(pub usize);
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Literal {
@@ -150,9 +155,8 @@ pub(crate) enum Op {
     /// or an operand of a matrix multiplication.
     AxisPosition(Axis),
 
-    /// Get the integer that a loop over an [`Extent::Range`] is currently visiting, given the
-    /// loop's position in [`Kernel::loops`].
-    RangeIndex(usize),
+    /// Get the integer that a loop over an [`Extent::Range`] is currently visiting.
+    RangeIndex(LoopId),
 
     /// Get the current element of the matrix that [`Matrices::matmul`] computes.
     Product,
@@ -193,13 +197,13 @@ pub(crate) enum Op {
         otherwise: Option<(ValueId, ValueId)>,
     },
 
-    /// Run a loop which combines values from the workgroup's whole row into one, given the loop's
-    /// position in [`Kernel::loops`]. All threads in the workgroup get the same value.
-    Reduce(usize),
+    /// Run a loop which combines values from the workgroup's whole row into one. All threads in the
+    /// workgroup get the same value.
+    Reduce(LoopId),
 
-    /// Run a loop over an [`Extent::Range`] which combines values into one, given the loop's
-    /// position in [`Kernel::loops`]. Each thread computes a separate value.
-    ReduceRange(usize),
+    /// Run a loop over an [`Extent::Range`] which combines values into one. Each thread computes a
+    /// separate value.
+    ReduceRange(LoopId),
 }
 
 impl Op {
@@ -244,7 +248,7 @@ pub(crate) struct Value {
     pub op: Op,
 
     /// The loop this was computed in, or `None` if it is the same for all threads.
-    pub parent: Option<usize>,
+    pub parent: Option<LoopId>,
 }
 
 /// The elements that a loop visits.
@@ -397,8 +401,8 @@ pub(crate) struct MatMul {
     pub depth_step: usize,
 
     /// Loops which compute the elements of each operand.
-    pub left: usize,
-    pub right: usize,
+    pub left: LoopId,
+    pub right: LoopId,
 }
 
 /// The position of an element in a dimension of a grid, or in part of one.
@@ -618,7 +622,7 @@ impl LoopBody {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Loop {
     /// The loop which contains this one.
-    pub parent: Option<usize>,
+    pub parent: Option<LoopId>,
     pub extent: Extent,
     pub body: LoopBody,
 }
@@ -650,6 +654,16 @@ pub(crate) enum ValueType {
 }
 
 impl Kernel {
+    /// Return the ID of each entry in [`Kernel::values`].
+    pub(crate) fn value_ids(&self) -> impl DoubleEndedIterator<Item = ValueId> + use<> {
+        (0..self.values.len()).map(ValueId)
+    }
+
+    /// Return the ID of each entry in [`Kernel::loops`].
+    pub(crate) fn loop_ids(&self) -> impl Iterator<Item = LoopId> + use<> {
+        (0..self.loops.len()).map(LoopId)
+    }
+
     /// Return true if several threads can store to the same element of the output.
     ///
     /// Stores must be atomic in this case.
@@ -693,7 +707,7 @@ impl Kernel {
 
     /// Return true if the left operand of a matrix multiplication is computed by a softmax.
     pub(crate) fn is_softmax(&self, matmul: &MatMul) -> bool {
-        matches!(self.loops[matmul.left].body, LoopBody::Softmax { .. })
+        matches!(self.loops[matmul.left.0].body, LoopBody::Softmax { .. })
     }
 
     /// Return the size of the arrays that a workgroup uses to share vectors of the left and right
@@ -711,24 +725,22 @@ impl Kernel {
     /// Return the dimensions of the matrix multiplication operand that a loop computes.
     ///
     /// Panics if it computes something else.
-    pub(crate) fn operand_axes(&self, loop_index: usize) -> [Axis; 2] {
-        match self.loops[loop_index].extent {
+    pub(crate) fn operand_axes(&self, loop_id: LoopId) -> [Axis; 2] {
+        match self.loops[loop_id.0].extent {
             Extent::Operand(axes) => axes,
             _ => panic!("loop is not an operand"),
         }
     }
 
     /// Return the dimension that is contiguous in the first buffer that an operand loads from.
-    pub(crate) fn contiguous_dim(&self, loop_index: usize) -> Option<usize> {
+    pub(crate) fn contiguous_dim(&self, loop_id: LoopId) -> Option<usize> {
         self.values.iter().find_map(|value| match value.op {
-            Op::Load(index) if value.parent == Some(loop_index) => {
-                match &self.inputs[index].access {
-                    Access::Operand { strides, .. } => {
-                        strides.iter().position(|stride| stride.is_contiguous())
-                    }
-                    _ => None,
+            Op::Load(index) if value.parent == Some(loop_id) => match &self.inputs[index].access {
+                Access::Operand { strides, .. } => {
+                    strides.iter().position(|stride| stride.is_contiguous())
                 }
-            }
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -742,7 +754,7 @@ impl Kernel {
     }
 
     pub(crate) fn value_type(&self, id: ValueId) -> ValueType {
-        match &self.values[id].op {
+        match &self.values[id.0].op {
             Op::Literal(literal) => literal.value_type(),
             Op::Size(_)
             | Op::Row
@@ -752,7 +764,7 @@ impl Kernel {
             | Op::AxisPosition(_)
             | Op::RangeIndex(_) => ValueType::U32,
             Op::FloatParam(_) | Op::Product | Op::Scores | Op::MulAdd(..) => ValueType::F32,
-            Op::Reduce(index) | Op::ReduceRange(index) => match self.loops[*index].body {
+            Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => match self.loops[loop_id.0].body {
                 LoopBody::Reduce(op, _) => op.identity().value_type(),
                 _ => unreachable!("loop is not a reduction"),
             },
@@ -776,11 +788,11 @@ impl Kernel {
     /// Return the loops where each value is used. `None` means outside of all loops.
     ///
     /// Values which don't affect the output have no uses.
-    pub(crate) fn find_uses(&self) -> Vec<Vec<Option<usize>>> {
+    pub(crate) fn find_uses(&self) -> Vec<Vec<Option<LoopId>>> {
         // Start from the end so that uses by unused values are ignored.
-        let mut uses: Vec<Vec<Option<usize>>> = vec![Vec::new(); self.values.len()];
-        for (index, info) in self.loops.iter().enumerate() {
-            if let LoopBody::Store(stores) = &info.body {
+        let mut uses: Vec<Vec<Option<LoopId>>> = vec![Vec::new(); self.values.len()];
+        for loop_id in self.loop_ids() {
+            if let LoopBody::Store(stores) = &self.loops[loop_id.0].body {
                 for store in stores {
                     let StoreValue {
                         index: position,
@@ -788,37 +800,37 @@ impl Kernel {
                         value,
                     } = *store;
                     for id in [position, condition, Some(value)].into_iter().flatten() {
-                        uses[id].push(Some(index));
+                        uses[id.0].push(Some(loop_id));
                     }
                 }
                 if let Some(start) = self.output.access.start() {
-                    uses[start].push(Some(index));
+                    uses[start.0].push(Some(loop_id));
                 }
             }
         }
         if let Some(id) = self.row_value {
-            uses[id].push(None);
+            uses[id.0].push(None);
         }
-        for id in (0..self.values.len()).rev() {
-            if uses[id].is_empty() {
+        for id in self.value_ids().rev() {
+            if uses[id.0].is_empty() {
                 continue;
             }
-            let value = &self.values[id];
+            let value = &self.values[id.0];
             for operand in value.op.operands() {
-                uses[operand].push(value.parent);
+                uses[operand.0].push(value.parent);
             }
             match value.op {
                 Op::Load(index) => {
                     if let Some(start) = self.inputs[index].access.start() {
-                        uses[start].push(value.parent);
+                        uses[start.0].push(value.parent);
                     }
                 }
-                Op::Reduce(index) | Op::ReduceRange(index) => {
-                    if let Extent::Range(count) = self.loops[index].extent {
-                        uses[count].push(value.parent);
+                Op::Reduce(loop_id) | Op::ReduceRange(loop_id) => {
+                    if let Extent::Range(count) = self.loops[loop_id.0].extent {
+                        uses[count.0].push(value.parent);
                     }
-                    if let LoopBody::Reduce(_, id) = self.loops[index].body {
-                        uses[id].push(Some(index));
+                    if let LoopBody::Reduce(_, id) = self.loops[loop_id.0].body {
+                        uses[id.0].push(Some(loop_id));
                     }
                 }
                 Op::Product | Op::Scores => {
@@ -827,8 +839,9 @@ impl Kernel {
                         _ => self.scores(),
                     };
                     let matmul = matmul.expect("kernel has no matmul");
-                    for index in [matmul.left, matmul.right] {
-                        uses[self.loops[index].body.operand()].push(Some(index));
+                    for loop_id in [matmul.left, matmul.right] {
+                        let id = self.loops[loop_id.0].body.operand();
+                        uses[id.0].push(Some(loop_id));
                     }
                 }
                 _ => {}
@@ -855,7 +868,7 @@ impl Kernel {
     /// This is faster in loops, but slower for kernels which load many separate elements.
     pub(crate) fn is_branch_free(&self, load: &Value) -> bool {
         load.parent.is_some_and(|parent| {
-            let extent = self.loops[parent].extent;
+            let extent = self.loops[parent.0].extent;
             matches!(extent, Extent::Range(_) | Extent::Operand(_))
         })
     }

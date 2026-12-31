@@ -2,7 +2,7 @@
 
 use super::builder::{Array, BuiltIn, F32, Type, Value, Variable};
 use super::{Writer, combine_op};
-use crate::ir::{Axis, BinaryOp, LoopBody, MatMul, MatrixLayout, ReduceOp, UnaryOp};
+use crate::ir::{Axis, BinaryOp, LoopBody, LoopId, MatMul, MatrixLayout, ReduceOp, UnaryOp};
 
 /// Number of elements in the vectors that operands are stored in.
 const VEC: usize = 4;
@@ -216,11 +216,11 @@ impl Writer<'_> {
 
     /// Return the element of an operand at a position. Elements outside of the matrix are
     /// `default`.
-    fn operand_element(&mut self, loop_index: usize, position: [Value; 2], default: f32) -> Value {
-        let axes = self.kernel.operand_axes(loop_index);
+    fn operand_element(&mut self, loop_id: LoopId, position: [Value; 2], default: f32) -> Value {
+        let axes = self.kernel.operand_axes(loop_id);
         self.axis_positions = axes.into_iter().zip(position).collect();
-        self.write_values(Some(loop_index));
-        let value = self.value(self.kernel.loops[loop_index].body.operand());
+        self.write_values(Some(loop_id));
+        let value = self.value(self.kernel.loops[loop_id.0].body.operand());
         let is_inside = self.is_inside(axes);
         let default = self.code.f32(default);
         self.code.select(is_inside, value, default)
@@ -248,7 +248,7 @@ impl Writer<'_> {
             right,
         };
         let product = self.zero_vecs(thread_tile);
-        let softmax = match self.kernel.loops[matmul.left].body {
+        let softmax = match self.kernel.loops[matmul.left.0].body {
             LoopBody::Softmax { flush_nans, .. } => {
                 let state = self.declare_softmax_state(&shared);
                 Some((state, flush_nans))

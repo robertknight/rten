@@ -4,8 +4,8 @@ use crate::args::InputValues;
 use crate::backend::LaunchGrid;
 use crate::check::{LaunchParams, get_param, get_size, get_stride};
 use crate::ir::{
-    Access, Axis, BinaryOp, ElementType, Extent, Kind, Literal, LoopBody, MAX_THREADS, MatMul, Op,
-    ReduceOp, StoreValue, UnaryOp, ValueId,
+    Access, Axis, BinaryOp, ElementType, Extent, Kind, Literal, LoopBody, LoopId, MAX_THREADS,
+    MatMul, Op, ReduceOp, StoreValue, UnaryOp, ValueId,
 };
 use crate::kernel::Kernel;
 
@@ -277,16 +277,17 @@ impl<'a> Interpreter<'a> {
         let mut values: Values = vec![None; kernel.values.len()];
         let mut loop_values = vec![Vec::new(); kernel.loops.len()];
         let mut row_values = Vec::new();
-        for (id, value) in kernel.values.iter().enumerate() {
+        for id in kernel.value_ids() {
+            let value = &kernel.values[id.0];
             match value.op {
-                Op::Literal(literal) => values[id] = Some(literal),
-                Op::Size(ref size) => values[id] = Some(Literal::U32(get_size(params, **size)?)),
+                Op::Literal(literal) => values[id.0] = Some(literal),
+                Op::Size(ref size) => values[id.0] = Some(Literal::U32(get_size(params, **size)?)),
                 Op::FloatParam(param) => {
                     let bits = get_param(params, param)?;
-                    values[id] = Some(Literal::F32(f32::from_bits(bits)));
+                    values[id.0] = Some(Literal::F32(f32::from_bits(bits)));
                 }
                 _ => match value.parent {
-                    Some(parent) => loop_values[parent].push(id),
+                    Some(parent) => loop_values[parent.0].push(id),
                     None => row_values.push(id),
                 },
             }
@@ -313,9 +314,9 @@ impl<'a> Interpreter<'a> {
     fn run_row(&mut self, output: &mut OutputData, row: u32) {
         for index in 0..self.row_values.len() {
             let id = self.row_values[index];
-            self.values[id] = Some(match self.kernel.values[id].op {
+            self.values[id.0] = Some(match self.kernel.values[id.0].op {
                 Op::Row | Op::Matrix => Literal::U32(row),
-                Op::Reduce(index) => self.run_loop(index, output),
+                Op::Reduce(loop_id) => self.run_loop(loop_id, output),
                 _ => self.eval(id, Position::default()),
             });
         }
@@ -327,27 +328,27 @@ impl<'a> Interpreter<'a> {
             self.product = self.multiply(matmul, [rows, self.depth, cols]);
         }
         // Reductions were computed above, so only loops which store values remain.
-        for (index, info) in self.kernel.loops.iter().enumerate() {
-            if let LoopBody::Store(_) = info.body {
-                self.run_loop(index, output);
+        for loop_id in self.kernel.loop_ids() {
+            if let LoopBody::Store(_) = self.kernel.loops[loop_id.0].body {
+                self.run_loop(loop_id, output);
             }
         }
         if let Some(id) = self.kernel.row_value {
-            output.store(row as usize, self.values[id].unwrap());
+            output.store(row as usize, self.values[id.0].unwrap());
         }
     }
 
     /// Run a loop and return its result, which is not meaningful if it doesn't have one.
-    fn run_loop(&mut self, index: usize, output: &mut OutputData) -> Literal {
+    fn run_loop(&mut self, loop_id: LoopId, output: &mut OutputData) -> Literal {
         let kernel = self.kernel;
-        let info = &kernel.loops[index];
+        let info = &kernel.loops[loop_id.0];
         // The result of loops which aren't reductions is not used.
         let op = match info.body {
             LoopBody::Reduce(op, _) => op,
             _ => ReduceOp::Sum,
         };
         let mut results = vec![op.identity(); self.threads];
-        for i in 0..self.loop_lens[index] {
+        for i in 0..self.loop_lens[loop_id.0] {
             let mut position = Position {
                 index: i,
                 ..Default::default()
@@ -356,11 +357,11 @@ impl<'a> Interpreter<'a> {
                 let [_, cols] = self.matrix_size;
                 (position.row, position.col) = (i / cols, i % cols);
             }
-            self.eval_loop(index, position);
+            self.eval_loop(loop_id, position);
             let values = &self.values;
             let result = &mut results[i as usize % self.threads];
             match &info.body {
-                LoopBody::Reduce(op, id) => *result = op.combine(*result, values[*id].unwrap()),
+                LoopBody::Reduce(op, id) => *result = op.combine(*result, values[id.0].unwrap()),
                 LoopBody::Store(stores) => {
                     for StoreValue {
                         index,
@@ -378,7 +379,7 @@ impl<'a> Interpreter<'a> {
                                 self.element_index(&kernel.output.access, strides, position)
                             }
                         };
-                        output.store(index, values[*value].unwrap());
+                        output.store(index, values[value.0].unwrap());
                     }
                 }
                 LoopBody::Operand(_) | LoopBody::Softmax { .. } => {
@@ -390,23 +391,23 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Compute the values of a loop for one element.
-    fn eval_loop(&mut self, index: usize, position: Position) {
-        for i in 0..self.loop_values[index].len() {
-            let id = self.loop_values[index][i];
-            self.values[id] = Some(self.eval(id, position));
+    fn eval_loop(&mut self, loop_id: LoopId, position: Position) {
+        for i in 0..self.loop_values[loop_id.0].len() {
+            let id = self.loop_values[loop_id.0][i];
+            self.values[id.0] = Some(self.eval(id, position));
         }
     }
 
     /// Return the result of a loop over a range.
-    fn eval_range(&mut self, index: usize, position: Position) -> Literal {
-        let info = &self.kernel.loops[index];
+    fn eval_range(&mut self, loop_id: LoopId, position: Position) -> Literal {
+        let info = &self.kernel.loops[loop_id.0];
         let (Extent::Range(count), &LoopBody::Reduce(op, id)) = (info.extent, &info.body) else {
             unreachable!("loop is not a reduction over a range");
         };
         let mut result = op.identity();
         for range in 0..u32_value(&self.values, count) {
-            self.eval_loop(index, Position { range, ..position });
-            result = op.combine(result, self.values[id].unwrap());
+            self.eval_loop(loop_id, Position { range, ..position });
+            result = op.combine(result, self.values[id.0].unwrap());
         }
         result
     }
@@ -426,7 +427,7 @@ impl<'a> Interpreter<'a> {
         if depth == 0 || cols == 0 {
             return result;
         }
-        if let LoopBody::Softmax { flush_nans, .. } = self.kernel.loops[matmul.left].body {
+        if let LoopBody::Softmax { flush_nans, .. } = self.kernel.loops[matmul.left.0].body {
             for row in left.chunks_exact_mut(depth) {
                 softmax(row, flush_nans);
             }
@@ -443,8 +444,8 @@ impl<'a> Interpreter<'a> {
 
     /// Compute the elements of an operand of a matrix multiplication. `size` contains the number
     /// of rows and columns.
-    fn eval_operand(&mut self, index: usize, [rows, cols]: [u32; 2]) -> Vec<f32> {
-        let info = &self.kernel.loops[index];
+    fn eval_operand(&mut self, loop_id: LoopId, [rows, cols]: [u32; 2]) -> Vec<f32> {
+        let info = &self.kernel.loops[loop_id.0];
         let Extent::Operand(axes) = info.extent else {
             unreachable!("loop is not an operand");
         };
@@ -456,7 +457,7 @@ impl<'a> Interpreter<'a> {
                 for (axis, index) in axes.into_iter().zip([i, j]) {
                     *position.axis_mut(axis) = index;
                 }
-                self.eval_loop(index, position);
+                self.eval_loop(loop_id, position);
                 elements.push(f32_value(&self.values, value));
             }
         }
@@ -466,10 +467,10 @@ impl<'a> Interpreter<'a> {
     /// Compute a value for one element of a row, grid or matrix.
     fn eval(&mut self, id: ValueId, position: Position) -> Literal {
         let kernel = self.kernel;
-        let op = &kernel.values[id].op;
+        let op = &kernel.values[id.0].op;
         match *op {
             Op::Position(dim) => return Literal::U32(self.grid_position(dim, position.index)),
-            Op::ReduceRange(index) => return self.eval_range(index, position),
+            Op::ReduceRange(loop_id) => return self.eval_range(loop_id, position),
             Op::AxisPosition(axis) => return Literal::U32(position.axis(axis)),
             Op::Product => return Literal::F32(self.product[position.index as usize]),
             Op::Scores => {
@@ -493,16 +494,16 @@ impl<'a> Interpreter<'a> {
             Op::LoadAt {
                 otherwise: Some((condition, value)),
                 ..
-            } if !bool_value(values, condition) => values[value].unwrap(),
+            } if !bool_value(values, condition) => values[value.0].unwrap(),
             Op::LoadAt { input, index, .. } => self.load(input, u32_value(values, index) as usize),
             Op::Row | Op::Matrix | Op::Reduce(_) => {
                 unreachable!("these are computed for each row, not inside loops")
             }
-            Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x] {
+            Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x.0] {
                 Some(Literal::I32(x)) => x as f32,
                 _ => u32_value(values, x) as f32,
             }),
-            Op::Unary(UnaryOp::ToUint, x) => Literal::U32(match values[x] {
+            Op::Unary(UnaryOp::ToUint, x) => Literal::U32(match values[x.0] {
                 Some(Literal::I32(x)) => x as u32,
                 _ => f32_value(values, x) as i32 as u32,
             }),
@@ -522,7 +523,7 @@ impl<'a> Interpreter<'a> {
                     UnaryOp::ToFloat | UnaryOp::ToUint | UnaryOp::ToInt => unreachable!(),
                 })
             }
-            Op::Binary(op, x, y) => match (values[x].unwrap(), values[y].unwrap()) {
+            Op::Binary(op, x, y) => match (values[x.0].unwrap(), values[y.0].unwrap()) {
                 (Literal::F32(x), Literal::F32(y)) => match op {
                     BinaryOp::Add => Literal::F32(x + y),
                     BinaryOp::Sub => Literal::F32(x - y),
@@ -566,9 +567,9 @@ impl<'a> Interpreter<'a> {
                 condition,
                 if_true,
                 if_false,
-            } => match values[condition].unwrap() {
-                Literal::Bool(true) => values[if_true].unwrap(),
-                _ => values[if_false].unwrap(),
+            } => match values[condition.0].unwrap() {
+                Literal::Bool(true) => values[if_true.0].unwrap(),
+                _ => values[if_false.0].unwrap(),
             },
             Op::Load(index) => {
                 let access = &kernel.inputs[index].access;
@@ -643,21 +644,21 @@ fn softmax(row: &mut [f32], flush_nans: bool) {
 }
 
 fn f32_value(values: &Values, id: ValueId) -> f32 {
-    match values[id] {
+    match values[id.0] {
         Some(Literal::F32(value)) => value,
         value => unreachable!("expected a float, got {value:?}"),
     }
 }
 
 fn bool_value(values: &Values, id: ValueId) -> bool {
-    match values[id] {
+    match values[id.0] {
         Some(Literal::Bool(value)) => value,
         value => unreachable!("expected a bool, got {value:?}"),
     }
 }
 
 fn u32_value(values: &Values, id: ValueId) -> u32 {
-    match values[id] {
+    match values[id.0] {
         Some(Literal::U32(value)) => value,
         value => unreachable!("expected an integer, got {value:?}"),
     }

@@ -141,7 +141,7 @@ impl Kernel {
         for matmul in matrices.matmul.iter().chain(&matrices.scores) {
             let depth = get_param(params, matmul.depth)? as usize;
             // The last step of a softmax can overlap the previous one.
-            is_whole &= match self.loops[matmul.left].body {
+            is_whole &= match self.loops[matmul.left.0].body {
                 LoopBody::Softmax { .. } => depth >= matmul.depth_step,
                 _ => depth.is_multiple_of(BLOCK),
             };
