@@ -468,27 +468,19 @@ impl<'a> Interpreter<'a> {
     fn eval(&mut self, id: ValueId, position: Position) -> Literal {
         let kernel = self.kernel;
         let op = &kernel.values[id.0].op;
-        match *op {
-            Op::GridPosition(dim) => return Literal::U32(self.grid_position(dim, position.index)),
-            Op::ReduceRange(loop_id) => return self.eval_range(loop_id, position),
-            Op::MatrixPosition(axis) => return Literal::U32(position.axis(axis)),
-            Op::Product => return Literal::F32(self.product[position.index as usize]),
-            Op::Scores => {
-                let index = position.row * self.depth + position.k;
-                return Literal::F32(self.scores[index as usize]);
-            }
-            _ => {}
-        }
         let values = &self.values;
         match *op {
             Op::Literal(_) | Op::Size(_) | Op::FloatParam(_) => {
                 unreachable!("constants are evaluated in advance")
             }
-            Op::GridPosition(_)
-            | Op::MatrixPosition(_)
-            | Op::ReduceRange(_)
-            | Op::Product
-            | Op::Scores => unreachable!("handled above"),
+            Op::GridPosition(dim) => Literal::U32(self.grid_position(dim, position.index)),
+            Op::MatrixPosition(axis) => Literal::U32(position.axis(axis)),
+            Op::ReduceRange(loop_id) => self.eval_range(loop_id, position),
+            Op::Product => Literal::F32(self.product[position.index as usize]),
+            Op::Scores => {
+                let index = position.row * self.depth + position.k;
+                Literal::F32(self.scores[index as usize])
+            }
             Op::RangeIndex(_) => Literal::U32(position.range),
             Op::RowPosition => Literal::U32(position.index),
             Op::LoadOr {
