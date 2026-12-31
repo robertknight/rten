@@ -896,6 +896,7 @@ impl<'mb, 'a> GraphBuilder<'mb, 'a> {
                 let mode = match args.mode {
                     ResizeMode::Nearest => sg::ResizeMode::Nearest,
                     ResizeMode::Linear => sg::ResizeMode::Linear,
+                    ResizeMode::Cubic { .. } => unimplemented!("cubic resize"),
                 };
                 let coord_mode = match args.coord_mode {
                     CoordTransformMode::Asymmetric => sg::CoordTransformMode::Asymmetric,
@@ -1011,6 +1012,7 @@ impl<'mb, 'a> GraphBuilder<'mb, 'a> {
                 let mode = match args.mode {
                     ResizeMode::Nearest => sg::ResizeMode::Nearest,
                     ResizeMode::Linear => sg::ResizeMode::Linear,
+                    ResizeMode::Cubic { .. } => unimplemented!("cubic resize"),
                 };
                 sg::UpsampleAttrsArgs { mode }
             }),

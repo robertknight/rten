@@ -164,6 +164,15 @@ fn nearest_resize(
     assert!(n_init == output.len());
 }
 
+/// Return the number of output rows that each thread should compute.
+fn row_chunk_size(rows: usize) -> usize {
+    rows.div_ceil(
+        std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1),
+    )
+}
+
 /// Resize a group of channels in a CHW tensor using bilinear resizing.
 ///
 /// `inv_scale` contains the `[y, x]` scale factors mapping output coords to
@@ -178,11 +187,7 @@ fn bilinear_resize(
     let [_, in_rows, in_cols] = input.shape();
     let [inv_scale_y, inv_scale_x] = inv_scale;
 
-    let row_chunk = rows.div_ceil(
-        std::thread::available_parallelism()
-            .map(|c| c.get())
-            .unwrap_or(1),
-    );
+    let row_chunk = row_chunk_size(rows);
 
     let n_init = output
         .axis_chunks_mut(1, row_chunk)
@@ -240,6 +245,102 @@ fn bilinear_resize(
                 }
             }
             out_row_chunk.len()
+        });
+    assert!(n_init == output.len());
+}
+
+/// Input coordinates to combine for one output coordinate, along one axis.
+struct CubicSample {
+    /// Input coordinates, clamped to the edges of the input.
+    coords: [usize; 4],
+    weights: [f32; 4],
+}
+
+/// Return the input coordinates and weights for each output coordinate along an axis, when
+/// using cubic interpolation.
+///
+/// `inv_scale` is the scale factor which maps output coords to input coords.
+fn cubic_samples(
+    inv_scale: f32,
+    coord_mode: CoordTransformMode,
+    coeff_a: f32,
+    in_size: usize,
+    out_size: usize,
+) -> Vec<CubicSample> {
+    // Weights from the cubic convolution algorithm. `near` is for input coordinates which are
+    // at most 1 away from the sampled position, and `far` is for those between 1 and 2 away.
+    let a = coeff_a;
+    let near = |dist: f32| ((a + 2.) * dist - (a + 3.)) * dist * dist + 1.;
+    let far = |dist: f32| (((dist - 5.) * dist + 8.) * dist - 4.) * a;
+
+    (0..out_size)
+        .map(|dest_coord| {
+            let coord = input_coord(dest_coord, inv_scale, coord_mode, in_size, out_size);
+            let start = coord.floor();
+            let frac = coord - start;
+            CubicSample {
+                coords: [-1., 0., 1., 2.]
+                    .map(|offset| (start + offset).clamp(0., in_size as f32 - 1.) as usize),
+                weights: [far(1. + frac), near(frac), near(1. - frac), far(2. - frac)],
+            }
+        })
+        .collect()
+}
+
+/// Resize a group of channels in a CHW tensor using bicubic resizing.
+///
+/// `inv_scale` contains the `[y, x]` scale factors mapping output coords to
+/// input coords. This initializes all elements of `output`.
+fn bicubic_resize(
+    input: NdTensorView<f32, 3>,
+    mut output: NdTensorViewMut<MaybeUninit<f32>, 3>,
+    inv_scale: [f32; 2],
+    coord_mode: CoordTransformMode,
+    coeff_a: f32,
+) {
+    let [chans, rows, cols] = output.shape();
+    let [_, in_rows, in_cols] = input.shape();
+    let [inv_scale_y, inv_scale_x] = inv_scale;
+
+    let y_samples = cubic_samples(inv_scale_y, coord_mode, coeff_a, in_rows, rows);
+    let x_samples = cubic_samples(inv_scale_x, coord_mode, coeff_a, in_cols, cols);
+
+    let row_chunk = row_chunk_size(rows);
+
+    let n_init = output
+        .axis_chunks_mut(1, row_chunk)
+        .into_par_iter()
+        .zip(range_chunks(0..rows, row_chunk))
+        .map_sum(|(mut out_row_chunk, out_row_range)| {
+            let mut n_init = 0;
+            let mut blended_row = vec![0.; in_cols];
+            for (out_y, y_sample) in y_samples[out_row_range].iter().enumerate() {
+                for c in 0..chans {
+                    // Interpolate in Y direction
+                    let in_rows = y_sample.coords.map(|y| input.slice([c, y]));
+                    let [r0, r1, r2, r3] = in_rows.each_ref().map(|row| row.to_slice());
+                    let [w0, w1, w2, w3] = y_sample.weights;
+                    for ((((out, r0), r1), r2), r3) in blended_row
+                        .iter_mut()
+                        .zip(r0.iter())
+                        .zip(r1.iter())
+                        .zip(r2.iter())
+                        .zip(r3.iter())
+                    {
+                        *out = r0 * w0 + r1 * w1 + r2 * w2 + r3 * w3;
+                    }
+
+                    // Interpolate in X direction
+                    let mut out_row = out_row_chunk.slice_mut([c, out_y]);
+                    for (out, x_sample) in out_row.iter_mut().zip(&x_samples) {
+                        let [x0, x1, x2, x3] = x_sample.coords.map(|x| blended_row[x]);
+                        let [w0, w1, w2, w3] = x_sample.weights;
+                        out.write(x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3);
+                        n_init += 1;
+                    }
+                }
+            }
+            n_init
         });
     assert!(n_init == output.len());
 }
@@ -468,6 +569,15 @@ fn resize_4d(
                     ResizeMode::Linear => {
                         bilinear_resize(in_chans, out_chans.view_mut(), inv_scale, coord_mode);
                     }
+                    ResizeMode::Cubic { coeff_a } => {
+                        bicubic_resize(
+                            in_chans,
+                            out_chans.view_mut(),
+                            inv_scale,
+                            coord_mode,
+                            coeff_a,
+                        );
+                    }
                 };
                 out_chans.len()
             });
@@ -523,6 +633,11 @@ pub enum ResizeMode {
     #[default]
     Nearest,
     Linear,
+    Cubic {
+        /// Coefficient which controls the shape of the interpolation curve. This is usually
+        /// -0.75 or -0.5.
+        coeff_a: f32,
+    },
 }
 
 #[derive(Debug)]
@@ -967,6 +1082,148 @@ mod tests {
             .unwrap();
 
             expect_eq_1e4(&result, &case.expected).unwrap();
+        })
+    }
+
+    #[test]
+    fn test_resize_bicubic() {
+        #[derive(Debug)]
+        struct Case {
+            target: Target,
+            coord_mode: CoordTransformMode,
+            coeff_a: f32,
+            expected: Tensor,
+        }
+
+        #[derive(Debug)]
+        enum Target {
+            Size([i32; 2]),
+            Scale([f32; 2]),
+        }
+
+        let image = Tensor::from([
+            [0.1, 0.9, 0.3, 0.6],
+            [0.8, 0.2, 0.7, 0.4],
+            [0.5, 0.6, 0.1, 1.0],
+        ]);
+
+        // Reference values generated with ONNX Runtime.
+        let cases = [
+            // Enlarge
+            Case {
+                target: Target::Size([5, 6]),
+                coord_mode: CoordTransformMode::HalfPixel,
+                coeff_a: -0.75,
+                expected: Tensor::from([
+                    [-0.0483, 0.5662, 0.9408, 0.3480, 0.3743, 0.6502],
+                    [0.3753, 0.5059, 0.6033, 0.5182, 0.4793, 0.4775],
+                    [0.8521, 0.4531, 0.2249, 0.6439, 0.5969, 0.3740],
+                    [0.6904, 0.5337, 0.3593, 0.3276, 0.5541, 0.7868],
+                    [0.4567, 0.6107, 0.5498, 0.0427, 0.4941, 1.1457],
+                ]),
+            },
+            // Shrink
+            Case {
+                target: Target::Size([2, 2]),
+                coord_mode: CoordTransformMode::HalfPixel,
+                coeff_a: -0.75,
+                expected: Tensor::from([[0.5278, 0.4431], [0.5607, 0.5315]]),
+            },
+            Case {
+                target: Target::Size([5, 6]),
+                coord_mode: CoordTransformMode::AlignCorners,
+                coeff_a: -0.75,
+                expected: Tensor::from([
+                    [0.1000, 0.6544, 0.8640, 0.3960, 0.3516, 0.6000],
+                    [0.4781, 0.4944, 0.5262, 0.5602, 0.5173, 0.4438],
+                    [0.8000, 0.3788, 0.2376, 0.6264, 0.6376, 0.4000],
+                    [0.7156, 0.4712, 0.3101, 0.3868, 0.5432, 0.6812],
+                    [0.5000, 0.6152, 0.5000, 0.1040, 0.3952, 1.0000],
+                ]),
+            },
+            Case {
+                target: Target::Size([5, 6]),
+                coord_mode: CoordTransformMode::Asymmetric,
+                coeff_a: -0.75,
+                expected: Tensor::from([
+                    [0.1000, 0.7148, 0.7833, 0.3000, 0.4722, 0.6333],
+                    [0.5608, 0.4499, 0.4817, 0.6096, 0.4848, 0.3909],
+                    [0.8144, 0.3479, 0.2787, 0.6328, 0.5564, 0.4701],
+                    [0.5696, 0.5637, 0.3753, 0.2152, 0.6608, 0.9645],
+                    [0.4676, 0.6555, 0.4141, 0.0352, 0.7069, 1.1792],
+                ]),
+            },
+            // Output with a height of 1
+            Case {
+                target: Target::Size([1, 6]),
+                coord_mode: CoordTransformMode::PytorchHalfPixel,
+                coeff_a: -0.75,
+                expected: Tensor::from([[0.0306, 0.5562, 0.8781, 0.3740, 0.3938, 0.6260]]),
+            },
+            // Non-default coefficient, and only the width resized
+            Case {
+                target: Target::Size([3, 6]),
+                coord_mode: CoordTransformMode::HalfPixel,
+                coeff_a: -0.5,
+                expected: Tensor::from([
+                    [0.0537, 0.5375, 0.8706, 0.3641, 0.4125, 0.6174],
+                    [0.8347, 0.4688, 0.2289, 0.6502, 0.5813, 0.3826],
+                    [0.4942, 0.5813, 0.5352, 0.1093, 0.5188, 1.0521],
+                ]),
+            },
+            // Scales where the output size is rounded down
+            Case {
+                target: Target::Scale([1.5, 1.3]),
+                coord_mode: CoordTransformMode::HalfPixel,
+                coeff_a: -0.75,
+                expected: Tensor::from([
+                    [-0.0232, 0.7350, 0.7431, 0.2591, 0.6061],
+                    [0.4758, 0.4963, 0.5429, 0.5414, 0.4472],
+                    [0.8598, 0.3507, 0.3320, 0.6608, 0.4746],
+                    [0.5569, 0.5760, 0.3327, 0.2821, 0.8886],
+                ]),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let pool = BufferPool::new();
+
+            // Resize the image, and also a transposed version which isn't contiguous.
+            for transpose in [false, true] {
+                let mut image = image.clone();
+                let mut expected = case.expected.clone();
+                let mut order = [0, 1];
+                if transpose {
+                    image.transpose();
+                    expected.transpose();
+                    order.reverse();
+                }
+                let (sizes, scales);
+                let target = match case.target {
+                    Target::Size(size) => {
+                        sizes = order.map(|axis| size[axis]);
+                        ResizeTarget::Sizes(sizes.as_slice().into())
+                    }
+                    Target::Scale(scale) => {
+                        scales = order.map(|axis| scale[axis]);
+                        ResizeTarget::Scales(scales.as_slice().into())
+                    }
+                };
+
+                let result = resize(
+                    &pool,
+                    image.view(),
+                    target,
+                    ResizeMode::Cubic {
+                        coeff_a: case.coeff_a,
+                    },
+                    case.coord_mode,
+                    NearestMode::default(),
+                )
+                .unwrap();
+
+                expect_eq_1e4(&result, &expected).unwrap();
+            }
         })
     }
 
