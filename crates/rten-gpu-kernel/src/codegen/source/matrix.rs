@@ -3,10 +3,10 @@
 //! The position of an element in each dimension is in the variable given by [`axis_name`], and
 //! the start of the current tile or step is in the variable `first_{name}`.
 
-use super::{Language, Writer, buffer_name, type_name, write_unary};
+use super::{Language, Writer, barrier, buffer_name, subgroup_function, type_name, write_unary};
 use crate::ir::{
-    Access, Axis, BLOCK, Kind, LoopBody, LoopId, MatMul, MatrixLayout, Op, SUBGROUP_SIZE, Stride,
-    UnaryOp, Value, ValueId,
+    Access, Axis, BLOCK, Kind, LoopBody, LoopId, MatMul, MatrixLayout, Op, ReduceOp, SUBGROUP_SIZE,
+    Stride, UnaryOp, Value, ValueId,
 };
 use crate::kernel::Kernel;
 
@@ -17,14 +17,6 @@ pub(super) fn axis_name(axis: Axis) -> &'static str {
         Axis::Column => "col",
         Axis::Depth(_) => "k",
         Axis::ScoreDepth(_) => "score_k",
-    }
-}
-
-/// Return the number of threads which compute part of each row, if each thread computes a tile.
-fn threads_per_row(layout: MatrixLayout) -> usize {
-    match layout {
-        MatrixLayout::Threads { tile, thread_tile } => tile[1] / thread_tile[1],
-        _ => unreachable!("threads don't compute tiles"),
     }
 }
 
@@ -61,7 +53,7 @@ __device__ __forceinline__ float component(float4 value, uint i) {{
 "
             );
             if kernel.is_softmax(matmul) {
-                let len = layout.tile()[0] * threads_per_row(layout);
+                let len = layout.tile()[0] * layout.threads_per_row();
                 source += &format!("static __shared__ float row_values[{len}];\n");
             }
             source
@@ -160,10 +152,7 @@ impl Writer<'_> {
 
     /// Wait for all threads in the workgroup.
     fn barrier(&mut self) {
-        self.line(match self.language {
-            Language::Metal => "threadgroup_barrier(mem_flags::mem_threadgroup);",
-            Language::Cuda => "__syncthreads();",
-        });
+        self.line(&format!("{};", barrier(self.language)));
     }
 
     /// Wait for the other threads in a SIMD group.
@@ -219,7 +208,7 @@ impl Writer<'_> {
         match self.layout() {
             MatrixLayout::Threads { thread_tile, .. } => {
                 let [rows, cols] = thread_tile;
-                let threads_per_row = threads_per_row(self.layout());
+                let threads_per_row = self.layout().threads_per_row();
                 self.declare(
                     "thread_row",
                     &format!("thread_index / {threads_per_row}u * {rows}u"),
@@ -324,7 +313,7 @@ impl Writer<'_> {
             self.line(&format!("threadgroup float4 left_vecs[{left_len}];"));
             self.line(&format!("threadgroup float4 right_vecs[{right_len}];"));
             if is_softmax {
-                let len = tile_rows * threads_per_row(self.layout());
+                let len = tile_rows * self.layout().threads_per_row();
                 self.line(&format!("threadgroup float row_values[{len}];"));
             }
         }
@@ -516,7 +505,7 @@ impl Writer<'_> {
         thread_rows: usize,
         combine: impl Fn(&Self, &str, &str) -> String,
     ) {
-        let threads_per_row = threads_per_row(self.layout());
+        let threads_per_row = self.layout().threads_per_row();
         let index = format!("(thread_row + r) * {threads_per_row}u");
         self.open_unrolled("r", thread_rows);
         self.line(&format!(
@@ -673,15 +662,14 @@ impl Writer<'_> {
             .filter(|id| in_loop(*id) && !uses_depth[id.0])
             .collect();
         // Store the values that are used by those which depend on the depth.
+        let mut is_stored = vec![false; kernel.values.len()];
+        for user in (kernel.value_ids()).filter(|id| in_loop(*id) && uses_depth[id.0]) {
+            for id in kernel.values[user.0].op.operands() {
+                is_stored[id.0] = true;
+            }
+        }
         let stored: Vec<_> = (line_values.iter().copied())
-            .filter(|id| {
-                let is_user = |user: ValueId| {
-                    in_loop(user)
-                        && uses_depth[user.0]
-                        && kernel.values[user.0].op.operands().contains(id)
-                };
-                !is_constant(*id) && kernel.value_ids().any(is_user)
-            })
+            .filter(|id| is_stored[id.0] && !is_constant(*id))
             .collect();
         if stored.is_empty() {
             return Ok(());
@@ -886,7 +874,7 @@ impl Writer<'_> {
     fn write_store_blocks(&mut self, blocks: &str, array: &str, [rows, cols]: [usize; 2]) {
         self.open_unrolled("r", rows);
         self.open_unrolled("c", cols);
-        let array = block_pointer(array, cols, "r", "c");
+        let array = block_pointer(array, cols);
         self.line(&format!(
             "simdgroup_store({blocks}[r][c], {array}, {});",
             cols * BLOCK
@@ -1046,7 +1034,7 @@ impl Writer<'_> {
         ));
         self.open_unrolled("r", block_rows);
         self.open_unrolled("c", step_blocks);
-        let weights = block_pointer("weights", step_blocks, "r", "c");
+        let weights = block_pointer("weights", step_blocks);
         self.line(&format!(
             "simdgroup_load(left[r][c], {weights}, {});",
             matmul.depth_step
@@ -1075,7 +1063,7 @@ impl Writer<'_> {
             }
             self.open_unrolled("c", block_cols);
             self.line(&format!("simdgroup_float8x8 sum[{block_rows}];"));
-            let product = block_pointer("product", block_cols, "r", "c");
+            let product = block_pointer("product", block_cols);
             let tile_cols = block_cols * BLOCK;
             self.open_unrolled("r", block_rows);
             self.line(&format!("simdgroup_load(sum[r], {product}, {tile_cols});"));
@@ -1249,10 +1237,7 @@ impl Writer<'_> {
         // the output.
         if columns_contiguous && parts == SUBGROUP_SIZE {
             // Each part is a different thread in the same subgroup.
-            let sum = match self.language {
-                Language::Metal => "simd_sum",
-                Language::Cuda => "subgroup_add",
-            };
+            let sum = subgroup_function(ReduceOp::Sum, self.language);
             self.open_unrolled("c", thread_cols);
             self.line(&format!("product[c] = {sum}(product[c]);"));
             self.close_blocks(1);
@@ -1392,9 +1377,9 @@ impl Writer<'_> {
     }
 }
 
-/// Return a pointer to a block in an array with contiguous rows, given the variables which contain
+/// Return a pointer to a block in an array with contiguous rows. The variables `r` and `c` contain
 /// its position.
-fn block_pointer(array: &str, block_cols: usize, row: &str, col: &str) -> String {
+fn block_pointer(array: &str, block_cols: usize) -> String {
     let row_len = block_cols * BLOCK * BLOCK;
-    format!("{array} + {row} * {row_len}u + {col} * {BLOCK}u")
+    format!("{array} + r * {row_len}u + c * {BLOCK}u")
 }

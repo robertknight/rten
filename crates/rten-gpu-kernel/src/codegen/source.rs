@@ -188,15 +188,9 @@ fn write_combine(op: ReduceOp, x: &str, y: &str, language: Language) -> String {
     }
 }
 
-/// Return a function which combines a value from each thread in a workgroup.
-fn reduce_function(op: ReduceOp, language: Language) -> String {
-    let name = reduce_name(op);
-    let ty = type_name(op.identity().value_type());
-    let partial = partial_name(op);
-    let identity = write_literal(op.identity()).unwrap();
-    let combined = write_combine(op, "result", &format!("{partial}[i]"), language);
-    let combined = strip_parens(&combined);
-    let subgroup_op = match (op, language) {
+/// Return the name of the function which combines a value from each thread in a subgroup.
+fn subgroup_function(op: ReduceOp, language: Language) -> &'static str {
+    match (op, language) {
         (ReduceOp::Sum, Language::Metal) => "simd_sum",
         (ReduceOp::Product, Language::Metal) => "simd_product",
         (ReduceOp::Max, Language::Metal) => "simd_max",
@@ -205,21 +199,37 @@ fn reduce_function(op: ReduceOp, language: Language) -> String {
         (ReduceOp::Product, Language::Cuda) => "subgroup_mul",
         (ReduceOp::Max, Language::Cuda) => "subgroup_max",
         (ReduceOp::Min, Language::Cuda) => "subgroup_min",
-    };
-    let (function, barrier) = match language {
-        Language::Metal => (
-            format!(
-                "static {ty} {name}(\n    {ty} value,\n    uint subgroup,\n    uint lane,\n    \
-                 uint n_subgroups,\n    threadgroup {ty}* {partial}\n)"
-            ),
-            "threadgroup_barrier(mem_flags::mem_threadgroup)",
+    }
+}
+
+/// Return an expression which waits for all threads in the workgroup.
+fn barrier(language: Language) -> &'static str {
+    match language {
+        Language::Metal => "threadgroup_barrier(mem_flags::mem_threadgroup)",
+        Language::Cuda => "__syncthreads()",
+    }
+}
+
+/// Return a function which combines a value from each thread in a workgroup.
+fn reduce_function(op: ReduceOp, language: Language) -> String {
+    let name = reduce_name(op);
+    let ty = type_name(op.identity().value_type());
+    let partial = partial_name(op);
+    let identity = write_literal(op.identity()).unwrap();
+    let combined = write_combine(op, "result", &format!("{partial}[i]"), language);
+    let combined = strip_parens(&combined);
+    let subgroup_op = subgroup_function(op, language);
+    let barrier = barrier(language);
+    let function = match language {
+        Language::Metal => format!(
+            "static {ty} {name}(\n    {ty} value,\n    uint subgroup,\n    uint lane,\n    \
+             uint n_subgroups,\n    threadgroup {ty}* {partial}\n)"
         ),
-        Language::Cuda => (
+        Language::Cuda => {
             format!(
                 "__device__ {ty} {name}({ty} value, uint subgroup, uint lane, uint n_subgroups)"
-            ),
-            "__syncthreads()",
-        ),
+            )
+        }
     };
     format!(
         "
@@ -409,13 +419,10 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.kernel.row_value {
             let value = strip_parens(&self.expressions[&id]);
             let index = self.element_index(&self.kernel.output.access);
-            let store = format!(
-                "    {}[{index}] = {value};",
-                buffer_name(&self.kernel.output)
-            );
-            self.line("if (thread_index == 0u) {");
+            let store = format!("{}[{index}] = {value};", buffer_name(&self.kernel.output));
+            self.open_block("if (thread_index == 0u)");
             self.line(&store);
-            self.line("}");
+            self.close_blocks(1);
         }
         Ok(self.body)
     }
@@ -439,10 +446,9 @@ impl<'a> Writer<'a> {
         match self.kernel.loops[loop_id.0].extent {
             Extent::Row(row_len) => {
                 let row_len = self.write_param(row_len);
-                self.line(&format!(
-                    "for (uint i = thread_index; i < {row_len}; i += WORKGROUP_SIZE) {{"
+                self.open_block(&format!(
+                    "for (uint i = thread_index; i < {row_len}; i += WORKGROUP_SIZE)"
                 ));
-                self.indent += 1;
             }
             Extent::MatrixTile => self.start_tile_loop(),
             Extent::Range(count) => {
@@ -680,9 +686,7 @@ impl<'a> Writer<'a> {
 
     /// Write a reduction and return the name of the variable that contains the result.
     fn write_reduce(&mut self, loop_id: LoopId) -> Result<String, String> {
-        let LoopBody::Reduce(op, id) = self.kernel.loops[loop_id.0].body else {
-            unreachable!("loop is not a reduction");
-        };
+        let (op, id) = self.kernel.loops[loop_id.0].body.reduction();
         let result = self.new_variable();
         let ty = type_name(op.identity().value_type());
         let initial = write_literal(op.identity())?;

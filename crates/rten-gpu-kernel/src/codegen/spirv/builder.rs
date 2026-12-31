@@ -585,22 +585,16 @@ impl Builder {
     }
 
     pub fn literal(&mut self, literal: Literal) -> Value {
-        let (ty, bits) = match literal {
-            Literal::F32(value) => (F32, value.to_bits()),
-            Literal::I32(value) => (I32, value as u32),
-            Literal::U32(value) => (U32, value),
-            Literal::Bool(value) => {
-                let ty = self.type_id(BOOL);
-                let op = match value {
-                    true => op::CONSTANT_TRUE,
-                    false => op::CONSTANT_FALSE,
-                };
-                let id = self.global(op, Some(ty), &[]);
-                return Value { id, ty: BOOL };
-            }
+        let (op, bits) = match literal {
+            Literal::F32(value) => (op::CONSTANT, Some(value.to_bits())),
+            Literal::I32(value) => (op::CONSTANT, Some(value as u32)),
+            Literal::U32(value) => (op::CONSTANT, Some(value)),
+            Literal::Bool(true) => (op::CONSTANT_TRUE, None),
+            Literal::Bool(false) => (op::CONSTANT_FALSE, None),
         };
+        let ty = Type::Scalar(literal.value_type());
         let type_id = self.type_id(ty);
-        let id = self.global(op::CONSTANT, Some(type_id), &[bits]);
+        let id = self.global(op, Some(type_id), bits.as_slice());
         Value { id, ty }
     }
 

@@ -44,22 +44,11 @@ enum Product {
 
 /// Describes a matrix multiplication where threads copy operands to shared memory.
 struct SharedMatMul {
-    tile: [usize; 2],
-
-    /// Size of the part of the tile that each thread computes.
-    thread_tile: [usize; 2],
-
     /// Contains a vector for each group of 4 rows, and each column.
     left: Array,
 
     /// Contains a vector for each row, and each group of 4 columns.
     right: Array,
-}
-
-impl SharedMatMul {
-    fn threads_per_row(&self) -> usize {
-        self.tile[1] / self.thread_tile[1]
-    }
 }
 
 /// Variables used to compute a softmax, for each row that a thread processes.
@@ -77,6 +66,9 @@ struct SoftmaxState {
 
     /// Shared array which has a value for each row, and each thread that computes part of it.
     row_values: Array,
+
+    /// Use zeros for rows where all scores are negative infinity, instead of NaNs.
+    flush_nans: bool,
 }
 
 impl Writer<'_> {
@@ -104,13 +96,13 @@ impl Writer<'_> {
         // Ignore the matrix multiplication if its result isn't used.
         let matmul = self.kernel.used_matmul();
         match layout {
-            MatrixLayout::Threads { tile, thread_tile } => {
-                let [row, col] = (self.code).div_rem(self.thread_index, tile[1] / thread_tile[1]);
+            MatrixLayout::Threads { thread_tile, .. } => {
+                let [row, col] = (self.code).div_rem(self.thread_index, layout.threads_per_row());
                 let thread_row = self.code.scale(row, thread_tile[0]);
                 let thread_col = self.code.scale(col, thread_tile[1]);
                 self.matrix = Some(state(thread_row, thread_col, None));
                 if let Some(matmul) = matmul {
-                    self.write_shared_matmul(matmul, tile, thread_tile);
+                    self.write_shared_matmul(matmul);
                 }
             }
             MatrixLayout::SplitDepth {
@@ -161,13 +153,8 @@ impl Writer<'_> {
             .expect("kernel should compute matrices")
     }
 
-    /// Return the thread's part of the tile, as numbers of rows and columns.
-    fn thread_tile(&self) -> [usize; 2] {
-        match self.kernel.matrices().layout {
-            MatrixLayout::Threads { thread_tile, .. } => thread_tile,
-            MatrixLayout::SplitDepth { thread_cols, .. } => [1, thread_cols],
-            MatrixLayout::Blocks { .. } => unreachable!("layout is not supported"),
-        }
+    fn layout(&self) -> MatrixLayout {
+        self.kernel.matrices().layout
     }
 
     /// Set the current element, and its position in the output.
@@ -191,7 +178,7 @@ impl Writer<'_> {
 
     /// Write `body` for each element of the output that a thread computes.
     pub(super) fn write_tile(&mut self, body: impl Fn(&mut Self)) {
-        let [rows, cols] = self.thread_tile();
+        let [rows, cols] = self.layout().thread_tile();
         for row in 0..rows {
             for col in 0..cols {
                 self.set_element([row, col]);
@@ -237,22 +224,14 @@ impl Writer<'_> {
 
     /// Write a matrix multiplication where the threads copy operands to shared memory, and
     /// then each compute part of the tile.
-    fn write_shared_matmul(&mut self, matmul: &MatMul, tile: [usize; 2], thread_tile: [usize; 2]) {
+    fn write_shared_matmul(&mut self, matmul: &MatMul) {
         let step = matmul.depth_step;
         let [left, right] =
             (self.kernel.operand_vecs()).map(|len| self.code.shared_array(Type::Vec4, len));
-        let shared = SharedMatMul {
-            tile,
-            thread_tile,
-            left,
-            right,
-        };
-        let product = self.zero_vecs(thread_tile);
+        let shared = SharedMatMul { left, right };
+        let product = self.zero_vecs(self.layout().thread_tile());
         let softmax = match self.kernel.loops[matmul.left.0].body {
-            LoopBody::Softmax { flush_nans, .. } => {
-                let state = self.declare_softmax_state(&shared);
-                Some((state, flush_nans))
-            }
+            LoopBody::Softmax { flush_nans, .. } => Some(self.declare_softmax_state(flush_nans)),
             _ => None,
         };
 
@@ -260,7 +239,7 @@ impl Writer<'_> {
         let depth = self.param(matmul.depth);
         self.write_loop([range[0], depth, range[1]], |w, first_k| {
             match &softmax {
-                Some((state, _)) => w.write_softmax(matmul, &shared, state, &product, first_k),
+                Some(state) => w.write_softmax(matmul, &shared, state, &product, first_k),
                 None => {
                     // Wait for threads to finish reading the operands for the previous step.
                     w.code.barrier();
@@ -271,8 +250,8 @@ impl Writer<'_> {
             w.code.barrier();
             w.write_multiply(&shared, &product, step);
         });
-        if let Some((state, flush_nans)) = &softmax {
-            self.write_row_scale(&shared, state, *flush_nans);
+        if let Some(state) = &softmax {
+            self.write_row_scale(state);
         }
         self.matrix_mut().result = Product::Vecs(product);
     }
@@ -281,7 +260,7 @@ impl Writer<'_> {
     fn write_left_operand(&mut self, shared: &SharedMatMul, matmul: &MatMul, first_k: Value) {
         let step = matmul.depth_step;
         let first_row = self.matrix().first_row;
-        self.write_operand_vecs(shared.tile[0] / VEC * step, |w, index| {
+        self.write_operand_vecs(self.layout().tile()[0] / VEC * step, |w, index| {
             // Each vector has 4 rows of one column. Threads which are next to each other load
             // different columns.
             let [group, k] = w.code.div_rem(index, step);
@@ -300,7 +279,7 @@ impl Writer<'_> {
     /// Copy part of the right operand to shared memory.
     fn write_right_operand(&mut self, shared: &SharedMatMul, matmul: &MatMul, first_k: Value) {
         let step = matmul.depth_step;
-        let row_vecs = shared.tile[1] / VEC;
+        let row_vecs = self.layout().tile()[1] / VEC;
         let first_col = self.matrix().first_col;
         // Threads which are next to each other load contiguous elements if possible.
         let columns_contiguous = self.kernel.contiguous_dim(matmul.right) == Some(0);
@@ -335,7 +314,7 @@ impl Writer<'_> {
 
     /// Add the product of operands in shared memory to the thread's part of a matrix.
     fn write_multiply(&mut self, shared: &SharedMatMul, result: &[Variable], step: usize) {
-        let [thread_rows, thread_cols] = shared.thread_tile;
+        let [thread_rows, thread_cols] = self.layout().thread_tile();
         let row_vecs = thread_cols / VEC;
         let &MatrixState {
             thread_row,
@@ -345,7 +324,7 @@ impl Writer<'_> {
         let [first_group, _] = self.code.div_rem(thread_row, VEC);
         let [first_vec, _] = self.code.div_rem(thread_col, VEC);
         self.write_unrolled(step, |w, k| {
-            let right_start = w.code.scale(k, shared.tile[1] / VEC);
+            let right_start = w.code.scale(k, w.layout().tile()[1] / VEC);
             let right_start = w.code.add(right_start, first_vec);
             let right: Vec<_> = (0..row_vecs)
                 .map(|i| {
@@ -375,7 +354,7 @@ impl Writer<'_> {
     /// Return the current element of a matrix whose elements are divided between threads.
     fn vec_element(&mut self, vecs: &[Variable]) -> Value {
         let [row, col] = self.matrix().element;
-        let row_vecs = self.thread_tile()[1] / VEC;
+        let row_vecs = self.layout().thread_tile()[1] / VEC;
         let vector = self.code.get(vecs[row * row_vecs + col / VEC]);
         self.code.component(vector, col % VEC)
     }
@@ -408,12 +387,13 @@ impl Writer<'_> {
         self.vec_element(&scores)
     }
 
-    fn declare_softmax_state(&mut self, shared: &SharedMatMul) -> SoftmaxState {
+    fn declare_softmax_state(&mut self, flush_nans: bool) -> SoftmaxState {
         let infinity = self.code.f32(f32::NEG_INFINITY);
         let zero = self.code.f32(0.);
-        let len = shared.tile[0] * shared.threads_per_row();
+        let layout = self.layout();
+        let len = layout.tile()[0] * layout.threads_per_row();
         let [offset, weight_sum] = [infinity, zero].map(|value| {
-            (0..shared.thread_tile[0])
+            (0..layout.thread_tile()[0])
                 .map(|_| self.code.variable(value))
                 .collect()
         });
@@ -421,6 +401,7 @@ impl Writer<'_> {
             offset,
             weight_sum,
             row_values: self.code.shared_array(F32, len),
+            flush_nans,
         }
     }
 
@@ -428,12 +409,11 @@ impl Writer<'_> {
     /// the same row.
     fn write_combine_rows(
         &mut self,
-        shared: &SharedMatMul,
         row_values: Array,
         op: ReduceOp,
         values: &[Value],
     ) -> Vec<Value> {
-        let threads_per_row = shared.threads_per_row();
+        let threads_per_row = self.layout().threads_per_row();
         let thread_row = self.matrix().thread_row;
         let [_, thread] = self.code.div_rem(self.thread_index, threads_per_row);
         let starts: Vec<_> = (0..values.len())
@@ -471,9 +451,9 @@ impl Writer<'_> {
         product: &[Variable],
         first_k: Value,
     ) {
-        let [thread_rows, thread_cols] = shared.thread_tile;
+        let [thread_rows, thread_cols] = self.layout().thread_tile();
         if let Some(scores) = self.kernel.scores() {
-            let vecs = self.zero_vecs(shared.thread_tile);
+            let vecs = self.zero_vecs([thread_rows, thread_cols]);
             // Scores have a column for each part of the depth of the outer matrix multiplication.
             let first_col = std::mem::replace(&mut self.matrix_mut().first_col, first_k);
             let range = [0, scores.depth_step as u32].map(|value| self.code.u32(value));
@@ -516,7 +496,7 @@ impl Writer<'_> {
             scores.push(row_scores);
             highest.push(row_highest);
         }
-        let highest = self.write_combine_rows(shared, state.row_values, ReduceOp::Max, &highest);
+        let highest = self.write_combine_rows(state.row_values, ReduceOp::Max, &highest);
 
         let [zero, one, infinity] = [0., 1., f32::NEG_INFINITY].map(|x| self.code.f32(x));
         let mut weights: Vec<Vec<Value>> = Vec::new();
@@ -577,17 +557,17 @@ impl Writer<'_> {
     }
 
     /// Compute the values that divide each row of the output by the sum of its weights.
-    fn write_row_scale(&mut self, shared: &SharedMatMul, state: &SoftmaxState, flush_nans: bool) {
+    fn write_row_scale(&mut self, state: &SoftmaxState) {
         self.code.barrier();
         let sums: Vec<_> = (state.weight_sum.iter())
             .map(|sum| self.code.get(*sum))
             .collect();
-        let sums = self.write_combine_rows(shared, state.row_values, ReduceOp::Sum, &sums);
+        let sums = self.write_combine_rows(state.row_values, ReduceOp::Sum, &sums);
         let [zero, one] = [0., 1.].map(|value| self.code.f32(value));
         let row_scale = (sums.into_iter())
             .map(|sum| {
                 let scale = self.code.binary(BinaryOp::Div, one, sum);
-                if !flush_nans {
+                if !state.flush_nans {
                     return scale;
                 }
                 let is_zero = self.code.binary(BinaryOp::Equal, sum, zero);

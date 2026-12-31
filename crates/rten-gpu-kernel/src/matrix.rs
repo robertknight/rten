@@ -506,11 +506,7 @@ impl<'r> DepthStep<'r> {
         f: impl FnOnce(Chunk) -> Varying<'r, f32>,
     ) -> LoopId {
         let recorder = self.0.grid.recorder;
-        recorder.record_loop(Extent::Operand(axes), |chunk| {
-            let value = f(chunk);
-            recorder.check_scope(value.id);
-            body(value.id)
-        })
+        recorder.record_loop(Extent::Operand(axes), |chunk| body(f(chunk).id))
     }
 }
 

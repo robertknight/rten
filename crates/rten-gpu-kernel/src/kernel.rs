@@ -42,8 +42,8 @@ pub struct Kernel {
     /// The value that is stored for each row, if the output's access is `RowValue`.
     pub(crate) row_value: Option<ValueId>,
 
-    /// Sizes that the kernel divides by.
-    pub(crate) divisors: Vec<Size>,
+    /// Sizes which must not be zero when the kernel is launched, because it divides by them.
+    pub(crate) nonzero_sizes: Vec<Size>,
 
     /// The expression for each 4-byte value of the parameters in the kernel's source.
     pub(crate) param_names: Vec<String>,
@@ -64,7 +64,7 @@ impl Kernel {
             );
         };
         record_kernel(
-            Box::new(record),
+            &record,
             const { Identifier::new(K::NAME) },
             template,
             K::Params::TYPE,
@@ -191,7 +191,7 @@ mod tests {
         /// Record a kernel that is described by a function, so that tests don't need to define a
         /// template.
         pub(crate) fn record<I: Inputs, P: Params>(
-            f: impl FnOnce(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
+            f: impl Fn(KernelBuilder<'_>, Slots<I>, Fields<P>) -> Stored<'_>,
         ) -> Kernel {
             let record = |recorder: &Recorder| {
                 f(
@@ -201,7 +201,7 @@ mod tests {
                 );
             };
             let name = Identifier::new("test_kernel");
-            record_kernel(Box::new(record), name, &name, P::TYPE)
+            record_kernel(&record, name, &name, P::TYPE)
         }
     }
 

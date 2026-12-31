@@ -63,9 +63,7 @@ impl<'r, const M: usize> BlockOutput<'r, M> {
                     position[dim] = rest % lens[dim];
                     rest /= lens[dim];
                 }
-                let value = block(position);
-                r.check_scope(value.id);
-                self.store_value(position, value)
+                self.store_value(position, block(position))
             });
             LoopBody::Store(stores.collect())
         });

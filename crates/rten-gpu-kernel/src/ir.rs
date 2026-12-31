@@ -370,8 +370,27 @@ impl MatrixLayout {
         }
     }
 
+    /// Return the number of rows and columns of the tile that each thread computes, or computes
+    /// part of the depth for.
+    ///
+    /// Panics if subgroups compute the tile.
+    pub(crate) fn thread_tile(self) -> [usize; 2] {
+        match self {
+            MatrixLayout::Threads { thread_tile, .. } => thread_tile,
+            MatrixLayout::SplitDepth { thread_cols, .. } => [1, thread_cols],
+            MatrixLayout::Blocks { .. } => panic!("threads don't compute tiles"),
+        }
+    }
+
+    /// Return the number of parts that threads divide the columns of the tile into.
+    ///
+    /// Panics if subgroups compute the tile.
+    pub(crate) fn threads_per_row(self) -> usize {
+        self.tile()[1] / self.thread_tile()[1]
+    }
+
     /// Return the number of threads in each workgroup.
-    pub fn threads(self) -> usize {
+    pub(crate) fn threads(self) -> usize {
         match self {
             MatrixLayout::Threads {
                 tile: [rows, cols],
@@ -402,6 +421,13 @@ pub(crate) struct Matrices {
 
     /// Computes values that the left operand of `matmul` is calculated from.
     pub scores: Option<MatMul>,
+}
+
+impl Matrices {
+    /// Return the matrix multiplications that the kernel can use.
+    pub fn matmuls(&self) -> impl Iterator<Item = &MatMul> {
+        self.matmul.iter().chain(&self.scores)
+    }
 }
 
 /// A matrix multiplication.
@@ -622,6 +648,29 @@ pub(crate) enum LoopBody {
 }
 
 impl LoopBody {
+    /// Return the values computed in each iteration that the loop uses.
+    pub fn values(&self) -> Vec<ValueId> {
+        match self {
+            LoopBody::Reduce(_, value)
+            | LoopBody::Operand(value)
+            | LoopBody::Softmax { value, .. } => vec![*value],
+            LoopBody::Store(stores) => (stores.iter())
+                .flat_map(|store| [store.index, store.condition, Some(store.value)])
+                .flatten()
+                .collect(),
+        }
+    }
+
+    /// Return how a reduction combines values, and the value computed in each iteration.
+    pub fn reduction(&self) -> (ReduceOp, ValueId) {
+        match *self {
+            LoopBody::Reduce(op, value) => (op, value),
+            LoopBody::Store(_) | LoopBody::Operand(_) | LoopBody::Softmax { .. } => {
+                unreachable!("loop is not a reduction")
+            }
+        }
+    }
+
     /// Return the value computed for each element of an operand.
     pub fn operand(&self) -> ValueId {
         match *self {
@@ -727,10 +776,11 @@ impl Kernel {
     ///
     /// Panics if the kernel has no matrix multiplication.
     pub(crate) fn operand_vecs(&self) -> [usize; 2] {
-        let [rows, cols] = self.matrices().layout.tile();
+        let matrices = self.matrices();
+        let [rows, cols] = matrices.layout.tile();
         // Scores have the same number of columns as the tile.
-        let matmuls = self.matmul().into_iter().chain(self.scores());
-        let depth = matmuls.map(|matmul| matmul.depth_step).max().unwrap();
+        let depth = (matrices.matmuls().map(|matmul| matmul.depth_step)).max();
+        let depth = depth.expect("kernel has no matmul");
         [rows * depth / 4, cols * depth / 4]
     }
 
@@ -777,10 +827,10 @@ impl Kernel {
             | Op::MatrixPosition(_)
             | Op::RangeIndex(_) => ValueType::U32,
             Op::FloatParam(_) | Op::Product | Op::Scores | Op::MulAdd(..) => ValueType::F32,
-            Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => match self.loops[loop_id.0].body {
-                LoopBody::Reduce(op, _) => op.identity().value_type(),
-                _ => unreachable!("loop is not a reduction"),
-            },
+            Op::ReduceRow(loop_id) | Op::ReduceRange(loop_id) => {
+                let (op, _) = self.loops[loop_id.0].body.reduction();
+                op.identity().value_type()
+            }
             Op::Unary(UnaryOp::ToUint, _) => ValueType::U32,
             Op::Unary(UnaryOp::ToInt, _) => ValueType::I32,
             Op::Unary(..) => ValueType::F32,
@@ -807,12 +857,10 @@ impl Kernel {
         // Start from the end so that uses by unused values are ignored.
         let mut uses: Vec<Vec<Option<LoopId>>> = vec![Vec::new(); self.values.len()];
         for loop_id in self.loop_ids() {
-            if let LoopBody::Store(stores) = &self.loops[loop_id.0].body {
-                for store in stores {
-                    let ids = [store.index, store.condition, Some(store.value)];
-                    for id in ids.into_iter().flatten() {
-                        uses[id.0].push(Some(loop_id));
-                    }
+            let body = &self.loops[loop_id.0].body;
+            if let LoopBody::Store(_) = body {
+                for id in body.values() {
+                    uses[id.0].push(Some(loop_id));
                 }
                 if let Some(start) = self.output.access.start() {
                     uses[start.0].push(Some(loop_id));
@@ -840,9 +888,8 @@ impl Kernel {
                     if let Extent::Range(count) = self.loops[loop_id.0].extent {
                         uses[count.0].push(value.parent);
                     }
-                    if let LoopBody::Reduce(_, id) = self.loops[loop_id.0].body {
-                        uses[id.0].push(Some(loop_id));
-                    }
+                    let (_, id) = self.loops[loop_id.0].body.reduction();
+                    uses[id.0].push(Some(loop_id));
                 }
                 Op::Product | Op::Scores => {
                     let matmul = match value.op {
@@ -861,16 +908,30 @@ impl Kernel {
         uses
     }
 
-    /// Return the values that integers are divided by.
-    pub(crate) fn divisors(&self) -> impl Iterator<Item = ValueId> + '_ {
-        self.values.iter().filter_map(|value| match value.op {
-            Op::Binary(BinaryOp::Div | BinaryOp::Rem, x, y)
-                if self.value_type(x) == ValueType::U32 =>
-            {
-                Some(y)
+    /// Return the sizes that the kernel divides integers by.
+    ///
+    /// Panics if integers are divided by a value which is not a size or a non-zero constant.
+    pub(crate) fn find_nonzero_sizes(&self) -> Vec<Size> {
+        let uses = self.find_uses();
+        let mut sizes = Vec::new();
+        for value in &self.values {
+            let Op::Binary(BinaryOp::Div | BinaryOp::Rem, x, divisor) = value.op else {
+                continue;
+            };
+            if self.value_type(x) != ValueType::U32 {
+                continue;
             }
-            _ => None,
-        })
+            match &self.values[divisor.0].op {
+                Op::Literal(Literal::U32(value)) if *value != 0 => {}
+                Op::Size(size) => {
+                    if !uses[divisor.0].is_empty() && !sizes.contains(&**size) {
+                        sizes.push(**size);
+                    }
+                }
+                _ => panic!("integers can only be divided by sizes and non-zero constants"),
+            }
+        }
+        sizes
     }
 
     /// Return true if an [`Op::LoadOr`] shouldn't use a branch.

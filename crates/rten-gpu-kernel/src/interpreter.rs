@@ -135,7 +135,7 @@ pub(crate) fn run_kernel(
     threads: usize,
 ) -> Result<(), String> {
     assert!((1..=MAX_THREADS).contains(&threads));
-    let inputs = buffers.inputs.clone();
+    let Buffers { inputs, output } = buffers;
     if inputs.len() != kernel.inputs.len() {
         return Err("wrong number of inputs".to_string());
     }
@@ -145,7 +145,6 @@ pub(crate) fn run_kernel(
             _ => return Err(format!("input {} has wrong type", input.name)),
         }
     }
-    let output = &mut buffers.output;
     match (&output, kernel.output.element) {
         (OutputData::F32(_), ElementType::F32) | (OutputData::I32(_), ElementType::I32) => {}
         _ => return Err(format!("output {} has wrong type", kernel.output.name)),
@@ -206,8 +205,11 @@ impl ReduceOp {
 /// kernel panics if the kernel is invalid, which would be a bug in the recorder.
 struct Interpreter<'a> {
     kernel: &'a Kernel,
-    inputs: Vec<InputData<'a>>,
+    inputs: &'a [InputData<'a>],
     threads: usize,
+
+    /// The row or matrix that is being computed.
+    row: u32,
 
     /// Shape of the grid, or empty if there isn't one.
     grid: Vec<u32>,
@@ -245,7 +247,7 @@ impl<'a> Interpreter<'a> {
     fn new(
         kernel: &'a Kernel,
         params: &LaunchParams,
-        inputs: Vec<InputData<'a>>,
+        inputs: &'a [InputData<'a>],
         threads: usize,
     ) -> Result<Interpreter<'a>, String> {
         let mut grid = Vec::new();
@@ -306,6 +308,7 @@ impl<'a> Interpreter<'a> {
             kernel,
             inputs,
             threads,
+            row: 0,
             grid,
             matrix_size,
             depth: get_depth(kernel.matmul())?,
@@ -322,13 +325,10 @@ impl<'a> Interpreter<'a> {
 
     /// Compute one row or matrix, or the whole grid.
     fn run_row(&mut self, output: &mut OutputData, row: u32) {
+        self.row = row;
         for index in 0..self.row_values.len() {
             let id = self.row_values[index];
-            self.values[id.0] = Some(match self.kernel.values[id.0].op {
-                Op::RowIndex | Op::MatrixIndex => Literal::U32(row),
-                Op::ReduceRow(loop_id) => self.reduce_row(loop_id),
-                _ => self.eval(id, Position::default()),
-            });
+            self.values[id.0] = Some(self.eval(id, Position::default()));
         }
         let [rows, cols] = self.matrix_size;
         if let Some(scores) = self.kernel.scores() {
@@ -413,9 +413,10 @@ impl<'a> Interpreter<'a> {
     /// Return the result of a loop over a range.
     fn eval_range(&mut self, loop_id: LoopId, position: Position) -> Literal {
         let info = &self.kernel.loops[loop_id.0];
-        let (Extent::Range(count), &LoopBody::Reduce(op, id)) = (info.extent, &info.body) else {
-            unreachable!("loop is not a reduction over a range");
+        let Extent::Range(count) = info.extent else {
+            unreachable!("loop is not over a range");
         };
+        let (op, id) = info.body.reduction();
         let mut result = op.identity();
         for range in 0..u32_value(&self.values, count) {
             self.eval_loop(loop_id, Position { range, ..position });
@@ -457,11 +458,8 @@ impl<'a> Interpreter<'a> {
     /// Compute the elements of an operand of a matrix multiplication. `size` contains the number
     /// of rows and columns.
     fn eval_operand(&mut self, loop_id: LoopId, [rows, cols]: [u32; 2]) -> Vec<f32> {
-        let info = &self.kernel.loops[loop_id.0];
-        let Extent::Operand(axes) = info.extent else {
-            unreachable!("loop is not an operand");
-        };
-        let value = info.body.operand();
+        let axes = self.kernel.operand_axes(loop_id);
+        let value = self.kernel.loops[loop_id.0].body.operand();
         let mut elements = Vec::with_capacity(rows as usize * cols as usize);
         for i in 0..rows {
             for j in 0..cols {
@@ -501,9 +499,8 @@ impl<'a> Interpreter<'a> {
             Op::LoadAt { input, index } | Op::LoadOr { input, index, .. } => {
                 self.load(input, u32_value(values, index) as usize)
             }
-            Op::RowIndex | Op::MatrixIndex | Op::ReduceRow(_) => {
-                unreachable!("these are computed for each row, not inside loops")
-            }
+            Op::RowIndex | Op::MatrixIndex => Literal::U32(self.row),
+            Op::ReduceRow(loop_id) => self.reduce_row(loop_id),
             Op::Unary(UnaryOp::ToFloat, x) => Literal::F32(match values[x.0] {
                 Some(Literal::I32(x)) => x as f32,
                 _ => u32_value(values, x) as f32,
@@ -572,10 +569,14 @@ impl<'a> Interpreter<'a> {
                 condition,
                 if_true,
                 if_false,
-            } => match values[condition.0].unwrap() {
-                Literal::Bool(true) => values[if_true.0].unwrap(),
-                _ => values[if_false.0].unwrap(),
-            },
+            } => {
+                let id = if bool_value(values, condition) {
+                    if_true
+                } else {
+                    if_false
+                };
+                values[id.0].unwrap()
+            }
             Op::Load(index) => {
                 let access = &kernel.inputs[index].access;
                 self.load(
@@ -602,15 +603,9 @@ impl<'a> Interpreter<'a> {
         let index = match access {
             Access::Rows { start, .. } => u32_value(values, *start) + element,
             Access::StridedRows { start, .. } => u32_value(values, *start) + element * strides[0],
-            Access::Grid { .. } => {
-                let mut rest = element;
-                let mut index = 0;
-                for (size, stride) in self.grid.iter().zip(strides) {
-                    index += rest % size * stride;
-                    rest /= size;
-                }
-                index
-            }
+            Access::Grid { .. } => (strides.iter().enumerate())
+                .map(|(dim, stride)| self.grid_position(dim, element) * stride)
+                .sum(),
             Access::Operand { axes, start, .. } => {
                 let offsets =
                     (axes.iter().zip(strides)).map(|(axis, stride)| position.axis(*axis) * stride);
@@ -620,7 +615,7 @@ impl<'a> Interpreter<'a> {
             Access::Vector(axis) => position.axis(*axis),
             Access::SharedRow { .. } => element,
             Access::RepeatedValue { index, .. } => u32_value(values, *index),
-            Access::RowValue => unreachable!("access is only used for outputs"),
+            Access::RowValue => self.row,
             Access::Indexed { .. } | Access::Block { .. } => {
                 unreachable!("kernels compute the indices of these elements")
             }

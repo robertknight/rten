@@ -3,7 +3,7 @@
 use crate::args::params::Param;
 use crate::backend::LaunchGrid;
 use crate::ir::{
-    Access, Axis, BLOCK, Coord, Extent, Kind, Loads, LoopBody, MAX_THREADS, Matrices, MatrixLayout,
+    Access, Axis, BLOCK, Buffer, Coord, Extent, Kind, Loads, MAX_THREADS, Matrices, MatrixLayout,
     Split, Stride,
 };
 use crate::kernel::Kernel;
@@ -16,8 +16,8 @@ pub(crate) struct LaunchParams<'a> {
     /// The bytes of the parameters.
     params: &'a [u8],
 
-    /// Size of each dimension which can be [`Size::LAUNCH`].
-    sizes: Vec<(usize, u32)>,
+    /// Size of each dimension which can be [`Size::LAUNCH`], if the launch has a grid of elements.
+    sizes: Option<[(usize, u32); 3]>,
 }
 
 pub(crate) fn get_stride(params: &LaunchParams, stride: Stride) -> Result<u32, String> {
@@ -43,7 +43,7 @@ pub(crate) fn get_param<T>(params: &LaunchParams, param: Param<T>) -> Result<u32
 pub(crate) fn get_size(params: &LaunchParams, size: Size) -> Result<u32, String> {
     size.eval(|factor| match factor {
         Factor::Param(param) => get_param(params, param),
-        Factor::Launch(dim) => (params.sizes.iter())
+        Factor::Launch(dim) => (params.sizes.iter().flatten())
             .find(|(launch_dim, _)| Some(*launch_dim) == dim)
             .map(|(_, size)| *size)
             .ok_or_else(|| "size of the launch is unknown".to_string()),
@@ -51,10 +51,13 @@ pub(crate) fn get_size(params: &LaunchParams, size: Size) -> Result<u32, String>
 }
 
 /// Return the values of pairs of sizes and strides.
-fn get_dims(params: &LaunchParams, dims: &[[Param<u32>; 2]]) -> Result<Vec<(u64, u64)>, String> {
-    dims.iter()
+fn get_dims<T: Into<Size>>(
+    params: &LaunchParams,
+    dims: impl IntoIterator<Item = [T; 2]>,
+) -> Result<Vec<(u64, u64)>, String> {
+    dims.into_iter()
         .map(|dim| {
-            let [size, stride] = dim.map(|x| get_param(params, x));
+            let [size, stride] = dim.map(|x| get_size(params, x.into()));
             Ok((u64::from(size?), u64::from(stride?)))
         })
         .collect()
@@ -92,7 +95,7 @@ pub(crate) fn check_launch(
         }
     }
 
-    for size in &kernel.divisors {
+    for size in &kernel.nonzero_sizes {
         if get_size(params, *size)? == 0 {
             return Err("size used as a divisor is zero".to_string());
         }
@@ -107,15 +110,8 @@ pub(crate) fn check_launch(
         let available = buffer_lens
             .next()
             .ok_or_else(|| format!("missing buffer {name}"))?;
-        // Kernels can use empty inputs if they check positions, but don't load anything.
-        if buffer.loads != Some(Loads::Always)
-            && let Access::Indexed { .. } | Access::Block { .. } = &buffer.access
-            && (kernel.strided_dims(params, &buffer.access)?.iter()).any(|(size, _)| *size == 0)
-        {
-            continue;
-        }
         let len = kernel
-            .access_len(params, &buffer.access, n_rows)
+            .access_len(params, buffer, n_rows)
             .map_err(|err| format!("buffer {name} {err}"))?;
         // Indices are computed using `u32`.
         let available = (available as u64).min(u64::from(u32::MAX));
@@ -129,8 +125,7 @@ pub(crate) fn check_launch(
 impl Kernel {
     /// Check that the sizes of matrices are supported.
     fn check_matrices(&self, params: &LaunchParams, matrices: &Matrices) -> Result<(), String> {
-        let matmuls = matrices.matmul.iter().chain(&matrices.scores);
-        let depth = matmuls.map(|matmul| matmul.depth);
+        let depth = matrices.matmuls().map(|matmul| matmul.depth);
         for size in [matrices.rows, matrices.cols].into_iter().chain(depth) {
             // Adding the size of a tile to an index must not overflow.
             if get_param(params, size)? > u32::MAX - MAX_THREADS as u32 {
@@ -148,12 +143,13 @@ impl Kernel {
         let size = self.matrix_size(params)?;
         let mut is_whole =
             (size.iter().zip(matrices.layout.tile())).all(|(size, tile)| *size as usize >= tile);
-        for matmul in matrices.matmul.iter().chain(&matrices.scores) {
+        for matmul in matrices.matmuls() {
             let depth = get_param(params, matmul.depth)? as usize;
             // The last step of a softmax can overlap the previous one.
-            is_whole &= match self.loops[matmul.left.0].body {
-                LoopBody::Softmax { .. } => depth >= matmul.depth_step,
-                _ => depth.is_multiple_of(BLOCK),
+            is_whole &= if self.is_softmax(matmul) {
+                depth >= matmul.depth_step
+            } else {
+                depth.is_multiple_of(BLOCK)
             };
         }
         if is_whole {
@@ -172,7 +168,7 @@ impl Kernel {
         let mut params = LaunchParams {
             kernel: self,
             params,
-            sizes: Vec::new(),
+            sizes: None,
         };
         if let (Kind::Grid { shape, .. }, LaunchGrid::Elements(size)) = (&self.kind, grid) {
             let to_u32 = |size: usize| u32::try_from(size).map_err(|_| "grid is too large");
@@ -184,11 +180,11 @@ impl Kernel {
                 other_size = other_size.saturating_mul(get_size(&params, *size)? as usize);
             }
             let last_size = depth.checked_div(other_size).unwrap_or(0);
-            params.sizes = vec![
+            params.sizes = Some([
                 (0, to_u32(width)?),
                 (1, to_u32(height)?),
                 (last, to_u32(last_size)?),
-            ];
+            ]);
         }
         Ok(params)
     }
@@ -241,19 +237,14 @@ impl Kernel {
                 .collect::<Result<Vec<_>, String>>()
         };
         match access {
-            Access::Grid { strides } => std::iter::zip(self.grid_shape(), strides)
-                .map(|(size, stride)| {
-                    let [size, stride] = [size, stride].map(|x| get_size(params, *x));
-                    Ok((u64::from(size?), u64::from(stride?)))
-                })
-                .collect(),
+            Access::Grid { strides } => {
+                let dims = std::iter::zip(self.grid_shape(), strides);
+                get_dims(params, dims.map(|(size, stride)| [*size, *stride]))
+            }
             Access::Indexed { outer, batch, dims } => {
                 let mut result = outer_dims(outer)?;
-                result.extend(get_dims(params, batch)?);
-                for dim in dims {
-                    let [size, stride] = dim.map(|x| get_size(params, x));
-                    result.push((u64::from(size?), u64::from(stride?)));
-                }
+                result.extend(get_dims(params, batch.iter().copied())?);
+                result.extend(get_dims(params, dims.iter().copied())?);
                 Ok(result)
             }
             Access::Block { outer, block } => {
@@ -323,10 +314,10 @@ impl Kernel {
     fn access_len(
         &self,
         params: &LaunchParams,
-        access: &Access,
+        buffer: &Buffer,
         n_rows: u32,
     ) -> Result<Option<u64>, String> {
-        match access {
+        match &buffer.access {
             Access::Rows { row_len, .. } => {
                 Ok(u64::from(get_param(params, *row_len)?).checked_mul(u64::from(n_rows)))
             }
@@ -351,7 +342,7 @@ impl Kernel {
                         return Ok(Some(0));
                     }
                 }
-                let mut dims = get_dims(params, batch)?;
+                let mut dims = get_dims(params, batch.iter().copied())?;
                 for (size, stride) in sizes.into_iter().zip(strides) {
                     let size = get_param(params, size)?;
                     dims.push((u64::from(size), u64::from(get_stride(params, *stride)?)));
@@ -370,12 +361,16 @@ impl Kernel {
                 outer,
                 ..
             } => {
-                let mut dims = get_dims(params, outer)?;
-                dims.extend(get_dims(params, &[[*row_len, *stride]])?);
-                strided_len(&dims)
+                let dims = outer.iter().copied().chain([[*row_len, *stride]]);
+                strided_len(&get_dims(params, dims)?)
             }
             Access::Grid { .. } | Access::Indexed { .. } | Access::Block { .. } => {
-                strided_len(&self.strided_dims(params, access)?)
+                let dims = self.strided_dims(params, &buffer.access)?;
+                // Kernels can use empty inputs if they check positions, but don't load anything.
+                if buffer.loads != Some(Loads::Always) && dims.iter().any(|(size, _)| *size == 0) {
+                    return Ok(Some(0));
+                }
+                strided_len(&dims)
             }
         }
     }

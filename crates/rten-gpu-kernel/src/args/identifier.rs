@@ -16,7 +16,7 @@ impl Identifier {
         Identifier(name)
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         self.0
     }
 }

@@ -144,7 +144,6 @@ impl<'r, T> IndexedOutput<'r, T> {
                 "wrong number of positions for output"
             );
             let value = value.into_varying(r);
-            r.check_scope(value.id);
             let is_inside = is_inside(r, std::iter::zip(positions.iter().copied(), &self.dims));
             let strides = self.dims.iter().map(|[_, stride]| *stride);
             let index = element_index(r, &self.outer, std::iter::zip(positions, strides));

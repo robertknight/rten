@@ -58,7 +58,7 @@ impl Stored<'_> {
 /// Implements [`Kernel::from_template`], without depending on the type of the template. This way it
 /// is only compiled once.
 pub(crate) fn record_kernel(
-    record: Box<dyn FnOnce(&Recorder) + '_>,
+    record: &dyn Fn(&Recorder),
     name: Identifier,
     template: &dyn fmt::Debug,
     params: ParamType,
@@ -82,25 +82,11 @@ pub(crate) fn record_kernel(
         output,
         loops: recorder.loops.into_inner(),
         row_value: recorder.row_value.get(),
-        divisors: Vec::new(),
+        nonzero_sizes: Vec::new(),
         param_names,
     };
     kernel.remove_unused_inputs();
-    let uses = kernel.find_uses();
-    let mut divisors = Vec::new();
-    for id in kernel.divisors() {
-        match &kernel.values[id.0].op {
-            Op::Literal(Literal::U32(value)) if *value != 0 => {}
-            // Launches fail if the value of a size is zero.
-            Op::Size(size) => {
-                if !uses[id.0].is_empty() && !divisors.contains(&**size) {
-                    divisors.push(**size);
-                }
-            }
-            _ => panic!("integers can only be divided by sizes and non-zero constants"),
-        }
-    }
-    kernel.divisors = divisors;
+    kernel.nonzero_sizes = kernel.find_nonzero_sizes();
     kernel
 }
 
@@ -383,6 +369,9 @@ impl Recorder {
         });
         self.current_loop.set(Some(id));
         let body = body(id);
+        for value in body.values() {
+            self.check_scope(value);
+        }
         self.loops.borrow_mut()[id.0].body = body;
         self.current_loop.set(parent);
         id
@@ -420,7 +409,6 @@ impl Recorder {
 
     /// Return the body of a loop which stores a value in the output.
     pub(crate) fn store_value(&self, value: ValueId) -> LoopBody {
-        self.check_scope(value);
         LoopBody::Store(vec![StoreValue {
             index: None,
             condition: None,
@@ -483,13 +471,7 @@ impl Recorder {
         let count = count.into_varying(self).id;
         self.check_scope(count);
         let loop_id = self.record_nested(Extent::Range(count), |loop_id| {
-            let value = f(Varying {
-                recorder: self,
-                id: self.push(Op::RangeIndex(loop_id), Some(loop_id)),
-                element: PhantomData,
-            });
-            self.check_scope(value.id);
-            LoopBody::Reduce(op, value.id)
+            LoopBody::Reduce(op, f(self.varying(Op::RangeIndex(loop_id))).id)
         });
         self.varying(Op::ReduceRange(loop_id))
     }

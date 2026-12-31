@@ -59,22 +59,16 @@ impl Size {
     ///
     /// This can only be used in the shape of a grid, for the first two dimensions and the last
     /// one.
-    pub const LAUNCH: Size = Size {
-        first: Term {
-            constant: 1,
-            factors: [Some(Factor::Launch(None)), None, None, None, None, None],
-        },
-        rest: [None; MAX_TERMS - 1],
-    };
+    pub const LAUNCH: Size = Size::from_factor(Factor::Launch(None));
 
-    fn from_term(first: Term) -> Size {
+    const fn from_term(first: Term) -> Size {
         Size {
             first,
             rest: [None; MAX_TERMS - 1],
         }
     }
 
-    fn from_factor(factor: Factor) -> Size {
+    const fn from_factor(factor: Factor) -> Size {
         let mut factors = [None; MAX_FACTORS];
         factors[0] = Some(factor);
         Size::from_term(Term {

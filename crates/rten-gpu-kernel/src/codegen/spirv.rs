@@ -63,7 +63,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Result<Vec<u32>, String> {
         params: Params {
             push_constants,
             start: params_start,
-            loaded: Vec::new(),
+            loaded: HashMap::new(),
         },
         used: uses.iter().map(|uses| !uses.is_empty()).collect(),
         values: vec![None; kernel.values.len()],
@@ -97,7 +97,7 @@ struct Params {
     start: usize,
 
     /// Positions of parameters which have been used, relative to `start`, and their values.
-    loaded: Vec<(usize, Value)>,
+    loaded: HashMap<usize, Value>,
 }
 
 /// A buffer which is used by a shader.
@@ -152,7 +152,7 @@ impl Writer<'_> {
     fn param<T>(&mut self, param: Param<T>) -> Value {
         let index = param.index();
         let params = &mut self.params;
-        if let Some((_, value)) = params.loaded.iter().find(|(other, _)| *other == index) {
+        if let Some(value) = params.loaded.get(&index) {
             return *value;
         }
         assert!(
@@ -160,7 +160,7 @@ impl Writer<'_> {
             "parameter belongs to a different kernel"
         );
         let value = load_constant(&mut self.code, params.push_constants, params.start + index);
-        params.loaded.push((index, value));
+        params.loaded.insert(index, value);
         value
     }
 
@@ -189,7 +189,7 @@ impl Writer<'_> {
     }
 
     fn axis_position(&self, axis: Axis) -> Value {
-        let mut positions = self.axis_positions.iter().rev();
+        let mut positions = self.axis_positions.iter();
         let entry = positions.find(|(other, _)| *other == axis);
         entry.expect("position should be set").1
     }
@@ -484,9 +484,7 @@ impl Writer<'_> {
 
     fn write_reduce(&mut self, loop_id: LoopId) -> Value {
         let info = &self.kernel.loops[loop_id.0];
-        let LoopBody::Reduce(op, id) = info.body else {
-            unreachable!("loop is not a reduction");
-        };
+        let (op, id) = info.body.reduction();
         let identity = self.code.literal(op.identity());
         let result = self.code.variable(identity);
         let combine = |w: &mut Self| {

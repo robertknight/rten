@@ -100,9 +100,7 @@ impl<'r> Rows<'r> {
         let loop_id = self
             .recorder
             .record_loop(Extent::Row(self.row_len), |chunk| {
-                let value = f(chunk);
-                self.recorder.check_scope(value.id);
-                LoopBody::Reduce(op, value.id)
+                LoopBody::Reduce(op, f(chunk).id)
             });
         self.recorder.uniform(Op::ReduceRow(loop_id))
     }
