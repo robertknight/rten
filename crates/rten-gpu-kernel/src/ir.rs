@@ -186,15 +186,28 @@ pub(crate) enum Op {
     Load(usize),
 
     /// Load an element of an input from an index that the kernel computes.
+    ///
+    /// The index must be inside the buffer.
     LoadAt {
         /// Position of the input in [`Kernel::inputs`].
         input: usize,
 
         /// Index of the element in the buffer.
         index: ValueId,
+    },
 
-        /// A condition, and the value to use instead of loading the element if it is false.
-        otherwise: Option<(ValueId, ValueId)>,
+    /// Load an element of an input from an index that the kernel computes, or use a default value
+    /// if a condition is false.
+    ///
+    /// The index must be inside the buffer if the condition is true.
+    LoadOr {
+        /// Position of the input in [`Kernel::inputs`].
+        input: usize,
+
+        /// Index of the element in the buffer.
+        index: ValueId,
+        condition: ValueId,
+        default: ValueId,
     },
 
     /// Run a loop which combines values from the workgroup's whole row into one. All threads in the
@@ -223,14 +236,13 @@ impl Op {
             | Op::Load(_)
             | Op::ReduceRow(_)
             | Op::ReduceRange(_) => vec![],
-            Op::LoadAt {
-                index, otherwise, ..
-            } => {
-                let otherwise = otherwise.into_iter();
-                (otherwise.flat_map(|(condition, value)| [condition, value]))
-                    .chain([index])
-                    .collect()
-            }
+            Op::LoadAt { index, .. } => vec![index],
+            Op::LoadOr {
+                index,
+                condition,
+                default,
+                ..
+            } => vec![condition, default, index],
             Op::Unary(_, x) => vec![x],
             Op::Binary(_, x, y) => vec![x, y],
             Op::MulAdd(x, y, z) => vec![x, y, z],
@@ -778,10 +790,12 @@ impl Kernel {
                 _ => self.value_type(*x),
             },
             Op::Select { if_true, .. } => self.value_type(*if_true),
-            Op::Load(input) | Op::LoadAt { input, .. } => match self.inputs[*input].element {
-                ElementType::F32 => ValueType::F32,
-                ElementType::I32 => ValueType::I32,
-            },
+            Op::Load(input) | Op::LoadAt { input, .. } | Op::LoadOr { input, .. } => {
+                match self.inputs[*input].element {
+                    ElementType::F32 => ValueType::F32,
+                    ElementType::I32 => ValueType::I32,
+                }
+            }
         }
     }
 
@@ -862,9 +876,9 @@ impl Kernel {
         })
     }
 
-    /// Return true if a load at a computed position shouldn't use a branch.
+    /// Return true if an [`Op::LoadOr`] shouldn't use a branch.
     ///
-    /// If the position is outside of the input, the first element is loaded and then replaced.
+    /// If its condition is false, the first element is loaded and then replaced.
     /// This is faster in loops, but slower for kernels which load many separate elements.
     pub(crate) fn is_branch_free(&self, load: &Value) -> bool {
         load.parent.is_some_and(|parent| {
@@ -888,7 +902,9 @@ impl Kernel {
             }
         }
         for value in &mut self.values {
-            if let Op::Load(input) | Op::LoadAt { input, .. } = &mut value.op {
+            if let Op::Load(input) | Op::LoadAt { input, .. } | Op::LoadOr { input, .. } =
+                &mut value.op
+            {
                 *input = indices[*input];
             }
         }
@@ -899,11 +915,11 @@ impl Kernel {
         let mut loads = None;
         for value in &self.values {
             match value.op {
-                Op::Load(input) if input == index => return Some(Loads::Always),
-                Op::LoadAt {
-                    input, otherwise, ..
-                } if input == index => {
-                    if otherwise.is_none() || self.is_branch_free(value) {
+                Op::Load(input) | Op::LoadAt { input, .. } if input == index => {
+                    return Some(Loads::Always);
+                }
+                Op::LoadOr { input, .. } if input == index => {
+                    if self.is_branch_free(value) {
                         return Some(Loads::Always);
                     }
                     loads = Some(Loads::Checked);

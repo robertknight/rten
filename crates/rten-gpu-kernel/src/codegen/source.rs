@@ -357,6 +357,7 @@ impl<'a> Writer<'a> {
             // Load values before anything is stored, in case an input overlaps the output.
             Op::Load(_)
             | Op::LoadAt { .. }
+            | Op::LoadOr { .. }
             | Op::ReduceRow(_)
             | Op::ReduceRange(_)
             | Op::Product
@@ -633,36 +634,37 @@ impl<'a> Writer<'a> {
                     self.element_index(&input.access)
                 )
             }
-            Op::LoadAt {
+            Op::LoadAt { input, index } => {
+                let input = &self.kernel.inputs[*input];
+                format!("{}[{}]", buffer_name(input), strip_parens(operand(*index)))
+            }
+            Op::LoadOr {
                 input,
                 index,
-                otherwise,
+                condition,
+                default,
             } => {
                 let input = &self.kernel.inputs[*input];
-                let element = format!("{}[{}]", buffer_name(input), strip_parens(operand(*index)));
-                let Some((condition, value)) = otherwise else {
-                    let variable = self.new_variable();
-                    self.declare(&variable, &element);
-                    return Ok(variable);
-                };
                 if self.kernel.is_branch_free(&self.kernel.values[id.0]) {
-                    let [index, condition, value] =
-                        [index, condition, value].map(|id| operand(*id).to_string());
+                    let [index, condition, default] =
+                        [index, condition, default].map(|id| operand(*id).to_string());
                     let [is_inside, element, result] = [(); 3].map(|_| self.new_variable());
                     self.declare(&is_inside, &condition);
                     self.declare(
                         &element,
                         &format!("{}[{is_inside} ? {index} : 0u]", buffer_name(input)),
                     );
-                    self.declare(&result, &format!("{is_inside} ? {element} : {value}"));
+                    self.declare(&result, &format!("{is_inside} ? {element} : {default}"));
                     return Ok(result);
                 }
-                let [condition, value] = [condition, value].map(|id| strip_parens(operand(*id)));
+                let [index, condition, default] =
+                    [index, condition, default].map(|id| strip_parens(operand(*id)));
+                let element = format!("{}[{index}]", buffer_name(input));
                 let ty = match input.element {
                     ElementType::F32 => "float",
                     ElementType::I32 => "int",
                 };
-                let start = format!("= {value};");
+                let start = format!("= {default};");
                 let condition = format!("if ({condition})");
                 let variable = self.new_variable();
                 self.line(&format!("{ty} {variable} {start}"));

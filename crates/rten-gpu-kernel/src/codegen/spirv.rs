@@ -454,23 +454,22 @@ impl Writer<'_> {
                 let index = self.element_index(&self.kernel.inputs[input]);
                 self.load_input(input, index)
             }
-            Op::LoadAt {
+            Op::LoadAt { input, index } => self.load_input(input, self.value(index)),
+            Op::LoadOr {
                 input,
                 index,
-                otherwise,
+                condition,
+                default,
             } => {
-                let index = self.value(index);
-                let Some((condition, value)) = otherwise else {
-                    return self.load_input(input, index);
-                };
-                let [condition, value] = [condition, value].map(|id| self.value(id));
+                let [index, condition, default] =
+                    [index, condition, default].map(|id| self.value(id));
                 if self.kernel.is_branch_free(&self.kernel.values[id.0]) {
                     let zero = self.code.u32(0);
                     let index = self.code.select(condition, index, zero);
                     let element = self.load_input(input, index);
-                    return self.code.select(condition, element, value);
+                    return self.code.select(condition, element, default);
                 }
-                let result = self.code.variable(value);
+                let result = self.code.variable(default);
                 self.write_if(condition, |w| {
                     let element = w.load_input(input, index);
                     w.code.set(result, element);

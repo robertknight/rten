@@ -491,11 +491,12 @@ impl<'a> Interpreter<'a> {
             | Op::Scores => unreachable!("handled above"),
             Op::RangeIndex(_) => Literal::U32(position.range),
             Op::RowPosition => Literal::U32(position.index),
-            Op::LoadAt {
-                otherwise: Some((condition, value)),
-                ..
-            } if !bool_value(values, condition) => values[value.0].unwrap(),
-            Op::LoadAt { input, index, .. } => self.load(input, u32_value(values, index) as usize),
+            Op::LoadOr {
+                condition, default, ..
+            } if !bool_value(values, condition) => values[default.0].unwrap(),
+            Op::LoadAt { input, index } | Op::LoadOr { input, index, .. } => {
+                self.load(input, u32_value(values, index) as usize)
+            }
             Op::Row | Op::Matrix | Op::ReduceRow(_) => {
                 unreachable!("these are computed for each row, not inside loops")
             }

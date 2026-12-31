@@ -86,7 +86,6 @@ impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
         r.varying(Op::LoadAt {
             input: self.input.index,
             index,
-            otherwise: None,
         })
     }
 
@@ -101,10 +100,15 @@ impl<'r, T: Element, const M: usize> IndexedInput<'r, T, M> {
         let dims = std::iter::zip(positions, strides);
         let index = self.element_index(dims).id;
         let default = r.constant(default).id;
-        r.varying(Op::LoadAt {
-            input: self.input.index,
-            index,
-            otherwise: is_inside.map(|is_inside| (is_inside.id, default)),
+        let input = self.input.index;
+        r.varying(match is_inside {
+            Some(is_inside) => Op::LoadOr {
+                input,
+                index,
+                condition: is_inside.id,
+                default,
+            },
+            None => Op::LoadAt { input, index },
         })
     }
 }

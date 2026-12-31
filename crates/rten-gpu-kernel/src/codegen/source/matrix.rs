@@ -652,7 +652,7 @@ impl Writer<'_> {
         for id in kernel.value_ids() {
             uses_depth[id.0] = match &kernel.values[id.0].op {
                 Op::AxisPosition(axis) => *axis == axes[1 - dim],
-                Op::Load(_) | Op::LoadAt { .. } | Op::Scores => true,
+                Op::Load(_) | Op::LoadAt { .. } | Op::LoadOr { .. } | Op::Scores => true,
                 op => op.operands().into_iter().any(|id| uses_depth[id.0]),
             };
         }
