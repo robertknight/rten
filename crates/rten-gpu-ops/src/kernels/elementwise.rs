@@ -50,7 +50,7 @@ inputs! {
         pub variance: T,
     }
 
-    /// Inputs of [`Gather`] and [`GatherElements`](super::GatherElements).
+    /// Inputs of [`Gather`] and [`GatherElements`](super::positions::GatherElements).
     pub(crate) struct GatherInputs<T> {
         pub a: T,
         pub indices: T,

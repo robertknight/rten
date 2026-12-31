@@ -4,7 +4,7 @@ use rten_gpu::{DataType, GpuError, Grid, Tensor};
 
 use crate::kernels::sort::{Sort, SortInputs, SortParams, SortStep};
 use crate::op_encoder::OpEncoder;
-use crate::shape::{split_last_dims, to_u32};
+use crate::shape::{split_last_array, to_u32};
 
 impl OpEncoder<'_> {
     /// Return the first `k` elements of each vector in the last dimension after sorting it, and
@@ -14,8 +14,7 @@ impl OpEncoder<'_> {
     /// from the smallest to the largest. Elements which are equal are sorted by their index. The
     /// order is unspecified if there are NaNs. Fails if `k` exceeds the size of the dimension.
     pub fn top_k(&mut self, a: &Tensor, k: usize, largest: bool) -> Result<[Tensor; 2], GpuError> {
-        let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
-        let row_len = last_dim[0];
+        let (outer_shape, [row_len]) = split_last_array(a.shape())?;
         if k > row_len {
             return Err(GpuError::InvalidArgument(
                 "`k` is larger than the dimension",

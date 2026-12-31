@@ -10,7 +10,7 @@ use crate::kernels::positions::{
     RangeParams, Triangle,
 };
 use crate::op_encoder::OpEncoder;
-use crate::shape::{split_last_dims, to_u32};
+use crate::shape::{split_last_array, to_u32};
 
 impl DiagonalParams {
     /// Return parameters for the diagonal which starts at column `k` of the first row, or at row
@@ -101,8 +101,7 @@ impl OpEncoder<'_> {
         upper: bool,
         fill: f32,
     ) -> Result<Tensor, GpuError> {
-        let (outer_shape, matrix_shape) = split_last_dims(a.shape(), 2)?;
-        let [rows, cols] = [matrix_shape[0], matrix_shape[1]];
+        let (outer_shape, [rows, cols]) = split_last_array(a.shape())?;
         let params = DiagonalParams::new([rows, cols], k, fill)?;
         let grid = Grid::Elements([cols, rows, outer_shape.iter().product()]);
         let a = self.contiguous(a)?;

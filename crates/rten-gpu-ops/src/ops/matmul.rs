@@ -7,7 +7,9 @@ use crate::fusion::pending::{Computation, PendingOp, ScoreInputs};
 use crate::kernels::params::{AttentionParams, MatMulParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
-use crate::shape::{broadcast_shapes, matrix_strides, merge_dims, split_last_dims, to_u32};
+use crate::shape::{
+    broadcast_shapes, matrix_strides, merge_dims, split_last_array, split_last_dims, to_u32,
+};
 
 /// Return parameters for computing `softmax(q @ k * alpha + bias) @ v`.
 ///
@@ -185,25 +187,24 @@ impl OpEncoder<'_> {
         let a = self.supported_matrix(a)?;
         let b = self.supported_matrix(b)?;
 
-        let ([.., depth], [batch_shape @ .., rows, cols]) = (a.shape(), out.shape()) else {
-            unreachable!("inputs have at least two dims");
-        };
+        let (_, [depth]) = split_last_array(a.shape())?;
+        let (batch_shape, [rows, cols]) = split_last_array(out.shape())?;
         let (a_strides, a_batch_strides) = matrix_strides(&a, batch_shape)?;
         let (b_strides, b_batch_strides) = matrix_strides(&b, batch_shape)?;
         let (merged_batch, [a_batch_strides, b_batch_strides]) =
             merge_dims(batch_shape, [&a_batch_strides, &b_batch_strides])?;
 
         let computation = Computation::MatMul {
-            a: a.clone(),
-            b: b.clone(),
+            a,
+            b,
             bias,
             addend: None,
             activation: UnaryOp::Identity,
             params: MatMulParams {
                 alpha,
-                rows: to_u32(*rows)?,
-                cols: to_u32(*cols)?,
-                depth: to_u32(*depth)?,
+                rows: to_u32(rows)?,
+                cols: to_u32(cols)?,
+                depth: to_u32(depth)?,
                 a_strides,
                 b_strides,
                 batch_shape: merged_batch,
@@ -216,13 +217,12 @@ impl OpEncoder<'_> {
 
     /// Copy a matmul input if the backend doesn't support its strides.
     fn supported_matrix(&mut self, x: &Tensor) -> Result<Tensor, GpuError> {
-        let (&[.., rows, cols], &[.., row_stride, col_stride]) = (x.shape(), x.strides()) else {
-            unreachable!("inputs have at least two dims");
-        };
+        let (_, [rows, cols]) = split_last_array(x.shape())?;
+        let (_, strides) = split_last_array(x.strides())?;
         if self
             .matmul_options
             .method
-            .supports_matrix(rows, cols, [row_stride, col_stride])
+            .supports_matrix(rows, cols, strides)
         {
             Ok(x.clone())
         } else {

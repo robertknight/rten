@@ -27,6 +27,16 @@ pub(crate) fn split_last_dims(
     Ok(shape.split_at(n_outer))
 }
 
+/// Split sizes or strides into an array for the last `N` dimensions and the ones before them.
+pub(crate) fn split_last_array<const N: usize>(
+    dims: &[usize],
+) -> Result<(&[usize], [usize; N]), GpuError> {
+    let (outer, last) = dims
+        .split_last_chunk()
+        .ok_or(GpuError::InvalidArgument("input has too few dimensions"))?;
+    Ok((outer, *last))
+}
+
 /// Return the shape that results from broadcasting two shapes together.
 pub(crate) fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, GpuError> {
     let ndim = a.len().max(b.len());
@@ -54,31 +64,29 @@ pub(crate) fn merge_dims<const N: usize, const T: usize>(
     shape: &[usize],
     strides: [&[usize]; T],
 ) -> Result<([u32; N], [[u32; N]; T]), GpuError> {
-    let mut merged_shape: Vec<usize> = Vec::new();
-    let mut merged_strides: Vec<[usize; T]> = Vec::new();
+    // Size and strides of each dimension.
+    let mut merged: Vec<(usize, [usize; T])> = Vec::new();
     for dim in (0..shape.len()).rev() {
         let size = shape[dim];
         if size == 1 {
             continue;
         }
         let dim_strides = strides.map(|strides| strides[dim]);
-        if let (Some(inner_size), Some(inner_strides)) =
-            (merged_shape.last_mut(), merged_strides.last())
+        if let Some((inner_size, inner_strides)) = merged.last_mut()
             && (0..T).all(|i| dim_strides[i] == inner_strides[i] * *inner_size)
         {
             *inner_size *= size;
-            continue;
+        } else {
+            merged.push((size, dim_strides));
         }
-        merged_shape.push(size);
-        merged_strides.push(dim_strides);
     }
-    if merged_shape.len() > N {
+    if merged.len() > N {
         return Err(GpuError::Unsupported("too many dimensions"));
     }
 
     let mut out_shape = [1; N];
     let mut out_strides = [[0; N]; T];
-    for (dim, (size, strides)) in merged_shape.into_iter().zip(merged_strides).enumerate() {
+    for (dim, (size, strides)) in merged.into_iter().enumerate() {
         out_shape[dim] = to_u32(size)?;
         for (out, stride) in out_strides.iter_mut().zip(strides) {
             out[dim] = to_u32(stride)?;

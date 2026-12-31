@@ -351,35 +351,34 @@ impl PendingOp {
                 activation,
                 params,
             } => {
-                // A mask which was not combined with a softmax must be added separately.
-                let (contiguous_addend, mask) = match addend {
-                    Some(addend) if !addend.is_contiguous() => (None, Some(addend)),
-                    addend => (addend.as_ref(), None),
-                };
                 let op = MatMul {
                     a,
                     b,
                     out,
                     bias: bias.as_ref(),
-                    addend: contiguous_addend,
-                    activation: if mask.is_some() {
-                        UnaryOp::Identity
-                    } else {
-                        *activation
-                    },
+                    addend: addend.as_ref(),
+                    activation: *activation,
                     params: *params,
                 };
-                matmul(enc, options, &op)?;
-                let Some(mask) = mask else {
-                    return Ok(());
-                };
-                let (product, mask) = (Value::Tensor(out), Value::Tensor(mask));
-                let mut sum = Expression::binary(BinaryOp::Add, product, mask, out)?;
-                sum.push_unary(*activation);
-                sum.with_kernel(|call, grid| {
-                    // Safety: Each thread reads and then writes one element of the output.
-                    unsafe { enc.dispatch_in_place(call, out, grid) }
-                })
+                match addend {
+                    // A mask which was not combined with a softmax must be added separately.
+                    Some(mask) if !mask.is_contiguous() => {
+                        let product = MatMul {
+                            addend: None,
+                            activation: UnaryOp::Identity,
+                            ..op
+                        };
+                        matmul(enc, options, &product)?;
+                        let (product, mask) = (Value::Tensor(out), Value::Tensor(mask));
+                        let mut sum = Expression::binary(BinaryOp::Add, product, mask, out)?;
+                        sum.push_unary(*activation);
+                        sum.with_kernel(|call, grid| {
+                            // Safety: Each thread reads and then writes one element of the output.
+                            unsafe { enc.dispatch_in_place(call, out, grid) }
+                        })
+                    }
+                    _ => matmul(enc, options, &op),
+                }
             }
         }
     }

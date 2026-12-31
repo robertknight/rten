@@ -10,7 +10,7 @@ use crate::kernels::rows::{
 };
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
-use crate::shape::{merge_dims, split_last_dims, to_u32};
+use crate::shape::{merge_dims, split_last_array, split_last_dims, to_u32};
 
 /// Return the parameters and grid for computing `softmax(a + bias)`.
 fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, Grid), GpuError> {
@@ -22,11 +22,11 @@ fn softmax_params(a: &Tensor, bias: Option<&Tensor>) -> Result<(SoftmaxParams, G
         Some(bias) => bias.broadcast_strides(a.shape())?,
         None => DimVec::from_iter(std::iter::repeat_n(0, a.ndim())),
     };
-    let (bias_stride, bias_outer_strides) = bias_strides.split_last().unwrap();
+    let (bias_outer_strides, [bias_stride]) = split_last_array(&bias_strides)?;
     let (merged_shape, [bias_outer_strides]) = merge_dims(outer_shape, [bias_outer_strides])?;
     let params = SoftmaxParams {
         row_len: to_u32(*row_len)?,
-        bias_stride: to_u32(*bias_stride)?,
+        bias_stride: to_u32(bias_stride)?,
         outer_shape: merged_shape,
         bias_outer_strides,
     };
@@ -289,8 +289,8 @@ impl OpEncoder<'_> {
     ///
     /// Vectors whose norm is zero are set to zero.
     pub fn lp_norm(&mut self, a: &Tensor, l1: bool) -> Result<Tensor, GpuError> {
-        let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
-        let (params, grid) = reduce_params(outer_shape, last_dim[0])?;
+        let (outer_shape, [row_len]) = split_last_array(a.shape())?;
+        let (params, grid) = reduce_params(outer_shape, row_len)?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
         self.dispatch(&LpNorm { l1 }, UnaryInputs { a: &a }, &out, &params, grid)?;

@@ -7,7 +7,7 @@ use crate::kernels::positions::{WindowSum, WindowSumParams};
 use crate::kernels::rows::{ArgMax, Reduce, ReduceParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::ReduceOp;
-use crate::shape::{split_last_dims, to_u32};
+use crate::shape::{split_last_array, split_last_dims, to_u32};
 
 /// Return the parameters and grid for an operation on rows of length `row_len`.
 pub(super) fn reduce_params(
@@ -49,8 +49,7 @@ impl OpEncoder<'_> {
     /// last dimension is empty.
     pub fn arg_max(&mut self, a: &Tensor, min: bool) -> Result<Tensor, GpuError> {
         let a = self.contiguous(a)?;
-        let (outer_shape, last_dim) = split_last_dims(a.shape(), 1)?;
-        let row_len = last_dim[0];
+        let (outer_shape, [row_len]) = split_last_array(a.shape())?;
         if row_len == 0 {
             return Err(GpuError::InvalidArgument("arg_max dimension is empty"));
         }

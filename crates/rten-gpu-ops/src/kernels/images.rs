@@ -314,15 +314,19 @@ impl KernelTemplate for DepthwiseConv {
         let r = k.recorder();
         let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
         let [out_h, out_w] = [p.window.out_h, p.window.out_w].map(Size::from);
-        let [kernel_h, kernel_w] = match self.tiled_kernel {
-            Some(size) => [Size::from(size as u32); 2],
-            None => [p.window.kernel_h, p.window.kernel_w].map(Size::from),
+        let ([kernel_h, kernel_w], [grid_w, grid_h], [tile_h, tile_w]) = match self.tiled_kernel {
+            Some(size) => (
+                [Size::from(size as u32); 2],
+                [Size::LAUNCH; 2],
+                DEPTHWISE_TILE,
+            ),
+            None => (
+                [p.window.kernel_h, p.window.kernel_w].map(Size::from),
+                [out_w, out_h],
+                [1, 1],
+            ),
         };
         let [in_channels, out_channels] = [p.window.in_channels, p.window.out_channels];
-        let [grid_w, grid_h] = match self.tiled_kernel {
-            Some(_) => [Size::LAUNCH; 2],
-            None => [out_w, out_h],
-        };
         let grid = k.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
         let [x, y, channel, batch] = grid.coords();
 
@@ -340,10 +344,6 @@ impl KernelTemplate for DepthwiseConv {
         );
         let bias = grid.input(inputs.bias, [0, 0, 1, 0]);
 
-        let [tile_h, tile_w] = match self.tiled_kernel {
-            Some(_) => DEPTHWISE_TILE,
-            None => [1, 1],
-        };
         let out_len = out_h * out_w;
         let out = grid.block_output(
             &[(channel, out_len), (batch, out_len * out_channels)],
