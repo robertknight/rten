@@ -465,8 +465,15 @@ impl GroupQueryAttention {
             .into_rank::<1>()
             .map_err(|_| OpError::unsupported_value("seqlens_k must be a vector"))?;
 
-        // Scalar. Maximum total sequence length (past + new) across the batch.
-        let total_seqlen: NdTensorView<i32, 0> = inputs.require_as(6)?;
+        // Maximum total sequence length (past + new) across the batch.
+        //
+        // This should be a scalar. For ONNX Runtime compatibility, accept any
+        // tensor with one element.
+        let total_seqlen: TensorView<i32> = inputs.require_as(6)?;
+        let total_sequence_length = total_seqlen
+            .item()
+            .copied()
+            .ok_or_else(|| OpError::invalid_value("total_sequence_length must have one element"))?;
         // (max_seq, head_size / 2)
         let cos_cache: Option<NdTensorView<f32, 2>> = inputs.get_as(7)?;
         let sin_cache: Option<NdTensorView<f32, 2>> = inputs.get_as(8)?;
@@ -584,7 +591,6 @@ impl GroupQueryAttention {
             ));
         }
 
-        let total_sequence_length = total_seqlen.item().copied().unwrap();
         if total_sequence_length <= 0 {
             return Err(OpError::invalid_value(
                 "total_sequence_length must be positive",
@@ -1222,6 +1228,38 @@ mod tests {
         for (packed, separate) in packed_outputs.iter().zip(&outputs) {
             expect_equal(&packed.view(), &separate.view()).unwrap();
         }
+    }
+
+    #[test]
+    fn test_group_query_attention_total_sequence_length() {
+        let mut rng = XorShiftRng::new(1234);
+        let query = NdTensor::<f32, 3>::rand([1, 2, 16], &mut rng);
+        let key = NdTensor::<f32, 3>::rand([1, 2, 8], &mut rng);
+        let value = NdTensor::<f32, 3>::rand([1, 2, 8], &mut rng);
+        let seqlens_k = NdTensor::from([1i32]);
+        let op = default_gqa(2, 1, None);
+
+        let run = |total_seqlen: Tensor<i32>| {
+            let inputs = [
+                Some(ValueView::from(query.view())),
+                Some(ValueView::from(key.view())),
+                Some(ValueView::from(value.view())),
+                None,
+                None,
+                Some(ValueView::from(seqlens_k.view())),
+                Some(ValueView::from(total_seqlen.view())),
+            ];
+            op.run_simple::<_, Tensor>(InputList::from_optional(&inputs))
+        };
+
+        // A vector with one element is equivalent to a scalar.
+        let expected = run(Tensor::from(2)).unwrap();
+        assert_eq!(run(Tensor::from([2])).unwrap(), expected);
+
+        assert_eq!(
+            run(Tensor::from([2, 2])).err().unwrap(),
+            OpError::invalid_value("total_sequence_length must have one element")
+        );
     }
 
     #[test]
