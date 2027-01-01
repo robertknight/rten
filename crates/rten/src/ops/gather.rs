@@ -599,6 +599,84 @@ impl Operator for ReverseSequence {
     }
 }
 
+/// Select slices of `input` along `axis` for which `condition` is true (non-zero).
+///
+/// If `axis` is `None`, `input` is flattened first. `condition` may be shorter than
+/// the axis, in which case the remaining slices are not selected.
+pub fn compress<T: Copy + Default>(
+    pool: &BufferPool,
+    input: TensorView<T>,
+    condition: NdTensorView<i32, 1>,
+    axis: Option<isize>,
+) -> Result<Tensor<T>, OpError> {
+    let (input, axis) = match axis {
+        Some(axis) => {
+            let axis = resolve_axis(input.ndim(), axis)?;
+            (input.as_cow(), axis)
+        }
+        None => (input.reshaped_in(pool, [input.len()].as_slice()), 0),
+    };
+    if condition.size(0) > input.size(axis) {
+        return Err(OpError::incompatible_input_shapes(
+            "condition is longer than the selected axis",
+        ));
+    }
+
+    let mut indices = pool.alloc(condition.size(0));
+    indices.extend(
+        (0i32..)
+            .zip(condition.iter())
+            .filter(|(_, selected)| **selected != 0)
+            .map(|(index, _)| index),
+    );
+    let indices = Tensor::from_data(&[indices.len()], indices).auto_return(pool);
+
+    gather(pool, input.view(), axis as isize, indices.view())
+}
+
+#[derive(Debug)]
+pub struct Compress {
+    pub axis: Option<isize>,
+}
+
+impl Operator for Compress {
+    fn name(&self) -> &str {
+        "Compress"
+    }
+
+    fn max_inputs(&self) -> Option<usize> {
+        Some(2)
+    }
+
+    fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
+        let inputs = ctx.inputs();
+        let input = inputs.require(0)?;
+        let condition = inputs.require_as(1)?;
+
+        map_view_as_bits!(input, x, dtype, {
+            compress(ctx.pool(), x, condition, self.axis)
+                .map(|out| out.bit_cast_to(dtype))
+                .into_op_result()
+        })
+    }
+
+    fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
+        Some([OutputType::CopyFromInput(0)].into())
+    }
+
+    fn as_infer_shapes(&self) -> Option<&dyn InferShapes> {
+        Some(self)
+    }
+}
+
+impl_infer_shapes!(
+    Compress,
+    op,
+    shape_ops::Compress {
+        axis: op.axis.map(|axis| axis as i32)
+    }
+);
+
 #[cfg(feature = "contrib")]
 pub use contrib::GatherBlockQuantized;
 
@@ -617,7 +695,9 @@ mod tests {
 
     use crate::buffer_pool::BufferPool;
     use crate::operator::{OpError, OperatorExt};
-    use crate::ops::{ReverseSequence, gather, gather_elements, gather_nd, invalid_index_err};
+    use crate::ops::{
+        Compress, ReverseSequence, gather, gather_elements, gather_nd, invalid_index_err,
+    };
 
     #[test]
     fn test_gather_scalar_index() {
@@ -1056,6 +1136,88 @@ mod tests {
             );
             assert_eq!(result, case.expected);
         })
+    }
+
+    #[test]
+    fn test_compress() {
+        #[derive(Debug)]
+        struct Case {
+            input: Tensor<f32>,
+            condition: Tensor<i32>,
+            axis: Option<isize>,
+            expected: Result<Tensor<f32>, OpError>,
+        }
+
+        let input = Tensor::from([[1., 2.], [3., 4.], [5., 6.]]);
+
+        let cases = [
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([0, 1, 1]),
+                axis: Some(0),
+                expected: Ok(Tensor::from([[3., 4.], [5., 6.]])),
+            },
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([0, 1]),
+                axis: Some(-1),
+                expected: Ok(Tensor::from([[2.], [4.], [6.]])),
+            },
+            // No axis. The input is flattened.
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([0, 1, 0, 0, 1, 0]),
+                axis: None,
+                expected: Ok(Tensor::from([2., 5.])),
+            },
+            // Non-contiguous input.
+            Case {
+                input: {
+                    let mut input = input.clone();
+                    input.transpose();
+                    input
+                },
+                condition: Tensor::from([1, 0, 1]),
+                axis: Some(1),
+                expected: Ok(Tensor::from([[1., 5.], [2., 6.]])),
+            },
+            // Condition shorter than the axis.
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([1]),
+                axis: Some(0),
+                expected: Ok(Tensor::from([[1., 2.]])),
+            },
+            // Nothing selected.
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([0, 0, 0]),
+                axis: Some(0),
+                expected: Ok(Tensor::zeros(&[0, 2])),
+            },
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([0, 0, 0, 1]),
+                axis: Some(0),
+                expected: Err(OpError::incompatible_input_shapes(
+                    "condition is longer than the selected axis",
+                )),
+            },
+            Case {
+                input: input.clone(),
+                condition: Tensor::from([1]),
+                axis: Some(2),
+                expected: Err(OpError::invalid_value(
+                    "Axis 2 is out of range. Must be in [-2, 2)",
+                )),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = Compress { axis: case.axis };
+            let result = op.run_simple((case.input.view(), case.condition.view()));
+            assert_eq!(result, case.expected);
+        });
     }
 
     #[test]

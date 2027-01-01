@@ -142,6 +142,7 @@ impl OnnxOpRegistry {
         register_op!(CastLike);
         register_op!(Ceil);
         register_op!(Clip);
+        register_op!(Compress);
         register_op!(Concat);
         register_op!(ConcatFromSequence);
         register_op!(Conv);
@@ -922,6 +923,11 @@ impl_read_op!(Clip, |attrs: &Attrs| {
     }
 
     Ok(ParsedOp::new(ops::Clip {}).with_inputs(const_inputs))
+});
+
+impl_read_op!(Compress, |attrs: &Attrs| {
+    let axis = attrs.get_as_int("axis")?;
+    Ok(ops::Compress { axis })
 });
 
 impl_read_op!(Concat, |attrs: &Attrs| {
