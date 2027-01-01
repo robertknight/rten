@@ -1141,6 +1141,17 @@ fn indexing_op_cases() -> Vec<Case> {
         );
     }
 
+    let op = ops::LayerNormalization {
+        axis: -1,
+        epsilon: None,
+    };
+    let unknown_shape = x.apply(ops::Neg {}, &[], &[dynamic_output(DataType::Float, 2)]);
+    let params = [(); 2].map(|_| constant_floats(&[N_COLS]));
+    cases.add(
+        "LayerNormalization with unknown input shape",
+        &[unknown_shape.apply(op, &params, &[OutputMeta::NoMeta])],
+    );
+
     for (axis, exclusive, reverse) in [(-1, false, false), (0, true, false), (1, false, true)] {
         let op = ops::CumSum { exclusive, reverse };
         cases.add("CumSum", &[x.binary(op, Expr::constant(axis))]);
@@ -1191,6 +1202,21 @@ fn contrib_norm_op_cases() -> Vec<Case> {
         let op = ops::SkipSimplifiedLayerNormalization { epsilon: 1e-5 };
         let skip = x.unary(ops::Exp {});
         let inputs = [Some(x.clone()), Some(skip), vector(), bias];
+        cases.add_op_with_outputs(name, op, &inputs, is_used);
+    }
+
+    for (name, bias, input_bias, is_used) in [
+        ("SkipLayerNormalization", None, None, &[true][..]),
+        (
+            "SkipLayerNormalization with biases and sum",
+            vector(),
+            vector(),
+            &[true, false, false, true],
+        ),
+    ] {
+        let op = ops::SkipLayerNormalization { epsilon: 1e-5 };
+        let skip = x.unary(ops::Exp {});
+        let inputs = [Some(x.clone()), Some(skip), vector(), bias, input_bias];
         cases.add_op_with_outputs(name, op, &inputs, is_used);
     }
     cases.cases

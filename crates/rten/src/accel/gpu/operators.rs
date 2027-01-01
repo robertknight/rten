@@ -570,7 +570,8 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         MultiHeadAttention(op) => multi_head_attention(op, node),
         RotaryEmbeddingMicrosoft(op) => rotary_embedding_microsoft(op, node),
         SimplifiedLayerNormalization(op) => layer_norm(op.axis, op.epsilon, true, node),
-        SkipSimplifiedLayerNormalization(op) => skip_rms_norm(op.epsilon, node),
+        SkipLayerNormalization(op) => skip_layer_norm(op.epsilon, false, node),
+        SkipSimplifiedLayerNormalization(op) => skip_layer_norm(op.epsilon, true, node),
     }
     unsupported("operator not supported")
 }
@@ -1118,20 +1119,14 @@ fn layer_norm(
         node.optional_float(1)?,
         node.optional_float(2)?,
     );
-    let dims = node.dims(0)?;
-    let axis = ops::resolve_axis(dims.len(), axis)?;
-    for index in 1..3 {
-        if node.has_input(index) && node.dims(index)? != dims[axis..] {
-            return unsupported("scale or bias has unsupported shape");
-        }
-    }
-    let n_dims = dims.len() - axis;
     let epsilon = epsilon.unwrap_or(1e-5);
 
     Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
         let scale = scale.map(|scale| inputs.tensor(scale));
         let bias = bias.map(|bias| inputs.tensor(bias));
-        Ok(encoder.layer_norm(inputs.tensor(x), n_dims, scale, bias, epsilon, rms)?)
+        let n_dims = x.ndim() - ops::resolve_axis(x.ndim(), axis)?;
+        Ok(encoder.layer_norm(x, n_dims, scale, bias, epsilon, rms)?)
     }))
 }
 
@@ -1143,20 +1138,24 @@ fn check_norm_outputs(node: &OpBuilder) -> Result<()> {
     Ok(())
 }
 
-/// Compute `rms_norm(x + skip + bias) * scale`.
+/// Compute `norm(x + skip + input_bias) * scale + bias`.
+///
+/// If `rms` is true, this uses RMS normalization and there is no `bias`. Otherwise
+/// it uses layer normalization.
 #[cfg(feature = "contrib")]
-fn skip_rms_norm(epsilon: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
+fn skip_layer_norm(epsilon: f32, rms: bool, node: &mut OpBuilder) -> Result<EncodeFn> {
     check_norm_outputs(node)?;
-    let (x, skip, scale, bias) = (
-        node.float(0)?,
-        node.float(1)?,
-        node.float(2)?,
-        node.optional_float(3)?,
-    );
+    let (x, skip, scale) = (node.float(0)?, node.float(1)?, node.float(2)?);
+    let (bias, input_bias) = if rms {
+        (None, node.optional_float(3)?)
+    } else {
+        (node.optional_float(3)?, node.optional_float(4)?)
+    };
     Ok(Box::new(move |inputs, encoder| {
         let can_overwrite = [x, skip].map(|input| inputs.can_overwrite[input.0]);
         let [x, skip, scale] = [x, skip, scale].map(|input| inputs.tensor(input));
-        let bias = bias.map(|bias| inputs.tensor(bias));
+        let [bias, input_bias] =
+            [bias, input_bias].map(|input| input.map(|input| inputs.tensor(input)));
 
         // Check shapes before overwriting inputs, as the CPU uses them if this fails.
         if x.shape() != skip.shape() {
@@ -1164,15 +1163,15 @@ fn skip_rms_norm(epsilon: f32, node: &mut OpBuilder) -> Result<EncodeFn> {
         }
         let is_row =
             |param: &GpuTensor| x.shape().last().is_some_and(|len| param.shape() == [*len]);
-        if !is_row(scale) || !bias.is_none_or(is_row) {
+        if !is_row(scale) || !bias.is_none_or(is_row) || !input_bias.is_none_or(is_row) {
             return unsupported("scale or bias has unsupported shape");
         }
 
         let mut sum = encoder.binary_overwrite(BinaryOp::Add, x, skip, can_overwrite)?;
-        if let Some(bias) = bias {
-            sum = encoder.binary_overwrite(BinaryOp::Add, &sum, bias, [true, false])?;
+        if let Some(input_bias) = input_bias {
+            sum = encoder.binary_overwrite(BinaryOp::Add, &sum, input_bias, [true, false])?;
         }
-        let result = encoder.layer_norm(&sum, 1, Some(scale), None, epsilon, true)?;
+        let result = encoder.layer_norm(&sum, 1, Some(scale), bias, epsilon, rms)?;
         // The last output is the sum. The second and third are not used.
         Ok(vec![result, sum.clone(), sum.clone(), sum])
     }))
