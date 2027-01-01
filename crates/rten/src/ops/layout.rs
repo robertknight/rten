@@ -102,6 +102,84 @@ impl_infer_shapes!(
     }
 );
 
+/// Move blocks of `block_size` x `block_size` elements from the height and width
+/// dimensions into the channels. This is the inverse of [`depth_to_space`].
+pub fn space_to_depth<T: Copy>(
+    pool: &BufferPool,
+    input: TensorView<T>,
+    block_size: u32,
+    mode: DepthToSpaceMode,
+) -> Result<Tensor<T>, OpError> {
+    if block_size == 0 {
+        return Err(OpError::invalid_value("`block_size` must be > 0"));
+    }
+
+    let input = static_dims!(input, 4, "NCHW")?;
+    let [n, c, h, w] = input.shape();
+    let block_size = block_size.as_usize();
+
+    if h % block_size != 0 || w % block_size != 0 {
+        return Err(OpError::invalid_value(
+            "input height and width must be multiples of `block_size`",
+        ));
+    }
+
+    let (new_h, new_w) = (h / block_size, w / block_size);
+    let new_shape = [n, c * block_size * block_size, new_h, new_w];
+
+    let tmp = input.to_contiguous_in(pool);
+    let tmp = tmp.reshaped([n, c, new_h, block_size, new_w, block_size]);
+    let tmp = match mode {
+        DepthToSpaceMode::DepthColumnRow => tmp.permuted([0, 3, 5, 1, 2, 4]),
+        DepthToSpaceMode::ColumnRowDepth => tmp.permuted([0, 1, 3, 5, 2, 4]),
+    };
+    let mut tmp = tmp.to_tensor_in(pool).into_dyn();
+    tmp.reshape(&new_shape);
+
+    Ok(tmp)
+}
+
+#[derive(Debug)]
+pub struct SpaceToDepth {
+    pub block_size: u32,
+    pub mode: DepthToSpaceMode,
+}
+
+impl Operator for SpaceToDepth {
+    fn name(&self) -> &str {
+        "SpaceToDepth"
+    }
+
+    fn max_inputs(&self) -> Option<usize> {
+        Some(1)
+    }
+
+    fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
+        let input = ctx.inputs().require(0)?;
+        map_view_as_bits!(input, x, dtype, {
+            space_to_depth(ctx.pool(), x, self.block_size, self.mode)
+                .map(|out| out.bit_cast_to(dtype))
+                .into_op_result()
+        })
+    }
+
+    fn output_types(&self, _ctx: &OutputTypesContext) -> Option<OutputTypeList> {
+        Some([OutputType::CopyFromInput(0)].into())
+    }
+
+    fn as_infer_shapes(&self) -> Option<&dyn InferShapes> {
+        Some(self)
+    }
+}
+
+impl_infer_shapes!(
+    SpaceToDepth,
+    op,
+    shape_ops::SpaceToDepth {
+        block_size: op.block_size,
+    }
+);
+
 /// Return the product of `shape`, or `None` if it overflows.
 fn checked_product(shape: &[usize]) -> Option<usize> {
     shape
@@ -833,7 +911,8 @@ mod tests {
     use crate::buffer_pool::BufferPool;
     use crate::operator::{OpError, OperatorExt};
     use crate::ops::layout::{
-        Reshape, Shape, Size, Unsqueeze, expand, flatten, reshape, squeeze, transpose, unsqueeze,
+        Reshape, Shape, Size, SpaceToDepth, Unsqueeze, expand, flatten, reshape, squeeze,
+        transpose, unsqueeze,
     };
     use crate::value::Value;
 
@@ -902,6 +981,90 @@ mod tests {
             let pool = BufferPool::new();
             let result = depth_to_space(&pool, case.input.as_dyn(), case.block_size, case.mode);
             assert_eq!(result, case.expected);
+        })
+    }
+
+    #[test]
+    fn test_space_to_depth() {
+        #[derive(Debug)]
+        struct Case {
+            input: Tensor<i32>,
+            block_size: u32,
+            mode: DepthToSpaceMode,
+            expected: Result<Tensor<i32>, OpError>,
+        }
+
+        // Two channels, each with a height of 2 and width of 4.
+        let input = Tensor::from([
+            [[0, 1, 2, 3], [4, 5, 6, 7]],
+            [[10, 11, 12, 13], [14, 15, 16, 17]],
+        ])
+        .into_shape([1, 2, 2, 4].as_slice());
+        let output =
+            |channels: [[i32; 2]; 8]| Tensor::from(channels).into_shape([1, 8, 1, 2].as_slice());
+
+        let cases = [
+            Case {
+                input: input.clone(),
+                block_size: 2,
+                mode: DepthToSpaceMode::DepthColumnRow,
+                expected: Ok(output([
+                    [0, 2],
+                    [10, 12],
+                    [1, 3],
+                    [11, 13],
+                    [4, 6],
+                    [14, 16],
+                    [5, 7],
+                    [15, 17],
+                ])),
+            },
+            Case {
+                input: input.clone(),
+                block_size: 2,
+                mode: DepthToSpaceMode::ColumnRowDepth,
+                expected: Ok(output([
+                    [0, 2],
+                    [1, 3],
+                    [4, 6],
+                    [5, 7],
+                    [10, 12],
+                    [11, 13],
+                    [14, 16],
+                    [15, 17],
+                ])),
+            },
+            // Height is not a multiple of the block size.
+            Case {
+                input: input.clone(),
+                block_size: 4,
+                mode: DepthToSpaceMode::DepthColumnRow,
+                expected: Err(OpError::invalid_value(
+                    "input height and width must be multiples of `block_size`",
+                )),
+            },
+            Case {
+                input: input.clone(),
+                block_size: 0,
+                mode: DepthToSpaceMode::DepthColumnRow,
+                expected: Err(OpError::invalid_value("`block_size` must be > 0")),
+            },
+        ];
+
+        cases.test_each(|case| {
+            let op = SpaceToDepth {
+                block_size: case.block_size,
+                mode: case.mode,
+            };
+            let result = op.run_simple(case.input.view());
+            assert_eq!(result, case.expected);
+
+            // DepthToSpace with the same mode should restore the input.
+            if let Ok(output) = result {
+                let pool = BufferPool::new();
+                let restored = depth_to_space(&pool, output.view(), case.block_size, case.mode);
+                assert_eq!(restored.as_ref(), Ok(&case.input));
+            }
         })
     }
 

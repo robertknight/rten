@@ -380,6 +380,53 @@ impl InferShapes for DepthToSpace {
     }
 }
 
+/// SpaceToDepth operator.
+///
+/// See <https://onnx.ai/onnx/operators/onnx__SpaceToDepth.html>.
+pub struct SpaceToDepth {
+    pub block_size: u32,
+}
+
+impl InferShapes for SpaceToDepth {
+    fn infer_shapes(
+        &self,
+        inputs: InferShapesContext,
+        _sym_gen: &mut SymbolGen,
+    ) -> Result<Vec<SymTensor>, InferShapesError> {
+        let data = inputs.require(0)?;
+
+        let Some(dims) = data.shape() else {
+            return Ok([SymTensor::unknown("unknown input shape")].into());
+        };
+
+        let dims: Vec<_> = dims.collect();
+        let [n, c, h, w]: &[SymExpr; 4] = dims
+            .as_slice()
+            .try_into()
+            .map_err(|_| InferShapesError::IncorrectRank)?;
+
+        // Compute the channel multiplier. Reject block sizes which are zero or where
+        // this can't fit in a `SymExpr` value.
+        let block_sq = self
+            .block_size
+            .checked_mul(self.block_size)
+            .and_then(|sq| i32::try_from(sq).ok())
+            .filter(|sq| *sq > 0)
+            .ok_or(InferShapesError::InvalidValue)?;
+        let block_size = SymExpr::Value(self.block_size as i32);
+        let block_sq = SymExpr::Value(block_sq);
+
+        let out_shape = vec![
+            n.clone(),
+            c.clone() * block_sq,
+            h.clone() / block_size.clone(),
+            w.clone() / block_size,
+        ];
+
+        Ok([SymTensor::from_shape(out_shape)].into())
+    }
+}
+
 /// Squeeze operator.
 ///
 /// See <https://onnx.ai/onnx/operators/onnx__Squeeze.html>.
@@ -554,7 +601,8 @@ mod tests {
     use crate::sym_tensor::{SymTensor, sym_shape, sym_vec};
 
     use super::{
-        DepthToSpace, Expand, Flatten, Reshape, Shape, Size, Squeeze, Transpose, Unsqueeze,
+        DepthToSpace, Expand, Flatten, Reshape, Shape, Size, SpaceToDepth, Squeeze, Transpose,
+        Unsqueeze,
     };
 
     #[test]
@@ -853,6 +901,39 @@ mod tests {
         let op = DepthToSpace { block_size: 50_000 };
         let err = op.infer_shapes([data].into(), &mut sym_gen).unwrap_err();
         assert_eq!(err, InferShapesError::InvalidValue);
+    }
+
+    #[test]
+    fn test_space_to_depth() {
+        let infer = |data, block_size| {
+            SpaceToDepth { block_size }
+                .infer_shapes([data].into(), &mut SymbolGen::new())
+                .map(|shapes| shapes[0].clone().simplify())
+        };
+
+        // Fixed input shape.
+        let result = infer(sym_shape!(1, 2, 8, 12), 2);
+        assert_eq!(result, Ok(sym_shape!(1, 8, 4, 6)));
+
+        // Symbolic input shape.
+        let result = infer(sym_shape!("batch", "chans", "h", "w"), 2);
+        let expected = sym_shape!(
+            "batch",
+            SymExpr::from("chans") * SymExpr::from(4),
+            SymExpr::from("h") / SymExpr::from(2),
+            SymExpr::from("w") / SymExpr::from(2),
+        );
+        assert_eq!(result, Ok(expected.simplify()));
+
+        // Wrong rank.
+        let result = infer(sym_shape!(1, 8, 4), 2);
+        assert_eq!(result, Err(InferShapesError::IncorrectRank));
+
+        // Block sizes which are zero or whose square exceeds `i32::MAX`.
+        for block_size in [0, 50_000] {
+            let result = infer(sym_shape!(1, 2, 8, 12), block_size);
+            assert_eq!(result, Err(InferShapesError::InvalidValue));
+        }
     }
 
     #[test]
