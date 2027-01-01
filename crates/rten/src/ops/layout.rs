@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use crate::buffer_pool::{AutoReturn, BufferPool};
 use crate::infer_shapes::{InferShapes, impl_infer_shapes};
 use crate::operator::{
-    InPlaceInputs, IntoOpResult, OpError, OpRunContext, Operator, OutputList, OutputType,
-    OutputTypeList, OutputTypesContext, static_dims,
+    InPlaceInputs, InputList, IntoOpResult, OpError, OpRunContext, Operator, OutputList,
+    OutputType, OutputTypeList, OutputTypesContext, static_dims,
 };
 use crate::ops::binary_elementwise::{broadcast_shapes, fast_broadcast_cycles_repeats};
 use crate::ops::{map_value_as_bits, map_view_as_bits, resolve_axes, resolve_axis};
@@ -744,6 +744,19 @@ pub fn unsqueeze<T: Clone>(
     Ok(output)
 }
 
+/// Get the `axes` input of an `Unsqueeze` operator.
+///
+/// The ONNX specification requires this to be a vector. Like ONNX Runtime, this
+/// also accepts a scalar.
+fn unsqueeze_axes<'a>(inputs: &InputList<'a>) -> Result<NdTensorView<'a, i32, 1>, OpError> {
+    let mut axes: TensorView<i32> = inputs.require_as(1)?;
+    if axes.ndim() == 0 {
+        axes.insert_axis(0);
+    }
+    axes.into_rank()
+        .map_err(|_| OpError::invalid_value("axes must be a scalar or vector"))
+}
+
 #[derive(Debug)]
 pub struct Unsqueeze {}
 
@@ -759,7 +772,7 @@ impl Operator for Unsqueeze {
     fn run(&self, ctx: &OpRunContext) -> Result<OutputList, OpError> {
         let inputs = ctx.inputs();
         let input = inputs.require(0)?;
-        let axes = inputs.require_as(1)?;
+        let axes = unsqueeze_axes(inputs)?;
 
         map_view_as_bits!(input, x, dtype, {
             unsqueeze(ctx.pool(), x.as_cow(), &axes)
@@ -778,7 +791,7 @@ impl Operator for Unsqueeze {
         ctx: &OpRunContext,
     ) -> Result<OutputList, OpError> {
         let input = in_place.into_single();
-        let axes = ctx.inputs().require_as(1)?;
+        let axes = unsqueeze_axes(ctx.inputs())?;
 
         map_value_as_bits!(input, output, dtype, {
             unsqueeze(ctx.pool(), output.into_cow(), &axes)
@@ -811,7 +824,7 @@ mod tests {
     use crate::buffer_pool::BufferPool;
     use crate::operator::{OpError, OperatorExt};
     use crate::ops::layout::{
-        Reshape, Shape, Size, expand, flatten, reshape, squeeze, transpose, unsqueeze,
+        Reshape, Shape, Size, Unsqueeze, expand, flatten, reshape, squeeze, transpose, unsqueeze,
     };
     use crate::value::Value;
 
@@ -1442,6 +1455,15 @@ mod tests {
         let output = unsqueeze(&pool, scalar.as_cow(), &NdTensor::from([0]).view()).unwrap();
         assert_eq!(output.shape(), &[1]);
         assert_eq!(output.to_vec(), &[2.0]);
+    }
+
+    #[test]
+    fn test_unsqueeze_scalar_axes() {
+        let input = Tensor::from([[1i32, 2], [3, 4]]);
+        let output: Tensor<i32> = Unsqueeze {}
+            .run_simple((input.view(), Tensor::from(-1).view()))
+            .unwrap();
+        assert_eq!(output, Tensor::from([[[1], [2]], [[3], [4]]]));
     }
 
     #[test]
