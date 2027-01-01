@@ -15,7 +15,7 @@ use crate::graph::accelerator_session::ACCELERATOR_OVERHEAD;
 use crate::graph::{Graph, NodeId, OperatorNode, RunError, RunErrorKind, RunOptions};
 use crate::operator::{InputList, OpRunContext};
 use crate::ops::{Add, If, Mul, Relu, Shape};
-use crate::timing::Profiler;
+use crate::timing::{Device, Profiler};
 use crate::value::{DataType, Value, ValueMeta, ValueType};
 
 /// A call to [`FakeAccelerator`].
@@ -439,6 +439,16 @@ fn test_accelerator_profile() {
         let [shape, add, relu, mul, overhead] = records else {
             unreachable!();
         };
+        let devices: Vec<_> = records.iter().map(|record| record.device).collect();
+        let (cpu, gpu) = (Some(Device::Cpu), Some(Device::Gpu));
+        assert_eq!(devices, [cpu, cpu, gpu, gpu, None]);
+
+        // Shape doesn't wait, as it only uses the shape of its input.
+        let usage = profiler.gpu_usage().unwrap();
+        let mut gpu_ops = usage.ops.clone();
+        gpu_ops.sort();
+        assert_eq!(gpu_ops, ["Mul", "Relu"]);
+        assert_eq!(usage.waits, ["Add"]);
 
         let meta = |id| {
             let meta = ValueMeta {

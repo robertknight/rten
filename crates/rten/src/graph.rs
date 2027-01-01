@@ -21,7 +21,9 @@ use crate::env::env_flag;
 use crate::operator::{InPlaceInputs, InputList, OpRunContext, Operator, PrepackedInput};
 use crate::random_seed::RandomSeed;
 use crate::threading;
-use crate::timing::{Instant, ProfileFormat, Profiler, TimingFilter, TimingRecord, TimingSort};
+use crate::timing::{
+    Device, Instant, ProfileFormat, Profiler, TimingFilter, TimingRecord, TimingSort,
+};
 use crate::value::{Value, ValueMeta, ValueOrView, ValueType, ValueView};
 use crate::weight_cache::{PrepackKey, WeightCache};
 
@@ -302,6 +304,9 @@ pub struct Graph {
 
     /// Runs some of the operators in the graph.
     accelerator: OnceLock<Arc<dyn Accelerator>>,
+
+    /// Why an accelerator is not used, if one was requested.
+    accelerator_unused_reason: OnceLock<String>,
 }
 
 impl Graph {
@@ -322,6 +327,7 @@ impl Graph {
             output_ids: Vec::new(),
             captures: Vec::new(),
             accelerator: OnceLock::new(),
+            accelerator_unused_reason: OnceLock::new(),
             node_id_from_name: HashMap::with_capacity(n_nodes),
         }
     }
@@ -336,6 +342,16 @@ impl Graph {
     pub fn set_accelerator(&self, accelerator: Arc<dyn Accelerator>) {
         let result = self.accelerator.set(accelerator);
         assert!(result.is_ok(), "graph already has an accelerator");
+    }
+
+    /// Set the reason why neither this graph nor its subgraphs use an accelerator,
+    /// although one was requested.
+    ///
+    /// This is shown when the graph is profiled. It has no effect if a reason was already
+    /// set.
+    #[allow(unused)] // Unused if no accelerators are enabled
+    pub fn set_accelerator_unused_reason(&self, reason: String) {
+        let _ = self.accelerator_unused_reason.set(reason);
     }
 
     /// Set which nodes are the default inputs for this graph.
@@ -1096,6 +1112,11 @@ impl Graph {
         let use_pool = env_flag("RTEN_USE_POOL", true);
 
         let mut accelerator = AcceleratorSession::start(self, opts, profiler.is_some())?;
+        if let Some(profiler) = &mut profiler
+            && let Some(reason) = self.accelerator_unused_reason.get()
+        {
+            profiler.set_gpu_unused_reason(reason);
+        }
 
         // Execute the plan
         for (step, &op_node_id) in plan.iter().enumerate() {
@@ -1443,6 +1464,7 @@ impl Graph {
                         input_meta,
                         elapsed: op_duration,
                         node_name: op_node.name().unwrap_or(""),
+                        device: Some(Device::Cpu),
                     });
                 }
             }
@@ -1457,7 +1479,7 @@ impl Graph {
                         && get_value_from_constant_or_input(*id).is_none()
                 })
                 .collect();
-            let values = accelerator.finish(&ids, pool, profiler.as_deref_mut())?;
+            let values = accelerator.finish(&ids, is_subgraph, pool, profiler.as_deref_mut())?;
             temp_values.extend(values.into_iter());
         }
 

@@ -3,6 +3,7 @@
 //! This is independent of the type of GPU. It uses the interfaces in
 //! [`rten_gpu`], which are implemented by a separate crate for each backend.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use rten_gpu::{Device, GpuError};
@@ -85,6 +86,7 @@ pub fn accelerate_graph(graph: &Graph, options: &BackendOptions) -> Result<(), A
     if options.backend == Some(Backend::Cpu) {
         return Ok(());
     }
+    let connect_error = RefCell::new(None);
     let connect = || {
         let device = match options.backend {
             Some(backend) => backend.shared_device(),
@@ -95,15 +97,23 @@ pub fn accelerate_graph(graph: &Graph, options: &BackendOptions) -> Result<(), A
                 if super::debug_enabled() {
                     eprintln!("GPU: {err}");
                 }
+                connect_error.replace(Some(err.to_string()));
             })
             .ok()
     };
-    add_executors(
+    let uses_gpu = add_executors(
         graph,
         &connect,
         options.tf32,
         &mut UploadedConstants::default(),
-    )
+    )?;
+    if !uses_gpu {
+        let reason = connect_error
+            .take()
+            .unwrap_or_else(|| "no operators are worth running on it".to_string());
+        graph.set_accelerator_unused_reason(reason);
+    }
+    Ok(())
 }
 
 /// Create executors for a graph and the branches of `If` operators.
@@ -111,26 +121,30 @@ pub fn accelerate_graph(graph: &Graph, options: &BackendOptions) -> Result<(), A
 /// Each graph has its own executor, so values that are passed between graphs are
 /// copied to the CPU. The bodies of `Loop` and `Scan` operators don't use the GPU,
 /// because this would happen in every iteration.
+///
+/// Returns true if any executors were created.
 fn add_executors(
     graph: &Graph,
     connect: &dyn Fn() -> Option<Arc<dyn Device>>,
     tf32: bool,
     constants: &mut UploadedConstants,
-) -> Result<(), AcceleratorError> {
+) -> Result<bool, AcceleratorError> {
+    let mut uses_gpu = false;
     if let Some(mut executor) = GpuExecutor::new(connect, graph, constants)? {
         executor.set_tf32(tf32);
         graph.set_accelerator(Arc::new(executor));
+        uses_gpu = true;
     }
     for (_, node) in graph.iter() {
         if let Some(op_node) = node.as_operator()
             && let Some(if_op) = op_node.operator().downcast_ref::<If>()
         {
             for branch in [&if_op.then_branch, &if_op.else_branch] {
-                add_executors(branch, connect, tf32, constants)?;
+                uses_gpu |= add_executors(branch, connect, tf32, constants)?;
             }
         }
     }
-    Ok(())
+    Ok(uses_gpu)
 }
 
 #[cfg(all(
@@ -224,7 +238,8 @@ mod tests {
             Some(automatic_device().unwrap())
         };
         let mut constants = UploadedConstants::default();
-        add_executors(model.graph(), &connect, false, &mut constants).unwrap();
+        let uses_gpu = add_executors(model.graph(), &connect, false, &mut constants).unwrap();
+        assert!(uses_gpu);
         assert_eq!(n_executors.get(), 2);
         assert_eq!(constants.len(), 1);
 

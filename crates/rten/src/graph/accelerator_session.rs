@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use super::{Graph, Node, NodeId, OperatorNode, RunError, RunOptions};
 use crate::accel::{AcceleratorRun, HostValues, IsLastUse, RunOpError};
 use crate::buffer_pool::BufferPool;
-use crate::timing::{Instant, Profiler, TimingRecord};
+use crate::timing::{Device, GpuUsage, Instant, Profiler, TimingRecord};
 use crate::value::{DataType, Value, ValueMeta, ValueType, ValueView};
 
 /// Name used in profiles for time spent on accelerated operators, other than the
@@ -23,8 +23,8 @@ type InputMeta = Vec<(Option<NodeId>, Option<ValueMeta>)>;
 
 /// Profiling data for operators that are run by an accelerator.
 #[derive(Default)]
-struct AcceleratorProfile {
-    /// Inputs of each operator.
+struct AcceleratorProfile<'g> {
+    /// Inputs of each operator that was run.
     input_meta: FxHashMap<NodeId, InputMeta>,
 
     /// Time that the accelerator spent running each operator.
@@ -33,6 +33,10 @@ struct AcceleratorProfile {
     /// Time that the CPU spent submitting operators, waiting for them and
     /// copying values.
     host_time: Duration,
+
+    /// The reason for each time that the CPU waited for the accelerator. See
+    /// [`GpuUsage::waits`].
+    waits: Vec<&'g str>,
 }
 
 /// Runs operators on a graph's accelerator during one run of the graph.
@@ -44,7 +48,7 @@ pub struct AcceleratorSession<'g> {
     run: Box<dyn AcceleratorRun + 'g>,
 
     /// Set if the run is being profiled.
-    profile: Option<AcceleratorProfile>,
+    profile: Option<AcceleratorProfile<'g>>,
 
     /// Print details of each operator.
     verbose: bool,
@@ -143,7 +147,7 @@ impl<'g> AcceleratorSession<'g> {
     /// available on the accelerator.
     pub fn read_inputs(
         &mut self,
-        op_node: &OperatorNode,
+        op_node: &'g OperatorNode,
         host_values: &HostValues,
         pool: &BufferPool,
     ) -> Result<Vec<(NodeId, Value)>, RunError> {
@@ -161,7 +165,7 @@ impl<'g> AcceleratorSession<'g> {
                 ids.push(id);
             }
         }
-        self.read(&ids, pool)
+        self.read(&ids, op_node.operator().name(), pool)
     }
 
     /// Return a value to use in place of an operator's input, if the input is on the
@@ -197,10 +201,16 @@ impl<'g> AcceleratorSession<'g> {
     pub fn finish(
         mut self,
         output_ids: &[NodeId],
+        is_subgraph: bool,
         pool: &BufferPool,
         profiler: Option<&mut Profiler<'g>>,
     ) -> Result<Vec<(NodeId, Value)>, RunError> {
-        let outputs = self.read(output_ids, pool)?;
+        let reason = if is_subgraph {
+            "subgraph outputs"
+        } else {
+            "model outputs"
+        };
+        let outputs = self.read(output_ids, reason, pool)?;
 
         if let Some(profiler) = profiler
             && let Some(mut profile) = self.profile
@@ -216,9 +226,12 @@ impl<'g> AcceleratorSession<'g> {
     }
 
     /// Copy values to the CPU, ignoring those which are not on the accelerator.
+    ///
+    /// `reason` describes what the values are needed for. See [`GpuUsage::waits`].
     fn read(
         &mut self,
         ids: &[NodeId],
+        reason: &'g str,
         pool: &BufferPool,
     ) -> Result<Vec<(NodeId, Value)>, RunError> {
         let start = Instant::now();
@@ -228,6 +241,9 @@ impl<'g> AcceleratorSession<'g> {
             .map_err(|err| RunError::accelerator_error(None, err))?;
         if let Some(profile) = &mut self.profile {
             profile.host_time += Instant::now() - start;
+            if !values.is_empty() {
+                profile.waits.push(reason);
+            }
         }
         Ok(values)
     }
@@ -238,9 +254,19 @@ fn broadcast_scalar<T>(value: &'static [T; 1], shape: &[usize]) -> TensorView<'s
     TensorView::from_data(&[][..], value.as_slice()).broadcast(shape)
 }
 
-impl AcceleratorProfile {
+impl<'g> AcceleratorProfile<'g> {
     /// Add records for each operator, and for the overhead of using the accelerator.
-    fn add_records<'g>(mut self, graph: &'g Graph, profiler: &mut Profiler<'g>) {
+    fn add_records(mut self, graph: &'g Graph, profiler: &mut Profiler<'g>) {
+        profiler.add_gpu_usage(GpuUsage {
+            ops: self
+                .input_meta
+                .keys()
+                .filter_map(|id| graph.get_node(*id)?.as_operator())
+                .map(|op_node| op_node.operator().name())
+                .collect(),
+            waits: self.waits,
+        });
+
         let accelerator_time: Duration = self.op_times.iter().map(|(_, time)| *time).sum();
         for (op_id, elapsed) in self.op_times {
             if let Some(Node::Operator(op_node)) = graph.get_node(op_id) {
@@ -249,6 +275,7 @@ impl AcceleratorProfile {
                     input_meta: self.input_meta.remove(&op_id).unwrap_or_default(),
                     elapsed,
                     node_name: op_node.name().unwrap_or(""),
+                    device: Some(Device::Gpu),
                 });
             }
         }
@@ -259,6 +286,7 @@ impl AcceleratorProfile {
             // case it may be busy for longer than this.
             elapsed: self.host_time.saturating_sub(accelerator_time),
             node_name: "",
+            device: None,
         });
     }
 }

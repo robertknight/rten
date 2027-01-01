@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Sub;
@@ -151,6 +152,9 @@ pub struct RunTiming<'a> {
 
     /// Total time for the graph run
     pub total_time: Duration,
+
+    /// Names of operators that ran on the GPU, or `None` if it was not used.
+    pub gpu_ops: Option<&'a [&'a str]>,
 }
 
 impl RunTiming<'_> {
@@ -274,6 +278,22 @@ struct FormattedRunTiming<'a> {
 }
 
 impl FormattedRunTiming<'_> {
+    /// Return a description of the devices that ran operators with a given name.
+    fn devices(&self, op_name: &str, gpu_ops: &[&str]) -> &'static str {
+        let on_gpu = gpu_ops.contains(&op_name);
+        let on_cpu = self
+            .timing
+            .records
+            .iter()
+            .any(|record| record.name == op_name && record.device == Some(Device::Cpu));
+        match (on_gpu, on_cpu) {
+            (true, true) => "GPU, CPU",
+            (true, false) => "GPU",
+            (false, true) => "CPU",
+            (false, false) => "",
+        }
+    }
+
     /// Create a table that breaks down execution times for all runs of `op_name`
     /// by input shape.
     fn timing_by_shape_table(&self, op_name: &str) -> impl Table {
@@ -349,23 +369,29 @@ impl fmt::Display for FormattedRunTiming<'_> {
                 let op_total_time_ms = op_total_time.as_secs_f64() * 1000.0;
                 let total_time_ms = self.timing.total_time.as_secs_f64() * 1000.0;
                 let run_percent = (op_total_time_ms / total_time_ms) * 100.;
-                [
+                let mut row = vec![
                     op_name.to_string(),
                     format!("{:.2}ms", op_total_time_ms),
                     format!("({:.2}%)", run_percent),
-                ]
+                ];
+                if let Some(gpu_ops) = self.timing.gpu_ops {
+                    row.push(self.devices(op_name, gpu_ops).to_string());
+                }
+                row
             })
             .collect();
-        let col_widths: Vec<usize> = (0..3)
+        let n_cols = rows.first().map_or(0, |row| row.len());
+        let col_widths: Vec<usize> = (0..n_cols)
             .map(|col| rows.iter().fold(0, |width, row| row[col].len().max(width)))
             .collect();
 
         for row in rows {
-            writeln!(
-                f,
-                "{0:1$} {2:3$} {4:5$}",
-                row[0], col_widths[0], row[1], col_widths[1], row[2], col_widths[2]
-            )?;
+            let cells: Vec<_> = row
+                .iter()
+                .zip(&col_widths)
+                .map(|(cell, width)| format!("{cell:width$}"))
+                .collect();
+            writeln!(f, "{}", cells.join(" "))?;
 
             let op_name = &row[0];
             if self.include_shapes && !op_name.starts_with('[') {
@@ -379,6 +405,13 @@ impl fmt::Display for FormattedRunTiming<'_> {
 
         Ok(())
     }
+}
+
+/// Device that ran an operator.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Device {
+    Cpu,
+    Gpu,
 }
 
 /// Timing record for a single graph computation step.
@@ -395,6 +428,10 @@ pub struct TimingRecord<'a> {
 
     /// Execution time of this step
     pub elapsed: Duration,
+
+    /// Device that ran the operator, or `None` if this is the overhead of using
+    /// the GPU rather than an operator.
+    pub device: Option<Device>,
 }
 
 /// Specifies sort order for graph run timings.
@@ -416,9 +453,9 @@ pub enum TimingFilter {
 }
 
 impl TimingFilter {
-    fn matches(&self, record: &TimingRecord) -> bool {
+    fn matches(&self, op_name: &str) -> bool {
         match self {
-            Self::Operator(op) => record.name == op,
+            Self::Operator(op) => op_name == op,
         }
     }
 }
@@ -431,6 +468,22 @@ pub struct ProfileFormat {
 
     /// Whether to break down operator timings by the shape of inputs.
     pub timing_by_shape: bool,
+}
+
+/// Describes how a GPU was used during a graph run.
+#[derive(Debug, Default)]
+pub struct GpuUsage<'a> {
+    /// Name of each operator that ran on the GPU.
+    ///
+    /// This includes operators which don't have a [`TimingRecord`], because they
+    /// were combined with another one or didn't need any work.
+    pub ops: Vec<&'a str>,
+
+    /// The reason for each time that the CPU waited for results from the GPU.
+    ///
+    /// This is the name of the operator that needed the results, or a description
+    /// of the outputs.
+    pub waits: Vec<&'a str>,
 }
 
 /// Profiler that collects operator timing and memory allocation metrics
@@ -451,6 +504,12 @@ pub struct Profiler<'a> {
     /// Combined size of temporary values held by the graphs enclosing the
     /// subgraph currently being run.
     outer_value_bytes: usize,
+
+    /// How the GPU was used, if it was.
+    gpu_usage: Option<GpuUsage<'a>>,
+
+    /// Why the GPU was not used, if one was requested.
+    gpu_unused_reason: Option<&'a str>,
 }
 
 impl<'a> Profiler<'a> {
@@ -463,6 +522,8 @@ impl<'a> Profiler<'a> {
             pool_hits: 0,
             max_value_bytes: 0,
             outer_value_bytes: 0,
+            gpu_usage: None,
+            gpu_unused_reason: None,
         }
     }
 
@@ -475,6 +536,24 @@ impl<'a> Profiler<'a> {
     #[cfg(test)]
     pub fn records(&self) -> &[TimingRecord<'a>] {
         &self.records
+    }
+
+    /// Record how the GPU was used by a graph or subgraph run.
+    pub fn add_gpu_usage(&mut self, usage: GpuUsage<'a>) {
+        let total = self.gpu_usage.get_or_insert_default();
+        total.ops.extend(usage.ops);
+        total.waits.extend(usage.waits);
+    }
+
+    /// Return how the GPU was used.
+    #[cfg(test)]
+    pub fn gpu_usage(&self) -> Option<&GpuUsage<'a>> {
+        self.gpu_usage.as_ref()
+    }
+
+    /// Record why a GPU was not used, although one was requested.
+    pub fn set_gpu_unused_reason(&mut self, reason: &'a str) {
+        self.gpu_unused_reason = Some(reason);
     }
 
     /// Update memory allocation metrics.
@@ -508,37 +587,109 @@ impl<'a> Profiler<'a> {
 
     /// Print a summary of the profile to stdout.
     pub fn print(&self, opts: ProfileFormat) {
-        // Apply filters to timing records.
+        print!("{}", self.summary(&opts));
+    }
+
+    /// Return a summary of the profile.
+    fn summary(&self, opts: &ProfileFormat) -> String {
+        // Apply filters to operators.
+        let is_included =
+            |name: &str| opts.filter.is_empty() || opts.filter.iter().any(|f| f.matches(name));
         let mut records = Cow::Borrowed(&self.records);
         if !opts.filter.is_empty() {
-            records
-                .to_mut()
-                .retain(|entry| opts.filter.iter().any(|f| f.matches(entry)));
+            records.to_mut().retain(|entry| is_included(entry.name));
+        }
+        let gpu_ops: Option<Vec<&str>> = self.gpu_usage.as_ref().map(|usage| {
+            let ops = usage.ops.iter().copied();
+            ops.filter(|name| is_included(name)).collect()
+        });
+
+        let duration_ms = |device: Option<Device>| {
+            let duration: Duration = records
+                .iter()
+                .filter(|record| device.is_none() || record.device == device)
+                .map(|record| record.elapsed)
+                .sum();
+            duration.as_secs_f64() * 1000.0
+        };
+        let n_cpu_ops = records
+            .iter()
+            .filter(|record| record.device == Some(Device::Cpu))
+            .count();
+        let n_gpu_ops = gpu_ops.as_ref().map_or(0, |ops| ops.len());
+
+        // Add overall stats for all operators.
+        let mut lines = vec![format!(
+            "{} ops evaluated in {:.3}ms",
+            n_cpu_ops + n_gpu_ops,
+            duration_ms(None),
+        )];
+
+        // Add GPU-related stats.
+        if let Some(usage) = &self.gpu_usage {
+            let devices = [
+                ("GPU", n_gpu_ops, duration_ms(Some(Device::Gpu))),
+                ("CPU", n_cpu_ops, duration_ms(Some(Device::Cpu))),
+            ]
+            .map(|(name, n_ops, time)| (name, n_ops.to_string(), format!("{time:.2}")));
+            let ops_width = devices.iter().map(|(_, ops, _)| ops.len()).max();
+            let time_width = devices.iter().map(|(_, _, time)| time.len()).max();
+            for (name, n_ops, time) in &devices {
+                lines.push(format!(
+                    "  {name}  {n_ops:>0$} ops  {time:>1$}ms",
+                    ops_width.unwrap_or(0),
+                    time_width.unwrap_or(0)
+                ));
+            }
+            lines.push(format!("GPU waits: {}", format_waits(&usage.waits)));
+        } else if let Some(reason) = self.gpu_unused_reason {
+            lines.push(format!("GPU: not used ({reason})"));
         }
 
-        // Print overall stats for all operators.
-        let run_duration: Duration = records.iter().map(|r| r.elapsed).sum();
-        let run_duration_ms = run_duration.as_secs_f64() * 1000.0;
-        println!(
-            "{} ops evaluated in {:.3}ms",
-            records.len(),
-            run_duration_ms,
-        );
+        // Add memory-related stats.
+        lines.push(format!(
+            "Pool allocs {} hits {}",
+            self.pool_allocs, self.pool_hits
+        ));
+        lines.push(format!(
+            "Max activation bytes {}",
+            Bytes(self.max_value_bytes)
+        ));
 
-        // Print memory-related stats.
-        println!("Pool allocs {} hits {}", self.pool_allocs, self.pool_hits);
-        println!("Max activation bytes {}", Bytes(self.max_value_bytes));
-
-        // Print detailed breakdown by operator.
+        // Add detailed breakdown by operator.
         let timing = RunTiming {
             records: &records,
-            total_time: run_duration,
+            total_time: records.iter().map(|record| record.elapsed).sum(),
+            gpu_ops: gpu_ops.as_deref(),
         };
-
-        print!(
-            "\n{}",
+        format!(
+            "{}\n\n{}",
+            lines.join("\n"),
             timing.display(opts.sort.clone(), opts.timing_by_shape)
-        );
+        )
+    }
+}
+
+/// Format the number of times that the CPU waited for the GPU, and the reasons.
+fn format_waits(waits: &[&str]) -> String {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for reason in waits {
+        *counts.entry(reason).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by_key(|(reason, count)| (Reverse(*count), *reason));
+
+    let total = waits.len();
+    match counts.as_slice() {
+        [] => total.to_string(),
+        [(reason, _)] => format!("{total} ({reason})"),
+        counts => {
+            let reasons: Vec<_> = counts
+                .iter()
+                .map(|(reason, count)| format!("{reason} {count}"))
+                .collect();
+            format!("{total} ({})", reasons.join(", "))
+        }
     }
 }
 
@@ -556,7 +707,94 @@ impl fmt::Display for Bytes {
 
 #[cfg(test)]
 mod tests {
-    use super::Profiler;
+    use std::time::Duration;
+
+    use super::{
+        Device, GpuUsage, ProfileFormat, Profiler, TimingFilter, TimingRecord, TimingSort,
+        format_waits,
+    };
+
+    fn record(name: &'static str, ms: u64, device: Option<Device>) -> TimingRecord<'static> {
+        TimingRecord {
+            name,
+            node_name: "",
+            input_meta: Vec::new(),
+            elapsed: Duration::from_millis(ms),
+            device,
+        }
+    }
+
+    fn summary(profiler: &Profiler, filter: Vec<TimingFilter>) -> String {
+        profiler.summary(&ProfileFormat {
+            sort: TimingSort::ByTime,
+            filter,
+            timing_by_shape: false,
+        })
+    }
+
+    #[test]
+    fn test_format_waits() {
+        assert_eq!(format_waits(&[]), "0");
+        assert_eq!(format_waits(&["NonZero", "NonZero"]), "2 (NonZero)");
+        assert_eq!(
+            format_waits(&["Add", "NonZero", "NonZero"]),
+            "3 (NonZero 2, Add 1)"
+        );
+    }
+
+    #[test]
+    fn test_summary_without_gpu() {
+        let mut profiler = Profiler::with_capacity(0);
+        profiler.add_record(record("MatMul", 15, Some(Device::Cpu)));
+        profiler.add_record(record("Add", 5, Some(Device::Cpu)));
+        let expected = "\
+2 ops evaluated in 20.000ms
+Pool allocs 0 hits 0
+Max activation bytes 0 B
+
+MatMul 15.00ms (75.00%)
+Add    5.00ms  (25.00%)
+";
+        assert_eq!(summary(&profiler, Vec::new()), expected);
+
+        profiler.set_gpu_unused_reason("no GPU available");
+        let expected = expected.replace("Pool", "GPU: not used (no GPU available)\nPool");
+        assert_eq!(summary(&profiler, Vec::new()), expected);
+    }
+
+    #[test]
+    fn test_summary_with_gpu() {
+        let mut profiler = Profiler::with_capacity(0);
+        profiler.add_record(record("MatMul", 15, Some(Device::Gpu)));
+        profiler.add_record(record("Reshape", 2, Some(Device::Cpu)));
+        profiler.add_record(record("NonZero", 1, Some(Device::Cpu)));
+        profiler.add_record(record("Overhead", 2, None));
+        profiler.add_gpu_usage(GpuUsage {
+            // There are no records for some operators.
+            ops: vec!["MatMul", "Reshape", "Gelu"],
+            waits: vec!["NonZero", "model outputs", "NonZero"],
+        });
+        let expected = "\
+5 ops evaluated in 20.000ms
+  GPU  3 ops  15.00ms
+  CPU  2 ops   3.00ms
+GPU waits: 3 (NonZero 2, model outputs 1)
+Pool allocs 0 hits 0
+Max activation bytes 0 B
+
+MatMul   15.00ms (75.00%) GPU     
+";
+        let output = summary(&profiler, Vec::new());
+        assert!(output.starts_with(expected), "{output}");
+        assert!(output.contains("\nReshape  2.00ms  (10.00%) GPU, CPU\n"));
+        assert!(output.contains("\nNonZero  1.00ms  (5.00%)  CPU     \n"));
+        assert!(output.contains("\nOverhead 2.00ms  (10.00%)         \n"));
+
+        let filter = vec![TimingFilter::Operator("Reshape".to_string())];
+        let output = summary(&profiler, filter);
+        let expected = "2 ops evaluated in 2.000ms\n  GPU  1 ops  0.00ms\n  CPU  1 ops  2.00ms\n";
+        assert!(output.starts_with(expected), "{output}");
+    }
 
     #[test]
     fn test_profiler_max_value_bytes() {
