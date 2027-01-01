@@ -568,6 +568,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
     }
     #[cfg(feature = "contrib")]
     match_op! {
+        GeluMicrosoft(_) => unary(UnaryOp::Gelu, node),
         GroupQueryAttention(op) => group_query_attention(op, node),
         MultiHeadAttention(op) => multi_head_attention(op, node),
         RotaryEmbeddingMicrosoft(op) => rotary_embedding_microsoft(op, node),

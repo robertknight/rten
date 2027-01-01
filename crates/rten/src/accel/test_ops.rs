@@ -823,7 +823,7 @@ pub fn op_cases() -> Vec<Case> {
     cases.extend(indexing_op_cases());
     cases.extend(attention_op_cases());
     #[cfg(feature = "contrib")]
-    cases.extend(contrib_norm_op_cases());
+    cases.extend(contrib_op_cases());
     cases
 }
 
@@ -1199,12 +1199,14 @@ fn indexing_op_cases() -> Vec<Case> {
     cases.cases
 }
 
-/// Create graphs which test ONNX Runtime's normalization operators.
+/// Create graphs which test ONNX Runtime's activation and normalization operators.
 #[cfg(feature = "contrib")]
-fn contrib_norm_op_cases() -> Vec<Case> {
+fn contrib_op_cases() -> Vec<Case> {
     let mut cases = CaseList::new();
     let x = cases.x.clone();
     let vector = || Some(constant_floats(&[N_COLS]));
+
+    cases.add("com.microsoft.Gelu", &[x.unary(ops::GeluMicrosoft {})]);
 
     let op = ops::SimplifiedLayerNormalization {
         axis: -1,
