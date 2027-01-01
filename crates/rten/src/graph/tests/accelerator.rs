@@ -216,13 +216,13 @@ fn test_accelerator_and_cpu_ops() {
         RunOpError::unsupported("not supported"),
         RunOpError::NotWorthwhile,
     ] {
-        let mut test = TestGraph::new();
+        let test = TestGraph::new();
         let accelerator = Arc::new(FakeAccelerator::new(&[
             (test.relu_op, Ok(())),
             (test.mul_op, Ok(())),
             (test.add_op, Err(cpu_reason)),
         ]));
-        test.graph.set_accelerator(Some(accelerator.clone()));
+        test.graph.set_accelerator(accelerator.clone());
 
         let opts = RunOptions::default();
         let outputs = test.run(&[test.shape, test.sum], None, &opts).unwrap();
@@ -290,7 +290,7 @@ fn test_accelerator_with_subgraph() {
     };
     let (_, output) = graph.add_simple_op("if", if_op, &[cond]).unwrap();
     let accelerator = Arc::new(FakeAccelerator::new(&[(relu_op, Ok(()))]));
-    graph.set_accelerator(Some(accelerator.clone()));
+    graph.set_accelerator(accelerator.clone());
 
     let input = Tensor::from([-1f32, 2.]);
     let outputs = graph
@@ -323,7 +323,7 @@ fn test_accelerator_with_int_value() {
     let (shape_op, x_shape) = graph.add_simple_op("shape", shape(), &[x]).unwrap();
     let (rank_op, rank) = graph.add_simple_op("rank", shape(), &[x_shape]).unwrap();
     let accelerator = Arc::new(FakeAccelerator::new(&[(shape_op, Ok(()))]));
-    graph.set_accelerator(Some(accelerator.clone()));
+    graph.set_accelerator(accelerator.clone());
 
     let mut profiler = Profiler::with_capacity(0);
     let opts = RunOptions {
@@ -399,12 +399,12 @@ fn test_accelerator_errors() {
         expected_message,
     } in cases
     {
-        let mut test = TestGraph::new();
+        let test = TestGraph::new();
         let ops = [(test.relu_op, Ok(())), (test.mul_op, mul_result)];
-        test.graph.set_accelerator(Some(Arc::new(FakeAccelerator {
+        test.graph.set_accelerator(Arc::new(FakeAccelerator {
             fail_reads,
             ..FakeAccelerator::new(&ops)
-        })));
+        }));
 
         let err = test
             .run(&[test.sum], None, &RunOptions::default())
@@ -418,10 +418,10 @@ fn test_accelerator_errors() {
 
 #[test]
 fn test_accelerator_profile() {
-    let mut test = TestGraph::new();
+    let test = TestGraph::new();
     let ops = [(test.relu_op, Ok(())), (test.mul_op, Ok(()))];
     test.graph
-        .set_accelerator(Some(Arc::new(FakeAccelerator::new(&ops))));
+        .set_accelerator(Arc::new(FakeAccelerator::new(&ops)));
 
     for verbose in [false, true] {
         let mut profiler = Profiler::with_capacity(0);

@@ -219,6 +219,61 @@ fn test_convert_captured_values_to_constants() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn test_captured_value_info() {
+    let float = Some(ValueType::Tensor(DataType::Float));
+    let parent_shape = vec![
+        Dimension::Symbolic("batch".to_string()),
+        Dimension::Fixed(4),
+    ];
+    let own_shape = vec![Dimension::Fixed(1), Dimension::Fixed(4)];
+
+    #[derive(Debug)]
+    struct Case {
+        /// Shape of the captured value specified by the subgraph.
+        shape: Option<Vec<Dimension>>,
+        expected: Vec<Dimension>,
+    }
+
+    let cases = [
+        Case {
+            shape: None,
+            expected: parent_shape.clone(),
+        },
+        Case {
+            shape: Some(own_shape.clone()),
+            expected: own_shape,
+        },
+    ];
+
+    cases.test_each(|Case { shape, expected }| {
+        let mut graph = Graph::new();
+        graph
+            .add_value(Some("x"), Some(parent_shape.clone()), float)
+            .unwrap();
+
+        let mut subgraph = Graph::new();
+        let x = subgraph.add_value(Some("x"), shape.clone(), None).unwrap();
+        let (_, y) = subgraph.add_simple_op("sigmoid", Sigmoid {}, &[x]).unwrap();
+        subgraph.set_captures(&[x]);
+        subgraph.set_output_ids(&[y]);
+
+        let opts = OptimizeOptions {
+            infer_shapes: Some(InferShapeOptions::default()),
+        };
+        let capture_env = CaptureEnv::top_level_static(&graph);
+        let subgraph = GraphOptimizer::new()
+            .optimize(subgraph, Some(&capture_env), opts)
+            .unwrap();
+
+        for id in [x, y] {
+            let node = subgraph.get_node(id).unwrap();
+            assert_eq!(node.dtype(), float);
+            assert_eq!(node.shape().as_deref(), Some(expected.as_slice()));
+        }
+    });
+}
+
+#[test]
 fn test_constant_propagation() -> Result<(), Box<dyn Error>> {
     let mut graph = Graph::new();
 

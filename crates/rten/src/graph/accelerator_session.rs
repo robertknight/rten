@@ -60,7 +60,7 @@ impl<'g> AcceleratorSession<'g> {
         opts: &RunOptions,
         profile: bool,
     ) -> Result<Option<Self>, RunError> {
-        let Some(accelerator) = &graph.accelerator else {
+        let Some(accelerator) = graph.accelerator.get() else {
             return Ok(None);
         };
         let run = accelerator

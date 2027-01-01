@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rten_base::num::AsUsize;
@@ -301,7 +301,7 @@ pub struct Graph {
     captures: Vec<NodeId>,
 
     /// Runs some of the operators in the graph.
-    accelerator: Option<Arc<dyn Accelerator>>,
+    accelerator: OnceLock<Arc<dyn Accelerator>>,
 }
 
 impl Graph {
@@ -321,7 +321,7 @@ impl Graph {
             input_ids: Vec::new(),
             output_ids: Vec::new(),
             captures: Vec::new(),
-            accelerator: None,
+            accelerator: OnceLock::new(),
             node_id_from_name: HashMap::with_capacity(n_nodes),
         }
     }
@@ -330,9 +330,12 @@ impl Graph {
     ///
     /// The accelerator must have been created for this graph, and the graph must
     /// not be modified afterwards.
+    ///
+    /// Panics if the graph already has an accelerator.
     #[allow(unused)] // Unused if no accelerators are enabled
-    pub fn set_accelerator(&mut self, accelerator: Option<Arc<dyn Accelerator>>) {
-        self.accelerator = accelerator;
+    pub fn set_accelerator(&self, accelerator: Arc<dyn Accelerator>) {
+        let result = self.accelerator.set(accelerator);
+        assert!(result.is_ok(), "graph already has an accelerator");
     }
 
     /// Set which nodes are the default inputs for this graph.

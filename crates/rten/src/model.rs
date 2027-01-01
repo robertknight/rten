@@ -555,7 +555,7 @@ impl Model {
 
     // For model loader tests.
     #[cfg(test)]
-    fn graph(&self) -> &Graph {
+    pub(crate) fn graph(&self) -> &Graph {
         &self.graph
     }
 }
@@ -776,14 +776,14 @@ impl ModelOptions {
     }
 
     /// Enable accelerators for an optimized graph.
-    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
-    fn accelerate_graph(&self, mut graph: Graph) -> Result<Graph, LoadError> {
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    fn accelerate_graph(&self, graph: &Graph) -> Result<(), LoadError> {
         #[cfg(feature = "gpu")]
         if let Some(options) = &self.backend {
-            crate::accel::accelerate_graph(&mut graph, options)
+            crate::accel::accelerate_graph(graph, options)
                 .map_err(LoadErrorImpl::AcceleratorError)?;
         }
-        Ok(graph)
+        Ok(())
     }
 
     /// Provide the content of an external data file as a buffer.

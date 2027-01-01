@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::mem::MaybeUninit;
@@ -62,12 +63,13 @@ pub fn load(
             None,
             loader,
             opset_versions,
+            &Cell::new(0),
         )?
     } else {
         Graph::new()
     };
 
-    let graph = options.accelerate_graph(graph)?;
+    options.accelerate_graph(&graph)?;
 
     let mut weight_cache = WeightCache::new();
     if options.prepack_weights {
@@ -132,6 +134,11 @@ fn load_metadata(model: &onnx::ModelProto) -> ModelMetadata {
     ModelMetadata::from_fields(fields)
 }
 
+/// Load a graph and its subgraphs.
+///
+/// `unnamed_count` is the number of names which have been generated for unnamed
+/// dimensions. This is shared by all graphs in a model, because dimensions with
+/// the same name are assumed to have the same size.
 fn load_graph(
     onnx_graph: &onnx::GraphProto,
     registry: &OpRegistry,
@@ -139,13 +146,13 @@ fn load_graph(
     capture_env: Option<&CaptureEnv>,
     loader: Option<&dyn DataLoader>,
     opset_versions: OpsetVersions,
+    unnamed_count: &Cell<u32>,
 ) -> Result<Graph, LoadError> {
     let approx_node_count = onnx_graph.node.len() + onnx_graph.value_info.len();
     let mut graph = Graph::with_capacity(approx_node_count);
-    let mut unnamed_count = 0;
 
-    let mut add_value = |graph: &mut Graph, name, value| {
-        let (dtype, shape) = load_value_info(value, &mut unnamed_count);
+    let add_value = |graph: &mut Graph, name, value| {
+        let (dtype, shape) = load_value_info(value, unnamed_count);
         graph.add_value(Some(name), shape, dtype.map(ValueType::Tensor))
     };
 
@@ -300,6 +307,7 @@ fn load_graph(
                 capture_env,
                 loader,
                 opset_versions,
+                unnamed_count,
             },
         )?;
     }
@@ -321,7 +329,7 @@ fn load_graph(
 /// to generate a name for it.
 fn load_value_info(
     value: &onnx::ValueInfoProto,
-    unnamed_count: &mut u32,
+    unnamed_count: &Cell<u32>,
 ) -> (Option<DataType>, Option<Vec<Dimension>>) {
     let Some(type_info) = &value.r#type else {
         return (None, None);
@@ -375,8 +383,8 @@ fn load_value_info(
                     } else if let Some(name) = &dim.dim_param {
                         Dimension::Symbolic(name.to_string())
                     } else {
-                        *unnamed_count += 1;
-                        Dimension::Symbolic(format!("unnamed_{}", unnamed_count))
+                        unnamed_count.update(|count| count + 1);
+                        Dimension::Symbolic(format!("unnamed_{}", unnamed_count.get()))
                     }
                 })
                 .collect(),
@@ -982,6 +990,9 @@ struct SubgraphOptions<'a> {
 
     /// Opset versions the model uses.
     opset_versions: OpsetVersions<'a>,
+
+    /// Number of names generated for unnamed dimensions.
+    unnamed_count: &'a Cell<u32>,
 }
 
 /// Load an ONNX operator and its subgraphs.
@@ -1000,6 +1011,7 @@ fn add_operator(
             capture_env,
             loader,
             opset_versions,
+            unnamed_count,
         } = &subgraph_opts;
         let capture_env = CaptureEnv::new(*capture_env, graph, None, None, None);
         load_graph(
@@ -1009,6 +1021,7 @@ fn add_operator(
             Some(&capture_env),
             *loader,
             *opset_versions,
+            unnamed_count,
         )
     };
 
@@ -1171,7 +1184,7 @@ mod tests {
     use crate::graph::{Constant, Dimension, Graph, TypedConstant};
     use crate::model::external_data::{DataLoader, DataLocation, MemLoader};
     use crate::model::onnx_builder::{
-        GraphProtoExt, NodeProtoExt, TensorData, create_node, create_tensor,
+        GraphProtoExt, NodeProtoExt, TensorData, ValueInfoProtoExt, create_node, create_tensor,
         create_tensor_from_view, create_value_info,
     };
     use crate::model::{LoadError, Model, ModelOptions, Node};
@@ -1794,6 +1807,42 @@ mod tests {
             .with_input(create_value_info("x"))
             .with_node(node);
         load_model(graph.into_model(), None).unwrap();
+    }
+
+    /// Test that names which are generated for dimensions are not reused by
+    /// subgraphs.
+    #[test]
+    fn test_unnamed_subgraph_dimensions() {
+        let unnamed_vec = |name| {
+            let mut value = create_value_info(name).with_shape(&[Dimension::Fixed(1)]);
+            let tensor_type = value.r#type.as_mut().unwrap().tensor_type.as_mut();
+            tensor_type.unwrap().shape.as_mut().unwrap().dim = vec![onnx::Dimension::default()];
+            value
+        };
+        let branch = || onnx::GraphProto::default().with_input(unnamed_vec("y"));
+        let if_node = create_node("If")
+            .with_attr("then_branch", branch())
+            .with_attr("else_branch", branch())
+            .with_name("if_op");
+        let model_proto = onnx::GraphProto::default()
+            .with_input(unnamed_vec("x"))
+            .with_node(if_node)
+            .into_model();
+        let model = load_model(model_proto, None).unwrap();
+
+        let graph = model.graph();
+        let if_node = graph.get_node(graph.get_node_id("if_op").unwrap()).unwrap();
+        let if_op = if_node.as_operator().unwrap().operator();
+        let branches = if_op.as_subgraph_op().unwrap().subgraphs();
+
+        let input_shape = |graph: &Graph| {
+            let node = graph.get_node(graph.input_ids()[0]).unwrap();
+            node.shape().unwrap().into_owned()
+        };
+        let unnamed = |i: u32| vec![Dimension::Symbolic(format!("unnamed_{i}"))];
+        assert_eq!(input_shape(graph), unnamed(1));
+        assert_eq!(input_shape(branches[0]), unnamed(2));
+        assert_eq!(input_shape(branches[1]), unnamed(3));
     }
 
     #[test]

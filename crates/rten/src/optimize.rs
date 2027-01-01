@@ -575,6 +575,13 @@ impl GraphOptimizer {
         // unsupported output was requested.
         self.remove_unused_nodes(&mut graph_mut);
 
+        // Add information about captured values, for use by shape inference and
+        // later passes.
+        if let Some(capture_env) = capture_env {
+            self.convert_captured_values_to_constants(&mut graph_mut, capture_env)?;
+            self.add_captured_value_info(&mut graph_mut, capture_env);
+        }
+
         // Perform shape inference to update type and shape metadata for nodes.
         //
         // This can unlock fusions which have restrictions on the shapes and
@@ -656,9 +663,6 @@ impl GraphOptimizer {
         //
         // This is done before fusion passes since various fusions require
         // certain nodes to be constant.
-        if let Some(capture_env) = capture_env {
-            self.convert_captured_values_to_constants(&mut graph_mut, capture_env)?;
-        }
         self.propagate_constants(&mut graph_mut)?;
 
         // Fuse operators.
@@ -765,6 +769,30 @@ impl GraphOptimizer {
             .collect();
 
         graph.remove_nodes(&unused);
+    }
+
+    /// Set the types and shapes of captured values using the parent graph, if
+    /// the subgraph doesn't specify them.
+    fn add_captured_value_info(&self, graph: &mut GraphMutator, capture_env: &CaptureEnv) {
+        for capture_id in graph.graph().captures().to_vec() {
+            let Some(value) = graph.graph().get_node(capture_id) else {
+                continue;
+            };
+            let Some(source) = value.name().and_then(|name| capture_env.get_node(name)) else {
+                continue;
+            };
+            let dtype = source.dtype().filter(|_| value.dtype().is_none());
+            let shape = source.shape().filter(|_| value.shape().is_none());
+
+            if let Some(dtype) = dtype {
+                graph.graph.update_value_type(capture_id, dtype);
+            }
+            if let Some(shape) = shape {
+                graph
+                    .graph
+                    .update_value_shape(capture_id, shape.into_owned());
+            }
+        }
     }
 
     /// Replace captured values in a graph with constants if the captured value

@@ -1579,17 +1579,17 @@ pub fn invalid_op_cases() -> Vec<Case> {
 }
 
 /// Check that an accelerator doesn't run an operator which the CPU rejects.
-pub fn check_invalid_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut graph }: Case) {
+pub fn check_invalid_op_case(accelerator: Arc<dyn Accelerator>, Case { name, graph }: Case) {
     let input = test_tensor(&[5, N_COLS], 1);
-    let mut run = |accelerator| {
-        graph.set_accelerator(accelerator);
+    let run = || {
         let inputs = vec![(graph.input_ids()[0], input.view().into())];
         graph
             .run(inputs, graph.output_ids(), None, None)
             .map(|_| ())
     };
-    assert!(run(None).is_err(), "{name}: CPU should fail");
-    assert!(run(Some(accelerator)).is_err(), "{name}: should fail");
+    assert!(run().is_err(), "{name}: CPU should fail");
+    graph.set_accelerator(accelerator);
+    assert!(run().is_err(), "{name}: should fail");
 }
 
 /// Run a test case and compare the results with the CPU.
@@ -1597,7 +1597,7 @@ pub fn check_invalid_op_case(accelerator: Arc<dyn Accelerator>, Case { name, mut
 /// `tolerance` is the maximum difference between values.
 pub fn check_op_case(
     accelerator: Arc<dyn Accelerator>,
-    Case { name, mut graph }: Case,
+    Case { name, graph }: Case,
     tolerance: f32,
 ) {
     let input_names: Vec<Option<String>> = graph
@@ -1605,8 +1605,7 @@ pub fn check_op_case(
         .iter()
         .map(|id| graph.get_node(*id).unwrap().name().map(|s| s.to_string()))
         .collect();
-    let mut run = |tensors: &[Tensor], accelerator| -> Vec<Tensor<f32>> {
-        graph.set_accelerator(accelerator);
+    let run = |tensors: &[Tensor]| -> Vec<Tensor<f32>> {
         let inputs = graph.input_ids().iter().copied();
         let inputs = inputs
             .zip(tensors.iter().map(|x| x.view().into()))
@@ -1623,17 +1622,20 @@ pub fn check_op_case(
             .collect()
     };
 
-    for size in SIZES {
-        let tensors: Vec<Tensor> = input_names
+    let inputs = SIZES.map(|size| -> Vec<Tensor> {
+        input_names
             .iter()
             .map(|name| match name.as_deref() {
                 Some("x") => test_tensor(&[size, N_COLS], 1),
                 _ => test_tensor(&[size, 2, N_COLS / 2], 2),
             })
-            .collect();
+            .collect()
+    });
+    let expected = inputs.each_ref().map(|tensors| run(tensors));
 
-        let outputs = run(&tensors, Some(accelerator.clone()));
-        let expected = run(&tensors, None);
+    graph.set_accelerator(accelerator);
+    for ((size, tensors), expected) in SIZES.iter().zip(&inputs).zip(expected) {
+        let outputs = run(tensors);
         assert_eq!(outputs.len(), expected.len());
         for (output, expected) in outputs.into_iter().zip(expected) {
             expect_equal_with_tolerance(&output, &expected, tolerance, 0.)
