@@ -5,6 +5,36 @@ use crate::sym_expr::SymExpr;
 use crate::sym_gen::SymbolGen;
 use crate::sym_tensor::{Constant, SymTensor};
 
+/// Compress operator.
+///
+/// See <https://onnx.ai/onnx/operators/onnx__Compress.html>.
+pub struct Compress {
+    pub axis: Option<i32>,
+}
+
+impl InferShapes for Compress {
+    fn infer_shapes(
+        &self,
+        inputs: InferShapesContext,
+        sym_gen: &mut SymbolGen,
+    ) -> Result<Vec<SymTensor>, InferShapesError> {
+        let data = inputs.require(0)?;
+
+        // The size of the selected axis depends on the values in the condition.
+        let Some(axis) = self.axis else {
+            return Ok([SymTensor::from_shape(vec![sym_gen.gen_positive()])].into());
+        };
+        let Some(dims) = data.shape() else {
+            return Ok([SymTensor::unknown("unknown data shape")].into());
+        };
+        let mut dims: Vec<_> = dims.collect();
+        let axis = resolve_axis(dims.len(), axis).map_err(|_| InferShapesError::IncorrectRank)?;
+        dims[axis] = sym_gen.gen_positive();
+
+        Ok([SymTensor::from_shape(dims)].into())
+    }
+}
+
 /// Gather operator.
 ///
 /// See <https://onnx.ai/onnx/operators/onnx__Gather.html>.
@@ -203,7 +233,29 @@ mod tests {
     use crate::sym_gen::SymbolGen;
     use crate::sym_tensor::{SymTensor, sym_shape, sym_vec};
 
-    use super::{Gather, GatherBlockQuantized, GatherElements, GatherND};
+    use super::{Compress, Gather, GatherBlockQuantized, GatherElements, GatherND};
+
+    #[test]
+    fn test_compress() {
+        let infer = |data, axis| {
+            let condition = sym_shape!("n");
+            Compress { axis }
+                .infer_shapes([data, condition].into(), &mut SymbolGen::new())
+                .unwrap()
+        };
+        let selected = SymbolGen::new().gen_positive();
+
+        let result = infer(sym_shape!("batch", "seq", 64), Some(-2));
+        let expected = vec!["batch".into(), selected.clone(), 64.into()];
+        assert_eq!(result, [SymTensor::from_shape(expected)]);
+
+        // No axis. The output is a vector.
+        let result = infer(sym_shape!("batch", "seq", 64), None);
+        assert_eq!(result, [SymTensor::from_shape(vec![selected])]);
+
+        let result = infer(SymTensor::unknown("?"), Some(0));
+        assert_eq!(result, [SymTensor::unknown("unknown data shape")]);
+    }
 
     #[test]
     fn test_gather() {

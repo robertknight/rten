@@ -81,7 +81,7 @@ pub(crate) use {
     convert::{BitCast, Cast, CastLike},
     einsum::Einsum,
     embedding::RotaryEmbedding,
-    gather::{Gather, GatherElements, GatherND, ReverseSequence},
+    gather::{Compress, Gather, GatherElements, GatherND, ReverseSequence},
     generate::{ConstantOfShape, EyeLike, OneHot, Range},
     grid_sample::GridSample,
     identity::Identity,
