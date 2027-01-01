@@ -256,6 +256,7 @@ impl OnnxOpRegistry {
         register_op!(Softmax);
         register_op!(Softplus);
         register_op!(Softsign);
+        register_op!(SpaceToDepth);
         register_op!(Split);
         register_op!(SplitToSequence);
         register_op!(Sqrt);
@@ -1124,7 +1125,8 @@ impl_read_op!(DequantizeLinear, |attrs: &Attrs| {
     Ok(ops::DequantizeLinear { axis })
 });
 
-impl_read_op!(DepthToSpace, |attrs: &Attrs| {
+/// Read the `mode` attribute of a `DepthToSpace` or `SpaceToDepth` operator.
+fn get_depth_to_space_mode(attrs: &Attrs) -> Result<DepthToSpaceMode, ReadOpError> {
     let mode = attrs
         .get("mode")
         .map(|v| {
@@ -1134,8 +1136,12 @@ impl_read_op!(DepthToSpace, |attrs: &Attrs| {
                 _ => None,
             })
         })
-        .transpose()?
-        .unwrap_or(DepthToSpaceMode::DepthColumnRow);
+        .transpose()?;
+    Ok(mode.unwrap_or(DepthToSpaceMode::DepthColumnRow))
+}
+
+impl_read_op!(DepthToSpace, |attrs: &Attrs| {
+    let mode = get_depth_to_space_mode(attrs)?;
     let block_size = attrs.require("blocksize")?.cast_int()?;
     Ok(ops::DepthToSpace { mode, block_size })
 });
@@ -2077,6 +2083,12 @@ impl_read_op!(Softmax, |attrs: &Attrs| {
 
 impl_read_op!(Softplus);
 impl_read_op!(Softsign);
+
+impl_read_op!(SpaceToDepth, |attrs: &Attrs| {
+    let mode = get_depth_to_space_mode(attrs)?;
+    let block_size = attrs.require("blocksize")?.cast_int()?;
+    Ok(ops::SpaceToDepth { mode, block_size })
+});
 
 impl_read_op!(Split, |attrs: &Attrs| {
     let axis = attrs.get_as_int("axis")?.unwrap_or(0);
