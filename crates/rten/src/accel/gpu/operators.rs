@@ -13,6 +13,7 @@ use rten_gpu_ops::{
     BinaryOp, CompareOp, Direction, Interpolation, LogicalOp, OpEncoder, PoolOp, RecurrentInputs,
     ReduceOp, ResizeAxis, UnaryOp, Window,
 };
+use rten_shape_inference::einsum_parser::EinsumExpr;
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensorView, Tensor, TensorView};
 
@@ -798,12 +799,15 @@ fn grouped_matmul(op: &ops::GroupedQueryAttentionMatMul, node: &mut OpBuilder) -
 
 fn einsum(op: &ops::Einsum, node: &mut OpBuilder) -> Result<EncodeFn> {
     let (x, y) = (node.float(0)?, node.float(1)?);
-    let Some(einsum) = EinsumMatMul::new(&op.equation) else {
+    let Some(equation) = EinsumExpr::parse(&op.equation)
+        .ok()
+        .filter(EinsumMatMul::supports)
+    else {
         return unsupported("equation is not supported");
     };
     Ok(one_output(move |inputs, encoder| {
         let (x, y) = (inputs.tensor(x), inputs.tensor(y));
-        let Some(shapes) = einsum.shapes(x.shape(), y.shape()) else {
+        let Some((einsum, shapes)) = EinsumMatMul::new(&equation, x.shape(), y.shape()) else {
             return unsupported("equation doesn't match input shapes");
         };
         let a = encoder.reshape(&x.permute(&einsum.a_perm)?, &shapes.a)?;

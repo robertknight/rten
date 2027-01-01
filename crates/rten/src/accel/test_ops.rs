@@ -351,8 +351,23 @@ pub fn op_cases() -> Vec<Case> {
             floats(&[2, 7, N_COLS / 2]),
         )],
     );
+    let heads = reshape(&a, &[-1, 4, 2, half / 4]);
+    for equation in [
+        "...qhd,...khd->...hqk",
+        "...hqd,...hkd->...hqk",
+        "...kd,...kv->...vd",
+    ] {
+        let op = ops::Einsum {
+            equation: equation.to_string(),
+        };
+        add_case(
+            "Einsum with ellipsis",
+            &[&a],
+            &[heads.binary(op, heads.unary(ops::Neg {}))],
+        );
+    }
     for transpose_rhs in [false, true] {
-        let lhs = reshape(&a, &[-1, 4, 2, half / 4]);
+        let lhs = heads.clone();
         let rhs = if transpose_rhs {
             reshape(&a, &[-1, 2, 4, half / 4])
         } else {

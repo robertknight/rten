@@ -32,12 +32,11 @@ pub struct EinsumShapes {
 }
 
 impl EinsumMatMul {
-    /// Return the shapes of the matrices for given input shapes, or `None` if the inputs
-    /// don't match the equation.
-    pub fn shapes(&self, a_shape: &[usize], b_shape: &[usize]) -> Option<EinsumShapes> {
-        if a_shape.len() != self.a_perm.len() || b_shape.len() != self.b_perm.len() {
-            return None;
-        }
+    /// Return the shapes of the matrices for given input shapes, or `None` if the sizes of
+    /// dimensions with the same label are different.
+    ///
+    /// The inputs must have the number of dimensions that the equation requires.
+    fn shapes(&self, a_shape: &[usize], b_shape: &[usize]) -> Option<EinsumShapes> {
         let permute = |shape: &[usize], perm: &[usize]| -> Vec<usize> {
             perm.iter().map(|dim| shape[*dim]).collect()
         };
@@ -58,20 +57,41 @@ impl EinsumMatMul {
         })
     }
 
-    /// Return the matmul for an equation, or `None` if it is unsupported.
-    pub fn new(equation: &str) -> Option<EinsumMatMul> {
-        let expr = EinsumExpr::parse(equation).ok()?;
-        let [a, b] = expr.inputs.as_slice() else {
+    /// Return true if an equation can be converted to a matmul.
+    pub fn supports(equation: &EinsumExpr) -> bool {
+        // This doesn't depend on the number of dimensions that `...` represents.
+        Self::from_equation(equation, 1).is_some()
+    }
+
+    /// Return the matmul for an equation and the shapes of its matrices.
+    ///
+    /// Returns `None` if the equation is unsupported or doesn't match the input shapes.
+    pub fn new(
+        equation: &EinsumExpr,
+        a_shape: &[usize],
+        b_shape: &[usize],
+    ) -> Option<(EinsumMatMul, EinsumShapes)> {
+        let ndims = [a_shape, b_shape].map(|shape| Some(shape.len()));
+        let ellipsis_dims = equation.validate_inputs(ndims.into_iter()).ok()?;
+        let einsum = Self::from_equation(equation, ellipsis_dims)?;
+        let shapes = einsum.shapes(a_shape, b_shape)?;
+        Some((einsum, shapes))
+    }
+
+    /// Return the matmul for an equation where `...` represents `ellipsis_dims` dimensions.
+    fn from_equation(equation: &EinsumExpr, ellipsis_dims: usize) -> Option<EinsumMatMul> {
+        // Replace `...` with a digit for each dimension, as other labels are letters.
+        let ellipsis_labels: String = ('0'..='9').take(ellipsis_dims).collect();
+        let expand = |term: &String| term.replace("...", &ellipsis_labels);
+        let inputs: Vec<String> = equation.inputs.iter().map(expand).collect();
+        let [a, b] = inputs.as_slice() else {
             return None;
         };
-        let out = &expr.output;
-        // Repeated labels and `...` are not supported.
-        let is_term = |term: &str| {
-            term.chars()
-                .enumerate()
-                .all(|(i, c)| c.is_ascii_alphabetic() && term.find(c) == Some(i))
-        };
-        if !is_term(a) || !is_term(b) {
+        let out = &expand(&equation.output);
+
+        // Repeated labels are not supported.
+        let is_unique = |term: &str| term.char_indices().all(|(i, c)| term.find(c) == Some(i));
+        if !is_unique(a) || !is_unique(b) {
             return None;
         }
 
