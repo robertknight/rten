@@ -543,6 +543,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         GatherElements(op) => gather_elements(op.axis, node),
         GatherND(op) => gather_nd(op.batch_dims, node),
         Pad(op) => pad(op, node),
+        RepeatInterleave(op) => repeat_interleave(op, node),
         Reshape(op) => reshape(op, node),
         Resize(op) => resize(op, node),
         ReverseSequence(op) => reverse_sequence(op, node),
@@ -1533,11 +1534,15 @@ fn scatter_nd(op: &ops::ScatterND, node: &mut OpBuilder) -> Result<EncodeFn> {
 }
 
 fn pad(op: &ops::Pad, node: &mut OpBuilder) -> Result<EncodeFn> {
-    if !matches!(op.mode, ops::PadMode::Constant) || node.has_input(3) {
-        return unsupported("padding mode is not supported");
+    if node.has_input(3) {
+        return unsupported("axes input is not supported");
     }
     let (x, padding) = (node.float(0)?, node.int(1)?);
-    let value = node.constant_scalar(2, 0.)?;
+    let mode = op.mode;
+    let value = match mode {
+        ops::PadMode::Constant => node.constant_scalar(2, 0.)?,
+        ops::PadMode::Reflect | ops::PadMode::Edge | ops::PadMode::Wrap => 0.,
+    };
     Ok(one_output(move |inputs, encoder| {
         let x = inputs.tensor(x);
         let padding = inputs.int_vec(&padding)?;
@@ -1562,7 +1567,42 @@ fn pad(op: &ops::Pad, node: &mut OpBuilder) -> Result<EncodeFn> {
             .zip(ends)
             .map(|(start, end)| (*start.max(&0) as usize, *end.max(&0) as usize))
             .collect();
-        Ok(encoder.pad(&inner, &added, value)?)
+        if mode == ops::PadMode::Constant {
+            return Ok(encoder.pad(&inner, &added, value)?);
+        }
+
+        let mut result = inner;
+        for (dim, (start, end)) in added.into_iter().enumerate() {
+            if (start, end) == (0, 0) {
+                continue;
+            }
+            let size = result.shape()[dim];
+            if size == 0 {
+                return unsupported("padded dimension is empty");
+            }
+            if let Some(indices) = mode.source_indices(size, start, end) {
+                result = encoder.gather(&result, dim, &indices, &[indices.len()])?;
+            }
+        }
+        Ok(result)
+    }))
+}
+
+fn repeat_interleave(op: &ops::RepeatInterleave, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    let (axis, repeats) = (op.axis, op.repeats);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        if axis >= x.ndim() {
+            return unsupported("axis is invalid");
+        }
+        let mut repeated_shape = x.shape().to_vec();
+        repeated_shape.insert(axis + 1, repeats);
+        let mut out_shape = x.shape().to_vec();
+        out_shape[axis] *= repeats;
+
+        let repeated = x.unsqueeze(axis + 1)?.broadcast(&repeated_shape)?;
+        Ok(encoder.reshape(&repeated, &out_shape)?)
     }))
 }
 

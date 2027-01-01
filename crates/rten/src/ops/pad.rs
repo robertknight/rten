@@ -21,6 +21,40 @@ pub enum PadMode {
     Wrap,
 }
 
+impl PadMode {
+    /// Compute which element of an axis to copy to each position in the padded
+    /// axis.
+    ///
+    /// `len` is the size of the axis before padding, which must not be zero.
+    ///
+    /// Returns `None` if the mode is `Constant`, as the padding is not copied
+    /// from the input.
+    #[allow(unused)] // Unused if no accelerators are enabled
+    pub(crate) fn source_indices(
+        self,
+        len: usize,
+        pad_start: usize,
+        pad_end: usize,
+    ) -> Option<Vec<i32>> {
+        fn indices(
+            source: impl PadSource,
+            len: usize,
+            pad_start: usize,
+            pad_end: usize,
+        ) -> Vec<i32> {
+            (0..pad_start + len + pad_end)
+                .map(|dest| source.src_index(dest, len, pad_start) as i32)
+                .collect()
+        }
+        match self {
+            PadMode::Constant => None,
+            PadMode::Reflect => Some(indices(ReflectPad, len, pad_start, pad_end)),
+            PadMode::Edge => Some(indices(EdgePad, len, pad_start, pad_end)),
+            PadMode::Wrap => Some(indices(WrapPad, len, pad_start, pad_end)),
+        }
+    }
+}
+
 /// Number of elements a pad value adds to the start or end of an axis.
 fn pad_amount(pad: i32) -> usize {
     pad.max(0) as usize

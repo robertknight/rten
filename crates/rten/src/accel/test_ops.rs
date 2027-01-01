@@ -611,6 +611,30 @@ pub fn op_cases() -> Vec<Case> {
             &[OutputMeta::NoMeta],
         )],
     );
+    for (name, mode) in [
+        ("Pad with reflect mode", ops::PadMode::Reflect),
+        ("Pad with edge mode", ops::PadMode::Edge),
+        ("Pad with wrap mode", ops::PadMode::Wrap),
+    ] {
+        for padding in [[0, 0, 7, 0, 0, 4], [0, 1, -3, 0, 1, 5]] {
+            add_case(name, &[&b], &[b.binary(ops::Pad { mode }, ints(&padding))]);
+        }
+    }
+    for (axis, shape) in [(1, [6, N_COLS / 2]), (2, [2, 3 * N_COLS / 2])] {
+        let [rows, cols] = shape.map(Dimension::Fixed);
+        add_case(
+            "RepeatInterleave",
+            &[&b],
+            &[b.apply(
+                ops::RepeatInterleave { axis, repeats: 3 },
+                &[],
+                &[OutputMeta::Meta((
+                    DataType::Float,
+                    vec![seq_dim(), rows, cols],
+                ))],
+            )],
+        );
+    }
     add_case(
         "Expand",
         &[&b],
@@ -1471,6 +1495,15 @@ pub fn invalid_op_cases() -> Vec<Case> {
     add_transpose("Transpose with repeated dimension", &[0, 0]);
     add_transpose("Transpose with invalid dimension", &[0, 2]);
     add_transpose("Transpose with too few dimensions", &[0]);
+
+    let op = ops::Pad {
+        mode: ops::PadMode::Edge,
+    };
+    let padding = ints(&[0, -(N_COLS as i32), 0, 3]);
+    add_case(
+        "Pad with empty dimension",
+        x.apply(op, &[padding], &output_shape(2)),
+    );
 
     let transposed_matmul = TransformInputsBuilder::new()
         .permute(1, Some(vec![1, 1]))

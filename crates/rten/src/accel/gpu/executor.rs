@@ -869,7 +869,7 @@ mod tests {
         let scaled = value(&mut graph, "scaled", shape(64), float);
         let hidden = value(&mut graph, "hidden", shape(1024), float);
         let dims = value(&mut graph, "dims", Some(vec![Dimension::Fixed(2)]), int);
-        let repeated = value(&mut graph, "repeated", shape(1024), float);
+        let scattered = value(&mut graph, "scattered", shape(1024), float);
         let branch = value(&mut graph, "branch", shape(1024), float);
         let sum = value(&mut graph, "sum", shape(1024), float);
 
@@ -882,6 +882,12 @@ mod tests {
             .unwrap();
         let cond = graph
             .add_constant(Some("cond"), Tensor::from(1i32).into_arc())
+            .unwrap();
+        let indices = graph
+            .add_constant(Some("indices"), Tensor::from([[2i32, 0]]).into_arc())
+            .unwrap();
+        let updates = graph
+            .add_constant(Some("updates"), Tensor::from([[0.5f32, 2.]]).into_arc())
             .unwrap();
         let subgraph = || {
             let mut subgraph = Graph::new();
@@ -917,13 +923,18 @@ mod tests {
         };
         add_op("shape", Arc::new(shape_op), &[hidden], dims);
         // These operators run on the CPU.
-        let repeat_op = ops::RepeatInterleave {
+        let scatter_op = ops::ScatterElements {
             axis: 0,
-            repeats: 1,
+            reduction: Some(ops::ScatterReduction::Add),
         };
-        add_op("repeat", Arc::new(repeat_op), &[hidden], repeated);
+        add_op(
+            "scatter",
+            Arc::new(scatter_op),
+            &[hidden, indices, updates],
+            scattered,
+        );
         add_op("if", Arc::new(if_op), &[cond], branch);
-        let add_id = add_op("add", Arc::new(ops::Add {}), &[repeated, branch], sum);
+        let add_id = add_op("add", Arc::new(ops::Add {}), &[scattered, branch], sum);
         graph.set_input_ids(&[x]);
         graph.set_output_ids(&[sum, dims]);
 
