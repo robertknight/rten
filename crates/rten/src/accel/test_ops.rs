@@ -613,6 +613,13 @@ pub fn op_cases() -> Vec<Case> {
         };
         let image = reshape(&a, &[-1, 8, 2, half / 8]);
         add_case("DepthToSpace", &[&a], &[image.unary(op)]);
+
+        let op = ops::SpaceToDepth {
+            block_size: 2,
+            mode,
+        };
+        let image = reshape(&a, &[-1, 2, 4, half / 4]);
+        add_case("SpaceToDepth", &[&a], &[image.unary(op)]);
     }
 
     add_case(

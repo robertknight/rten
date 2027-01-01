@@ -557,6 +557,7 @@ fn encode_fn(op: &dyn Operator, node: &mut OpBuilder) -> Result<EncodeFn> {
         },
         ScatterND(op) => scatter_nd(op, node),
         Slice(_) => slice(node),
+        SpaceToDepth(op) => space_to_depth(op, node),
         Split(op) => split(op, node),
         Squeeze(_) => squeeze(node),
         Tile(_) => tile(node),
@@ -1416,6 +1417,33 @@ fn depth_to_space(op: &ops::DepthToSpace, node: &mut OpBuilder) -> Result<Encode
         Ok(encoder.reshape(
             &blocks,
             &[batch, new_channels, height * block, width * block],
+        )?)
+    }))
+}
+
+fn space_to_depth(op: &ops::SpaceToDepth, node: &mut OpBuilder) -> Result<EncodeFn> {
+    let x = node.float(0)?;
+    let (block, mode) = (op.block_size as usize, op.mode);
+    Ok(one_output(move |inputs, encoder| {
+        let x = inputs.tensor(x);
+        let &[batch, channels, height, width] = x.shape() else {
+            return unsupported("input is not 4D");
+        };
+        if block == 0 || !height.is_multiple_of(block) || !width.is_multiple_of(block) {
+            return unsupported("height or width is not a multiple of the block size");
+        }
+        let (new_height, new_width) = (height / block, width / block);
+        let perm = match mode {
+            ops::DepthToSpaceMode::DepthColumnRow => [0, 3, 5, 1, 2, 4],
+            ops::DepthToSpaceMode::ColumnRowDepth => [0, 1, 3, 5, 2, 4],
+        };
+        let blocks = x
+            .split_dim(3, &[new_width, block])?
+            .split_dim(2, &[new_height, block])?
+            .permute(&perm)?;
+        Ok(encoder.reshape(
+            &blocks,
+            &[batch, channels * block * block, new_height, new_width],
         )?)
     }))
 }
