@@ -1,11 +1,12 @@
 //! Kernels for each operation.
 //!
-//! Each kernel is a [`KernelTemplate`](rten_gpu_kernel::KernelTemplate), except for [`layer_norm`],
+//! Each kernel is a [`KernelTemplate`](rten_gpu_kernel::KernelTemplate), except for [`gather`], [`layer_norm`],
 //! [`reduce`] and [`softmax`] which use the one from [`rten_gpu_kernel_ng`]. In [`positions`],
 //! the output depends on the positions of elements.
 
 pub(crate) mod convert;
 pub(crate) mod elementwise;
+pub(crate) mod gather;
 pub(crate) mod images;
 pub(crate) mod layer_norm;
 pub(crate) mod matmul;

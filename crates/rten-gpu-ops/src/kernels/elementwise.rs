@@ -3,7 +3,6 @@
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_gpu_kernel::grid::IndexedInput;
 use rten_gpu_kernel::{
     Fields, Input, KernelBuilder, KernelTemplate, NoInputs, Param, Recorder, Size, Slots, Stored,
     Uniform, Varying, inputs, params,
@@ -49,12 +48,6 @@ inputs! {
         pub mean: T,
         pub variance: T,
     }
-
-    /// Inputs of [`Gather`] and [`GatherElements`](super::positions::GatherElements).
-    pub(crate) struct GatherInputs<T> {
-        pub a: T,
-        pub indices: T,
-    }
 }
 
 params! {
@@ -95,15 +88,6 @@ params! {
         /// Number of elements in each channel.
         pub channel_len: u32,
         pub epsilon: f32,
-    }
-
-    pub(crate) struct GatherParams {
-        /// Number of elements in each entry that is selected.
-        pub entry_len: u32,
-        pub n_indices: u32,
-
-        /// Size of the indexed dimension.
-        pub axis_size: u32,
     }
 }
 
@@ -240,35 +224,6 @@ impl KernelTemplate for BatchNorm {
             let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
             (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
         })
-    }
-}
-
-/// Select entries from the middle dimension of a 3D tensor.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Gather;
-
-impl KernelTemplate for Gather {
-    const NAME: &'static str = "gather";
-    type Inputs = GatherInputs;
-    type Params = GatherParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let [entry_len, n_indices, axis_size] = [p.entry_len, p.n_indices, p.axis_size];
-        let grid = k.grid([entry_len.into(), n_indices.into(), Size::LAUNCH]);
-        let [element, _, outer] = grid.coords();
-        let a: IndexedInput<f32, 1> = grid.indexed_input(
-            inputs.a,
-            &[(element, 1.into()), (outer, entry_len * axis_size)],
-            [[axis_size.into(), entry_len.into()]],
-        );
-        let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
-        let out = grid.output([1.into(), entry_len.into(), entry_len * n_indices]);
-        out.store(|c| a.load_clamped([indices.load(c).to_u32()]))
     }
 }
 

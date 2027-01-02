@@ -7,10 +7,16 @@ use rten_gpu_kernel::{
     Varying, inputs, params,
 };
 
-use super::elementwise::{GatherInputs, UnaryInputs};
+use super::elementwise::UnaryInputs;
 use crate::shape::MAX_DIMS;
 
 inputs! {
+    /// Inputs of [`GatherElements`].
+    pub(crate) struct GatherElementsInputs<T> {
+        pub a: T,
+        pub indices: T,
+    }
+
     /// Inputs of [`OneHot`].
     pub(crate) struct OneHotInputs<T> {
         pub indices: T,
@@ -283,7 +289,7 @@ pub(crate) struct GatherElements;
 
 impl KernelTemplate for GatherElements {
     const NAME: &'static str = "gather_elements";
-    type Inputs = GatherInputs;
+    type Inputs = GatherElementsInputs;
     type Params = GatherElementsParams;
 
     fn record<'r>(

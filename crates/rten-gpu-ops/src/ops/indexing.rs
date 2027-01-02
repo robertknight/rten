@@ -1,12 +1,12 @@
 //! Operations which use a tensor of indices or lengths to load or store elements.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 
-use crate::kernels::elementwise::{Gather, GatherInputs, GatherParams};
+use crate::kernels::gather::{Gather, GatherInputs, GatherParams};
 use crate::kernels::positions::{
-    GatherElements, GatherElementsParams, ReverseSequence, ReverseSequenceInputs,
-    ReverseSequenceParams, ScatterElements, ScatterElementsParams, ScatterInputs, ScatterNd,
-    ScatterNdParams,
+    GatherElements, GatherElementsInputs, GatherElementsParams, ReverseSequence,
+    ReverseSequenceInputs, ReverseSequenceParams, ScatterElements, ScatterElementsParams,
+    ScatterInputs, ScatterNd, ScatterNdParams,
 };
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
@@ -45,16 +45,11 @@ impl OpEncoder<'_> {
             axis_size: to_u32(size)?,
         };
         let grid = Grid::Elements([entry_len, indices.len(), outer_shape.iter().product()]);
-        self.dispatch(
-            &Gather,
-            GatherInputs {
-                a: &a,
-                indices: &indices,
-            },
-            &out,
-            &params,
-            grid,
-        )?;
+        let inputs = GatherInputs {
+            a: &a,
+            indices: &indices,
+        };
+        self.dispatch_call(&KernelCall::from_ng(&Gather, inputs, &params), &out, grid)?;
         Ok(out)
     }
 
@@ -102,7 +97,7 @@ impl OpEncoder<'_> {
         let grid = elementwise_grid(&shape);
         self.dispatch(
             &GatherElements,
-            GatherInputs { a: &a, indices },
+            GatherElementsInputs { a: &a, indices },
             &out,
             &params,
             grid,

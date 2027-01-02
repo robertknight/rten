@@ -45,6 +45,11 @@ fn test_gather_and_concat() {
         assert_eq!(result.unwrap(), expected, "dim {dim}");
     }
 
+    // Nothing can be selected from an empty dimension.
+    let empty = a.slice(1, 0, 0).unwrap();
+    let result = eval(device, |enc| enc.gather(&empty, 1, &[], &[0]));
+    assert_eq!(result.unwrap(), []);
+
     for index in [2, -1] {
         let result = eval(device, |enc| enc.gather(&a, 0, &[0, index], &[2]));
         assert!(matches!(result, Err(GpuError::InvalidArgument(_))));

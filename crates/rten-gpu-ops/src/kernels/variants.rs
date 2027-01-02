@@ -8,7 +8,8 @@ use rten_gpu_kernel::KernelTemplate;
 
 use super::all_flags;
 use super::convert::{Compare, Convert, Logical};
-use super::elementwise::{BatchNorm, Elementwise, Fill, Gather, Select};
+use super::elementwise::{BatchNorm, Elementwise, Fill, Select};
+use super::gather::Gather;
 use super::images::{
     Col2Im, DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv, GridSample, Im2Col, Pool, Resize,
 };
@@ -63,7 +64,7 @@ pub(crate) fn kernel_variants(
     );
     add(&mut kernels, [Select]);
     add(&mut kernels, [Fill]);
-    add(&mut kernels, [Gather]);
+    kernels.push(cached_ng_kernel(&Gather));
     add(&mut kernels, [BatchNorm]);
     add(&mut kernels, Convert::ALL);
     for op in CompareOp::ALL {
