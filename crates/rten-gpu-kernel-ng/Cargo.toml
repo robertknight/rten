@@ -1,0 +1,12 @@
+[package]
+name = "rten-gpu-kernel-ng"
+version = "0.28.0"
+edition = "2024"
+authors = ["Robert Knight"]
+description = "Experimental successor to rten-gpu-kernel"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertknight/rten"
+publish = false
+
+[lints.clippy]
+uninlined_format_args = "allow"

@@ -8,6 +8,7 @@ members = [
   "crates/rten-cuda",
   "crates/rten-gpu",
   "crates/rten-gpu-kernel",
+  "crates/rten-gpu-kernel-ng",
   "crates/rten-gpu-ops",
   "crates/rten-metal",
   "crates/rten-fft",

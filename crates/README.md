@@ -11,6 +11,7 @@ These crates provide the building blocks used by the main `rten` crate.
 | [rten-base](rten-base/) | Common utilities shared by other RTen crates |
 | [rten-gpu](rten-gpu/) | Runs kernels on GPUs, using a backend for each type of GPU |
 | [rten-gpu-kernel](rten-gpu-kernel/) | Portable library for writing GPU kernels |
+| [rten-gpu-kernel-ng](rten-gpu-kernel-ng/) | Experimental successor to `rten-gpu-kernel` |
 | [rten-gpu-ops](rten-gpu-ops/) | Machine learning operations for GPUs |
 | [rten-metal](rten-metal/) | Runs kernels on Apple GPUs using Metal |
 | [rten-cuda](rten-cuda/) | Runs kernels on NVIDIA GPUs using CUDA |
