@@ -74,6 +74,20 @@ fn sum_rows(k: Builder) {
     output.store(row, total);
 }
 
+/// Square each element of a matrix, using a group of threads for each row.
+fn square_rows(k: Builder) {
+    let input = k.input("input");
+    let output = k.output("output");
+    let cols = k.param("cols");
+    let [row] = k.group_position(["row"]);
+    let local = k.local_position("local");
+
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        output.store(row * cols + col, x * x);
+    });
+}
+
 /// Multiply two matrices, using one thread for each element of the output.
 ///
 /// This is much slower than kernels which divide the matrices into tiles.
@@ -98,12 +112,13 @@ fn matmul(k: Builder) {
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 6] = [
+const KERNELS: [Example; 7] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
     ("transpose", transpose),
     ("sum_rows", sum_rows),
+    ("square_rows", square_rows),
     ("matmul", matmul),
 ];
 
