@@ -202,13 +202,14 @@ impl Module {
 
     /// Return the code of the module.
     ///
-    /// `name` is the name of the shader, and `group_size` contains the IDs of constants.
+    /// `name` is a name for the function, and `group_size` contains the IDs of constants.
     pub fn finish(mut self, name: &str, group_size: [Id; 3], uses_subgroups: bool) -> Vec<u32> {
         self.emit(op::RETURN, &[]);
         self.emit(op::FUNCTION_END, &[]);
         let void = self.global(op::TYPE_VOID, None, &[]);
         let function_type = self.global(op::TYPE_FUNCTION, None, &[void]);
         let [function, label] = [(); 2].map(|_| self.new_id());
+        self.name(function, name);
 
         let mut code = vec![MAGIC, VERSION_1_6, 0 /* generator */, self.next_id, 0];
         let mut capabilities = vec![capability::SHADER, capability::SIGNED_ZERO_INF_NAN_PRESERVE];
@@ -227,7 +228,7 @@ impl Module {
         emit(&mut code, op::MEMORY_MODEL, &memory_model);
         let entry_point = [
             vec![EXECUTION_MODEL_GL_COMPUTE, function],
-            string_words(name),
+            string_words("main"),
             self.interface,
         ];
         emit(&mut code, op::ENTRY_POINT, &entry_point.concat());

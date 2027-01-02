@@ -31,6 +31,8 @@ macro_rules! device_tests {
             test_drop_inputs
             test_concurrent_encoders
             test_timings
+            test_ng_kernels
+            test_ng_invalid_launches
         );
     };
     ($run:path: $($test:ident)*) => {

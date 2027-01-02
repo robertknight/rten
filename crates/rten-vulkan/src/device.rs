@@ -16,8 +16,13 @@ use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, vk_error};
 const MIN_ROW_WORKGROUP_SIZE: usize = 32;
 const MAX_ROW_WORKGROUP_SIZE: usize = 256;
 
-/// A kernel and the number of invocations in each workgroup.
-type PipelineKey = (KernelId, u32);
+/// Maximum number of subgroups in each workgroup for kernels which process rows.
+///
+/// This is the limit for reductions in kernels that are written using rten-gpu-kernel-ng.
+const MAX_ROW_SUBGROUPS: usize = 32;
+
+/// A kernel and the number of invocations in each dimension of a workgroup.
+type PipelineKey = (KernelId, [u32; 3]);
 
 /// A connection to a GPU and a cache of compiled kernels.
 pub struct VulkanDevice {
@@ -91,7 +96,7 @@ impl VulkanDevice {
     pub(crate) fn pipeline(
         &self,
         kernel: &CachedKernel,
-        workgroup_size: u32,
+        workgroup_size: [u32; 3],
     ) -> Result<vk::Pipeline, GpuError> {
         let key = (kernel.id(), workgroup_size);
         let existing = self.pipelines.lock().unwrap().get(&key).copied();
@@ -99,9 +104,13 @@ impl VulkanDevice {
             return Ok(pipeline);
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
+        let use_full_subgroups = kernel.uses_subgroups();
+        if use_full_subgroups && !workgroup_size[0].is_multiple_of(self.context.max_subgroup_size) {
+            return Err(GpuError::Unsupported("GPU has a different subgroup size"));
+        }
         let code = kernel.to_spirv()?;
         dump_shader(kernel, ShaderCode::SpirV(&code))?;
-        let pipeline = self.compile_pipeline(&code, workgroup_size)?;
+        let pipeline = self.compile_pipeline(&code, workgroup_size, use_full_subgroups)?;
         match self.pipelines.lock().unwrap().entry(key) {
             Entry::Vacant(entry) => Ok(*entry.insert(pipeline)),
             Entry::Occupied(entry) => {
@@ -114,18 +123,32 @@ impl VulkanDevice {
         }
     }
 
+    /// Compile a shader.
+    ///
+    /// If `use_full_subgroups` is true, the width of workgroups must be a multiple of the maximum
+    /// subgroup size.
     fn compile_pipeline(
         &self,
         code: &[u32],
-        workgroup_size: u32,
+        workgroup_size: [u32; 3],
+        use_full_subgroups: bool,
     ) -> Result<vk::Pipeline, GpuError> {
-        let entry = vk::SpecializationMapEntry::default()
-            .constant_id(0)
-            .size(size_of::<u32>());
-        let constants = workgroup_size.to_ne_bytes();
+        // Constants which the shader doesn't have are ignored.
+        let entries = [0, 1, 2].map(|dim| {
+            vk::SpecializationMapEntry::default()
+                .constant_id(dim)
+                .offset(dim * size_of::<u32>() as u32)
+                .size(size_of::<u32>())
+        });
+        let constants = workgroup_size.map(u32::to_ne_bytes);
         let specialization = vk::SpecializationInfo::default()
-            .map_entries(std::slice::from_ref(&entry))
-            .data(&constants);
+            .map_entries(&entries)
+            .data(constants.as_flattened());
+        let flags = if use_full_subgroups {
+            vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+        } else {
+            vk::PipelineShaderStageCreateFlags::empty()
+        };
 
         let device = &self.context.device;
         // Safety: The code only uses features that are enabled. The module is not used after
@@ -134,6 +157,7 @@ impl VulkanDevice {
             let info = vk::ShaderModuleCreateInfo::default().code(code);
             let module = device.create_shader_module(&info, None).map_err(vk_error)?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
+                .flags(flags)
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main")
@@ -195,22 +219,26 @@ unsafe impl Device for VulkanDevice {
     }
 
     fn row_group_size(&self, row_len: usize) -> usize {
+        // Subgroup sizes are powers of two, so the result is a multiple of them.
+        let max_size = MAX_ROW_WORKGROUP_SIZE.min(MAX_ROW_SUBGROUPS * self.min_subgroup_size());
+        let min_size = MIN_ROW_WORKGROUP_SIZE.max(self.context.max_subgroup_size as usize);
         (row_len / 4)
-            .clamp(MIN_ROW_WORKGROUP_SIZE, MAX_ROW_WORKGROUP_SIZE)
+            .min(max_size)
+            .max(min_size)
             .next_power_of_two()
     }
 
     fn min_subgroup_size(&self) -> usize {
-        // Kernels that are supported by this crate don't depend on the size.
-        1
+        self.context.min_subgroup_size as usize
     }
 
     fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
         // The size used for a launch can be different, but this checks that the kernel is valid.
-        let workgroup_size = kernel
-            .required_group_size()
-            .map_or(ELEMENTS_WORKGROUP_SIZE, |size| size.iter().product());
-        self.pipeline(kernel, workgroup_size as u32)?;
+        let workgroup_size =
+            kernel
+                .required_group_size()
+                .unwrap_or([ELEMENTS_WORKGROUP_SIZE, 1, 1]);
+        self.pipeline(kernel, workgroup_size.map(|size| size as u32))?;
         Ok(())
     }
 

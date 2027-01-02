@@ -50,6 +50,10 @@ pub struct Context {
     pub queue_family: u32,
 
     pub limits: vk::PhysicalDeviceLimits,
+
+    /// Range of sizes that subgroups can have. Drivers can choose a different size for each shader.
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
 
     /// Whether buffers can be accessed directly by the CPU, without this making
@@ -61,6 +65,8 @@ pub struct Context {
 struct Candidate {
     device: vk::PhysicalDevice,
     properties: vk::PhysicalDeviceProperties,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
     queue_family: u32,
 }
 
@@ -83,9 +89,11 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
         }
 
         let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut subgroup_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroups)
+            .push_next(&mut subgroup_sizes)
             .push_next(&mut floats);
         instance.get_physical_device_properties2(device, &mut properties2);
         let has_subgroups = subgroups
@@ -121,6 +129,8 @@ fn check_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<
         Some(Candidate {
             device,
             properties,
+            min_subgroup_size: subgroup_sizes.min_subgroup_size,
+            max_subgroup_size: subgroup_sizes.max_subgroup_size,
             queue_family: queue_family as u32,
         })
     }
@@ -158,6 +168,8 @@ impl Context {
         let Candidate {
             device: physical_device,
             properties,
+            min_subgroup_size,
+            max_subgroup_size,
             queue_family,
         } = devices
             .into_iter()
@@ -184,7 +196,9 @@ impl Context {
                 .host_query_reset(true)
                 .timeline_semaphore(true);
             let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                .compute_full_subgroups(true)
                 .maintenance4(true)
+                .subgroup_size_control(true)
                 .synchronization2(true);
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(std::slice::from_ref(&queue))
@@ -218,6 +232,8 @@ impl Context {
             queue: Mutex::new(queue),
             queue_family,
             limits: properties.limits,
+            min_subgroup_size,
+            max_subgroup_size,
             memory,
             unified_memory,
         })

@@ -230,13 +230,32 @@ impl CachedKernel {
     /// See [`Kernel::to_spirv`] for how to use this. The push constants for the parameters are
     /// the bytes of the kernel's parameter struct.
     ///
-    /// Kernels that are written using [`rten_gpu_kernel_ng`] are not supported yet, because they
-    /// have different push constants.
+    /// Kernels that are written using [`rten_gpu_kernel_ng`] have the same bindings and push constants.
+    /// [`has_linear_groups`](Self::has_linear_groups), [`uses_subgroups`](Self::uses_subgroups) and
+    /// [`ng::Kernel::to_spirv`] describe the differences.
     #[cfg(feature = "spirv")]
     pub fn to_spirv(&self) -> Result<Vec<u32>, GpuError> {
         match &self.kernel {
             Recorded::Old(kernel) => kernel.to_spirv().map_err(|err| self.write_error(err)),
-            Recorded::Ng { .. } => Err(GpuError::Unsupported("SPIR-V for this kind of kernel")),
+            Recorded::Ng { kernel, .. } => Ok(kernel.to_spirv()),
+        }
+    }
+
+    /// Return true if the kernel's SPIR-V shader numbers groups along the first dimension of the
+    /// dispatch and then the second. Otherwise the dispatch has the same dimensions as the grid.
+    pub fn has_linear_groups(&self) -> bool {
+        match &self.kernel {
+            Recorded::Old(kernel) => kernel.tile_threads().is_none(),
+            Recorded::Ng { .. } => true,
+        }
+    }
+
+    /// Return true if each subgroup must be full, and the launch check depends on
+    /// [`Device::min_subgroup_size`].
+    pub fn uses_subgroups(&self) -> bool {
+        match &self.kernel {
+            Recorded::Old(_) => false,
+            Recorded::Ng { kernel, .. } => kernel.uses_subgroups(),
         }
     }
 

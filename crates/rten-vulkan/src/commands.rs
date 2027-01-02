@@ -369,7 +369,7 @@ impl<'a> VulkanCommands<'a> {
         params: &[u8],
         grid: [u32; 3],
         n_workgroups: usize,
-        workgroup_size: usize,
+        workgroup_size: [usize; 3],
     ) -> Result<(), GpuError> {
         if n_workgroups == 0 {
             return Ok(());
@@ -378,7 +378,7 @@ impl<'a> VulkanCommands<'a> {
         let width = n_workgroups.min(max_width as usize);
         let height = n_workgroups.div_ceil(width);
         // Kernels use 32-bit invocation indices.
-        if width * height > u32::MAX as usize / workgroup_size {
+        if width * height > u32::MAX as usize / workgroup_size.iter().product::<usize>() {
             return Err(TOO_LARGE);
         }
         let workgroups = [width, height, 1];
@@ -393,7 +393,7 @@ impl<'a> VulkanCommands<'a> {
         params: &[u8],
         grid: [u32; 3],
         workgroups: [usize; 3],
-        workgroup_size: usize,
+        workgroup_size: [usize; 3],
     ) -> Result<(), GpuError> {
         let context = self.device.context();
         let max_workgroups = context.limits.max_compute_work_group_count;
@@ -430,7 +430,9 @@ impl<'a> VulkanCommands<'a> {
         assert!(buffers.len() <= MAX_BUFFERS);
         assert!(args.len() <= MAX_PUSH_CONSTANTS);
 
-        let pipeline = self.device.pipeline(kernel, workgroup_size as u32)?;
+        let pipeline = self
+            .device
+            .pipeline(kernel, workgroup_size.map(|size| size as u32))?;
         let layout = self.device.pipeline_layout();
         let commands = self.begin_command()?;
         // Safety: The arguments match the kernel's bindings and push constants. The
@@ -534,30 +536,21 @@ unsafe impl Commands for VulkanCommands<'_> {
                     params,
                     size.map(|size| size as u32),
                     n_workgroups,
-                    ELEMENTS_WORKGROUP_SIZE,
+                    [ELEMENTS_WORKGROUP_SIZE, 1, 1],
                 )
             }
             ThreadGrid::Groups { count, size } => {
+                let n_workgroups = checked_len(&count)
+                    .filter(|len| *len <= u32::MAX as usize)
+                    .ok_or(TOO_LARGE)?;
                 let grid = count.map(|size| size as u32);
-                let workgroup_size = size.iter().product();
-                if kernel.required_group_size().is_none() {
-                    // Kernels which process rows only use one dimension of the grid.
-                    if count[0] > u32::MAX as usize {
-                        return Err(TOO_LARGE);
-                    }
-                    return self.launch_linear(
-                        kernel,
-                        buffers,
-                        params,
-                        grid,
-                        count[0],
-                        workgroup_size,
-                    );
+                if kernel.has_linear_groups() {
+                    self.launch_linear(kernel, buffers, params, grid, n_workgroups, size)
+                } else if n_workgroups > 0 {
+                    self.launch(kernel, buffers, params, grid, count, size)
+                } else {
+                    Ok(())
                 }
-                if count.contains(&0) {
-                    return Ok(());
-                }
-                self.launch(kernel, buffers, params, grid, count, workgroup_size)
             }
         }
     }

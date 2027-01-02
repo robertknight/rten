@@ -37,15 +37,13 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
         })
         .collect();
 
-    let mut fields = kernel.params.clone();
-    if !kernel.grid_position.is_empty() {
-        fields.extend(["x", "y", "z"].map(|dim| format!("grid_size_{dim}")));
-    }
-    let params = (!fields.is_empty()).then(|| {
-        let id = module.push_constants(&fields);
-        module.name(id, "params");
-        id
-    });
+    let offsets = (kernel.buffers.iter()).map(|buffer| format!("{}_offset", buffer.name));
+    let fields: Vec<String> = offsets
+        .chain(["x", "y", "z"].map(|dim| format!("grid_size_{dim}")))
+        .chain(kernel.params.iter().cloned())
+        .collect();
+    let push_constants = module.push_constants(&fields);
+    module.name(push_constants, "params");
 
     let shared_arrays = (kernel.shared_arrays.iter())
         .map(|array| {
@@ -68,15 +66,14 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
         kernel,
         module,
         buffers,
-        params,
+        push_constants,
         shared_arrays,
         group_size,
         vars: vec![None; kernel.vars.len()],
     };
     writer.write_positions();
     writer.write_block(&kernel.body);
-    let uses_subgroups = kernel.subgroup.is_some() || !kernel.subgroup_ops.is_empty();
-    (writer.module).finish(&kernel.name, group_size, uses_subgroups)
+    (writer.module).finish(&kernel.name, group_size, kernel.uses_subgroups())
 }
 
 struct Writer<'a> {
@@ -84,8 +81,8 @@ struct Writer<'a> {
     module: Module,
     buffers: Vec<Id>,
 
-    /// The struct which contains the parameters, followed by the size of the grid.
-    params: Option<Id>,
+    /// The struct which contains the offset of each buffer, the size of the grid and the parameters.
+    push_constants: Id,
     shared_arrays: Vec<Id>,
 
     /// Constants containing the number of threads in each dimension of a group.
@@ -146,11 +143,11 @@ impl Writer<'_> {
     /// Calculate the position in each dimension of the grid, and return from the shader if it is
     /// outside of the grid.
     fn write_grid_position(&mut self, index: Id) {
-        let first_size = self.kernel.params.len();
+        let first_size = self.kernel.buffers.len();
         let vars = &self.kernel.grid_position;
         let mut rest = index;
         for (dim, var) in vars.iter().enumerate() {
-            let size = self.load_param(first_size + dim);
+            let size = self.load_push_constant(first_size + dim);
             let m = &mut self.module;
             if dim < vars.len() - 1 {
                 let position = m.instruction(op::U_MOD, Type::U32, &[rest, size]);
@@ -175,17 +172,19 @@ impl Writer<'_> {
         self.vars[var.0].expect("variable should be declared")
     }
 
-    /// Load a parameter, or the size of the grid.
-    fn load_param(&mut self, index: usize) -> Id {
-        let params = self.params.expect("kernel should have parameters");
+    /// Load an integer from the push constants, given its position.
+    fn load_push_constant(&mut self, index: usize) -> Id {
         let index = self.module.u32(index as u32);
-        let pointer = (self.module).access(params, StorageClass::PushConstant, Type::U32, &[index]);
+        let class = StorageClass::PushConstant;
+        let pointer = (self.module).access(self.push_constants, class, Type::U32, &[index]);
         self.module.load(Type::U32, pointer)
     }
 
     /// Return a pointer to an element of a buffer.
     fn buffer_element(&mut self, buffer: BufferId, index: ExprId) -> Id {
         let (index, _) = self.write_expr(index);
+        let offset = self.load_push_constant(buffer.0);
+        let index = (self.module).instruction(op::I_ADD, Type::U32, &[offset, index]);
         // Select the array inside the struct.
         let field = self.module.u32(0);
         let class = StorageClass::StorageBuffer;
@@ -386,7 +385,10 @@ impl Writer<'_> {
             ExprKind::Index(var) | ExprKind::Named(var, _) => return (self.var(var), Type::U32),
             // This is only used by kernels whose groups have one dimension.
             ExprKind::GroupSize => return (self.group_size[0], Type::U32),
-            ExprKind::Param(param) => return (self.load_param(param), Type::U32),
+            ExprKind::Param(param) => {
+                let first_param = self.kernel.buffers.len() + 3;
+                return (self.load_push_constant(first_param + param), Type::U32);
+            }
             ExprKind::Integer(value) => return (self.module.u32(value), Type::U32),
             ExprKind::Constant(value) => return (self.module.f32(value), Type::F32),
             ExprKind::Var(var) => {
@@ -500,7 +502,10 @@ pub(crate) mod tests {
             op::LABEL,
             // Local position
             op::LOAD,
-            // let x = input[local];
+            // let x = input[input_offset + local];
+            op::ACCESS_CHAIN,
+            op::LOAD,
+            op::I_ADD,
             op::ACCESS_CHAIN,
             op::LOAD,
             // if (local < 4) {
@@ -508,7 +513,10 @@ pub(crate) mod tests {
             op::SELECTION_MERGE,
             op::BRANCH_CONDITIONAL,
             op::LABEL,
-            // output[local] = x * x;
+            // output[output_offset + local] = x * x;
+            op::ACCESS_CHAIN,
+            op::LOAD,
+            op::I_ADD,
             op::ACCESS_CHAIN,
             op::F_MUL,
             op::STORE,

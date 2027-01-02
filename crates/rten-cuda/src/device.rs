@@ -385,7 +385,6 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
-    rten_gpu::device_tests!(run_test: test_ng_kernels test_ng_invalid_launches);
     rten_gpu::device_tests!(run_test: test_alloc_zeros);
 
     #[test]

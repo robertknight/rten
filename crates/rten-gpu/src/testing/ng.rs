@@ -1,7 +1,4 @@
 //! Tests of kernels that are written using rten-gpu-kernel-ng.
-//!
-//! [`device_tests`](crate::device_tests) doesn't define these by default, because rten-vulkan
-//! doesn't support these kernels yet.
 
 use rten_gpu_kernel_ng::{
     Builder, Fields, KernelTemplate, Slots, SubgroupNames, group_sum, inputs, params,

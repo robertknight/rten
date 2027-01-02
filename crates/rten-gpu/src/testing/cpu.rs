@@ -195,5 +195,4 @@ mod tests {
     }
 
     crate::device_tests!(run_test);
-    crate::device_tests!(run_test: test_ng_kernels test_ng_invalid_launches);
 }

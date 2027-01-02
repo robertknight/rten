@@ -167,7 +167,7 @@ impl Kernel {
         kernel.into_inner()
     }
 
-    /// Return the name of the function in the generated code.
+    /// Return the name of the function in Metal and CUDA code.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -197,6 +197,11 @@ impl Kernel {
     /// size.
     pub fn required_group_size(&self) -> Option<&[u32]> {
         self.required_group_size.as_deref()
+    }
+
+    /// Return true if the kernel uses the position in a subgroup or subgroup operations.
+    pub fn uses_subgroups(&self) -> bool {
+        self.subgroup.is_some() || !self.subgroup_ops.is_empty()
     }
 
     /// Return the values of the inputs that the kernel declares, in the same order. The buffers for a
@@ -251,19 +256,24 @@ impl Kernel {
 
     /// Return a SPIR-V module for Vulkan which contains this kernel.
     ///
+    /// - The entry point is called `main`.
     /// - Buffers have the bindings 0, 1 and so on in descriptor set 0.
-    /// - Push constants contain the parameters. If the kernel uses its position in the grid, they
-    ///   are followed by three integers, which are the number of threads or groups in each
-    ///   dimension of the grid.
+    /// - Push constants contain these integers:
+    ///   1. The offset of the first element to use in each buffer. This allows buffers to start at a
+    ///      position which the device doesn't support for descriptors. The sum of an offset and the
+    ///      buffer's length must fit in a `u32`.
+    ///   2. The number of threads or groups in each dimension of the grid. There are always three.
+    ///   3. The parameters.
     /// - The number of threads in each dimension of a group is set by the specialization constants
     ///   with IDs 0, 1 and 2. Dimensions that the kernel doesn't use are always one, and there are
     ///   no specialization constants if it [requires a size](Builder::require_group_size).
     /// - Groups are numbered along the X dimension of the dispatch and then the Y dimension. There
     ///   must be enough to contain all threads or groups in the grid, and extra ones do nothing.
     ///   The total number of threads must fit in a `u32`.
-    /// - If the kernel uses subgroups, the pipeline must require full subgroups. The smallest size
-    ///   for [`Grid::Groups`] is the device's `minSubgroupSize`, because drivers can choose a
-    ///   different size for each shader.
+    /// - If the kernel [uses subgroups](Self::uses_subgroups), the pipeline must require full
+    ///   subgroups. Vulkan requires the group size to be a multiple of `maxSubgroupSize` in this
+    ///   case. The smallest size for [`Grid::Groups`] is `minSubgroupSize`, because drivers can
+    ///   choose a different size for each shader.
     pub fn to_spirv(&self) -> Vec<u32> {
         spirv::write_kernel(self)
     }
@@ -317,8 +327,7 @@ impl Kernel {
             return Err("subgroup size is zero".to_string());
         }
         // Subgroup operations are undefined in CUDA if some threads in a warp don't exist.
-        let uses_subgroups = self.subgroup.is_some() || !self.subgroup_ops.is_empty();
-        if uses_subgroups && !group_size.is_multiple_of(min_subgroup_size) {
+        if self.uses_subgroups() && !group_size.is_multiple_of(min_subgroup_size) {
             return Err(format!(
                 "group size {group_size} is not a multiple of subgroup size {min_subgroup_size}"
             ));

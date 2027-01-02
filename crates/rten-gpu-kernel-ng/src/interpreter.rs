@@ -50,10 +50,13 @@ impl Kernel {
                 min_subgroup_size,
             } => (count, size, min_subgroup_size),
         };
-        let mut push_constants = params.to_vec();
-        if !self.grid_position.is_empty() {
-            push_constants.extend((0..3).map(|dim| count.get(dim).copied().unwrap_or(1)));
-        }
+        // Use different offsets, to check that the shader adds them.
+        let buffer_offsets: Vec<u32> = (0..buffers.len() as u32).map(|i| i * 3 + 1).collect();
+        let grid_size = (0..3).map(|dim| count.get(dim).copied().unwrap_or(1));
+        let push_constants: Vec<u32> = (buffer_offsets.iter().copied())
+            .chain(grid_size)
+            .chain(params.iter().copied())
+            .collect();
         let total: u32 = count.iter().product();
         let n_groups = match self.grid_kind {
             Some(GridKind::Groups) => total,
@@ -66,6 +69,7 @@ impl Kernel {
             group_size,
             subgroup_size,
             push_constants: &push_constants,
+            buffer_offsets: &buffer_offsets,
         };
         run_shader(&self.to_spirv(), &dispatch, buffers)
     }
@@ -81,6 +85,9 @@ struct Dispatch<'a> {
     group_size: &'a [u32],
     subgroup_size: u32,
     push_constants: &'a [u32],
+
+    /// Index that the shader must use for the first element of each buffer.
+    buffer_offsets: &'a [u32],
 }
 
 /// The result of an instruction. Integers and floats are represented by their bits.
@@ -461,12 +468,12 @@ impl Thread<'_> {
                 }
                 (op::STORE, [pointer, value]) => {
                     self.store(memory, *pointer, self.value(*value))
-                        .map_err(|err| self.access_error(err, *pointer))?;
+                        .map_err(|err| self.access_error(memory.dispatch, err, *pointer))?;
                     continue;
                 }
                 (op::LOAD, [_, result, pointer]) => {
                     let value = (self.load(memory, *pointer))
-                        .map_err(|err| self.access_error(err, *pointer))?;
+                        .map_err(|err| self.access_error(memory.dispatch, err, *pointer))?;
                     (*result, value)
                 }
                 (op::ACCESS_CHAIN, [_, result, base, indices @ ..]) => {
@@ -521,10 +528,13 @@ impl Thread<'_> {
             panic!("expected a pointer");
         };
         let element = element.unwrap_or(0) as usize;
+        let buffer_element =
+            |buffer: usize| element.checked_sub(memory.dispatch.buffer_offsets[buffer] as usize);
         let value = match variable {
             Variable::BuiltIn(built_in) => return Ok(self.built_in(memory.dispatch, built_in)),
             Variable::PushConstants => memory.dispatch.push_constants[element],
             Variable::Buffer(buffer) => {
+                let element = buffer_element(buffer).ok_or(OUT_OF_BOUNDS)?;
                 let value = memory.buffers[buffer].get(element).ok_or(OUT_OF_BOUNDS)?;
                 let thread = self.global_index(memory.dispatch);
                 memory.buffer_accesses[buffer][element].add(thread, false)?;
@@ -568,6 +578,8 @@ impl Thread<'_> {
                 if !self.shader.buffers[buffer] {
                     return Err("store to read-only");
                 }
+                let offset = memory.dispatch.buffer_offsets[buffer] as usize;
+                let element = element.checked_sub(offset).ok_or(OUT_OF_BOUNDS)?;
                 let dest = memory.buffers[buffer].get_mut(element);
                 *dest.ok_or(OUT_OF_BOUNDS)? = f32::from_bits(value);
                 let thread = self.global_index(memory.dispatch);
@@ -586,7 +598,7 @@ impl Thread<'_> {
     }
 
     /// Add the variable and thread to the description of an invalid access.
-    fn access_error(&self, error: &str, pointer: Id) -> String {
+    fn access_error(&self, dispatch: &Dispatch, error: &str, pointer: Id) -> String {
         let Value::Pointer { variable, element } = self.value(pointer) else {
             unreachable!("pointer should have been checked");
         };
@@ -599,7 +611,14 @@ impl Thread<'_> {
         };
         let id = self.shader.globals.iter().position(is_variable);
         let name = self.shader.name(id.expect("variable should exist") as Id);
-        let element = element.map_or(String::new(), |element| format!("element {element} of "));
+        // Subtract the offset, to get the index that the kernel used.
+        let offset = match variable {
+            Variable::Buffer(buffer) => dispatch.buffer_offsets[buffer],
+            _ => 0,
+        };
+        let element = element.map_or(String::new(), |element| {
+            format!("element {} of ", element.wrapping_sub(offset))
+        });
         let (group, thread) = (self.group, self.index);
         format!("{error} {element}\"{name}\" in thread {thread} of group {group:?}")
     }
