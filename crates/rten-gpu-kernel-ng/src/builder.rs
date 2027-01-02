@@ -2,12 +2,12 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Rem, Sub};
+use std::ops::{Add, Div, Mul, Range, Rem, Sub};
 
 use crate::args::InputSlot;
 use crate::ir::{
-    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ReduceOp,
-    SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ParamType,
+    ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -76,24 +76,23 @@ impl<'k> Builder<'k> {
     /// a [`KernelTemplate`](crate::KernelTemplate).
     #[cfg(test)]
     pub(crate) fn param(self, name: &str) -> Expr<'k, u32> {
-        let mut params = self.add_param_field(name, None);
-        params.next().unwrap()
+        let mut params = self.add_param_field(name, ParamType::Integer, None);
+        self.expr(ExprKind::Param(params.next().unwrap()))
     }
 
     /// Add a field to the kernel's parameters. `len` is the number of elements if it is an array.
     ///
-    /// Returns an expression for each integer that the field contains.
+    /// Returns the position of each value that the field contains, in the kernel's list.
     pub(crate) fn add_param_field(
         self,
         name: &str,
+        ty: ParamType,
         len: Option<usize>,
-    ) -> impl Iterator<Item = Expr<'k, u32>> {
+    ) -> Range<usize> {
         let mut kernel = self.kernel.borrow_mut();
         let start = kernel.params.len();
-        kernel.add_param_field(name, len);
-        let indices = start..kernel.params.len();
-        drop(kernel);
-        indices.map(move |index| self.expr(ExprKind::Param(index)))
+        kernel.add_param_field(name, ty, len);
+        start..kernel.params.len()
     }
 
     /// Declare variables which contain the thread's position in each dimension of the grid that the
@@ -447,7 +446,7 @@ impl<'k> Builder<'k> {
         BufferId(kernel.buffers.len() - 1)
     }
 
-    fn expr<T>(self, kind: ExprKind) -> Expr<'k, T> {
+    pub(crate) fn expr<T>(self, kind: ExprKind) -> Expr<'k, T> {
         let mut kernel = self.kernel.borrow_mut();
         kernel.exprs.push(kind);
         Expr {
@@ -658,6 +657,13 @@ macro_rules! impl_integer_division {
 impl_integer_division!(Div, div, DivInteger);
 impl_integer_division!(Rem, rem, RemInteger);
 
+impl<'k> Expr<'k, u32> {
+    /// Convert to the nearest float.
+    pub fn to_f32(self) -> Expr<'k, f32> {
+        self.builder.expr(ExprKind::ToFloat(self.id))
+    }
+}
+
 impl<'k> Expr<'k, f32> {
     /// Compute the exponential function.
     pub fn exp(self) -> Expr<'k, f32> {
@@ -667,6 +673,11 @@ impl<'k> Expr<'k, f32> {
     /// Compute the natural logarithm.
     pub fn ln(self) -> Expr<'k, f32> {
         self.function(Function::Ln)
+    }
+
+    /// Compute the square root.
+    pub fn sqrt(self) -> Expr<'k, f32> {
+        self.function(Function::Sqrt)
     }
 
     fn function(self, function: Function) -> Expr<'k, f32> {

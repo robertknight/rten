@@ -172,6 +172,12 @@ impl Writer<'_> {
         self.vars[var.0].expect("variable should be declared")
     }
 
+    /// Load the bits of a parameter.
+    fn load_param(&mut self, param: usize) -> Id {
+        let first_param = self.kernel.buffers.len() + 3;
+        self.load_push_constant(first_param + param)
+    }
+
     /// Load an integer from the push constants, given its position.
     fn load_push_constant(&mut self, index: usize) -> Id {
         let index = self.module.u32(index as u32);
@@ -386,8 +392,17 @@ impl Writer<'_> {
             // This is only used by kernels whose groups have one dimension.
             ExprKind::GroupSize => return (self.group_size[0], Type::U32),
             ExprKind::Param(param) => {
-                let first_param = self.kernel.buffers.len() + 3;
-                return (self.load_push_constant(first_param + param), Type::U32);
+                return (self.load_param(param), Type::U32);
+            }
+            ExprKind::FloatParam(param) => {
+                let bits = self.load_param(param);
+                let value = self.module.instruction(op::BITCAST, Type::F32, &[bits]);
+                return (value, Type::F32);
+            }
+            ExprKind::ToFloat(x) => {
+                let (x, _) = self.write_expr(x);
+                let value = (self.module).instruction(op::CONVERT_U_TO_F, Type::F32, &[x]);
+                return (value, Type::F32);
             }
             ExprKind::Integer(value) => return (self.module.u32(value), Type::U32),
             ExprKind::Constant(value) => return (self.module.f32(value), Type::F32),
@@ -405,6 +420,7 @@ impl Writer<'_> {
                 let function = match function {
                     Function::Exp => glsl::EXP,
                     Function::Ln => glsl::LOG,
+                    Function::Sqrt => glsl::SQRT,
                 };
                 let (x, _) = self.write_expr(x);
                 return (self.module.glsl(function, &[x]), Type::F32);

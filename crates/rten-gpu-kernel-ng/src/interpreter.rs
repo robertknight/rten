@@ -499,12 +499,19 @@ impl Thread<'_> {
                     let value = match *function {
                         glsl::EXP => arg(0).exp(),
                         glsl::LOG => arg(0).ln(),
+                        glsl::SQRT => arg(0).sqrt(),
                         glsl::F_MAX => arg(0).max(arg(1)),
                         function => panic!("unsupported function {function}"),
                     };
                     (*result, value.into())
                 }
-                (op::COPY_OBJECT, [_, result, value]) => (*result, self.value(*value)),
+                // Values don't have types, so there is nothing to do for `BITCAST`.
+                (op::COPY_OBJECT | op::BITCAST, [_, result, value]) => {
+                    (*result, self.value(*value))
+                }
+                (op::CONVERT_U_TO_F, [_, result, value]) => {
+                    (*result, (self.value(*value).scalar() as f32).into())
+                }
                 (op::SELECT, [_, result, condition, if_true, if_false]) => {
                     let is_true = self.value(*condition).scalar() != 0;
                     let value = if is_true { if_true } else { if_false };
@@ -723,13 +730,8 @@ mod tests {
                 count: "n_subgroups",
             });
             let index = group * 4 + local;
-            // Use loops, because integers can't be converted to floats.
-            let sum = k.var("sum", 0.0);
-            k.for_("i", subgroup.index, |_| sum.add_assign(1.0));
-            subgroups.store(index, sum);
-            sum.set(0.0);
-            k.for_("i", subgroup.lane, |_| sum.add_assign(1.0));
-            lanes.store(index, sum);
+            subgroups.store(index, subgroup.index.to_f32());
+            lanes.store(index, subgroup.lane.to_f32());
         });
         assert_eq!(result, Ok(()));
         assert_eq!(buffers[0], [0., 0., 1., 1., 0., 0., 1., 1.]);

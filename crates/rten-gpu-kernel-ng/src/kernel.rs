@@ -6,8 +6,8 @@ use crate::args::{FieldBuilder, Inputs, Params};
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal, spirv};
 use crate::ir::{
-    Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
-    SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ParamField, ParamType,
+    ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 use crate::template::KernelTemplate;
 
@@ -45,15 +45,14 @@ pub struct Kernel {
     /// Buffers in the order they were declared, which is also the order they are bound in.
     pub(crate) buffers: Vec<Buffer>,
 
-    /// The expression for each integer in the struct that contains the parameters, such as `len` or
+    /// The expression for each value in the struct that contains the parameters, such as `len` or
     /// `shape[0]`.
     pub(crate) params: Vec<String>,
 
     /// Name of the struct that contains the parameters.
     pub(crate) params_name: String,
 
-    /// Name of each field in the struct, and its length if it is an array.
-    pub(crate) param_fields: Vec<(String, Option<usize>)>,
+    pub(crate) param_fields: Vec<ParamField>,
 
     /// Names of all local variables. Several variables can have the same name if they are in
     /// different blocks.
@@ -628,6 +627,8 @@ impl Kernel {
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
+            | ExprKind::FloatParam(_)
+            | ExprKind::ToFloat(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => {
@@ -779,6 +780,8 @@ impl Kernel {
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
+            | ExprKind::FloatParam(_)
+            | ExprKind::ToFloat(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
@@ -796,6 +799,8 @@ impl Kernel {
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
+            | ExprKind::FloatParam(_)
+            | ExprKind::ToFloat(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
@@ -831,6 +836,8 @@ impl Kernel {
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
+            | ExprKind::FloatParam(_)
+            | ExprKind::ToFloat(_)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
         }
@@ -972,7 +979,7 @@ impl Kernel {
     /// Add a field to the struct that contains the parameters. See [`Builder::add_param_field`].
     ///
     /// Panics if `name` is not an identifier, or if this is an array with no elements.
-    pub(crate) fn add_param_field(&mut self, name: &str, len: Option<usize>) {
+    pub(crate) fn add_param_field(&mut self, name: &str, ty: ParamType, len: Option<usize>) {
         check_identifier(name);
         match len {
             Some(len) => {
@@ -981,7 +988,11 @@ impl Kernel {
             }
             None => self.params.push(name.to_string()),
         }
-        self.param_fields.push((name.to_string(), len));
+        self.param_fields.push(ParamField {
+            name: name.to_string(),
+            ty,
+            len,
+        });
     }
 
     /// Add a name that is used in the generated code.
@@ -1045,6 +1056,7 @@ impl Kernel {
             }
             ExprKind::GroupSize
             | ExprKind::Param(_)
+            | ExprKind::FloatParam(_)
             | ExprKind::Constant(_)
             | ExprKind::Integer(_) => {}
             ExprKind::Add(x, y)
@@ -1058,7 +1070,7 @@ impl Kernel {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Function(_, x) => self.check_expr_scope(x),
+            ExprKind::Function(_, x) | ExprKind::ToFloat(x) => self.check_expr_scope(x),
             ExprKind::Select {
                 condition,
                 if_true,

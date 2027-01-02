@@ -69,8 +69,11 @@ pub(crate) enum ExprKind {
     /// The number of threads in each group.
     GroupSize,
 
-    /// A parameter, given its position in the kernel's list.
+    /// An integer parameter, given its position in the kernel's list.
     Param(usize),
+
+    /// A float parameter, given its position in the kernel's list.
+    FloatParam(usize),
 
     Constant(f32),
     Integer(u32),
@@ -94,6 +97,9 @@ pub(crate) enum ExprKind {
     /// Apply a function to a float.
     Function(Function, ExprId),
 
+    /// Convert an integer to the nearest float.
+    ToFloat(ExprId),
+
     /// Compare two integers.
     Compare(CompareOp, ExprId, ExprId),
 
@@ -115,6 +121,24 @@ pub(crate) enum Function {
 
     /// The natural logarithm.
     Ln,
+    Sqrt,
+}
+
+/// Type of a parameter.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum ParamType {
+    Float,
+    Integer,
+}
+
+/// A field of the struct that contains a kernel's parameters.
+#[derive(Debug)]
+pub(crate) struct ParamField {
+    pub name: String,
+    pub ty: ParamType,
+
+    /// The number of elements if this is an array.
+    pub len: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

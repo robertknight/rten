@@ -5,6 +5,7 @@
 //! compiler checks that they use the same names.
 
 use crate::builder::{Builder, Expr};
+use crate::ir::{ExprKind, ParamType};
 
 /// Identifies one of a kernel's inputs. Pass this to [`Builder::input`] to declare it.
 ///
@@ -133,7 +134,7 @@ pub trait Params: Copy {
     /// Declare the fields, in the order that they have in [`values`](Self::values).
     fn fields<'k>(declare: FieldBuilder<'k>) -> Self::Fields<'k>;
 
-    /// Return the value of each integer in the struct. Arrays contain several.
+    /// Return the bits of each value in the struct. Arrays contain several.
     fn values(&self) -> Vec<u32>;
 }
 
@@ -154,44 +155,72 @@ impl Params for () {
     }
 }
 
-/// Types that the fields of [`Params`] can have. These are `u32` and arrays of it.
+/// Types that the elements of a [`ParamField`] can have. These are `u32` and `f32`.
+pub trait ParamElement: Copy {
+    #[doc(hidden)]
+    const IS_FLOAT: bool;
+
+    /// Return the value's bits.
+    fn to_bits(self) -> u32;
+}
+
+impl ParamElement for u32 {
+    const IS_FLOAT: bool = false;
+
+    fn to_bits(self) -> u32 {
+        self
+    }
+}
+
+impl ParamElement for f32 {
+    const IS_FLOAT: bool = true;
+
+    fn to_bits(self) -> u32 {
+        self.to_bits()
+    }
+}
+
+/// Types that the fields of [`Params`] can have. These are `u32`, `f32` and arrays of them.
 pub trait ParamField {
+    type Element: ParamElement;
     type Expr<'k>: Copy;
 
     /// The number of elements if this is an array.
     const LEN: Option<usize>;
 
-    /// Return the expression for a field, given a function that returns the one for each integer.
-    fn expr<'k>(next: impl FnMut() -> Expr<'k, u32>) -> Self::Expr<'k>;
+    /// Return the expression for a field, given a function that returns the one for each element.
+    fn expr<'k>(next: impl FnMut() -> Expr<'k, Self::Element>) -> Self::Expr<'k>;
 
-    /// Return the value of each integer.
-    fn values(&self) -> &[u32];
+    /// Return the elements.
+    fn elements(&self) -> &[Self::Element];
 }
 
-impl ParamField for u32 {
-    type Expr<'k> = Expr<'k, u32>;
+impl<T: ParamElement> ParamField for T {
+    type Element = T;
+    type Expr<'k> = Expr<'k, T>;
 
     const LEN: Option<usize> = None;
 
-    fn expr<'k>(mut next: impl FnMut() -> Expr<'k, u32>) -> Expr<'k, u32> {
+    fn expr<'k>(mut next: impl FnMut() -> Expr<'k, T>) -> Expr<'k, T> {
         next()
     }
 
-    fn values(&self) -> &[u32] {
+    fn elements(&self) -> &[T] {
         std::slice::from_ref(self)
     }
 }
 
-impl<const N: usize> ParamField for [u32; N] {
-    type Expr<'k> = [Expr<'k, u32>; N];
+impl<T: ParamElement, const N: usize> ParamField for [T; N] {
+    type Element = T;
+    type Expr<'k> = [Expr<'k, T>; N];
 
     const LEN: Option<usize> = Some(N);
 
-    fn expr<'k>(mut next: impl FnMut() -> Expr<'k, u32>) -> [Expr<'k, u32>; N] {
+    fn expr<'k>(mut next: impl FnMut() -> Expr<'k, T>) -> [Expr<'k, T>; N] {
         std::array::from_fn(|_| next())
     }
 
-    fn values(&self) -> &[u32] {
+    fn elements(&self) -> &[T] {
         self
     }
 }
@@ -210,14 +239,22 @@ impl<'k> FieldBuilder<'k> {
     ///
     /// Panics if `name` is not an identifier, or if this is an array with no elements.
     pub fn field<F: ParamField>(&mut self, name: &str) -> F::Expr<'k> {
-        let mut params = self.builder.add_param_field(name, F::LEN);
-        F::expr(|| params.next().expect("field should have this length"))
+        let (ty, kind): (_, fn(usize) -> ExprKind) = if F::Element::IS_FLOAT {
+            (ParamType::Float, ExprKind::FloatParam)
+        } else {
+            (ParamType::Integer, ExprKind::Param)
+        };
+        let mut params = self.builder.add_param_field(name, ty, F::LEN);
+        F::expr(|| {
+            let param = params.next().expect("field should have this length");
+            self.builder.expr(kind(param))
+        })
     }
 }
 
 /// Define structs which contain parameters for kernels.
 ///
-/// The type of each field is `u32` or an array of them. The struct implements
+/// The type of each field is `u32`, `f32` or an array of them. The struct implements
 /// [`Params`](crate::args::Params), and kernels refer to its fields using
 /// [`Fields`](crate::Fields).
 ///
@@ -229,11 +266,12 @@ impl<'k> FieldBuilder<'k> {
 ///     struct CopyParams {
 ///         shape: [u32; 2],
 ///         stride: u32,
+///         scale: f32,
 ///     }
 /// }
 ///
-/// let params = CopyParams { shape: [2, 3], stride: 4 };
-/// assert_eq!(params.values(), [2, 3, 4]);
+/// let params = CopyParams { shape: [2, 3], stride: 4, scale: 0.5 };
+/// assert_eq!(params.values(), [2, 3, 4, 0.5f32.to_bits()]);
 /// ```
 #[macro_export]
 macro_rules! params {
@@ -268,7 +306,14 @@ macro_rules! params {
                 }
 
                 fn values(&self) -> Vec<u32> {
-                    [$($crate::args::ParamField::values(&self.$field)),*].concat()
+                    let mut values = Vec::new();
+                    $(
+                        let elements = $crate::args::ParamField::elements(&self.$field);
+                        values.extend(
+                            (elements.iter()).map(|x| $crate::args::ParamElement::to_bits(*x)),
+                        );
+                    )*
+                    values
                 }
             }
         };
@@ -370,6 +415,53 @@ struct SumParams {
         let result = kernel.run(Grid::Threads(&[3, 2]), &params.values(), &mut buffers);
         assert_eq!(result, Ok(()));
         assert_eq!(buffers[1], [3., 9., 15., 33., 39., 45.]);
+    }
+
+    #[test]
+    fn test_float_params() {
+        crate::params! {
+            struct RootParams {
+                len: u32,
+                scale: f32,
+                offsets: [f32; 2],
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct Root;
+
+        impl KernelTemplate for Root {
+            const NAME: &'static str = "root";
+            type Inputs = ();
+            type Params = RootParams;
+
+            fn record<'k>(&self, k: Builder<'k>, _: Slots<()>, p: Fields<'k, RootParams>) {
+                let output = k.output();
+                let [x] = k.thread_position(["x"]);
+                let offset = p.offsets[1] - p.offsets[0];
+                let root = ((x + p.len).to_f32() * p.scale + offset).sqrt();
+                output.store(x, root);
+            }
+        }
+
+        let kernel = Kernel::from_template(&Root);
+        let fields = "    uint len;\n    float scale;\n    float offsets[2];\n";
+        let args =
+            "(float(x + params.len) * params.scale + (params.offsets[1] - params.offsets[0]))";
+        for (source, function) in [(kernel.to_metal(), "sqrt"), (kernel.to_cuda(), "sqrtf")] {
+            assert!(source.contains(fields), "{source}");
+            assert!(source.contains(&format!("{function}{args}")), "{source}");
+        }
+
+        let params = RootParams {
+            len: 4,
+            scale: 0.5,
+            offsets: [1.0, 3.0],
+        };
+        let mut buffers = [vec![0.0; 3]];
+        let result = kernel.run(Grid::Threads(&[3]), &params.values(), &mut buffers);
+        assert_eq!(result, Ok(()));
+        assert_eq!(buffers[0], [4.0, 4.5, 5.0].map(f32::sqrt));
     }
 
     #[test]

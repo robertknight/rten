@@ -3,7 +3,9 @@
 //! Statements and expressions are almost the same in all languages. Each language has its own module
 //! for the code around them, such as the kernel's arguments.
 
-use crate::ir::{Array, CompareOp, ExprId, ExprKind, Function, ReduceOp, Source, Stmt};
+use crate::ir::{
+    Array, CompareOp, ExprId, ExprKind, Function, ParamField, ParamType, ReduceOp, Source, Stmt,
+};
 use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
@@ -12,7 +14,7 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 19] = [
+pub(crate) const RESERVED_NAMES: [&str; 21] = [
     "GROUP_SIZE",
     "blockDim",
     "blockIdx",
@@ -27,6 +29,8 @@ pub(crate) const RESERVED_NAMES: [&str; 19] = [
     "logf",
     "max",
     "params",
+    "sqrt",
+    "sqrtf",
     "subgroup_max",
     "subgroup_sum",
     "threadIdx",
@@ -47,9 +51,13 @@ fn params_struct(kernel: &Kernel) -> String {
         return String::new();
     }
     let fields: String = (kernel.param_fields.iter())
-        .map(|(name, len)| match len {
-            Some(len) => format!("    uint {name}[{len}];\n"),
-            None => format!("    uint {name};\n"),
+        .map(|ParamField { name, ty, len }| {
+            let ty = match ty {
+                ParamType::Float => "float",
+                ParamType::Integer => "uint",
+            };
+            let len = len.map_or(String::new(), |len| format!("[{len}]"));
+            format!("    {ty} {name}{len};\n")
         })
         .collect();
     format!("struct {} {{\n{fields}}};\n\n", kernel.params_name)
@@ -197,7 +205,9 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         },
         ExprKind::Constant(value) => format!("{value:?}f"),
         ExprKind::Integer(value) => format!("{value}u"),
-        ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
+        ExprKind::Param(param) | ExprKind::FloatParam(param) => {
+            format!("params.{}", kernel.params[*param])
+        }
         ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var) => {
             kernel.vars[var.0].clone()
         }
@@ -214,9 +224,12 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
                 (Function::Exp, Language::Cuda) => "expf",
                 (Function::Ln, Language::Metal) => "log",
                 (Function::Ln, Language::Cuda) => "logf",
+                (Function::Sqrt, Language::Metal) => "sqrt",
+                (Function::Sqrt, Language::Cuda) => "sqrtf",
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
+        ExprKind::ToFloat(x) => format!("float({})", write_expr(kernel, language, *x)),
         ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
             let operator = match op {
                 CompareOp::Equal => "==",
@@ -274,6 +287,8 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::Named(..)
         | ExprKind::GroupSize
         | ExprKind::Param(_)
+        | ExprKind::FloatParam(_)
+        | ExprKind::ToFloat(_)
         | ExprKind::Constant(_)
         | ExprKind::Integer(_)
         | ExprKind::Var(_)

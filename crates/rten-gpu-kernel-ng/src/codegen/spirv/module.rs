@@ -46,6 +46,8 @@ pub mod op {
     pub const MEMBER_DECORATE: u32 = 72;
     pub const COMPOSITE_EXTRACT: u32 = 81;
     pub const COPY_OBJECT: u32 = 83;
+    pub const CONVERT_U_TO_F: u32 = 112;
+    pub const BITCAST: u32 = 124;
     pub const I_ADD: u32 = 128;
     pub const F_ADD: u32 = 129;
     pub const F_SUB: u32 = 131;
@@ -78,6 +80,7 @@ pub mod op {
 pub mod glsl {
     pub const EXP: u32 = 27;
     pub const LOG: u32 = 28;
+    pub const SQRT: u32 = 31;
     pub const F_MAX: u32 = 40;
 }
 
