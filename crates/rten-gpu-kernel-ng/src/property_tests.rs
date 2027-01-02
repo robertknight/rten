@@ -131,6 +131,10 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
             _ => generator.indices.extend(k.thread_position(["x", "y"])),
         }
     }
+    for i in 0..generator.indices.len() {
+        let index = generator.indices[i];
+        generator.indices[i] = generator.maybe_split(index);
+    }
     if generator.ignores(Rule::Barriers) {
         generator.use_array_without_barrier();
     }
@@ -483,6 +487,7 @@ impl<'k> Generator<'k, '_> {
         };
         let body = |index| {
             let index = self.maybe_named(index);
+            let index = self.maybe_split(index);
             self.indices.push(index);
             self.varying_depth += 1;
             self.block(depth + 1);
@@ -573,6 +578,49 @@ impl<'k> Generator<'k, '_> {
             index = index + self.uniform();
         }
         index
+    }
+
+    /// Replace a position or loop variable with a sum of its parts in some kernels.
+    ///
+    /// Each part is multiplied by a stride. Several threads can have the same result, depending on
+    /// the strides and the size of each part.
+    fn maybe_split(&mut self, index: Expr<'k, u32>) -> Expr<'k, u32> {
+        if self.rng.u8(0..4) > 0 {
+            return index;
+        }
+        let [rem, quotient] = self.split(index);
+        let rest = self.maybe_named(quotient);
+        let mut parts = vec![rem];
+        match self.rng.u8(0..8) {
+            0..4 => parts.extend(self.split(rest)),
+            // Use the wrong divisor.
+            4 => parts.push(self.split(index)[1]),
+            _ => parts.push(rest),
+        }
+        self.rng.shuffle(&mut parts);
+        // Ignore a part in some kernels.
+        if self.rng.u8(0..8) == 0 {
+            parts.pop();
+        }
+        let mut stride = self.rng.u32(1..=2);
+        let mut sum = None;
+        for part in parts {
+            let part = self.maybe_named(part) * stride;
+            sum = Some(sum.map_or(part, |sum| sum + part));
+            stride *= self.rng.u32(1..=4);
+        }
+        sum.expect("should have at least one part")
+    }
+
+    /// Return the remainder and quotient of dividing a value.
+    fn split(&mut self, value: Expr<'k, u32>) -> [Expr<'k, u32>; 2] {
+        if self.rng.u8(0..4) == 0 {
+            let size = self.uniform();
+            [value % size, value / size]
+        } else {
+            let size = self.rng.u32(1..=3);
+            [value % size, value / size]
+        }
     }
 
     /// Give an integer a name in some kernels.

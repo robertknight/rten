@@ -2,13 +2,13 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Range, Rem, Sub};
+use std::ops::{Add, Div, Mul, Neg, Range, Rem, Sub};
 
 use crate::args::InputSlot;
 use crate::ir::{
-    Array, ArrayId, Buffer, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function, GridKind,
-    ParamType, ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars,
-    VarId,
+    Array, ArrayId, BinaryFunction, Buffer, BufferId, CompareOp, ElementType, ExprId, ExprKind,
+    Function, GridKind, ParamType, ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps,
+    Stmt, SubgroupVars, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -318,6 +318,15 @@ impl<'k> Builder<'k> {
     /// Panics if `name` is already used or is not an identifier.
     pub fn let_<V: LetValue<'k>>(self, name: &str, value: V) -> Expr<'k, V::Type> {
         value.declare(self, name, Private)
+    }
+
+    /// Declare a variable in the same way as [`let_`](Self::let_), but add a number to the name if it
+    /// is already used.
+    ///
+    /// Use this in functions which a kernel can call several times.
+    pub fn let_unique<V: LetValue<'k>>(self, name: &str, value: V) -> Expr<'k, V::Type> {
+        let name = self.kernel.borrow().unique_name(name);
+        self.let_(&name, value)
     }
 
     /// Declare a variable which can be modified.
@@ -798,6 +807,59 @@ impl<'k> Expr<'k, f32> {
         self.function(Function::Sqrt)
     }
 
+    /// Round up to an integer.
+    pub fn ceil(self) -> Expr<'k, f32> {
+        self.function(Function::Ceil)
+    }
+
+    /// Round down to an integer.
+    pub fn floor(self) -> Expr<'k, f32> {
+        self.function(Function::Floor)
+    }
+
+    /// Round to the nearest integer. Ties are rounded to an even one.
+    pub fn round(self) -> Expr<'k, f32> {
+        self.function(Function::Round)
+    }
+
+    /// Compute the hyperbolic tangent.
+    pub fn tanh(self) -> Expr<'k, f32> {
+        // Some GPUs return NaN for large inputs to the built-in function. The result is one long
+        // before this limit.
+        self.max(-20.0).min(20.0).function(Function::Tanh)
+    }
+
+    /// Return the smaller of two values. The result is not specified if either is NaN.
+    pub fn min(self, other: impl Value<'k, f32>) -> Expr<'k, f32> {
+        self.binary_function(BinaryFunction::Min, other)
+    }
+
+    /// Return the larger of two values. The result is not specified if either is NaN.
+    pub fn max(self, other: impl Value<'k, f32>) -> Expr<'k, f32> {
+        self.binary_function(BinaryFunction::Max, other)
+    }
+
+    /// Compute this to the power `exponent`. The result is not specified if this is negative.
+    pub fn pow(self, exponent: impl Value<'k, f32>) -> Expr<'k, f32> {
+        self.binary_function(BinaryFunction::Pow, exponent)
+    }
+
+    fn binary_function(
+        self,
+        function: BinaryFunction,
+        other: impl Value<'k, f32>,
+    ) -> Expr<'k, f32> {
+        let other = other.into_expr(self.builder, Private);
+        (self.builder).expr(ExprKind::BinaryFunction(function, self.id, other.id))
+    }
+
+    /// Compute `self * y + z`, which is only rounded once.
+    pub fn mul_add(self, y: impl Value<'k, f32>, z: impl Value<'k, f32>) -> Expr<'k, f32> {
+        let y = y.into_expr(self.builder, Private);
+        let z = z.into_expr(self.builder, Private);
+        (self.builder).expr(ExprKind::MulAdd(self.id, y.id, z.id))
+    }
+
     fn function(self, function: Function) -> Expr<'k, f32> {
         self.builder.expr(ExprKind::Function(function, self.id))
     }
@@ -823,7 +885,20 @@ impl<'k> Expr<'k, f32> {
     }
 }
 
+impl<'k> Neg for Expr<'k, f32> {
+    type Output = Expr<'k, f32>;
+
+    fn neg(self) -> Expr<'k, f32> {
+        self.function(Function::Neg)
+    }
+}
+
 impl<'k> Expr<'k, bool> {
+    /// Return true if this and another condition are both true.
+    pub fn and(self, other: Expr<'k, bool>) -> Expr<'k, bool> {
+        (self.builder).expr(ExprKind::And(self.id, other.id))
+    }
+
     /// Return `if_true` if this is true, or `if_false` otherwise.
     pub fn select(
         self,
@@ -912,7 +987,8 @@ impl<'k, T: Element> SharedArrayRef<'k, T> {
 
     /// Store an element.
     ///
-    /// Panics if the array was already used since the last barrier, or if `index` is not linear.
+    /// Panics if the array was already used since the last barrier, or if `index` doesn't have the
+    /// form described by [`Output::store`].
     pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
@@ -1088,6 +1164,10 @@ impl<'k, T: Element> Output<'k, T> {
     /// must be a sum of positions and loop variables multiplied by strides, and an optional
     /// offset. Strides and offsets are calculated from constants, parameters and the group size.
     /// [`Kernel::check_launch`] checks their values.
+    ///
+    /// The sum can also use parts of a position or loop variable, which are calculated by dividing it
+    /// and then optionally taking a remainder. These must determine the variable. For example `x % 4`,
+    /// `x / 4 % 3` and `x / 12` do.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
     pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {

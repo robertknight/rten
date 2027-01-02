@@ -10,11 +10,11 @@
 
 pub(crate) mod module;
 
-use module::{BuiltIn, Id, Module, StorageClass, Type, glsl, op};
+use module::{BuiltIn, Id, Module, StorageClass, Type, decoration, glsl, op};
 
 use crate::ir::{
-    Array, ArrayId, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function, GridKind,
-    ReduceOp, SharedId, Source, Stmt, VarId,
+    Array, ArrayId, BinaryFunction, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function,
+    GridKind, ReduceOp, SharedId, Source, Stmt, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -70,6 +70,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
         shared_arrays,
         group_size,
         vars: vec![None; kernel.vars.len()],
+        uses_mul_add: (kernel.exprs.iter()).any(|expr| matches!(expr, ExprKind::MulAdd(..))),
     };
     writer.write_positions();
     writer.write_block(&kernel.body);
@@ -100,6 +101,9 @@ struct Writer<'a> {
     /// The value of each constant variable, or a pointer for mutable variables and arrays. This is
     /// set when the variable is declared.
     vars: Vec<Option<Id>>,
+
+    /// Whether the kernel contains [`ExprKind::MulAdd`].
+    uses_mul_add: bool,
 }
 
 impl Writer<'_> {
@@ -458,14 +462,43 @@ impl Writer<'_> {
                 return (value, ty);
             }
             ExprKind::Function(function, x) => {
+                let (x, _) = self.write_expr(x);
                 let function = match function {
                     Function::Abs => glsl::F_ABS,
+                    Function::Ceil => glsl::CEIL,
                     Function::Exp => glsl::EXP,
+                    Function::Floor => glsl::FLOOR,
                     Function::Ln => glsl::LOG,
+                    Function::Neg => {
+                        let value = (self.module).instruction(op::F_NEGATE, Type::F32, &[x]);
+                        return (value, Type::F32);
+                    }
+                    Function::Round => glsl::ROUND_EVEN,
                     Function::Sqrt => glsl::SQRT,
+                    Function::Tanh => glsl::TANH,
                 };
-                let (x, _) = self.write_expr(x);
                 return (self.module.glsl(function, Type::F32, &[x]), Type::F32);
+            }
+            ExprKind::BinaryFunction(function, x, y) => {
+                let function = match function {
+                    BinaryFunction::Max => glsl::F_MAX,
+                    BinaryFunction::Min => glsl::F_MIN,
+                    BinaryFunction::Pow => glsl::POW,
+                };
+                let args = [x, y].map(|id| self.write_expr(id).0);
+                return (self.module.glsl(function, Type::F32, &args), Type::F32);
+            }
+            ExprKind::MulAdd(x, y, z) => {
+                let args = [x, y, z].map(|id| self.write_expr(id).0);
+                let result = self.module.glsl(glsl::FMA, Type::F32, &args);
+                self.module
+                    .decorate(result, decoration::NO_CONTRACTION, &[]);
+                return (result, Type::F32);
+            }
+            ExprKind::And(x, y) => {
+                let operands = [x, y].map(|id| self.write_expr(id).0);
+                let result = (self.module).instruction(op::LOGICAL_AND, Type::Bool, &operands);
+                return (result, Type::Bool);
             }
             ExprKind::Select {
                 condition,
@@ -500,7 +533,14 @@ impl Writer<'_> {
         };
         let [(x, ty), (y, _)] = [x, y].map(|id| self.write_expr(id));
         let op = op[usize::from(ty == Type::F32)];
-        (self.module.instruction(op, ty, &[x, y]), ty)
+        let result = self.module.instruction(op, ty, &[x, y]);
+        // Prevent multiplications and additions from being combined, as kernels which use `MulAdd`
+        // expect a specific rounding of each operation.
+        if self.uses_mul_add && matches!(op, op::F_ADD | op::F_SUB | op::F_MUL) {
+            self.module
+                .decorate(result, decoration::NO_CONTRACTION, &[]);
+        }
+        (result, ty)
     }
 }
 

@@ -113,6 +113,12 @@ pub(crate) enum ExprKind {
     /// Apply a function to a float.
     Function(Function, ExprId),
 
+    /// Apply a function to two floats.
+    BinaryFunction(BinaryFunction, ExprId, ExprId),
+
+    /// Return `x * y + z`, which is only rounded once.
+    MulAdd(ExprId, ExprId, ExprId),
+
     /// Convert an integer to the nearest float.
     ToFloat(ExprId),
 
@@ -125,6 +131,9 @@ pub(crate) enum ExprKind {
     /// Compare two floats, or test whether two `i32` values are equal. The result is false if one of
     /// them is NaN.
     CompareValues(CompareOp, ExprId, ExprId),
+
+    /// Return true if two conditions are both true.
+    And(ExprId, ExprId),
 
     /// Return the first float if a condition is true, or the second one otherwise.
     Select {
@@ -139,11 +148,26 @@ pub(crate) enum ExprKind {
 pub(crate) enum Function {
     /// The absolute value.
     Abs,
+    Ceil,
     Exp,
+    Floor,
 
     /// The natural logarithm.
     Ln,
+    Neg,
+
+    /// Round to the nearest integer. Ties are rounded to an even one.
+    Round,
     Sqrt,
+    Tanh,
+}
+
+/// A function of two floats.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum BinaryFunction {
+    Max,
+    Min,
+    Pow,
 }
 
 /// Type of a parameter.

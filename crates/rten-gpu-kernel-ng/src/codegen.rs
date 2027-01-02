@@ -4,8 +4,8 @@
 //! for the code around them, such as the kernel's arguments.
 
 use crate::ir::{
-    Array, CompareOp, ElementType, ExprId, ExprKind, Function, ParamField, ParamType, ReduceOp,
-    Source, Stmt,
+    Array, BinaryFunction, CompareOp, ElementType, ExprId, ExprKind, Function, ParamField,
+    ParamType, ReduceOp, Source, Stmt,
 };
 use crate::kernel::Kernel;
 
@@ -15,14 +15,20 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 27] = [
+pub(crate) const RESERVED_NAMES: [&str; 39] = [
     "GROUP_SIZE",
     "abs",
     "blockDim",
     "blockIdx",
+    "ceil",
+    "ceilf",
     "exp",
     "expf",
     "fabsf",
+    "floor",
+    "floorf",
+    "fma",
+    "fmaf",
     "fmaxf",
     "fminf",
     "grid_index",
@@ -34,15 +40,39 @@ pub(crate) const RESERVED_NAMES: [&str; 27] = [
     "max",
     "min",
     "params",
+    "pow",
+    "powf",
+    "rint",
+    "rintf",
     "sqrt",
     "sqrtf",
     "subgroup_max",
     "subgroup_min",
     "subgroup_product",
     "subgroup_sum",
+    "tanh",
+    "tanhf",
     "threadIdx",
     "thread_position",
     "warpSize",
+];
+
+/// Keywords of C++, and keywords and types that Metal and CUDA add. Names can't be one of these.
+#[rustfmt::skip]
+pub(crate) const KEYWORDS: [&str; 91] = [
+    "alignas", "alignof", "and", "asm", "auto", "bfloat", "bool",
+    "break", "case", "catch", "char", "class", "compl", "concept",
+    "const", "constant", "consteval", "constexpr", "constinit", "continue", "decltype",
+    "default", "delete", "device", "do", "double", "else", "enum",
+    "explicit", "export", "extern", "false", "float", "for", "fragment",
+    "friend", "goto", "half", "if", "inline", "int", "kernel",
+    "long", "metal", "mutable", "namespace", "new", "noexcept", "not",
+    "nullptr", "object", "operator", "or", "private", "protected", "ptrdiff_t",
+    "public", "register", "requires", "return", "short", "signed", "size_t",
+    "sizeof", "static", "struct", "switch", "template", "this", "thread",
+    "threadgroup", "throw", "true", "try", "typedef", "typeid", "typename",
+    "uchar", "uint", "uint3", "ulong", "union", "unsigned", "ushort",
+    "using", "vertex", "virtual", "void", "volatile", "while", "xor",
 ];
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -249,19 +279,39 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             write_binary(kernel, language, id, *x, "/", *y)
         }
         ExprKind::RemInteger(x, y) => write_binary(kernel, language, id, *x, "%", *y),
-        ExprKind::Function(function, x) => {
-            let function = match (function, language) {
-                (Function::Abs, Language::Metal) => "abs",
-                (Function::Abs, Language::Cuda) => "fabsf",
-                (Function::Exp, Language::Metal) => "exp",
-                (Function::Exp, Language::Cuda) => "expf",
-                (Function::Ln, Language::Metal) => "log",
-                (Function::Ln, Language::Cuda) => "logf",
-                (Function::Sqrt, Language::Metal) => "sqrt",
-                (Function::Sqrt, Language::Cuda) => "sqrtf",
-            };
-            format!("{function}({})", write_expr(kernel, language, *x))
+        ExprKind::Function(Function::Neg, x) => {
+            let operand = write_expr(kernel, language, *x);
+            // Don't write `--`, which is a different operator.
+            if precedence(&kernel.exprs[x.0]) < PRIMARY || operand.starts_with('-') {
+                format!("-({operand})")
+            } else {
+                format!("-{operand}")
+            }
         }
+        ExprKind::Function(function, x) => {
+            let names = match function {
+                Function::Abs => ["abs", "fabsf"],
+                Function::Ceil => ["ceil", "ceilf"],
+                Function::Exp => ["exp", "expf"],
+                Function::Floor => ["floor", "floorf"],
+                Function::Ln => ["log", "logf"],
+                Function::Neg => unreachable!("negation is not a function"),
+                Function::Round => ["rint", "rintf"],
+                Function::Sqrt => ["sqrt", "sqrtf"],
+                Function::Tanh => ["tanh", "tanhf"],
+            };
+            write_call(kernel, language, names, &[*x])
+        }
+        ExprKind::BinaryFunction(function, x, y) => {
+            let names = match function {
+                BinaryFunction::Max => ["max", "fmaxf"],
+                BinaryFunction::Min => ["min", "fminf"],
+                BinaryFunction::Pow => ["pow", "powf"],
+            };
+            write_call(kernel, language, names, &[*x, *y])
+        }
+        ExprKind::MulAdd(x, y, z) => write_call(kernel, language, ["fma", "fmaf"], &[*x, *y, *z]),
+        ExprKind::And(x, y) => write_binary(kernel, language, id, *x, "&&", *y),
         ExprKind::ClampIndex { value, size } => {
             let [value, size] = [value, size].map(|id| write_expr(kernel, language, *id));
             format!("min(uint({value}), {size} - 1u)")
@@ -288,6 +338,23 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
     }
 }
 
+/// Write a call of a function, given its names in Metal and CUDA.
+fn write_call(
+    kernel: &Kernel,
+    language: Language,
+    [metal, cuda]: [&str; 2],
+    args: &[ExprId],
+) -> String {
+    let function = match language {
+        Language::Metal => metal,
+        Language::Cuda => cuda,
+    };
+    let args: Vec<_> = (args.iter())
+        .map(|arg| write_expr(kernel, language, *arg))
+        .collect();
+    format!("{function}({})", args.join(", "))
+}
+
 /// Write an expression with two operands, using parentheses only where they are needed to preserve
 /// the order of operations.
 fn write_binary(
@@ -311,16 +378,20 @@ fn write_binary(
     format!("{x} {operator} {y}")
 }
 
+/// Precedence of expressions which never need parentheses as an operand.
+const PRIMARY: u32 = 5;
+
 /// Return the precedence of an expression. Higher values bind more tightly.
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Select { .. } => 0,
-        ExprKind::Compare(..) | ExprKind::CompareValues(..) => 1,
-        ExprKind::Add(..) | ExprKind::Sub(..) => 2,
+        ExprKind::And(..) => 1,
+        ExprKind::Compare(..) | ExprKind::CompareValues(..) => 2,
+        ExprKind::Add(..) | ExprKind::Sub(..) => 3,
         ExprKind::Mul(..)
         | ExprKind::Div(..)
         | ExprKind::DivInteger(..)
-        | ExprKind::RemInteger(..) => 3,
+        | ExprKind::RemInteger(..) => 4,
         ExprKind::Index(_)
         | ExprKind::Named(..)
         | ExprKind::GroupSize
@@ -333,7 +404,9 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::Constant(_)
         | ExprKind::Integer(_)
         | ExprKind::Var(..)
-        | ExprKind::Function(..) => 4,
+        | ExprKind::Function(..)
+        | ExprKind::BinaryFunction(..)
+        | ExprKind::MulAdd(..) => PRIMARY,
     }
 }
 
@@ -387,6 +460,42 @@ mod tests {
             .replace("sqrt(", "sqrtf(")
             .replace("exp(", "expf(")
             .replace("log(", "logf(");
+        for (source, expected) in [
+            (kernel.to_metal(), metal.to_string()),
+            (kernel.to_cuda(), cuda),
+        ] {
+            assert!(source.ends_with(&expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_functions() {
+        let kernel = Kernel::record("functions", |k| {
+            let input = k.named_input("input");
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", input.load(i));
+            let y = k.let_unique("x", -x * -(x + 1.0) - -(-x));
+            let z = k.let_unique("x", x.floor().max(y.ceil()).min(x.round()));
+            let w = k.let_("w", x.mul_add(y, -1.0).pow(z.tanh()));
+            let is_valid = x.less_than(y).and(z.equals(w));
+            output.store(i, is_valid.select(w, 0.0));
+        });
+        let metal = "
+    const float x = input[i];
+    const float x2 = -x * -(x + 1.0f) - -(-x);
+    const float x3 = min(max(floor(x), ceil(x2)), rint(x));
+    const float w = pow(fma(x, x2, -1.0f), tanh(min(max(x3, -20.0f), 20.0f)));
+    output[i] = x < x2 && x3 == w ? w : 0.0f;
+}
+";
+        let cuda = (metal.replace("min(", "fminf(").replace("max(", "fmaxf("))
+            .replace("floor(", "floorf(")
+            .replace("ceil(", "ceilf(")
+            .replace("rint(", "rintf(")
+            .replace("pow(", "powf(")
+            .replace("fma(", "fmaf(")
+            .replace("tanh(", "tanhf(");
         for (source, expected) in [
             (kernel.to_metal(), metal.to_string()),
             (kernel.to_cuda(), cuda),

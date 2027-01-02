@@ -560,6 +560,12 @@ impl Thread<'_> {
                         glsl::S_MIN => integer(0).min(integer(1)).into(),
                         glsl::S_MAX => integer(0).max(integer(1)).into(),
                         glsl::F_ABS => arg(0).abs().into(),
+                        glsl::CEIL => arg(0).ceil().into(),
+                        glsl::FLOOR => arg(0).floor().into(),
+                        glsl::ROUND_EVEN => arg(0).round_ties_even().into(),
+                        glsl::TANH => arg(0).tanh().into(),
+                        glsl::POW => arg(0).powf(arg(1)).into(),
+                        glsl::FMA => arg(0).mul_add(arg(1), arg(2)).into(),
                         glsl::EXP => arg(0).exp().into(),
                         glsl::LOG => arg(0).ln().into(),
                         glsl::SQRT => arg(0).sqrt().into(),
@@ -572,6 +578,9 @@ impl Thread<'_> {
                 // Values don't have types, so there is nothing to do for `BITCAST`.
                 (op::COPY_OBJECT | op::BITCAST, [_, result, value]) => {
                     (*result, self.value(*value))
+                }
+                (op::F_NEGATE, [_, result, value]) => {
+                    (*result, (-self.value(*value).float()).into())
                 }
                 (op::CONVERT_U_TO_F, [_, result, value]) => {
                     (*result, (self.value(*value).scalar() as f32).into())
@@ -749,6 +758,8 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
         op::I_MUL => integer(u32::wrapping_mul),
         op::U_DIV => divide(u32::checked_div)?,
         op::U_MOD => divide(u32::checked_rem)?,
+        // Conditions are zero or one.
+        op::LOGICAL_AND => integer(|x, y| x & y),
         op::F_ADD => float(|x, y| x + y),
         op::F_SUB => float(|x, y| x - y),
         op::F_MUL => float(|x, y| x * y),
@@ -769,7 +780,7 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
 mod tests {
     use super::Accesses;
     use crate::ir::{BufferId, ExprId, Stmt};
-    use crate::{Builder, ElementType, Grid, Kernel, SubgroupNames, group_max, group_min};
+    use crate::{Builder, ElementType, Expr, Grid, Kernel, SubgroupNames, group_max, group_min};
 
     /// Two groups with two subgroups of two threads.
     const GROUPS: Grid = Grid::Groups {
@@ -925,6 +936,48 @@ mod tests {
         assert_eq!(equal, [0., 1., 0., 0., 0., 0., 0., 1.]);
         assert_eq!(greater, [0., 0., 1., 0., 0., 0., 0., 0.]);
         assert_eq!(less, [1., 0., 0., 0., 0., 0., 1., 0.]);
+    }
+
+    #[test]
+    fn test_functions() {
+        let data: Vec<f32> = vec![0.5, 1.5, -2.5, 3.0];
+        // The exact product needs more bits than a float has.
+        let factor = 1.0 + f32::EPSILON;
+        type Function = fn(Expr<f32>) -> Expr<f32>;
+        let cases: [(Function, [f32; 4]); 9] = [
+            (|x| x.ceil(), [1., 2., -2., 3.]),
+            (|x| x.floor(), [0., 1., -3., 3.]),
+            (|x| x.round(), [0., 2., -2., 3.]),
+            (|x| -x, [-0.5, -1.5, 2.5, -3.]),
+            (|x| x.min(1.0), [0.5, 1., -2.5, 1.]),
+            (|x| x.max(1.0), [1., 1.5, 1., 3.]),
+            (|x| x.abs().pow(2.0), [0.25, 2.25, 6.25, 9.]),
+            (|x| (x * 1e9).tanh(), [1., 1., -1., 1.]),
+            (
+                |x| x.greater_than(0.0).and(x.less_than(2.0)).select(1.0, 0.0),
+                [1., 1., 0., 0.],
+            ),
+        ];
+        for (i, (function, expected)) in cases.into_iter().enumerate() {
+            let mut buffers = [data.clone(), vec![0.; 4]];
+            let kernel = Kernel::record("function", |k| {
+                let [i] = k.thread_position(["i"]);
+                let x = k.let_("x", k.named_input("input").load(i));
+                k.output().store(i, function(x));
+            });
+            let result = kernel.run(Grid::Threads(&[4]), &[], &mut buffers);
+            assert_eq!(result, Ok(()));
+            assert_eq!(buffers[1], expected, "case {i}");
+        }
+
+        let mut buffers = [vec![factor], vec![0.]];
+        let result = run(Grid::Threads(&[1]), &mut buffers, |k| {
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", k.named_input("input").load(i));
+            k.output().store(i, x.mul_add(x, -(x * x)));
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(buffers[1], [f32::EPSILON * f32::EPSILON]);
     }
 
     #[test]

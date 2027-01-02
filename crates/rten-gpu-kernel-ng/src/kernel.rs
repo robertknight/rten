@@ -153,7 +153,9 @@ impl Kernel {
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
             body: Vec::new(),
-            names: codegen::RESERVED_NAMES.map(str::to_string).to_vec(),
+            names: (codegen::RESERVED_NAMES.iter().chain(&codegen::KEYWORDS))
+                .map(|name| name.to_string())
+                .collect(),
             scope: Vec::new(),
             depth: 0,
             varying_depth: 0,
@@ -639,6 +641,9 @@ impl Kernel {
             | ExprKind::Div(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
+            | ExprKind::BinaryFunction(..)
+            | ExprKind::MulAdd(..)
+            | ExprKind::And(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -655,11 +660,15 @@ impl Kernel {
     ///
     /// The index must not overflow in any thread.
     fn has_distinct_indices(&self, index: ExprId, scope: Scope, launch: &Launch) -> bool {
-        let Some(vars) = self.find_determined_vars(index, scope, launch) else {
+        let Some(terms) = self.find_determined_terms(index, scope, launch) else {
             return false;
         };
-        // If a variable has only one value, threads with other values don't store.
-        let is_distinguished = |var: &VarId| launch.index_counts[var.0] == 1 || vars.contains(var);
+        let is_distinguished = |var: &VarId| {
+            // If a variable has only one value, threads with other values don't store.
+            launch.index_counts[var.0] == 1
+                || terms.contains(&Term::Var(*var))
+                || self.is_determined_by_digits(*var, &terms, launch)
+        };
 
         // The index must distinguish the threads in a group, even if the kernel doesn't declare
         // their positions. It can use the local position, both the subgroup and lane, or the
@@ -675,37 +684,88 @@ impl Kernel {
         is_group_distinguished && is_grid_distinguished
     }
 
-    /// Return the positions and loop variables whose values can be calculated from the value of a
-    /// linear expression.
+    /// Return true if the value of a position or loop variable can be calculated from the values of
+    /// [`Term::Digit`]s in `terms`.
+    fn is_determined_by_digits(&self, var: VarId, terms: &[Term], launch: &Launch) -> bool {
+        let mut digits: Vec<Digit> = (terms.iter())
+            .filter_map(|term| match term {
+                Term::Digit(expr) => Some(self.digit(*expr, launch)),
+                _ => None,
+            })
+            .filter(|digit| digit.var == var)
+            .collect();
+        digits.sort_by_key(|digit| (digit.divisor, digit.size));
+
+        // The digits so far determine `var % range`. The next one extends this if it starts where
+        // they end.
+        let mut range = 1;
+        for digit in digits {
+            if digit.divisor == range {
+                range = range.saturating_mul(digit.size);
+            }
+        }
+        range >= u64::from(launch.index_counts[var.0])
+    }
+
+    /// Return the part of a position or loop variable that an expression contains, which must be a
+    /// [`Term::Digit`].
+    fn digit(&self, id: ExprId, launch: &Launch) -> Digit {
+        let uniform = |id| {
+            let value = self.max_value(id, launch);
+            u64::from(value.expect("divisor overflows"))
+        };
+        match self.exprs[id.0] {
+            ExprKind::Index(var) => Digit {
+                var,
+                divisor: 1,
+                size: u64::MAX,
+            },
+            ExprKind::Named(_, x) => self.digit(x, launch),
+            ExprKind::DivInteger(x, divisor) => {
+                let digit = self.digit(x, launch);
+                Digit {
+                    divisor: digit.divisor.saturating_mul(uniform(divisor)),
+                    ..digit
+                }
+            }
+            ExprKind::RemInteger(x, size) => Digit {
+                size: uniform(size),
+                ..self.digit(x, launch)
+            },
+            _ => unreachable!("expression is not part of a variable"),
+        }
+    }
+
+    /// Return the [terms](Self::find_terms) whose values can be calculated from the value of a linear
+    /// expression.
     ///
-    /// Other variables don't affect the value. Returns `None` if different values of the variables
-    /// may have the same result.
-    fn find_determined_vars(
+    /// Other terms don't affect the value. Returns `None` if different values of the terms may have
+    /// the same result.
+    fn find_determined_terms(
         &self,
         id: ExprId,
         scope: Scope,
         launch: &Launch,
-    ) -> Option<Vec<VarId>> {
+    ) -> Option<Vec<Term>> {
         let mut terms = Vec::new();
         self.find_terms(id, launch, &mut terms);
 
         let offset = self.eval_terms(id, launch, &|_| 0);
-        let mut vars = Vec::new();
+        let mut determined = Vec::new();
+
+        // The group's position is the same in all threads that can use a shared array.
+        let is_constant = |var| scope == Scope::Group && self.grid_position.contains(&var);
 
         // Stride and largest value of each term.
         let mut dims = Vec::new();
         for term in terms {
             let max = match term {
-                Term::Var(var) => {
-                    // The group's position is the same in all threads that can use a shared array.
-                    if scope == Scope::Group && self.grid_position.contains(&var) {
-                        continue;
-                    }
-                    launch.index_counts[var.0] - 1
-                }
-                Term::Bounded(expr) => {
+                Term::Var(var) if is_constant(var) => continue,
+                Term::Digit(expr) if is_constant(self.digit(expr, launch).var) => continue,
+                Term::Var(var) => launch.index_counts[var.0] - 1,
+                Term::Bounded(expr) | Term::Digit(expr) => {
                     let max = self.max_value(expr, launch);
-                    max.expect("bounded expression overflows")
+                    max.expect("part of expression overflows")
                 }
             };
             if max > 0 {
@@ -717,8 +777,10 @@ impl Kernel {
                 dims.push((stride, max));
             }
             match term {
-                Term::Var(var) => vars.push(var),
-                Term::Bounded(expr) => vars.extend(self.find_determined_vars(expr, scope, launch)?),
+                Term::Var(_) | Term::Digit(_) => determined.push(term),
+                Term::Bounded(expr) => {
+                    determined.extend(self.find_determined_terms(expr, scope, launch)?);
+                }
             }
         }
         dims.sort();
@@ -731,7 +793,7 @@ impl Kernel {
             max_distance += stride * max;
             is_distinct
         });
-        are_distinct.then_some(vars)
+        are_distinct.then_some(determined)
     }
 
     /// Find the values that an integer expression is calculated from, treating operands which are
@@ -747,6 +809,9 @@ impl Kernel {
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
                 self.find_operand_terms(x, launch, terms);
                 self.find_operand_terms(y, launch, terms);
+            }
+            _ if self.is_varying_quotient(id) && !terms.contains(&Term::Digit(id)) => {
+                terms.push(Term::Digit(id));
             }
             _ => {}
         }
@@ -764,6 +829,9 @@ impl Kernel {
     ///
     /// Panics if it overflows.
     fn eval_terms(&self, id: ExprId, launch: &Launch, values: &dyn Fn(Term) -> u32) -> u32 {
+        if self.is_varying_quotient(id) {
+            return values(Term::Digit(id));
+        }
         let value = self.eval(id, launch, &|var| values(Term::Var(var)), &|operand| {
             Some(if launch.is_bounded(operand) {
                 values(Term::Bounded(operand))
@@ -774,8 +842,26 @@ impl Kernel {
         value.expect("expression overflows")
     }
 
-    /// Return true if an integer expression is a sum of positions and loop variables multiplied by
-    /// strides, and an offset.
+    /// Return true if an expression is a quotient or remainder which can be different in each thread.
+    fn is_varying_quotient(&self, id: ExprId) -> bool {
+        let expr = &self.exprs[id.0];
+        matches!(expr, ExprKind::DivInteger(..) | ExprKind::RemInteger(..)) && !self.is_uniform(id)
+    }
+
+    /// Return true if an integer expression is a position or loop variable, or the result of
+    /// dividing one.
+    fn is_divided_var(&self, id: ExprId) -> bool {
+        match self.exprs[id.0] {
+            ExprKind::Index(_) => true,
+            ExprKind::Named(_, x) | ExprKind::DivInteger(x, _) => self.is_divided_var(x),
+            _ => false,
+        }
+    }
+
+    /// Return true if an integer expression is a sum of terms multiplied by strides, and an offset.
+    ///
+    /// Each term is a position or loop variable, or part of one. Parts have the form
+    /// `var / divisor % size`.
     pub(crate) fn is_linear(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
             ExprKind::Index(_)
@@ -788,13 +874,18 @@ impl Kernel {
                 (self.is_uniform(x) && self.is_linear(y))
                     || (self.is_linear(x) && self.is_uniform(y))
             }
-            ExprKind::DivInteger(..) | ExprKind::RemInteger(..) => self.is_uniform(id),
+            ExprKind::DivInteger(x, _) | ExprKind::RemInteger(x, _) => {
+                self.is_uniform(id) || self.is_divided_var(x)
+            }
             ExprKind::Constant(_)
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
+            | ExprKind::BinaryFunction(..)
+            | ExprKind::MulAdd(..)
+            | ExprKind::And(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -817,6 +908,9 @@ impl Kernel {
             | ExprKind::Div(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
+            | ExprKind::BinaryFunction(..)
+            | ExprKind::MulAdd(..)
+            | ExprKind::And(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -857,6 +951,9 @@ impl Kernel {
             | ExprKind::Div(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
+            | ExprKind::BinaryFunction(..)
+            | ExprKind::MulAdd(..)
+            | ExprKind::And(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -1051,11 +1148,23 @@ impl Kernel {
     /// Panic if a name is already used or is not an identifier.
     fn check_unused(&self, name: &str) {
         check_identifier(name);
-        let mut locals = self.scope.iter().map(|var| &self.vars[var.0]);
         assert!(
-            self.names.iter().all(|other| other != name) && locals.all(|other| other != name),
-            "name \"{name}\" is already used"
+            !self.is_used(name),
+            "name \"{name}\" is already used or reserved"
         );
+    }
+
+    fn is_used(&self, name: &str) -> bool {
+        let mut locals = self.scope.iter().map(|var| &self.vars[var.0]);
+        self.names.iter().any(|other| other == name) || locals.any(|other| other == name)
+    }
+
+    /// Return a name which is not used, by adding a number to `name` if needed.
+    pub(crate) fn unique_name(&self, name: &str) -> String {
+        let numbered = (2..).map(|i| format!("{name}{i}"));
+        (std::iter::once(name.to_string()).chain(numbered))
+            .find(|name| !self.is_used(name))
+            .expect("should find an unused name")
     }
 
     /// Panic if a variable was declared in a block which has ended.
@@ -1090,7 +1199,9 @@ impl Kernel {
             | ExprKind::DivInteger(x, y)
             | ExprKind::RemInteger(x, y)
             | ExprKind::Compare(_, x, y)
-            | ExprKind::CompareValues(_, x, y) => {
+            | ExprKind::CompareValues(_, x, y)
+            | ExprKind::BinaryFunction(_, x, y)
+            | ExprKind::And(x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
@@ -1101,12 +1212,13 @@ impl Kernel {
             ExprKind::Function(_, x) | ExprKind::ToFloat(x) | ExprKind::ToSigned(x) => {
                 self.check_expr_scope(x)
             }
-            ExprKind::Select {
-                condition,
-                if_true,
-                if_false,
+            ExprKind::MulAdd(x, y, z)
+            | ExprKind::Select {
+                condition: x,
+                if_true: y,
+                if_false: z,
             } => {
-                for id in [condition, if_true, if_false] {
+                for id in [x, y, z] {
                     self.check_expr_scope(id);
                 }
             }
@@ -1162,6 +1274,21 @@ enum Term {
 
     /// An expression which is limited by a condition.
     Bounded(ExprId),
+
+    /// Part of a position or loop variable. See [`Digit`].
+    Digit(ExprId),
+}
+
+/// Part of the value of a position or loop variable, which is `var / divisor % size`.
+///
+/// Together, several of these can determine the variable. For example `x % 4`, `x / 4 % 3` and
+/// `x / 12` are like the digits of a number.
+struct Digit {
+    var: VarId,
+    divisor: u64,
+
+    /// Number of different values, or `u64::MAX` if there is no limit.
+    size: u64,
 }
 
 /// Panic if a shared array can't be used because there is no barrier.
@@ -2257,12 +2384,49 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "index for storing to \"output\" is not linear")]
-    fn test_store_remainder() {
-        Kernel::record("store_remainder", |k| {
+    fn test_store_divided_remainder() {
+        Kernel::record("store_divided_remainder", |k| {
             let output = k.output();
             let [x] = k.thread_position(["x"]);
-            output.store(x % 4, 1.0);
+            output.store(x % 4 / 2, 1.0);
         });
+    }
+
+    #[test]
+    fn test_store_parts_of_position() {
+        // Store to a 3D tensor with gaps, using threads with one dimension.
+        let kernel = Kernel::record("store_parts", |k| {
+            let output = k.output();
+            let [width, height, divisor] = ["width", "height", "divisor"].map(|name| k.param(name));
+            let strides = ["x_stride", "y_stride", "z_stride"].map(|name| k.param(name));
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", i % width);
+            let row = k.let_("row", i / divisor);
+            let y = k.let_("y", row % height);
+            let z = k.let_("z", row / height);
+            output.store(x * strides[0] + y * strides[1] + z * strides[2], 1.0);
+        });
+        let check = |n: u32, params: [u32; 6]| {
+            kernel
+                .check_launch(Grid::Threads(&[n]), &params, &[10_000])
+                .is_ok()
+        };
+        assert!(check(24, [3, 4, 3, 1, 5, 20]));
+        // The order of the strides doesn't matter.
+        assert!(check(24, [3, 4, 3, 8, 2, 1]));
+        // Different values of `x` and `y`, or `y` and `z`, have the same index.
+        assert!(!check(24, [3, 4, 3, 1, 2, 20]));
+        assert!(!check(24, [3, 4, 3, 1, 5, 15]));
+        // `z` is not used, which is only safe if it is always zero.
+        assert!(!check(24, [3, 4, 3, 1, 5, 0]));
+        assert!(check(12, [3, 4, 3, 1, 5, 0]));
+        // The parts don't determine `i`, as the remainder is smaller than the divisor.
+        assert!(!check(24, [2, 4, 3, 1, 5, 20]));
+        // They overlap, which is safe but not supported.
+        assert!(!check(24, [4, 4, 3, 1, 5, 20]));
+        // Dimensions with one element can have any stride.
+        assert!(check(8, [1, 4, 1, 0, 3, 12]));
+        assert!(check(6, [3, 1, 3, 1, 0, 3]));
     }
 
     #[test]
@@ -2472,6 +2636,15 @@ mod tests {
         Kernel::record("duplicate", |k| {
             k.named_input("x");
             k.thread_position(["x"]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "name \"half\" is already used or reserved")]
+    fn test_keyword() {
+        Kernel::record("keyword", |k| {
+            // This is a type in Metal.
+            k.named_input("half");
         });
     }
 

@@ -48,6 +48,7 @@ pub mod op {
     pub const COPY_OBJECT: u32 = 83;
     pub const CONVERT_U_TO_F: u32 = 112;
     pub const BITCAST: u32 = 124;
+    pub const F_NEGATE: u32 = 127;
     pub const I_ADD: u32 = 128;
     pub const F_ADD: u32 = 129;
     pub const I_SUB: u32 = 130;
@@ -57,6 +58,7 @@ pub mod op {
     pub const U_DIV: u32 = 134;
     pub const F_DIV: u32 = 136;
     pub const U_MOD: u32 = 137;
+    pub const LOGICAL_AND: u32 = 167;
     pub const SELECT: u32 = 169;
     pub const I_EQUAL: u32 = 170;
     pub const U_GREATER_THAN: u32 = 172;
@@ -83,7 +85,12 @@ pub mod op {
 
 /// Functions from the GLSL.std.450 instruction set.
 pub mod glsl {
+    pub const ROUND_EVEN: u32 = 2;
     pub const F_ABS: u32 = 4;
+    pub const FLOOR: u32 = 8;
+    pub const CEIL: u32 = 9;
+    pub const TANH: u32 = 21;
+    pub const POW: u32 = 26;
     pub const EXP: u32 = 27;
     pub const LOG: u32 = 28;
     pub const SQRT: u32 = 31;
@@ -92,6 +99,7 @@ pub mod glsl {
     pub const S_MIN: u32 = 39;
     pub const F_MAX: u32 = 40;
     pub const S_MAX: u32 = 42;
+    pub const FMA: u32 = 50;
 }
 
 mod capability {
@@ -116,6 +124,7 @@ pub mod decoration {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
+    pub const NO_CONTRACTION: u32 = 42;
 }
 
 const ADDRESSING_LOGICAL: u32 = 0;
