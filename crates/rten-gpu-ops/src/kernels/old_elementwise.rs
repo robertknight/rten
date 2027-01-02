@@ -103,7 +103,7 @@ pub(super) fn apply_unary<'r>(op: UnaryOp<Uniform<'r, f32>>, x: Floats<'r>) -> F
     }
 }
 
-pub(super) fn sigmoid(x: Floats) -> Floats {
+fn sigmoid(x: Floats) -> Floats {
     1.0 / (1.0 + (-x).exp())
 }
 

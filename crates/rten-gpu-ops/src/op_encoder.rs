@@ -1,8 +1,6 @@
 use rten_gpu::{
-    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, InputTensors, KernelCall,
-    Tensor,
+    BufferPool, DataType, Device, Element, Encoder, GpuError, Grid, KernelCall, Tensor,
 };
-use rten_gpu_kernel::KernelTemplate;
 
 use crate::algorithms::matmul::MatMulOptions;
 use crate::fusion::pending::{Computation, PendingOp};
@@ -76,18 +74,6 @@ impl<'a> OpEncoder<'a> {
     }
 
     /// Record a kernel, after pending operations that it depends on. See [`Encoder::dispatch`].
-    pub(crate) fn dispatch<'t, K: KernelTemplate>(
-        &mut self,
-        op: &'t K,
-        inputs: InputTensors<'t, K>,
-        output: &Tensor,
-        params: &'t K::Params,
-        grid: Grid,
-    ) -> Result<(), GpuError> {
-        self.dispatch_call(&KernelCall::new(op, inputs, params), output, grid)
-    }
-
-    /// Implements [`dispatch`](Self::dispatch), without depending on the type of the kernel.
     pub(crate) fn dispatch_call(
         &mut self,
         call: &KernelCall,

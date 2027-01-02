@@ -1,6 +1,6 @@
 //! Sorting.
 
-use rten_gpu::{DataType, GpuError, Grid, Tensor};
+use rten_gpu::{DataType, GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::sort::{Sort, SortInputs, SortParams, SortStep};
 use crate::op_encoder::OpEncoder;
@@ -44,7 +44,11 @@ impl OpEncoder<'_> {
                 a: &a,
                 indices: (step != SortStep::First).then_some(&indices),
             };
-            self.dispatch(&op, inputs, &next_indices, &params, grid)?;
+            self.dispatch_call(
+                &KernelCall::from_ng(&op, inputs, &params),
+                &next_indices,
+                grid,
+            )?;
             std::mem::swap(&mut indices, &mut next_indices);
             Ok(())
         };

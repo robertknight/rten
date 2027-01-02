@@ -1,6 +1,6 @@
 //! Recurrent neural networks.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::recurrent::{
     GRU_GATES, GruInputs, GruStep, LSTM_GATES, LstmInputs, LstmStep, RecurrentParams,
@@ -16,11 +16,34 @@ impl Direction {
             Direction::Bidirectional => 2,
         }
     }
+
+    /// Return the position in the sequence that each direction processes in a given step. The
+    /// second one is not used if there is only one direction.
+    fn times(self, step: u32, seq_len: u32) -> [u32; 2] {
+        let reversed = seq_len - 1 - step;
+        match self {
+            Direction::Forward => [step, step],
+            Direction::Reverse => [reversed, reversed],
+            Direction::Bidirectional => [step, reversed],
+        }
+    }
+}
+
+impl Recurrent {
+    /// Return the parameters for a given step.
+    fn step_params(&self, step: u32) -> RecurrentParams {
+        RecurrentParams {
+            times: self.direction.times(step, self.params.seq_len),
+            ..self.params
+        }
+    }
 }
 
 /// Values used by each step of a recurrent operation.
 struct Recurrent {
+    /// Parameters for the first step.
     params: RecurrentParams,
+    direction: Direction,
     grid: Grid,
 
     /// Products of the inputs and weights, for all steps. These are followed by the biases.
@@ -82,13 +105,9 @@ impl OpEncoder<'_> {
                 seq_len: to_u32(seq_len)?,
                 batch: to_u32(batch)?,
                 hidden_size: to_u32(hidden_size)?,
-                step: 0,
-                reverse_dirs: match direction {
-                    Direction::Forward => 0b0,
-                    Direction::Reverse => 0b1,
-                    Direction::Bidirectional => 0b10,
-                },
+                times: direction.times(0, to_u32(seq_len)?),
             },
+            direction,
             grid: Grid::Elements([hidden_size, batch, n_dirs]),
             from_input,
             recurrent_weights: self.contiguous(&recurrent_weights.permute(&[0, 2, 1])?)?,
@@ -138,18 +157,22 @@ impl OpEncoder<'_> {
         let op = GruStep {
             has_bias: inputs.bias.is_some(),
         };
-        let mut state = run.initial_hidden;
+        let mut state = run.initial_hidden.clone();
         for step in 0..run.params.seq_len {
             self.matmul_into(&state, &run.recurrent_weights, &run.from_state, 1., None)?;
             let next_state = run.states.slice(0, step as usize, step as usize + 1)?;
             let next_state = next_state.squeeze(0)?;
-            let params = RecurrentParams { step, ..run.params };
+            let params = run.step_params(step);
             let op_inputs = GruInputs {
                 from_input: &run.from_input,
                 from_state: &run.from_state,
                 state: &state,
             };
-            self.dispatch(&op, op_inputs, &next_state, &params, run.grid)?;
+            self.dispatch_call(
+                &KernelCall::from_ng(&op, op_inputs, &params),
+                &next_state,
+                run.grid,
+            )?;
             state = next_state;
         }
         Ok([self.order_states(run.states, inputs.direction)?, state])
@@ -184,14 +207,18 @@ impl OpEncoder<'_> {
         let mut state = run.initial_hidden.clone();
         for step in 0..run.params.seq_len {
             self.matmul_into(&state, &run.recurrent_weights, &run.from_state, 1., None)?;
-            let params = RecurrentParams { step, ..run.params };
+            let params = run.step_params(step);
 
             let op_inputs = LstmInputs {
                 from_input: &run.from_input,
                 from_state: &run.from_state,
                 cell: &cell,
             };
-            self.dispatch(&cell_op, op_inputs, &next_cells[0], &params, run.grid)?;
+            self.dispatch_call(
+                &KernelCall::from_ng(&cell_op, op_inputs, &params),
+                &next_cells[0],
+                run.grid,
+            )?;
             cell = next_cells[0].clone();
             next_cells.swap(0, 1);
 
@@ -202,7 +229,11 @@ impl OpEncoder<'_> {
                 from_state: &run.from_state,
                 cell: &cell,
             };
-            self.dispatch(&hidden_op, op_inputs, &next_state, &params, run.grid)?;
+            self.dispatch_call(
+                &KernelCall::from_ng(&hidden_op, op_inputs, &params),
+                &next_state,
+                run.grid,
+            )?;
             state = next_state;
         }
         let states = self.order_states(run.states, inputs.direction)?;

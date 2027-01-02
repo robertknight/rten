@@ -1,12 +1,6 @@
-//! Recurrent neural networks.
+//! Recurrent neural networks, using kernels which are written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel::args::InputSlot;
-use rten_gpu_kernel::grid::{Coord, Grid, IndexedInput};
-use rten_gpu_kernel::{
-    Fields, KernelBuilder, KernelTemplate, Recorder, Size, Slots, Stored, Varying, inputs, params,
-};
-
-use super::old_elementwise::sigmoid;
+use rten_gpu_kernel_ng::{Builder, Expr, Fields, Input, KernelTemplate, Slots, inputs, params};
 
 inputs! {
     /// Inputs of [`GruStep`].
@@ -31,11 +25,8 @@ params! {
         pub batch: u32,
         pub hidden_size: u32,
 
-        /// Number of steps before this one.
-        pub step: u32,
-
-        /// Bit `i` is set if direction `i` processes the sequence in reverse.
-        pub reverse_dirs: u32,
+        /// Position in the sequence that each direction processes in this step.
+        pub times: [u32; 2],
     }
 }
 
@@ -46,118 +37,101 @@ pub(crate) const GRU_GATES: u32 = 3;
 pub(crate) const LSTM_GATES: u32 = 4;
 
 /// Products of the inputs and state with the weights, for each gate.
-struct Gates<'r> {
-    r: &'r Recorder,
-    p: Fields<RecurrentParams>,
-    from_input: IndexedInput<'r, f32, 2>,
-    from_state: IndexedInput<'r, f32, 1>,
-    has_bias: bool,
+///
+/// Each row contains the values for all gates.
+struct Gates<'k> {
+    k: Builder<'k>,
+    from_input: Input<'k>,
+    from_state: Input<'k>,
 
-    item: Coord,
-    direction: Coord,
+    /// Positions of the current unit's value for the first gate in `from_input` and `from_state`.
+    input_start: Expr<'k, u32>,
+    state_start: Expr<'k, u32>,
+
+    /// Positions of the biases to add to each of these, which are also in `from_input`.
+    bias_starts: Option<[Expr<'k, u32>; 2]>,
+    hidden_size: Expr<'k, u32>,
 }
 
-impl<'r> Gates<'r> {
-    /// Declare the inputs of a kernel whose grid has dimensions for the hidden units, batch and
-    /// directions.
-    ///
-    /// Each row of these inputs contains the values for all gates.
+impl<'k> Gates<'k> {
     fn new(
-        r: &'r Recorder,
-        [from_input, from_state]: [InputSlot; 2],
-        p: Fields<RecurrentParams>,
-        grid: Grid<'r, 3>,
+        k: Builder<'k>,
+        [from_input, from_state]: [Input<'k>; 2],
+        p: Fields<'k, RecurrentParams>,
+        [unit, item, direction]: [Expr<'k, u32>; 3],
         n_gates: u32,
         has_bias: bool,
-    ) -> Gates<'r> {
-        let [size, batch, seq_len] = [p.hidden_size, p.batch, p.seq_len];
-        let [unit, item, direction] = grid.coords();
+    ) -> Gates<'k> {
+        let row_len = p.hidden_size * n_gates;
+        let times = p.times.map(|time| time.to_i32());
+        let time = direction.equals(0).select::<i32>(times[0], times[1]);
+        let time = k.let_("time", time.clamp_index(p.seq_len));
 
-        // The rows for the bias follow those for the sequence.
-        let n_inputs = seq_len * batch;
+        // The rows for the biases follow those for the sequence.
+        let n_inputs = p.seq_len * p.batch;
         let n_rows = if has_bias { n_inputs + 2 } else { n_inputs };
-        let row_len = size * n_gates;
-        let gates = [n_gates.into(), size.into()];
-        let from_input = grid.indexed_input(
-            from_input,
-            &[(unit, 1.into()), (direction, n_rows * row_len)],
-            [[n_rows, row_len], gates],
-        );
-        let from_state = grid.indexed_input(
-            from_state,
-            &[
-                (unit, 1.into()),
-                (item, row_len),
-                (direction, batch * row_len),
-            ],
-            [gates],
-        );
+        let start = |name, row| k.let_(name, (direction * n_rows + row) * row_len + unit);
         Gates {
-            r,
-            p,
+            k,
             from_input,
             from_state,
-            has_bias,
-            item,
-            direction,
+            input_start: start("input_start", time * p.batch + item),
+            state_start: k.let_("state_start", (direction * p.batch + item) * row_len + unit),
+            bias_starts: has_bias.then(|| {
+                [
+                    start("input_bias_start", n_inputs),
+                    start("state_bias_start", n_inputs + 1),
+                ]
+            }),
+            hidden_size: p.hidden_size,
         }
     }
 
-    /// Return the row of `from_input` for the current time step.
-    fn row(&self) -> Varying<'r, u32> {
-        let Gates { r, p, .. } = *self;
-        let step = r.param(p.step).to_varying();
-        // Bit `i` is set if direction `i` is reversed. There are at most two directions.
-        let reverse_dirs = r.param(p.reverse_dirs).to_varying();
-        let is_first = self.direction.position(r).eq(0);
-        let is_reversed = is_first
-            .select::<u32>(reverse_dirs % 2, reverse_dirs / 2 % 2)
-            .eq(1);
-        let reversed_step = r.param(p.seq_len) - r.constant(1) - step;
-        let time = is_reversed.select::<u32>(reversed_step, step);
-        time * r.param(p.batch) + self.item.position(r)
+    /// Load the product of the input and weights for a gate, and add the bias.
+    fn load_input(&self, gate: u32) -> Expr<'k, f32> {
+        let name = format!("input_{gate}");
+        let bias_start = self.bias_starts.map(|[start, _]| start);
+        self.load(&name, self.from_input, self.input_start, bias_start, gate)
     }
 
-    fn load(&self, row: Varying<'r, u32>, gate: u32) -> Varying<'r, f32> {
-        self.from_input
-            .load_clamped([row, self.r.constant(gate).to_varying()])
+    /// Load the product of the state and weights for a gate, and add the bias.
+    fn load_state(&self, gate: u32) -> Expr<'k, f32> {
+        let name = format!("state_{gate}");
+        let bias_start = self.bias_starts.map(|[_, start]| start);
+        self.load(&name, self.from_state, self.state_start, bias_start, gate)
     }
 
-    fn bias(&self, index: u32, gate: u32) -> Varying<'r, f32> {
-        let row =
-            self.r.size_value(self.p.seq_len * self.p.batch) + self.r.constant(index).to_varying();
-        self.load(row, gate)
-    }
-
-    /// Load the product of the input and weights for a gate, given the result of
-    /// [`row`](Self::row).
-    fn load_input(&self, row: Varying<'r, u32>, gate: u32) -> Varying<'r, f32> {
-        let value = self.load(row, gate);
-        if self.has_bias {
-            value + self.bias(0, gate)
-        } else {
-            value
-        }
-    }
-
-    /// Load the product of the state and weights for a gate.
-    fn load_state(&self, gate: u32) -> Varying<'r, f32> {
-        let value = self
-            .from_state
-            .load_clamped([self.r.constant(gate).to_varying()]);
-        if self.has_bias {
-            value + self.bias(1, gate)
-        } else {
-            value
+    fn load(
+        &self,
+        name: &str,
+        products: Input<'k>,
+        start: Expr<'k, u32>,
+        bias_start: Option<Expr<'k, u32>>,
+        gate: u32,
+    ) -> Expr<'k, f32> {
+        let offset = self.hidden_size * gate;
+        let product = self.k.let_(name, products.load(start + offset));
+        match bias_start {
+            Some(start) => {
+                let bias = self.from_input.load(start + offset);
+                product + self.k.let_(&format!("{name}_bias"), bias)
+            }
+            None => product,
         }
     }
 }
 
-/// Return the grid for a kernel that computes a state, and the strides of the state.
-fn state_grid(k: KernelBuilder<'_>, p: Fields<RecurrentParams>) -> (Grid<'_, 3>, [Size; 3]) {
-    let [size, batch] = [p.hidden_size, p.batch];
-    let grid = k.grid([size.into(), batch.into(), Size::LAUNCH]);
-    (grid, [1.into(), size.into(), batch * size])
+fn sigmoid(x: Expr<f32>) -> Expr<f32> {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Return the index of an element in a state, given the thread's position.
+fn state_index<'k>(
+    k: Builder<'k>,
+    p: Fields<'k, RecurrentParams>,
+    [unit, item, direction]: [Expr<'k, u32>; 3],
+) -> Expr<'k, u32> {
+    k.let_("index", (direction * p.batch + item) * p.hidden_size + unit)
 }
 
 /// Compute the next state, given the products of the inputs and state with the weights.
@@ -173,34 +147,20 @@ impl KernelTemplate for GruStep {
     type Inputs = GruInputs;
     type Params = RecurrentParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let (grid, strides) = state_grid(k, p);
-        let gates = Gates::new(
-            r,
-            [inputs.from_input, inputs.from_state],
-            p,
-            grid,
-            GRU_GATES,
-            self.has_bias,
-        );
-        let state = grid.input(inputs.state, strides);
-        let out = grid.output(strides);
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<GruInputs>, p: Fields<'k, RecurrentParams>) {
+        let products = [inputs.from_input, inputs.from_state].map(|slot| k.input(slot));
+        let state = k.input(inputs.state);
+        let output = k.output();
+        let position = k.thread_position(["unit", "item", "direction"]);
+        let gates = Gates::new(k, products, p, position, GRU_GATES, self.has_bias);
+        let index = state_index(k, p, position);
 
-        out.store(|c| {
-            let row = gates.row();
-            let load_input = |gate| gates.load_input(row, gate);
-            let load_state = |gate| gates.load_state(gate);
-            let update = sigmoid(load_input(0) + load_state(0));
-            let reset = sigmoid(load_input(1) + load_state(1));
-            let hidden = (load_input(2) + reset * load_state(2)).tanh();
-            (1.0 - update) * hidden + update * state.load(c)
-        })
+        let gate = |gate| sigmoid(gates.load_input(gate) + gates.load_state(gate));
+        let update = k.let_("update", gate(0));
+        let reset = k.let_("reset", gate(1));
+        let hidden = (gates.load_input(2) + reset * gates.load_state(2)).tanh();
+        let state = k.let_("previous", state.load(index));
+        output.store(index, (1.0 - update) * hidden + update * state);
     }
 }
 
@@ -222,39 +182,31 @@ impl KernelTemplate for LstmStep {
     type Inputs = LstmInputs;
     type Params = RecurrentParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
+        k: Builder<'k>,
+        inputs: Slots<LstmInputs>,
+        p: Fields<'k, RecurrentParams>,
+    ) {
         const INPUT: u32 = 0;
         const OUTPUT: u32 = 1;
         const FORGET: u32 = 2;
         const CELL: u32 = 3;
 
-        let (grid, strides) = state_grid(k, p);
-        let gates = Gates::new(
-            r,
-            [inputs.from_input, inputs.from_state],
-            p,
-            grid,
-            LSTM_GATES,
-            self.has_bias,
-        );
-        let cell = grid.input(inputs.cell, strides);
-        let out = grid.output(strides);
+        let products = [inputs.from_input, inputs.from_state].map(|slot| k.input(slot));
+        let cell = k.input(inputs.cell);
+        let output = k.output();
+        let position = k.thread_position(["unit", "item", "direction"]);
+        let gates = Gates::new(k, products, p, position, LSTM_GATES, self.has_bias);
+        let index = state_index(k, p, position);
 
-        out.store(|c| {
-            let row = gates.row();
-            let gate = |gate| gates.load_input(row, gate) + gates.load_state(gate);
-            let cell = cell.load(c);
-            if self.hidden {
-                sigmoid(gate(OUTPUT)) * cell.tanh()
-            } else {
-                sigmoid(gate(FORGET)) * cell + sigmoid(gate(INPUT)) * gate(CELL).tanh()
-            }
-        })
+        let gate = |gate| gates.load_input(gate) + gates.load_state(gate);
+        let cell = k.let_("cell_value", cell.load(index));
+        let result = if self.hidden {
+            sigmoid(gate(OUTPUT)) * cell.tanh()
+        } else {
+            sigmoid(gate(FORGET)) * cell + sigmoid(gate(INPUT)) * gate(CELL).tanh()
+        };
+        output.store(index, result);
     }
 }

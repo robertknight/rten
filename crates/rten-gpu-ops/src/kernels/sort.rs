@@ -1,7 +1,6 @@
-//! Sorting.
+//! Sorting, using a kernel which is written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel::grid::IndexedInput;
-use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, inputs, params};
+use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
 inputs! {
     /// Inputs of [`Sort`].
@@ -57,66 +56,65 @@ impl KernelTemplate for Sort {
     type Inputs = SortInputs;
     type Params = SortParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let row_len = p.row_len;
-        let grid = k.grid([row_len.into(), Size::LAUNCH, 1.into()]);
-        let [col, row, _] = grid.coords();
-        let outer = [(row, row_len.into())];
-        let dims = [[row_len.into(), 1.into()]];
-        let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, dims);
-        let indices: Option<IndexedInput<i32, 1>> = (self.step != SortStep::First)
-            .then(|| grid.indexed_input(inputs.indices, &outer, dims));
-        let out = grid.output([Size::from(1), row_len.into(), 0.into()]);
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<SortInputs>, p: Fields<'k, SortParams>) {
+        let a = k.input(inputs.a);
+        let indices = (self.step != SortStep::First).then(|| k.typed_input::<i32>(inputs.indices));
+        let output = k.output::<i32>();
+        let [col, row] = k.thread_position(["col", "row"]);
 
-        out.store(|_| {
-            let position = col.position(r);
-            let size = r.param(p.size).to_varying();
-            let (is_lower, other) = match self.step {
-                SortStep::First | SortStep::Compare => {
-                    let is_lower = (position / size % 2).eq(0);
-                    let other = is_lower.select::<u32>(position + size, position - size);
-                    (is_lower, other)
+        // Find the element to compare with. This can be after the end of the row. Its position
+        // always fits in an `i32`, as the last position in each block does.
+        let (is_lower, other) = match self.step {
+            SortStep::First | SortStep::Compare => {
+                let side = k.let_("side", col / p.size % 2);
+                let is_lower = side.equals(0);
+                let after = (col + p.size).to_i32();
+                let before = col.to_i32() - p.size.to_i32();
+                (is_lower, is_lower.select::<i32>(after, before))
+            }
+            SortStep::Merge => {
+                let offset = k.let_("offset", col % p.size);
+                let is_lower = offset.less_than(p.size / 2);
+                let block_end = (col / p.size * p.size + p.size).to_i32();
+                (is_lower, block_end - 1 - offset.to_i32())
+            }
+        };
+        let other = k.let_("other", other);
+
+        // Return the index of an element and the value to sort it by.
+        let row_start = k.let_("row_start", row * p.row_len);
+        let load = |name: &str, col: Expr<'k, u32>| {
+            let (index, element) = match indices {
+                Some(indices) => {
+                    let index = indices.load(row_start + col);
+                    let index = k.let_(&format!("{name}_index"), index);
+                    (index, index.clamp_index(p.row_len))
                 }
-                SortStep::Merge => {
-                    let offset = position % size;
-                    let other = position - offset + (size - 1 - offset);
-                    (offset.lt(size / 2), other)
-                }
+                None => (col.to_i32(), col),
             };
+            let value = k.let_(&format!("{name}_value"), a.load(row_start + element));
+            (index, if self.descending { -value } else { value })
+        };
+        let (index, value) = load("this", col);
+        let other_col = k.let_("other_col", other.clamp_index(p.row_len));
+        let (other_index, other_value) = load("other", other_col);
 
-            // Return the index of an element and the value to sort it by.
-            let load = |position| {
-                let index = match &indices {
-                    Some(indices) => indices.load_clamped([position]).to_u32(),
-                    None => position,
-                };
-                let value = a.load_clamped([index]);
-                (index, if self.descending { -value } else { value })
-            };
-            let (index, value) = load(position);
-            let (other_index, other_value) = load(other);
+        // The threads for both elements must agree about whether to swap them, even if there are
+        // NaNs, so compare the elements in the same order.
+        let lower_index = is_lower.select::<i32>(index, other_index);
+        let upper_index = is_lower.select::<i32>(other_index, index);
+        let lower_value = k.let_("lower_value", is_lower.select::<f32>(value, other_value));
+        let upper_value = k.let_("upper_value", is_lower.select::<f32>(other_value, value));
+        let is_equal_swap =
+            (upper_value.equals(lower_value)).and(upper_index.less_than(lower_index));
+        let is_swap = upper_value.less_than(lower_value).or(is_equal_swap);
 
-            // The threads for both elements must agree about whether to swap them, even if there are
-            // NaNs, so compare the elements in the same order.
-            let lower_index = is_lower.select::<u32>(index, other_index);
-            let lower_value = is_lower.select::<f32>(value, other_value);
-            let upper_index = is_lower.select::<u32>(other_index, index);
-            let upper_value = is_lower.select::<f32>(other_value, value);
-            let swap_equal = upper_value.eq(lower_value) & upper_index.lt(lower_index);
-            let result = upper_value
-                .lt(lower_value)
-                .select::<u32>(other_index, swap_equal.select::<u32>(other_index, index));
-
-            // Elements after the end of the row are last.
-            let has_other = other.lt(r.param(row_len));
-            has_other.select::<u32>(result, index).to_i32()
-        })
+        // Elements after the end of the row are last.
+        let has_other = other.less_than(p.row_len.to_i32());
+        output.store(
+            row_start + col,
+            has_other.and(is_swap).select::<i32>(other_index, index),
+        );
     }
 }
 

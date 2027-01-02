@@ -1,8 +1,8 @@
 //! Kernels for each operation.
 //!
 //! Each kernel is a [`KernelTemplate`](rten_gpu_kernel_ng::KernelTemplate), except for those in
-//! [`matmul`], [`recurrent`] and [`sort`] which still use the one from [`rten_gpu_kernel`]. In
-//! [`positions`], the output depends on the positions of elements.
+//! [`matmul`] which still use the one from [`rten_gpu_kernel`]. In [`positions`], the output depends
+//! on the positions of elements.
 
 pub(crate) mod batch_norm;
 pub(crate) mod convert;

@@ -94,13 +94,10 @@ pub(crate) fn kernel_variants(
     kernels.extend([false, true].map(|l1| cached_ng_kernel(&LpNorm { l1 })));
     kernels.extend(LayerNorm::all().map(|op| cached_ng_kernel(&op)));
     kernels.extend(Softmax::all().map(|op| cached_ng_kernel(&op)));
-    add(
-        &mut kernels,
-        [false, true].map(|has_bias| GruStep { has_bias }),
-    );
+    kernels.extend([false, true].map(|has_bias| cached_ng_kernel(&GruStep { has_bias })));
     let lstm_steps = all_flags().map(|[has_bias, hidden]| LstmStep { has_bias, hidden });
-    add(&mut kernels, lstm_steps);
-    add(&mut kernels, Sort::all());
+    kernels.extend(lstm_steps.map(|op| cached_ng_kernel(&op)));
+    kernels.extend(Sort::all().map(|op| cached_ng_kernel(&op)));
 
     kernels.push(cached_ng_kernel(&Im2Col));
     kernels.extend([false, true].map(|has_bias| cached_ng_kernel(&Col2Im { has_bias })));
