@@ -124,20 +124,22 @@ pub(crate) fn kernel_variants(
     let with_activation = |activation| cached_ng_kernel(&DepthwiseConv { activation, ..conv });
     kernels.extend(activations.map(with_activation));
 
-    add(&mut kernels, [WinogradWeights]);
-    add(&mut kernels, [WinogradInput]);
+    kernels.push(cached_ng_kernel(&WinogradWeights));
+    kernels.push(cached_ng_kernel(&WinogradInput));
     let outputs = all_flags().map(|[has_bias, has_addend]| WinogradOutput {
         has_bias,
         has_addend,
         activation: identity,
     });
-    add(&mut kernels, outputs);
-    let with_activation = |activation| WinogradOutput {
-        has_bias: false,
-        has_addend: false,
-        activation,
+    kernels.extend(outputs.map(|output| cached_ng_kernel(&output)));
+    let with_activation = |activation| {
+        cached_ng_kernel(&WinogradOutput {
+            has_bias: false,
+            has_addend: false,
+            activation,
+        })
     };
-    add(&mut kernels, activations.map(with_activation));
+    kernels.extend(activations.map(with_activation));
 
     let output_ops = OutputOps {
         bias: BiasType::None,

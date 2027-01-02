@@ -113,7 +113,7 @@ pub(crate) fn conv_winograd(
     };
     let grid = Grid::Elements([in_channels, out_channels, 1]);
     enc.dispatch(
-        &KernelCall::new(
+        &KernelCall::from_ng(
             &WinogradWeights,
             WinogradWeightsInputs {
                 weights: op.weights,
@@ -155,7 +155,7 @@ pub(crate) fn conv_winograd(
         let input_grid = Grid::Elements([n_tiles, in_channels, 1]);
         let output_grid = Grid::Elements([n_tiles, out_channels, 1]);
         enc.dispatch(
-            &KernelCall::new(
+            &KernelCall::from_ng(
                 &WinogradInput,
                 WinogradInputInputs { image: op.input },
                 &params,
@@ -170,7 +170,7 @@ pub(crate) fn conv_winograd(
             addend: op.addend,
         };
         enc.dispatch(
-            &KernelCall::new(&transform_output, inputs, &params),
+            &KernelCall::from_ng(&transform_output, inputs, &params),
             op.out,
             output_grid,
         )?;

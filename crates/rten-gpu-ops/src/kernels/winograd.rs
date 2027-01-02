@@ -1,14 +1,12 @@
-//! Steps of Winograd convolutions.
+//! Steps of Winograd convolutions, using kernels which are written using [`rten_gpu_kernel_ng`].
 //!
 //! See [`crate::algorithms::winograd`].
 
-use rten_gpu_kernel::grid::BlockDim;
-use rten_gpu_kernel::{
-    Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, Varying, inputs, params,
-};
+use rten_gpu_kernel_ng::{ArrayRef, Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::old_elementwise::{apply_unary, load_args};
-use super::old_images::image_dims;
+use super::dims::clamp_position;
+use super::images::load_or_zero;
+use super::math::apply_unary;
 use crate::options::{N_ARGS, UnaryOp};
 
 inputs! {
@@ -63,19 +61,35 @@ const SIZE: usize = 6;
 /// Size of tiles in the output.
 const OUT_SIZE: usize = 4;
 
-type Floats<'r> = Varying<'r, f32>;
+/// Number of elements in a tile after it is transformed.
+const TRANSFORMED_LEN: u32 = (SIZE * SIZE) as u32;
+
+type Floats<'k> = Expr<'k, f32>;
 
 /// Apply a transform to the columns of a matrix, and then the rows.
-fn transform_2d<'r, const N: usize, const M: usize>(
-    load: impl Fn([usize; 2]) -> Floats<'r>,
-    transform: impl Fn([Floats<'r>; N]) -> [Floats<'r>; M],
-) -> [[Floats<'r>; M]; M] {
-    let cols: [_; N] = std::array::from_fn(|x| transform(std::array::from_fn(|y| load([y, x]))));
-    std::array::from_fn(|y| transform(std::array::from_fn(|x| cols[x][y])))
+///
+/// Returns a private array containing the rows of the result. The elements returned by `load` must be
+/// variables.
+fn transform_2d<'k, const N: usize, const M: usize>(
+    k: Builder<'k>,
+    load: impl Fn([usize; 2]) -> Floats<'k>,
+    transform: impl Fn(Builder<'k>, [Floats<'k>; N]) -> [Floats<'k>; M],
+) -> ArrayRef<'k> {
+    let cols: [_; N] = std::array::from_fn(|x| {
+        let col = transform(k, std::array::from_fn(|y| load([y, x])));
+        let mut y = 0..;
+        col.map(|value| k.let_(&format!("col_{}_{x}", y.next().unwrap()), value))
+    });
+    let rows: [_; M] = std::array::from_fn(|y| transform(k, std::array::from_fn(|x| cols[x][y])));
+    let result = k.array("transformed", (M * M) as u32);
+    for (i, value) in rows.into_iter().flatten().enumerate() {
+        result.store(i as u32, value);
+    }
+    result
 }
 
-fn transform_weights([a, b, c]: [Floats; 3]) -> [Floats; SIZE] {
-    let even = a / 24.0 + c / 6.0;
+fn transform_weights<'k>(k: Builder<'k>, [a, b, c]: [Floats<'k>; 3]) -> [Floats<'k>; SIZE] {
+    let even = k.let_unique("even", a / 24.0 + c / 6.0);
     [
         a / 4.0,
         -(a + b + c) / 6.0,
@@ -86,30 +100,51 @@ fn transform_weights([a, b, c]: [Floats; 3]) -> [Floats; SIZE] {
     ]
 }
 
-fn transform_input([d0, d1, d2, d3, d4, d5]: [Floats; SIZE]) -> [Floats; SIZE] {
-    let a = d4 - 4.0 * d2;
-    let b = d3 - 4.0 * d1;
-    let c = d4 - d2;
-    let d = 2.0 * (d3 - d1);
+fn transform_input<'k>(
+    k: Builder<'k>,
+    [d0, d1, d2, d3, d4, d5]: [Floats<'k>; SIZE],
+) -> [Floats<'k>; SIZE] {
+    let a = k.let_unique("a", d4 - d2 * 4.0);
+    let b = k.let_unique("b", d3 - d1 * 4.0);
+    let c = k.let_unique("c", d4 - d2);
+    let d = k.let_unique("d", (d3 - d1) * 2.0);
     [
-        4.0 * d0 - 5.0 * d2 + d4,
+        d0 * 4.0 - d2 * 5.0 + d4,
         a + b,
         a - b,
         c + d,
         c - d,
-        4.0 * d1 - 5.0 * d3 + d5,
+        d1 * 4.0 - d3 * 5.0 + d5,
     ]
 }
 
-fn transform_output([m0, m1, m2, m3, m4, m5]: [Floats; SIZE]) -> [Floats; OUT_SIZE] {
-    let a = m1 + m2;
-    let b = m1 - m2;
-    let c = m3 + m4;
-    let d = m3 - m4;
-    [m0 + a + c, b + 2.0 * d, a + 4.0 * c, b + 8.0 * d + m5]
+fn transform_output<'k>(
+    k: Builder<'k>,
+    [m0, m1, m2, m3, m4, m5]: [Floats<'k>; SIZE],
+) -> [Floats<'k>; OUT_SIZE] {
+    let a = k.let_unique("a", m1 + m2);
+    let b = k.let_unique("b", m1 - m2);
+    let c = k.let_unique("c", m3 + m4);
+    let d = k.let_unique("d", m3 - m4);
+    [m0 + a + c, b + d * 2.0, a + c * 4.0, b + d * 8.0 + m5]
 }
 
-/// Transform 3x3 kernels.
+/// Return the row and column of a tile in its image, and the image's position in the batch.
+fn tile_position<'k>(
+    k: Builder<'k>,
+    tile: Expr<'k, u32>,
+    p: Fields<'k, WinogradParams>,
+) -> [Expr<'k, u32>; 3] {
+    let tile = k.let_("batch_tile", tile + p.first_tile);
+    let row = k.let_("batch_row", tile / p.tiles_w);
+    [
+        k.let_("tile_y", row % p.tiles_h),
+        k.let_("tile_x", tile % p.tiles_w),
+        k.let_("batch", row / p.tiles_h),
+    ]
+}
+
+/// Transform the weights. Each thread computes one element of each matrix in the output.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WinogradWeights;
 
@@ -118,48 +153,31 @@ impl KernelTemplate for WinogradWeights {
     type Inputs = WinogradWeightsInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let [in_channels, out_channels] = [p.in_channels, p.out_channels];
-        let grid = k.grid([Size::from(in_channels), out_channels.into(), 1.into()]);
-        let [in_channel, out_channel, _] = grid.coords();
-        let weights = grid.indexed_input(
-            inputs.weights,
-            &[(in_channel, 9.into()), (out_channel, in_channels * 9)],
-            image_dims([3.into(), 3.into()]),
-        );
-        let matrix_len = in_channels * out_channels;
-        let out = grid.block_output(
-            &[(in_channel, 1.into()), (out_channel, in_channels.into())],
-            matrix_block(matrix_len),
-        );
-        out.store(|_| {
-            let values = transform_2d(
-                |position| {
-                    weights.load_clamped(position.map(|i| r.constant(i as u32).to_varying()))
-                },
-                transform_weights,
-            );
-            move |[y, x]| values[y][x]
-        })
+        k: Builder<'k>,
+        inputs: Slots<WinogradWeightsInputs>,
+        p: Fields<'k, WinogradParams>,
+    ) {
+        let weights = k.input(inputs.weights);
+        let output = k.output();
+        let [in_channel, out_channel] = k.thread_position(["in_channel", "out_channel"]);
+
+        let kernel = k.let_("kernel", out_channel * p.in_channels + in_channel);
+        let load = |[y, x]: [usize; 2]| {
+            let weight = weights.load(kernel * 9 + (y * 3 + x) as u32);
+            k.let_(&format!("weight_{y}_{x}"), weight)
+        };
+        let transformed = transform_2d(k, load, transform_weights);
+        k.for_("i", TRANSFORMED_LEN, |i| {
+            let value = k.let_("value", transformed.load(i));
+            let row = i * p.out_channels + out_channel;
+            output.store(row * p.in_channels + in_channel, value);
+        });
     }
 }
 
-/// Return the dimensions of an output which contains a matrix for each element of a tile.
-fn matrix_block(matrix_len: Size) -> [BlockDim; 2] {
-    let size = SIZE as u32;
-    [
-        BlockDim::new(size, matrix_len * size),
-        BlockDim::new(size, matrix_len),
-    ]
-}
-
-/// Transform tiles of the input.
+/// Transform tiles of the input. Each thread computes one element of each matrix in the output.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WinogradInput;
 
@@ -168,43 +186,38 @@ impl KernelTemplate for WinogradInput {
     type Inputs = WinogradInputInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
-            p.in_channels,
-            p.in_h,
-            p.in_w,
-            p.tiles_h,
-            p.tiles_w,
-            p.n_tiles,
-        ];
-        let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
-        let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
-        let image_len = height * width;
-        let image = grid.indexed_input(
-            inputs.image,
-            &[(channel, image_len), (batch, image_len * channels)],
-            image_dims([height.into(), width.into()]),
-        );
-        let out = grid.block_output(
-            &[(tile, 1.into()), (channel, n_tiles.into())],
-            matrix_block(channels * n_tiles),
-        );
-        out.store(|_| {
-            let [first_y, first_x] = [(tile_y, p.pad_top), (tile_x, p.pad_left)]
-                .map(|(tile, pad)| tile.position(r) * r.constant(OUT_SIZE as u32) - r.param(pad));
-            let values = transform_2d(
-                |[y, x]| image.load_or([first_y + y as u32, first_x + x as u32], 0.0),
-                transform_input,
-            );
-            move |[y, x]| values[y][x]
-        })
+        k: Builder<'k>,
+        inputs: Slots<WinogradInputInputs>,
+        p: Fields<'k, WinogradParams>,
+    ) {
+        let image = k.input(inputs.image);
+        let output = k.output();
+        let [tile, channel] = k.thread_position(["tile", "channel"]);
+        let [tile_y, tile_x, batch] = tile_position(k, tile, p);
+
+        let positions = |name, tile: Expr<'k, u32>, padding: Expr<'k, u32>, size| {
+            let first = (tile * OUT_SIZE as u32).to_i32() - padding.to_i32();
+            let first = k.let_(&format!("first_{name}"), first);
+            let position = |i| clamp_position(k, name, first + i as i32, size);
+            std::array::from_fn::<_, SIZE, _>(position)
+        };
+        let ys = positions("y", tile_y, p.pad_top, p.in_h);
+        let xs = positions("x", tile_x, p.pad_left, p.in_w);
+        let in_image = k.let_("in_image", batch * p.in_channels + channel);
+        let load = |[row, col]: [usize; 2]| {
+            let ((y, is_y_inside), (x, is_x_inside)) = (ys[row], xs[col]);
+            let index = (in_image * p.in_h + y) * p.in_w + x;
+            let is_inside = is_y_inside.and(is_x_inside);
+            load_or_zero(k, &format!("pixel_{row}_{col}"), image, index, is_inside)
+        };
+        let transformed = transform_2d(k, load, transform_input);
+        k.for_("i", TRANSFORMED_LEN, |i| {
+            let value = k.let_("value", transformed.load(i));
+            let row = i * p.in_channels + channel;
+            output.store(row * p.n_tiles + tile, value);
+        });
     }
 }
 
@@ -221,67 +234,50 @@ impl KernelTemplate for WinogradOutput {
     type Inputs = WinogradOutputInputs;
     type Params = WinogradParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let [channels, height, width, tiles_h, tiles_w, n_tiles] = [
-            p.out_channels,
-            p.out_h,
-            p.out_w,
-            p.tiles_h,
-            p.tiles_w,
-            p.n_tiles,
-        ];
-        let grid = k.grid([Size::from(n_tiles), channels.into(), 1.into()]);
-        let [tile, channel, _] = grid.coords();
-        let ([tile_x, tile_y], batch) = grid.split(0, p.first_tile, [tiles_w, tiles_h]);
-        let matrix_len = channels * n_tiles;
-        let products = grid.indexed_input(
-            inputs.products,
-            &[(tile, 1.into()), (channel, n_tiles.into())],
-            image_dims([SIZE as u32, SIZE as u32].map(|size| size.into()))
-                .map(|[size, stride]| [size, stride * matrix_len]),
-        );
-        let bias = grid.input(inputs.bias, [0, 1, 0]);
-        let image_len = height * width;
-        let image = [(channel, image_len), (batch, image_len * channels)];
-        let addend = grid.indexed_input(
-            inputs.addend,
-            &image,
-            image_dims([height.into(), width.into()]),
-        );
-        let tile_size = OUT_SIZE as u32;
-        let out = grid.block_output(
-            &image,
-            [
-                BlockDim::tiled(tile_y, tile_size, height, width),
-                BlockDim::tiled(tile_x, tile_size, width, 1),
-            ],
-        );
+        k: Builder<'k>,
+        inputs: Slots<WinogradOutputInputs>,
+        p: Fields<'k, WinogradParams>,
+    ) {
+        let products = k.input(inputs.products);
+        let bias = self.has_bias.then(|| k.input(inputs.bias));
+        let addend = self.has_addend.then(|| k.input(inputs.addend));
+        let output = k.output();
+        let [tile, channel] = k.thread_position(["tile", "channel"]);
+        let [tile_y, tile_x, batch] = tile_position(k, tile, p);
 
-        let activation = load_args(r, self.activation, p.args);
-        out.store(|c| {
-            let values = transform_2d(
-                |position| {
-                    products.load_clamped(position.map(|i| r.constant(i as u32).to_varying()))
-                },
-                transform_output,
-            );
-            let first = [tile_y, tile_x].map(|tile| tile.position(r) * r.constant(tile_size));
-            move |[y, x]| {
-                let mut value = values[y][x];
-                if self.has_bias {
-                    value = value + bias.load(c);
-                }
-                if self.has_addend {
-                    value = value + addend.load_or([first[0] + y as u32, first[1] + x as u32], 0.0);
-                }
-                apply_unary(activation, value)
-            }
-        })
+        let load = |[y, x]: [usize; 2]| {
+            let row = p.out_channels * (y * SIZE + x) as u32 + channel;
+            let product = products.load(row * p.n_tiles + tile);
+            k.let_(&format!("product_{y}_{x}"), product)
+        };
+        let transformed = transform_2d(k, load, transform_output);
+        let bias = bias.map(|bias| k.let_("bias_value", bias.load(channel)));
+
+        // Store the part of the tile which is inside the image.
+        let out_size = OUT_SIZE as u32;
+        let out_image = k.let_("out_image", batch * p.out_channels + channel);
+        k.for_("y", out_size, |y| {
+            let out_y = k.let_("out_y", tile_y * out_size + y);
+            k.if_(out_y.less_than(p.out_h), || {
+                k.for_("x", out_size, |x| {
+                    let out_x = k.let_("out_x", tile_x * out_size + x);
+                    k.if_(out_x.less_than(p.out_w), || {
+                        let index = (out_image * p.out_h + out_y) * p.out_w + out_x;
+                        let mut value = k.let_("value", transformed.load(y * out_size + x));
+                        if let Some(bias) = bias {
+                            value = k.let_("biased", value + bias);
+                        }
+                        if let Some(addend) = addend {
+                            let addend = k.let_("addend_value", addend.load(index));
+                            value = k.let_("sum", value + addend);
+                        }
+                        let activation = self.activation.with_args(p.args);
+                        output.store(index, apply_unary(k, activation, value));
+                    });
+                });
+            });
+        });
     }
 }
