@@ -58,14 +58,53 @@ fn transpose(k: Builder) {
     output.store((matrix * cols + col) * rows + row, x);
 }
 
+/// Sum each row of a matrix.
+fn sum_rows(k: Builder) {
+    let input = k.input("input");
+    let output = k.output("output");
+    let cols = k.param("cols");
+    let [row] = k.thread_position(["row"]);
+
+    let sum = k.var("sum", 0.0);
+    k.for_("col", cols, |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        sum.add_assign(x);
+    });
+    let total = k.let_("total", sum.get());
+    output.store(row, total);
+}
+
+/// Multiply two matrices, using one thread for each element of the output.
+///
+/// This is much slower than kernels which divide the matrices into tiles.
+fn matmul(k: Builder) {
+    let a = k.input("a");
+    let b = k.input("b");
+    let output = k.output("output");
+    let cols = k.param("cols");
+    let depth = k.param("depth");
+    let [col, row] = k.thread_position(["col", "row"]);
+
+    let sum = k.var("sum", 0.0);
+    k.for_("i", depth, |i| {
+        let x = k.let_("x", a.load(row * depth + i));
+        let y = k.let_("y", b.load(i * cols + col));
+        sum.add_assign(x * y);
+    });
+    let total = k.let_("total", sum.get());
+    output.store(row * cols + col, total);
+}
+
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 4] = [
+const KERNELS: [Example; 6] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
     ("transpose", transpose),
+    ("sum_rows", sum_rows),
+    ("matmul", matmul),
 ];
 
 fn main() -> ExitCode {
