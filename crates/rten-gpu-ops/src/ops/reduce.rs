@@ -1,10 +1,11 @@
 //! Reductions and cumulative sums.
 
-use rten_gpu::{DataType, GpuError, Grid, Tensor};
+use rten_gpu::{DataType, GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::elementwise::UnaryInputs;
 use crate::kernels::positions::{WindowSum, WindowSumParams};
-use crate::kernels::rows::{ArgMax, Reduce, ReduceParams};
+use crate::kernels::reduce::{Reduce, ReduceInputs, ReduceParams};
+use crate::kernels::rows::{ArgMax, ArgMaxParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::ReduceOp;
 use crate::shape::{split_last_array, split_last_dims, to_u32};
@@ -37,7 +38,9 @@ impl OpEncoder<'_> {
         let (outer_shape, reduced_shape) = split_last_dims(a.shape(), n_dims)?;
         let out = self.alloc(outer_shape)?;
         let (params, grid) = reduce_params(outer_shape, reduced_shape.iter().product())?;
-        self.dispatch(&Reduce { op }, UnaryInputs { a: &a }, &out, &params, grid)?;
+        let op = Reduce { op };
+        let call = KernelCall::from_ng(&op, ReduceInputs { a: &a }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 
@@ -57,7 +60,13 @@ impl OpEncoder<'_> {
             return Err(GpuError::Unsupported("tensor is too large"));
         }
         let out = self.alloc_with_type(DataType::Int32, outer_shape)?;
-        let (params, grid) = reduce_params(outer_shape, row_len)?;
+        let params = ArgMaxParams {
+            row_len: to_u32(row_len)?,
+        };
+        let grid = Grid::Rows {
+            count: outer_shape.iter().product(),
+            row_len,
+        };
         self.dispatch(&ArgMax { min }, UnaryInputs { a: &a }, &out, &params, grid)?;
         Ok(out)
     }

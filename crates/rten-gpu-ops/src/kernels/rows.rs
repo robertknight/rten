@@ -3,60 +3,10 @@
 use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Slots, Stored, params};
 
 use super::elementwise::UnaryInputs;
-use crate::options::ReduceOp;
 
 params! {
-    pub(crate) struct ReduceParams {
+    pub(crate) struct ArgMaxParams {
         pub row_len: u32,
-    }
-}
-
-/// Reduce each row to one value.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Reduce {
-    pub op: ReduceOp,
-}
-
-impl KernelTemplate for Reduce {
-    const NAME: &'static str = "reduce";
-    type Inputs = UnaryInputs;
-    type Params = ReduceParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let row_len = p.row_len;
-        let rows = k.rows(row_len);
-        let a = rows.input(inputs.a);
-        let out = rows.output_value();
-
-        let sum = || rows.sum(|c| a.load(c));
-        let sum_squares = || {
-            rows.sum(|c| {
-                let x = a.load(c);
-                x * x
-            })
-        };
-        out.store(match self.op {
-            ReduceOp::Sum => sum(),
-            ReduceOp::Mean => sum() / r.param(row_len).to_f32(),
-            ReduceOp::L2 => sum_squares().sqrt(),
-            ReduceOp::Max => rows.max(|c| a.load(c)),
-            ReduceOp::Min => -rows.max(|c| -a.load(c)),
-            ReduceOp::Product => rows.product(|c| a.load(c)),
-            ReduceOp::L1 => rows.sum(|c| a.load(c).abs()),
-            ReduceOp::SumSquare => sum_squares(),
-            ReduceOp::LogSum => sum().ln(),
-            ReduceOp::LogSumExp => {
-                // Subtract the highest value to avoid overflow.
-                let highest = rows.max(|c| a.load(c));
-                rows.sum(|c| (a.load(c) - highest).exp()).ln() + highest
-            }
-        })
     }
 }
 
@@ -72,7 +22,7 @@ pub(crate) struct ArgMax {
 impl KernelTemplate for ArgMax {
     const NAME: &'static str = "arg_max";
     type Inputs = UnaryInputs;
-    type Params = ReduceParams;
+    type Params = ArgMaxParams;
 
     fn record<'r>(
         &self,
@@ -97,41 +47,6 @@ impl KernelTemplate for ArgMax {
     }
 }
 
-/// Divide each row by its L1 or L2 norm. Rows whose norm is zero are set to zero.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LpNorm {
-    /// Use the L1 norm instead of the L2 norm.
-    pub l1: bool,
-}
-
-impl KernelTemplate for LpNorm {
-    const NAME: &'static str = "lp_norm";
-    type Inputs = UnaryInputs;
-    type Params = ReduceParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let rows = k.rows(p.row_len);
-        let a = rows.input(inputs.a);
-        let out = rows.output();
-        let norm = if self.l1 {
-            rows.sum(|c| a.load(c).abs())
-        } else {
-            let sum_squares = rows.sum(|c| {
-                let x = a.load(c);
-                x * x
-            });
-            sum_squares.sqrt()
-        };
-        let scale = norm.gt(0.0).select(1.0 / norm, 0.0);
-        out.store(|c| a.load(c) * scale)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rten_gpu_kernel::Kernel;
@@ -139,30 +54,9 @@ mod tests {
     use rten_gpu_kernel::backend::LaunchGrid;
     use rten_gpu_kernel::interpreter::{Buffers, InputData, OutputData};
 
-    use super::{ArgMax, Reduce, ReduceParams, UnaryInputs};
-    use crate::options::ReduceOp;
+    use super::{ArgMax, ArgMaxParams, UnaryInputs};
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
-
-    #[test]
-    fn test_reduce() {
-        let a = [1., 2., -3., 4., 0., 0., 3., 4.];
-        for (op, expected) in [
-            (ReduceOp::Sum, [4., 7.]),
-            (ReduceOp::Mean, [1., 1.75]),
-            (ReduceOp::L2, [30f32.sqrt(), 5.]),
-            (ReduceOp::Max, [4., 4.]),
-        ] {
-            let kernel = Kernel::from_template(&Reduce { op });
-            let mut result = [0.; 2];
-            let mut buffers = Buffers::new(&kernel, UnaryInputs { a: &a[..] }, &mut result);
-            let params = ReduceParams { row_len: 4 };
-            kernel
-                .run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(2), 3)
-                .unwrap();
-            assert_eq!(result, expected, "{op:?}");
-        }
-    }
 
     #[test]
     fn test_arg_max() {
@@ -182,7 +76,7 @@ mod tests {
                 },
                 OutputData::I32(&mut result),
             );
-            let params = ReduceParams { row_len: 5 };
+            let params = ArgMaxParams { row_len: 5 };
             kernel
                 .run(
                     params.as_bytes(),
