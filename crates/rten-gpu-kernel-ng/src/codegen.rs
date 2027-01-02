@@ -3,7 +3,7 @@
 //! Statements and expressions are almost the same in all languages. Each language has its own module
 //! for the code around them, such as the kernel's arguments.
 
-use crate::ir::{ExprId, ExprKind, ReduceOp, Source, Stmt};
+use crate::ir::{CompareOp, ExprId, ExprKind, ReduceOp, Source, Stmt};
 use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
@@ -79,7 +79,7 @@ fn write_block(
                 format!("const float {} = {value};", kernel.vars[var.0])
             }
             Stmt::Var { var, initial } => {
-                format!("float {} = {initial:?}f;", kernel.vars[var.0])
+                format!("float {} = {};", kernel.vars[var.0], expr(initial))
             }
             Stmt::Assign { var, value } => {
                 format!("{} = {};", kernel.vars[var.0], expr(value))
@@ -157,6 +157,7 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             Language::Metal => "GROUP_SIZE".to_string(),
             Language::Cuda => "blockDim.x".to_string(),
         },
+        ExprKind::Constant(value) => format!("{value:?}f"),
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
         ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
@@ -170,7 +171,13 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
-        ExprKind::Equal(x, value) => format!("{} == {value}u", write_expr(kernel, language, *x)),
+        ExprKind::Compare(op, x, value) => {
+            let operator = match op {
+                CompareOp::Equal => "==",
+                CompareOp::Greater => ">",
+            };
+            format!("{} {operator} {value}u", write_expr(kernel, language, *x))
+        }
     }
 }
 
@@ -200,12 +207,13 @@ fn write_binary(
 /// Return the precedence of an expression. Higher values bind more tightly.
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
-        ExprKind::Equal(..) => 0,
+        ExprKind::Compare(..) => 0,
         ExprKind::Add(..) | ExprKind::Sub(..) => 1,
         ExprKind::Mul(..) | ExprKind::Div(..) => 2,
         ExprKind::Index(_)
         | ExprKind::GroupSize
         | ExprKind::Param(_)
+        | ExprKind::Constant(_)
         | ExprKind::Var(_)
         | ExprKind::Exp(_) => 3,
     }

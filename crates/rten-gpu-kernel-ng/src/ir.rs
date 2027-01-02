@@ -36,14 +36,15 @@ pub(crate) struct SharedArray {
     pub usage: SharedUsage,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Later values are more restrictive.
+#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]
 pub(crate) enum SharedUsage {
     Unused,
     Loaded,
     Stored,
 }
 
-/// An expression, which has no side effects and doesn't access memory or mutable variables.
+/// An expression, which has no side effects and doesn't access memory.
 #[derive(Debug)]
 pub(crate) enum ExprKind {
     /// A variable declared by the kernel's arguments, such as the position of the thread, or the
@@ -56,7 +57,12 @@ pub(crate) enum ExprKind {
     /// A parameter, given its position in the kernel's list.
     Param(usize),
 
-    /// A constant variable declared by [`Stmt::Let`].
+    Constant(f32),
+
+    /// A variable declared by [`Stmt::Let`] or [`Stmt::Var`].
+    ///
+    /// For a mutable variable, this is only used in the statement that it was created for, because
+    /// the value can change afterwards.
     Var(VarId),
     Add(ExprId, ExprId),
     Sub(ExprId, ExprId),
@@ -67,7 +73,13 @@ pub(crate) enum ExprKind {
     Exp(ExprId),
 
     /// Compare an integer with a constant.
-    Equal(ExprId, u32),
+    Compare(CompareOp, ExprId, u32),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum CompareOp {
+    Equal,
+    Greater,
 }
 
 /// A value whose result depends on when it is read.
@@ -108,7 +120,7 @@ pub(crate) enum Stmt {
     /// Declare a mutable variable.
     Var {
         var: VarId,
-        initial: f32,
+        initial: ExprId,
     },
     Assign {
         var: VarId,

@@ -227,14 +227,17 @@ extern \"C\" __global__ void test(
     const float x = input[local];
     __shared__ float total_partials[32];
     const float total_partial = subgroup_sum(x);
-    if (lane == 0u) {
-        total_partials[subgroup] = total_partial;
-    }
-    __syncthreads();
-    float total_result = 0.0f;
-    for (uint i = 0u; i < n_subgroups; i++) {
-        const float partial = total_partials[i];
-        total_result += partial;
+    float total_result = total_partial;
+    if (n_subgroups > 1u) {
+        if (lane == 0u) {
+            total_partials[subgroup] = total_partial;
+        }
+        __syncthreads();
+        total_result = 0.0f;
+        for (uint i = 0u; i < n_subgroups; i++) {
+            const float partial = total_partials[i];
+            total_result += partial;
+        }
     }
     const float total = total_result;
     for (uint col = local; col < params.cols; col += blockDim.x) {

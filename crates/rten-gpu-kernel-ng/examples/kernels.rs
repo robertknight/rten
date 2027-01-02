@@ -71,8 +71,7 @@ fn sum_rows(k: Builder) {
         let x = k.let_("x", input.load(row * cols + col));
         sum.add_assign(x);
     });
-    let total = k.let_("total", sum.get());
-    output.store(row, total);
+    output.store(row, sum);
 }
 
 /// Square each element of a matrix, using a group of threads for each row.
@@ -102,12 +101,11 @@ fn normalize(k: Builder) {
         count: "n_subgroups",
     });
 
-    let sum = k.var("sum", 0.0);
+    let thread_sum = k.var("thread_sum", 0.0);
     k.for_step("col", local, cols, k.group_size(), |col| {
         let x = k.let_("x", input.load(row * cols + col));
-        sum.add_assign(x);
+        thread_sum.add_assign(x);
     });
-    let thread_sum = k.let_("thread_sum", sum.get());
     let total = group_sum(k, "total", thread_sum, subgroup);
 
     k.for_step("col", local, cols, k.group_size(), |col| {
@@ -136,16 +134,14 @@ fn softmax(k: Builder) {
         let x = k.let_("x", input.load(row * cols + col));
         thread_max.max_assign(x);
     });
-    let max = k.let_("max_value", thread_max.get());
-    let highest = group_max(k, "highest", max, subgroup);
+    let highest = group_max(k, "highest", thread_max, subgroup);
 
     let thread_sum = k.var("thread_sum", 0.0);
     k.for_step("col", local, cols, k.group_size(), |col| {
         let x = k.let_("x", input.load(row * cols + col));
         thread_sum.add_assign((x - highest).exp());
     });
-    let sum = k.let_("sum", thread_sum.get());
-    let total = group_sum(k, "total", sum, subgroup);
+    let total = group_sum(k, "total", thread_sum, subgroup);
 
     k.for_step("col", local, cols, k.group_size(), |col| {
         let x = k.let_("x", input.load(row * cols + col));
@@ -170,8 +166,7 @@ fn matmul(k: Builder) {
         let y = k.let_("y", b.load(i * cols + col));
         sum.add_assign(x * y);
     });
-    let total = k.let_("total", sum.get());
-    output.store(row * cols + col, total);
+    output.store(row * cols + col, sum);
 }
 
 /// The name of a kernel and the function that records it.

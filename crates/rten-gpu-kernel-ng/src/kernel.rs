@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal};
 use crate::ir::{
-    Buffer, BufferId, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId, SharedUsage,
-    Source, Steps, Stmt, SubgroupVars, VarId,
+    Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId,
+    SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 
 /// The threads that a kernel is launched with.
@@ -74,6 +74,13 @@ pub struct Kernel {
 
     /// Number of loops and conditions that contain the code which is being recorded.
     pub(crate) depth: usize,
+
+    /// Number of these where threads in the same group can behave differently, or which can run
+    /// several times.
+    pub(crate) varying_depth: usize,
+
+    /// Loop variables which have the same value in all threads of a group that run an iteration.
+    pub(crate) group_uniform_vars: Vec<VarId>,
 }
 
 impl Kernel {
@@ -111,6 +118,8 @@ impl Kernel {
             names: codegen::RESERVED_NAMES.map(str::to_string).to_vec(),
             scope: Vec::new(),
             depth: 0,
+            varying_depth: 0,
+            group_uniform_vars: Vec::new(),
         };
         kernel.name = kernel.declare(name);
         let kernel = RefCell::new(kernel);
@@ -251,7 +260,7 @@ impl Kernel {
                 Stmt::If { condition, body } => {
                     // Use conditions like `lane == 0` to find which threads run the body.
                     let zero_var = match self.exprs[condition.0] {
-                        ExprKind::Equal(x, 0) => match self.exprs[x.0] {
+                        ExprKind::Compare(CompareOp::Equal, x, 0) => match self.exprs[x.0] {
                             ExprKind::Index(var) => Some(var),
                             _ => None,
                         },
@@ -396,11 +405,12 @@ impl Kernel {
             ExprKind::Param(param) => Some(launch.params[param]),
             ExprKind::Add(x, y) => eval(x)?.checked_add(eval(y)?),
             ExprKind::Mul(x, y) => eval(x)?.checked_mul(eval(y)?),
-            ExprKind::Var(_)
+            ExprKind::Constant(_)
+            | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Exp(_)
-            | ExprKind::Equal(..) => {
+            | ExprKind::Compare(..) => {
                 unreachable!("expression is not an integer")
             }
         }
@@ -468,11 +478,12 @@ impl Kernel {
                 (self.is_uniform(x) && self.is_linear(y))
                     || (self.is_linear(x) && self.is_uniform(y))
             }
-            ExprKind::Var(_)
+            ExprKind::Constant(_)
+            | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Exp(_)
-            | ExprKind::Equal(..) => false,
+            | ExprKind::Compare(..) => false,
         }
     }
 
@@ -482,12 +493,38 @@ impl Kernel {
         match self.exprs[id.0] {
             ExprKind::GroupSize | ExprKind::Param(_) => true,
             ExprKind::Index(_)
+            | ExprKind::Constant(_)
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Exp(_)
-            | ExprKind::Equal(..) => false,
+            | ExprKind::Compare(..) => false,
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => self.is_uniform(x) && self.is_uniform(y),
+        }
+    }
+
+    /// Return true if an integer or condition is known to have the same value in all threads of a
+    /// group.
+    pub(crate) fn is_group_uniform(&self, id: ExprId) -> bool {
+        match self.exprs[id.0] {
+            ExprKind::GroupSize | ExprKind::Param(_) => true,
+            ExprKind::Index(var) => {
+                let is_group_position =
+                    self.grid_kind == Some(GridKind::Groups) && self.grid_position.contains(&var);
+                is_group_position
+                    || self.subgroup.is_some_and(|vars| vars.count == var)
+                    || self.group_uniform_vars.contains(&var)
+            }
+            ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
+                self.is_group_uniform(x) && self.is_group_uniform(y)
+            }
+            ExprKind::Compare(_, x, _) => self.is_group_uniform(x),
+            // Conditions don't depend on floats.
+            ExprKind::Constant(_)
+            | ExprKind::Var(_)
+            | ExprKind::Sub(..)
+            | ExprKind::Div(..)
+            | ExprKind::Exp(_) => false,
         }
     }
 
@@ -507,6 +544,16 @@ impl Kernel {
         assert!(
             self.depth == 0,
             "{operations} can't be used inside loops or conditions"
+        );
+    }
+
+    /// Panic if some threads in a group might not reach the code which is being recorded.
+    ///
+    /// `operations` describes what can't be used there.
+    pub(crate) fn check_reached_by_group(&self, operations: &str) {
+        assert!(
+            self.varying_depth == 0,
+            "{operations} can't be used inside loops, or conditions which depend on the thread"
         );
     }
 
@@ -580,7 +627,7 @@ impl Kernel {
     pub(crate) fn check_expr_scope(&self, id: ExprId) {
         match self.exprs[id.0] {
             ExprKind::Index(var) | ExprKind::Var(var) => self.check_var_scope(var),
-            ExprKind::GroupSize | ExprKind::Param(_) => {}
+            ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Constant(_) => {}
             ExprKind::Add(x, y)
             | ExprKind::Sub(x, y)
             | ExprKind::Mul(x, y)
@@ -588,7 +635,7 @@ impl Kernel {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Exp(x) | ExprKind::Equal(x, _) => self.check_expr_scope(x),
+            ExprKind::Exp(x) | ExprKind::Compare(_, x, _) => self.check_expr_scope(x),
         }
     }
 }
@@ -1365,7 +1412,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "barriers can't be used inside loops or conditions")]
+    #[should_panic(
+        expected = "barriers can't be used inside loops, or conditions which depend on the thread"
+    )]
     fn test_barrier_in_condition() {
         Kernel::record("barrier_in_condition", |k| {
             let local = k.local_position("local");
@@ -1374,7 +1423,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "subgroup reductions can't be used inside loops or conditions")]
+    #[should_panic(
+        expected = "subgroup reductions can't be used inside loops, or conditions which depend on the thread"
+    )]
     fn test_subgroup_sum_in_loop() {
         Kernel::record("subgroup_sum_in_loop", |k| {
             let n = k.param("n");
@@ -1382,6 +1433,38 @@ mod tests {
             k.for_("i", n, |_| {
                 k.let_("sum", k.subgroup_sum(x));
             });
+        });
+    }
+
+    #[test]
+    fn test_barrier_in_uniform_condition() {
+        Kernel::record("barrier_in_uniform_condition", |k| {
+            let n = k.param("n");
+            let [x] = k.group_position(["x"]);
+            let subgroup = k.subgroup(SubgroupNames {
+                index: "subgroup",
+                lane: "lane",
+                count: "n_subgroups",
+            });
+            k.if_(subgroup.count.greater_than(1), || {
+                k.if_((x * n).equals(0), || k.barrier());
+                k.barrier();
+            });
+            k.barrier();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "shared array \"array\" needs a barrier before it is used again")]
+    fn test_load_after_conditional_barrier() {
+        Kernel::record("load_after_conditional_barrier", |k| {
+            let n = k.param("n");
+            let local = k.local_position("local");
+            let array = k.shared_array("array", 32);
+            array.store(local, 1.0);
+            // There is no barrier if the condition is false.
+            k.if_(n.equals(0), || k.barrier());
+            k.let_("x", array.load(local));
         });
     }
 

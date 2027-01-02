@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use fastrand::Rng;
 
-use crate::ir::{ExprId, ExprKind, GridKind, Source, Stmt, VarId};
+use crate::ir::{CompareOp, ExprId, ExprKind, GridKind, Source, Stmt, VarId};
 use crate::{Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup, SubgroupNames};
 
 /// Rules which are checked when recording a kernel.
@@ -26,8 +26,8 @@ enum Rule {
     /// There is a barrier between uses of a shared array, unless both are loads.
     Barriers,
 
-    /// Barriers and subgroup reductions are not inside loops or conditions.
-    WaitOutsideBlocks,
+    /// All threads in a group reach the same barriers and subgroup reductions.
+    GroupReachesBarriers,
 }
 
 /// Records random statements.
@@ -61,9 +61,14 @@ struct Generator<'k, 'r> {
     /// The value to store.
     value: Expr<'k, f32>,
     n_names: usize,
+
+    /// Number of blocks containing the current statement where threads in a group can behave
+    /// differently, or which can run several times.
+    varying_depth: usize,
 }
 
-#[derive(Copy, Clone, PartialEq)]
+/// Later values are more restrictive.
+#[derive(Copy, Clone, PartialEq, PartialOrd)]
 enum ArrayUsage {
     Unused,
     Loaded,
@@ -93,8 +98,9 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
         arrays: Vec::new(),
         value,
         n_names: 0,
+        varying_depth: 0,
     };
-    if generator.rng.u8(0..4) > 0 {
+    if generator.ignores(Rule::Barriers) || generator.rng.u8(0..4) > 0 {
         generator.declare_groups();
     } else {
         match generator.rng.u8(0..4) {
@@ -102,6 +108,9 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
             1 => generator.indices.extend(k.thread_position(["x", "y", "z"])),
             _ => generator.indices.extend(k.thread_position(["x", "y"])),
         }
+    }
+    if generator.ignores(Rule::Barriers) {
+        generator.use_array_without_barrier();
     }
     generator.block(0);
 }
@@ -133,7 +142,8 @@ impl<'k> Generator<'k, '_> {
         }
         self.group_size = Some(k.group_size());
         self.uniforms.extend(self.group_size);
-        for i in 0..self.rng.usize(0..=2) {
+        let min_arrays = usize::from(self.ignores(Rule::Barriers));
+        for i in 0..self.rng.usize(min_arrays..=2) {
             let array = k.shared_array(&format!("array{i}"), self.rng.u32(1..=12));
             self.arrays.push((array, ArrayUsage::Unused));
         }
@@ -149,8 +159,8 @@ impl<'k> Generator<'k, '_> {
 
     fn statement(&mut self, depth: usize) {
         let k = self.k;
-        let can_wait =
-            self.group_size.is_some() && (depth == 0 || self.ignores(Rule::WaitOutsideBlocks));
+        let can_wait = self.group_size.is_some()
+            && (self.varying_depth == 0 || self.ignores(Rule::GroupReachesBarriers));
         match self.rng.u8(0..12) {
             0 => {
                 let index = self.expr(2);
@@ -180,8 +190,22 @@ impl<'k> Generator<'k, '_> {
                 k.let_(&name, k.subgroup_sum(self.value));
             }
             9 if depth < 3 => {
-                let condition = self.condition();
+                let is_uniform = self.rng.bool();
+                let condition = if is_uniform {
+                    self.uniform_condition()
+                } else {
+                    self.condition()
+                };
+                let arrays = self.arrays.clone();
+                self.varying_depth += usize::from(!is_uniform);
                 k.if_(condition, || self.block(depth + 1));
+                self.varying_depth -= usize::from(!is_uniform);
+                // The body might not run.
+                for ((_, usage), (_, previous)) in self.arrays.iter_mut().zip(arrays) {
+                    if previous > *usage {
+                        *usage = previous;
+                    }
+                }
             }
             10.. if depth < 3 => self.for_loop(depth),
             _ => {}
@@ -211,10 +235,32 @@ impl<'k> Generator<'k, '_> {
             let index = self.expr(1);
             let name = self.name();
             self.k.let_(&name, array.load(index));
-            if self.ignores(Rule::Barriers) {
-                // This is unlikely to happen by chance in a launch which is otherwise safe.
+        }
+    }
+
+    /// Use a shared array twice, when there might not be a barrier in between.
+    ///
+    /// This is unlikely to happen by chance in a launch which is otherwise safe.
+    fn use_array_without_barrier(&mut self) {
+        let k = self.k;
+        let (array, _) = self.arrays[0];
+        let uses_store = match self.rng.u8(0..3) {
+            0 => [true, true],
+            1 => [true, false],
+            _ => [false, true],
+        };
+        for (i, is_store) in uses_store.into_iter().enumerate() {
+            if i == 1 && self.rng.bool() {
+                let condition = self.uniform_condition();
+                k.if_(condition, || k.barrier());
+            }
+            if is_store {
                 let index = self.store_index();
                 array.store(index, self.value);
+            } else {
+                let index = self.expr(0);
+                let name = self.name();
+                k.let_(&name, array.load(index));
             }
         }
     }
@@ -235,12 +281,27 @@ impl<'k> Generator<'k, '_> {
         };
         let body = |index| {
             self.indices.push(index);
+            self.varying_depth += 1;
             self.block(depth + 1);
+            self.varying_depth -= 1;
             self.indices.pop();
         };
         match steps {
             Some((start, step)) => k.for_step(&name, start, end, step, body),
             None => k.for_(&name, end, body),
+        }
+    }
+
+    /// Return a condition which is the same for all threads in a group.
+    fn uniform_condition(&mut self) -> Expr<'k, bool> {
+        let value = match (self.rng.bool(), self.subgroup) {
+            (true, Some(subgroup)) => subgroup.count,
+            _ => self.uniform(),
+        };
+        if self.rng.bool() {
+            value.greater_than(self.rng.u32(0..3))
+        } else {
+            value.equals(self.rng.u32(0..3))
         }
     }
 
@@ -250,8 +311,11 @@ impl<'k> Generator<'k, '_> {
             (0..=2, _, Some(local)) => local,
             _ => self.expr(1),
         };
-        let constant = if self.rng.u8(0..4) == 0 { 1 } else { 0 };
-        value.equals(constant)
+        match self.rng.u8(0..8) {
+            0 => value.equals(1),
+            1 => value.greater_than(self.rng.u32(0..2)),
+            _ => value.equals(0),
+        }
     }
 
     fn ignores(&self, rule: Rule) -> bool {
@@ -261,7 +325,11 @@ impl<'k> Generator<'k, '_> {
     /// Return an index for a store, which is linear unless this rule is ignored.
     fn store_index(&mut self) -> Expr<'k, u32> {
         if self.ignores(Rule::LinearStores) {
-            let [a, b] = [(); 2].map(|_| self.expr(0) + self.expr(0));
+            let [a, b] = [(); 2].map(|_| {
+                let index = self.rng.usize(0..self.indices.len().max(1));
+                let index = self.indices.get(index).copied();
+                index.unwrap_or_else(|| self.uniform()) + self.uniform()
+            });
             return a * b;
         }
         let mut indices = self.indices.clone();
@@ -431,7 +499,8 @@ impl Thread<'_> {
 
     fn eval_condition(&self, id: ExprId) -> bool {
         match self.kernel.exprs[id.0] {
-            ExprKind::Equal(x, value) => self.eval(x) == value,
+            ExprKind::Compare(CompareOp::Equal, x, value) => self.eval(x) == value,
+            ExprKind::Compare(CompareOp::Greater, x, value) => self.eval(x) > value,
             _ => panic!("expression is not a condition"),
         }
     }
@@ -624,7 +693,6 @@ impl Log {
 #[test]
 fn test_accepted_launches_are_safe() {
     const N_KERNELS: u64 = 4000;
-    const N_LAUNCHES: usize = 20;
 
     // Number of launches where several threads store, which are accepted and rejected.
     let mut n_accepted = 0;
@@ -639,7 +707,7 @@ fn test_accepted_launches_are_safe() {
             0 => Some(Rule::LinearStores),
             1 => Some(Rule::SingleStore),
             2 => Some(Rule::Barriers),
-            3 => Some(Rule::WaitOutsideBlocks),
+            3 => Some(Rule::GroupReachesBarriers),
             _ => None,
         };
         let mut record = || Kernel::record("test", |k| record_kernel(k, rng, ignored_rule));
@@ -652,7 +720,9 @@ fn test_accepted_launches_are_safe() {
         } else {
             record()
         };
-        for _ in 0..N_LAUNCHES {
+        // Few launches are safe except for the rule that was ignored, so try more of them.
+        let n_launches = if ignored_rule.is_some() { 60 } else { 20 };
+        for _ in 0..n_launches {
             let launch = Launch::random(&kernel, rng);
             let Ok(log) = run_kernel(&kernel, &launch) else {
                 continue;

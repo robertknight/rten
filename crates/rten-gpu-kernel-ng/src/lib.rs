@@ -117,6 +117,6 @@ mod property_tests;
 
 pub use algorithms::{group_max, group_sum};
 pub use builder::{
-    Builder, Expr, Input, Load, Output, SharedArrayRef, Subgroup, SubgroupNames, Var,
+    Builder, Expr, Input, Load, Operand, Output, SharedArrayRef, Subgroup, SubgroupNames, Var,
 };
 pub use kernel::{Grid, Kernel};
