@@ -2,11 +2,11 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul};
+use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ir::{
-    Buffer, BufferId, ExprId, ExprKind, GridKind, SharedArray, SharedId, SharedUsage, Source,
-    Steps, Stmt, SubgroupVars, VarId,
+    Buffer, BufferId, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId, SharedUsage,
+    Source, Steps, Stmt, SubgroupVars, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -177,15 +177,27 @@ impl<'k> Builder<'k> {
         kernel.body.push(Stmt::Barrier);
     }
 
-    /// Add a value from each thread in the subgroup. Use [`let_`](Self::let_) to get the result,
+    /// Return the sum of a value from each thread in the subgroup. Use [`let_`](Self::let_) to get the result,
     /// which is the same in all of these threads.
     ///
     /// `let_` panics if this is used inside a loop or condition, where some threads might not reach
     /// it. This panics if the kernel uses [`thread_position`](Self::thread_position).
     pub fn subgroup_sum(self, value: Expr<'k, f32>) -> Load<'k> {
+        self.subgroup_reduce(ReduceOp::Sum, value)
+    }
+
+    /// Return the maximum of a value from each thread in the subgroup. This has the same
+    /// requirements as [`subgroup_sum`](Self::subgroup_sum).
+    ///
+    /// The result is not specified if any of the values are NaN.
+    pub fn subgroup_max(self, value: Expr<'k, f32>) -> Load<'k> {
+        self.subgroup_reduce(ReduceOp::Max, value)
+    }
+
+    pub(crate) fn subgroup_reduce(self, op: ReduceOp, value: Expr<'k, f32>) -> Load<'k> {
         self.kernel.borrow_mut().set_grid_kind(GridKind::Groups);
         Load {
-            source: Source::SubgroupSum(value.id),
+            source: Source::SubgroupReduce(op, value.id),
             brand: PhantomData,
         }
     }
@@ -213,10 +225,12 @@ impl<'k> Builder<'k> {
                 kernel.use_shared(array, SharedUsage::Loaded);
             }
             Source::Var(var) => kernel.check_var_scope(var),
-            Source::SubgroupSum(value) => {
+            Source::SubgroupReduce(op, value) => {
                 kernel.check_expr_scope(value);
-                kernel.check_not_nested("subgroup sums");
-                kernel.uses_subgroup_sum = true;
+                kernel.check_not_nested("subgroup reductions");
+                if !kernel.subgroup_ops.contains(&op) {
+                    kernel.subgroup_ops.push(op);
+                }
             }
         }
         let var = kernel.declare_local(name);
@@ -382,9 +396,17 @@ macro_rules! impl_operator {
 
 impl_operator!(Add, add, u32);
 impl_operator!(Add, add, f32);
+impl_operator!(Sub, sub, f32);
 impl_operator!(Mul, mul, u32);
 impl_operator!(Mul, mul, f32);
 impl_operator!(Div, div, f32);
+
+impl<'k> Expr<'k, f32> {
+    /// Compute the exponential function.
+    pub fn exp(self) -> Expr<'k, f32> {
+        self.builder.expr(ExprKind::Exp(self.id))
+    }
+}
 
 impl<'k> Expr<'k, u32> {
     /// Return true if this is equal to a constant.
@@ -478,7 +500,8 @@ impl<'k> Input<'k> {
     }
 }
 
-/// A value to load from a buffer, a shared array or a [`Var`], or the result of a subgroup sum.
+/// A value to load from a buffer, a shared array or a [`Var`], or the result of a subgroup
+/// reduction.
 ///
 /// This is not an [`Expr`], because the result can depend on when the load happens. Assigning it to
 /// a variable using [`Builder::let_`] makes this explicit.
@@ -517,11 +540,23 @@ impl<'k> Var<'k> {
 
     /// Add to the value.
     pub fn add_assign(self, value: Expr<'k, f32>) {
+        self.update(ReduceOp::Sum, value);
+    }
+
+    /// Replace the value with the maximum of itself and another value.
+    ///
+    /// The result is not specified if either is NaN.
+    pub fn max_assign(self, value: Expr<'k, f32>) {
+        self.update(ReduceOp::Max, value);
+    }
+
+    pub(crate) fn update(self, op: ReduceOp, value: Expr<'k, f32>) {
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_var_scope(self.id);
         kernel.check_expr_scope(value.id);
-        kernel.body.push(Stmt::AddAssign {
+        kernel.body.push(Stmt::Update {
             var: self.id,
+            op,
             value: value.id,
         });
     }

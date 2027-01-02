@@ -1,12 +1,17 @@
 //! Translates kernels to CUDA.
 
 use super::{Language, params_struct, write_block};
-use crate::ir::GridKind;
+use crate::ir::{GridKind, ReduceOp};
 use crate::kernel::Kernel;
 
-/// Adds a value from each thread in a warp. All threads in the warp must call this.
-const SUBGROUP_SUM: &str = "\
-// Add a value from each thread in a warp.
+/// Return the definition of a function which combines a value from each thread in a warp.
+///
+/// All threads in the warp must call this.
+fn subgroup_function(op: ReduceOp) -> &'static str {
+    match op {
+        ReduceOp::Sum => {
+            "\
+// Return the sum of a value from each thread in a warp.
 __device__ float subgroup_sum(float value) {
     for (int offset = 16; offset > 0; offset /= 2) {
         value += __shfl_xor_sync(0xffffffffu, value, offset);
@@ -14,15 +19,30 @@ __device__ float subgroup_sum(float value) {
     return value;
 }
 
-";
+"
+        }
+        ReduceOp::Max => {
+            "\
+// Return the maximum of a value from each thread in a warp.
+__device__ float subgroup_max(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+"
+        }
+    }
+}
 
 /// Implements [`Kernel::to_cuda`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     let mut source = "typedef unsigned int uint;\n\n".to_string();
     source += &params_struct(kernel);
 
-    if kernel.uses_subgroup_sum {
-        source += SUBGROUP_SUM;
+    for op in &kernel.subgroup_ops {
+        source += subgroup_function(*op);
     }
 
     let mut args = Vec::new();
@@ -211,12 +231,12 @@ extern \"C\" __global__ void test(
         total_partials[subgroup] = total_partial;
     }
     __syncthreads();
-    float total_sum = 0.0f;
+    float total_result = 0.0f;
     for (uint i = 0u; i < n_subgroups; i++) {
         const float partial = total_partials[i];
-        total_sum += partial;
+        total_result += partial;
     }
-    const float total = total_sum;
+    const float total = total_result;
     for (uint col = local; col < params.cols; col += blockDim.x) {
         output[(matrix * params.cols + row) * params.cols + col] = total;
     }

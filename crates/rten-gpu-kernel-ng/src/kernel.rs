@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal};
 use crate::ir::{
-    Buffer, BufferId, ExprId, ExprKind, GridKind, SharedArray, SharedId, SharedUsage, Source,
-    Steps, Stmt, SubgroupVars, VarId,
+    Buffer, BufferId, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId, SharedUsage,
+    Source, Steps, Stmt, SubgroupVars, VarId,
 };
 
 /// The threads that a kernel is launched with.
@@ -59,7 +59,9 @@ pub struct Kernel {
     pub(crate) local_position: Option<VarId>,
     pub(crate) subgroup: Option<SubgroupVars>,
     pub(crate) uses_group_size: bool,
-    pub(crate) uses_subgroup_sum: bool,
+
+    /// The subgroup reductions that the kernel uses.
+    pub(crate) subgroup_ops: Vec<ReduceOp>,
     pub(crate) shared_arrays: Vec<SharedArray>,
     pub(crate) exprs: Vec<ExprKind>,
     pub(crate) body: Vec<Stmt>,
@@ -102,7 +104,7 @@ impl Kernel {
             local_position: None,
             subgroup: None,
             uses_group_size: false,
-            uses_subgroup_sum: false,
+            subgroup_ops: Vec::new(),
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
             body: Vec::new(),
@@ -184,7 +186,7 @@ impl Kernel {
             return Err("subgroup size is zero".to_string());
         }
         // Subgroup operations are undefined in CUDA if some threads in a warp don't exist.
-        let uses_subgroups = self.subgroup.is_some() || self.uses_subgroup_sum;
+        let uses_subgroups = self.subgroup.is_some() || !self.subgroup_ops.is_empty();
         if uses_subgroups && !group_size.is_multiple_of(min_subgroup_size) {
             return Err(format!(
                 "group size {group_size} is not a multiple of subgroup size {min_subgroup_size}"
@@ -291,14 +293,14 @@ impl Kernel {
                     }
                 }
                 Stmt::Let {
-                    value: Source::Var(_) | Source::SubgroupSum(_),
+                    value: Source::Var(_) | Source::SubgroupReduce(..),
                     ..
                 }
                 | Stmt::Shared(_)
                 | Stmt::Barrier
                 | Stmt::Var { .. }
                 | Stmt::Assign { .. }
-                | Stmt::AddAssign { .. } => {}
+                | Stmt::Update { .. } => {}
             }
         }
         Ok(())
@@ -394,7 +396,11 @@ impl Kernel {
             ExprKind::Param(param) => Some(launch.params[param]),
             ExprKind::Add(x, y) => eval(x)?.checked_add(eval(y)?),
             ExprKind::Mul(x, y) => eval(x)?.checked_mul(eval(y)?),
-            ExprKind::Var(_) | ExprKind::Div(..) | ExprKind::Equal(..) => {
+            ExprKind::Var(_)
+            | ExprKind::Sub(..)
+            | ExprKind::Div(..)
+            | ExprKind::Exp(_)
+            | ExprKind::Equal(..) => {
                 unreachable!("expression is not an integer")
             }
         }
@@ -462,7 +468,11 @@ impl Kernel {
                 (self.is_uniform(x) && self.is_linear(y))
                     || (self.is_linear(x) && self.is_uniform(y))
             }
-            ExprKind::Var(_) | ExprKind::Div(..) | ExprKind::Equal(..) => false,
+            ExprKind::Var(_)
+            | ExprKind::Sub(..)
+            | ExprKind::Div(..)
+            | ExprKind::Exp(_)
+            | ExprKind::Equal(..) => false,
         }
     }
 
@@ -471,9 +481,12 @@ impl Kernel {
     pub(crate) fn is_uniform(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
             ExprKind::GroupSize | ExprKind::Param(_) => true,
-            ExprKind::Index(_) | ExprKind::Var(_) | ExprKind::Div(..) | ExprKind::Equal(..) => {
-                false
-            }
+            ExprKind::Index(_)
+            | ExprKind::Var(_)
+            | ExprKind::Sub(..)
+            | ExprKind::Div(..)
+            | ExprKind::Exp(_)
+            | ExprKind::Equal(..) => false,
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => self.is_uniform(x) && self.is_uniform(y),
         }
     }
@@ -568,11 +581,14 @@ impl Kernel {
         match self.exprs[id.0] {
             ExprKind::Index(var) | ExprKind::Var(var) => self.check_var_scope(var),
             ExprKind::GroupSize | ExprKind::Param(_) => {}
-            ExprKind::Add(x, y) | ExprKind::Mul(x, y) | ExprKind::Div(x, y) => {
+            ExprKind::Add(x, y)
+            | ExprKind::Sub(x, y)
+            | ExprKind::Mul(x, y)
+            | ExprKind::Div(x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Equal(x, _) => self.check_expr_scope(x),
+            ExprKind::Exp(x) | ExprKind::Equal(x, _) => self.check_expr_scope(x),
         }
     }
 }
@@ -1358,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "subgroup sums can't be used inside loops or conditions")]
+    #[should_panic(expected = "subgroup reductions can't be used inside loops or conditions")]
     fn test_subgroup_sum_in_loop() {
         Kernel::record("subgroup_sum_in_loop", |k| {
             let n = k.param("n");

@@ -115,7 +115,7 @@ mod kernel;
 #[cfg(test)]
 mod property_tests;
 
-pub use algorithms::group_sum;
+pub use algorithms::{group_max, group_sum};
 pub use builder::{
     Builder, Expr, Input, Load, Output, SharedArrayRef, Subgroup, SubgroupNames, Var,
 };

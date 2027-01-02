@@ -212,12 +212,12 @@ kernel void groups(
         total_partials[subgroup] = total_partial;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total_sum = 0.0f;
+    float total_result = 0.0f;
     for (uint i = 0u; i < n_subgroups; i++) {
         const float partial = total_partials[i];
-        total_sum += partial;
+        total_result += partial;
     }
-    const float total = total_sum;
+    const float total = total_result;
     if (local == 0u) {
         output[row] = total;
     }

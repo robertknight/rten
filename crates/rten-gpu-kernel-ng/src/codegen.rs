@@ -3,7 +3,7 @@
 //! Statements and expressions are almost the same in all languages. Each language has its own module
 //! for the code around them, such as the kernel's arguments.
 
-use crate::ir::{ExprId, ExprKind, Source, Stmt};
+use crate::ir::{ExprId, ExprKind, ReduceOp, Source, Stmt};
 use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
@@ -11,7 +11,7 @@ pub(crate) mod metal;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 12] = [
+pub(crate) const RESERVED_NAMES: [&str; 13] = [
     "GROUP_SIZE",
     "Params",
     "blockDim",
@@ -20,6 +20,7 @@ pub(crate) const RESERVED_NAMES: [&str; 12] = [
     "grid_size",
     "group_position",
     "params",
+    "subgroup_max",
     "subgroup_sum",
     "threadIdx",
     "thread_position",
@@ -65,10 +66,12 @@ fn write_block(
                         format!("{}[{}]", kernel.shared_arrays[array.0].name, expr(index))
                     }
                     Source::Var(var) => kernel.vars[var.0].clone(),
-                    Source::SubgroupSum(value) => {
-                        let function = match language {
-                            Language::Metal => "simd_sum",
-                            Language::Cuda => "subgroup_sum",
+                    Source::SubgroupReduce(op, value) => {
+                        let function = match (op, language) {
+                            (ReduceOp::Sum, Language::Metal) => "simd_sum",
+                            (ReduceOp::Sum, Language::Cuda) => "subgroup_sum",
+                            (ReduceOp::Max, Language::Metal) => "simd_max",
+                            (ReduceOp::Max, Language::Cuda) => "subgroup_max",
                         };
                         format!("{function}({})", expr(value))
                     }
@@ -81,8 +84,14 @@ fn write_block(
             Stmt::Assign { var, value } => {
                 format!("{} = {};", kernel.vars[var.0], expr(value))
             }
-            Stmt::AddAssign { var, value } => {
-                format!("{} += {};", kernel.vars[var.0], expr(value))
+            Stmt::Update { var, op, value } => {
+                let var = &kernel.vars[var.0];
+                let value = expr(value);
+                match (op, language) {
+                    (ReduceOp::Sum, _) => format!("{var} += {value};"),
+                    (ReduceOp::Max, Language::Metal) => format!("{var} = max({var}, {value});"),
+                    (ReduceOp::Max, Language::Cuda) => format!("{var} = fmaxf({var}, {value});"),
+                }
             }
             Stmt::Store {
                 buffer,
@@ -151,8 +160,16 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
         ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
+        ExprKind::Sub(x, y) => write_binary(kernel, language, id, *x, "-", *y),
         ExprKind::Mul(x, y) => write_binary(kernel, language, id, *x, "*", *y),
         ExprKind::Div(x, y) => write_binary(kernel, language, id, *x, "/", *y),
+        ExprKind::Exp(x) => {
+            let function = match language {
+                Language::Metal => "exp",
+                Language::Cuda => "expf",
+            };
+            format!("{function}({})", write_expr(kernel, language, *x))
+        }
         ExprKind::Equal(x, value) => format!("{} == {value}u", write_expr(kernel, language, *x)),
     }
 }
@@ -184,8 +201,53 @@ fn write_binary(
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Equal(..) => 0,
-        ExprKind::Add(..) => 1,
+        ExprKind::Add(..) | ExprKind::Sub(..) => 1,
         ExprKind::Mul(..) | ExprKind::Div(..) => 2,
-        ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Var(_) => 3,
+        ExprKind::Index(_)
+        | ExprKind::GroupSize
+        | ExprKind::Param(_)
+        | ExprKind::Var(_)
+        | ExprKind::Exp(_) => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Kernel;
+
+    #[test]
+    fn test_math() {
+        let kernel = Kernel::record("math", |k| {
+            let [a, b] = ["a", "b"].map(|name| k.input(name));
+            let output = k.output("output");
+            let local = k.local_position("local");
+            let x = k.let_("x", a.load(local));
+            let y = k.let_("y", b.load(local));
+            let highest = k.var("highest", f32::MIN);
+            highest.max_assign(x - (y - x));
+            let z = k.let_("z", highest.get());
+            let w = k.let_("w", k.subgroup_max(z));
+            output.store(local, (x - y).exp() * w);
+        });
+        let metal = "
+    const float x = a[local];
+    const float y = b[local];
+    float highest = -3.4028235e38f;
+    highest = max(highest, x - (y - x));
+    const float z = highest;
+    const float w = simd_max(z);
+    output[local] = exp(x - y) * w;
+}
+";
+        let cuda = metal
+            .replace(" max(", " fmaxf(")
+            .replace("simd_max", "subgroup_max")
+            .replace("exp(", "expf(");
+        for (source, expected) in [
+            (kernel.to_metal(), metal.to_string()),
+            (kernel.to_cuda(), cuda),
+        ] {
+            assert!(source.ends_with(&expected), "{source}");
+        }
     }
 }

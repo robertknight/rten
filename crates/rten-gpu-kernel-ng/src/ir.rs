@@ -59,8 +59,12 @@ pub(crate) enum ExprKind {
     /// A constant variable declared by [`Stmt::Let`].
     Var(VarId),
     Add(ExprId, ExprId),
+    Sub(ExprId, ExprId),
     Mul(ExprId, ExprId),
     Div(ExprId, ExprId),
+
+    /// Compute the exponential function of a float.
+    Exp(ExprId),
 
     /// Compare an integer with a constant.
     Equal(ExprId, u32),
@@ -79,8 +83,17 @@ pub(crate) enum Source {
     },
     Var(VarId),
 
-    /// The sum of a value from each thread in the subgroup.
-    SubgroupSum(ExprId),
+    /// A combination of a value from each thread in the subgroup.
+    SubgroupReduce(ReduceOp, ExprId),
+}
+
+/// An operator which combines several floats.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum ReduceOp {
+    Sum,
+
+    /// Compute the maximum. The result is not specified if any value is NaN.
+    Max,
 }
 
 /// A statement in the body of a kernel. Each one generates one statement.
@@ -101,8 +114,11 @@ pub(crate) enum Stmt {
         var: VarId,
         value: ExprId,
     },
-    AddAssign {
+
+    /// Combine the value of a variable with another value.
+    Update {
         var: VarId,
+        op: ReduceOp,
         value: ExprId,
     },
     Store {

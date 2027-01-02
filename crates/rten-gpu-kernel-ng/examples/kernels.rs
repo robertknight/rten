@@ -9,7 +9,7 @@
 
 use std::process::ExitCode;
 
-use rten_gpu_kernel_ng::{Builder, Kernel, SubgroupNames, group_sum};
+use rten_gpu_kernel_ng::{Builder, Kernel, SubgroupNames, group_max, group_sum};
 
 /// Square each element of a buffer.
 fn square(k: Builder) {
@@ -116,6 +116,43 @@ fn normalize(k: Builder) {
     });
 }
 
+/// Compute the softmax of each row of a matrix, using a group of threads for each row.
+fn softmax(k: Builder) {
+    let input = k.input("input");
+    let output = k.output("output");
+    let cols = k.param("cols");
+    let [row] = k.group_position(["row"]);
+    let local = k.local_position("local");
+    let subgroup = k.subgroup(SubgroupNames {
+        index: "subgroup",
+        lane: "lane",
+        count: "n_subgroups",
+    });
+
+    // Find the highest value, which is subtracted to avoid overflow. This is finite even if all
+    // elements are negative infinity.
+    let thread_max = k.var("thread_max", f32::MIN);
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        thread_max.max_assign(x);
+    });
+    let max = k.let_("max_value", thread_max.get());
+    let highest = group_max(k, "highest", max, subgroup);
+
+    let thread_sum = k.var("thread_sum", 0.0);
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        thread_sum.add_assign((x - highest).exp());
+    });
+    let sum = k.let_("sum", thread_sum.get());
+    let total = group_sum(k, "total", sum, subgroup);
+
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        output.store(row * cols + col, (x - highest).exp() / total);
+    });
+}
+
 /// Multiply two matrices, using one thread for each element of the output.
 ///
 /// This is much slower than kernels which divide the matrices into tiles.
@@ -140,7 +177,7 @@ fn matmul(k: Builder) {
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 8] = [
+const KERNELS: [Example; 9] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
@@ -148,6 +185,7 @@ const KERNELS: [Example; 8] = [
     ("sum_rows", sum_rows),
     ("square_rows", square_rows),
     ("normalize", normalize),
+    ("softmax", softmax),
     ("matmul", matmul),
 ];
 

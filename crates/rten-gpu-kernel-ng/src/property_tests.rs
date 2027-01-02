@@ -26,7 +26,7 @@ enum Rule {
     /// There is a barrier between uses of a shared array, unless both are loads.
     Barriers,
 
-    /// Barriers and subgroup sums are not inside loops or conditions.
+    /// Barriers and subgroup reductions are not inside loops or conditions.
     WaitOutsideBlocks,
 }
 
@@ -412,9 +412,9 @@ struct Thread<'a> {
     /// Values of integer variables.
     values: Vec<u32>,
 
-    /// Number of barriers and subgroup sums that the thread has reached.
+    /// Number of barriers and subgroup reductions that the thread has reached.
     n_barriers: usize,
-    n_subgroup_sums: usize,
+    n_subgroup_reductions: usize,
 }
 
 impl Thread<'_> {
@@ -425,9 +425,7 @@ impl Thread<'_> {
             ExprKind::Param(param) => self.launch.params[param],
             ExprKind::Add(x, y) => self.eval(x).wrapping_add(self.eval(y)),
             ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
-            ExprKind::Var(_) | ExprKind::Div(..) | ExprKind::Equal(..) => {
-                panic!("expression is not an integer")
-            }
+            _ => panic!("expression is not an integer"),
         }
     }
 
@@ -468,8 +466,8 @@ impl Thread<'_> {
                     Source::Shared { array, index } => {
                         self.access(self.shared(array.0), *index, false);
                     }
-                    Source::SubgroupSum(_) => {
-                        self.n_subgroup_sums += 1;
+                    Source::SubgroupReduce(..) => {
+                        self.n_subgroup_reductions += 1;
                         let Launch {
                             group_size,
                             min_subgroup_size,
@@ -517,10 +515,7 @@ impl Thread<'_> {
                         }
                     }
                 }
-                Stmt::Var { .. }
-                | Stmt::Assign { .. }
-                | Stmt::AddAssign { .. }
-                | Stmt::Shared(_) => {}
+                Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::Update { .. } | Stmt::Shared(_) => {}
             }
         }
         Ok(())
@@ -540,7 +535,7 @@ fn run_kernel(kernel: &Kernel, launch: &Launch) -> Result<Log, TooLong> {
     let mut log = Log::default();
     let n_groups: u32 = launch.count.iter().product();
     for group in 0..n_groups {
-        // Number of barriers and subgroup sums that the first thread in the group reached.
+        // Number of barriers and subgroup reductions that the first thread in the group reached.
         let mut expected = None;
         for local in 0..launch.group_size {
             let mut values = vec![0; kernel.vars.len()];
@@ -566,10 +561,10 @@ fn run_kernel(kernel: &Kernel, launch: &Launch) -> Result<Log, TooLong> {
                 group: group as usize,
                 values,
                 n_barriers: 0,
-                n_subgroup_sums: 0,
+                n_subgroup_reductions: 0,
             };
             thread.run(&kernel.body)?;
-            let reached = (thread.n_barriers, thread.n_subgroup_sums);
+            let reached = (thread.n_barriers, thread.n_subgroup_reductions);
             if *expected.get_or_insert(reached) != reached {
                 (log.problems).push("threads reach different barriers".to_string());
             }

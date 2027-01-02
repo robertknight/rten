@@ -1,12 +1,13 @@
 //! Functions which record several statements.
 
 use crate::builder::{Builder, Expr, Subgroup};
+use crate::ir::ReduceOp;
 
-/// The largest number of subgroups that [`group_sum`] supports.
+/// The largest number of subgroups that reductions support.
 const MAX_SUBGROUPS: u32 = 32;
 
-/// Add a value from each thread in a group. The result is a variable called `name`, which is the same
-/// in all of these threads.
+/// Return the sum of a value from each thread in a group. The result is a variable called `name`,
+/// which is the same in all of these threads.
 ///
 /// This adds the values in each subgroup, and then uses a shared array to add the results. Launches
 /// fail if a group can have more than 32 subgroups, or if the group size is not a multiple of the
@@ -21,17 +22,45 @@ pub fn group_sum<'k>(
     value: Expr<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
+    group_reduce(k, name, ReduceOp::Sum, value, subgroup)
+}
+
+/// Return the maximum of a value from each thread in a group. This works in the same way as
+/// [`group_sum`].
+///
+/// The result is not specified if any of the values are NaN. It is at least `f32::MIN`, even if all
+/// of them are negative infinity.
+pub fn group_max<'k>(
+    k: Builder<'k>,
+    name: &str,
+    value: Expr<'k, f32>,
+    subgroup: Subgroup<'k>,
+) -> Expr<'k, f32> {
+    group_reduce(k, name, ReduceOp::Max, value, subgroup)
+}
+
+fn group_reduce<'k>(
+    k: Builder<'k>,
+    name: &str,
+    op: ReduceOp,
+    value: Expr<'k, f32>,
+    subgroup: Subgroup<'k>,
+) -> Expr<'k, f32> {
     let partials = k.shared_array(&format!("{name}_partials"), MAX_SUBGROUPS);
-    let partial = k.let_(&format!("{name}_partial"), k.subgroup_sum(value));
+    let partial = k.let_(&format!("{name}_partial"), k.subgroup_reduce(op, value));
     k.if_(subgroup.lane.equals(0), || {
         partials.store(subgroup.index, partial);
     });
     k.barrier();
 
-    let sum = k.var(&format!("{name}_sum"), 0.0);
+    let initial = match op {
+        ReduceOp::Sum => 0.0,
+        ReduceOp::Max => f32::MIN,
+    };
+    let result = k.var(&format!("{name}_result"), initial);
     k.for_("i", subgroup.count, |i| {
         let partial = k.let_("partial", partials.load(i));
-        sum.add_assign(partial);
+        result.update(op, partial);
     });
-    k.let_(name, sum.get())
+    k.let_(name, result.get())
 }
