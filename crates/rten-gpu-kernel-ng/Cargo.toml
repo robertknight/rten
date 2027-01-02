@@ -8,5 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/robertknight/rten"
 publish = false
 
+[dev-dependencies]
+fastrand = { workspace = true }
+
 [lints.clippy]
 uninlined_format_args = "allow"

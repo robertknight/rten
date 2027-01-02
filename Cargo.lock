@@ -880,6 +880,9 @@ dependencies = [
 [[package]]
 name = "rten-gpu-kernel-ng"
 version = "0.28.0"
+dependencies = [
+ "fastrand",
+]
 
 [[package]]
 name = "rten-gpu-ops"

@@ -1,0 +1,679 @@
+//! Property test for the checks that make kernels safe.
+//!
+//! This records random kernels, and launches them with random arguments. If a launch passes the
+//! checks, running the kernel must not cause undefined behavior. To find out whether it does, an
+//! interpreter records which elements each thread accesses.
+//!
+//! The checks are allowed to reject launches which are safe.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use fastrand::Rng;
+
+use crate::ir::{ExprId, ExprKind, GridKind, Source, Stmt, VarId};
+use crate::{Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup, SubgroupNames};
+
+/// Rules which are checked when recording a kernel.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Rule {
+    /// Indices for stores are linear.
+    LinearStores,
+
+    /// Outputs are only stored by one statement.
+    SingleStore,
+
+    /// There is a barrier between uses of a shared array, unless both are loads.
+    Barriers,
+
+    /// Barriers and subgroup sums are not inside loops or conditions.
+    WaitOutsideBlocks,
+}
+
+/// Records random statements.
+struct Generator<'k, 'r> {
+    k: Builder<'k>,
+    rng: &'r mut Rng,
+
+    /// A rule to ignore. Recording can panic if this is set.
+    ///
+    /// Only one is ignored, so that a missing check is not hidden by the others.
+    ignored_rule: Option<Rule>,
+
+    /// Parameters and the group size.
+    uniforms: Vec<Expr<'k, u32>>,
+
+    /// Positions, and the variables of loops that contain the current statement.
+    indices: Vec<Expr<'k, u32>>,
+    local: Option<Expr<'k, u32>>,
+    subgroup: Option<Subgroup<'k>>,
+
+    /// The group size, if the kernel uses groups.
+    group_size: Option<Expr<'k, u32>>,
+    input: Input<'k>,
+
+    /// Outputs which have not been stored.
+    outputs: Vec<Output<'k>>,
+
+    /// Shared arrays, and how they have been used since the last barrier.
+    arrays: Vec<(SharedArrayRef<'k>, ArrayUsage)>,
+
+    /// The value to store.
+    value: Expr<'k, f32>,
+    n_names: usize,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum ArrayUsage {
+    Unused,
+    Loaded,
+    Stored,
+}
+
+/// Record a random kernel.
+fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
+    let input = k.input("input");
+    let outputs = ["output0", "output1"].map(|name| k.output(name)).to_vec();
+    let value = k.var("value", 1.0);
+    let value = k.let_("one", value.get());
+    let uniforms = (0..rng.usize(1..=3))
+        .map(|i| k.param(&format!("param{i}")))
+        .collect();
+    let mut generator = Generator {
+        k,
+        rng,
+        ignored_rule,
+        uniforms,
+        indices: Vec::new(),
+        local: None,
+        subgroup: None,
+        group_size: None,
+        input,
+        outputs,
+        arrays: Vec::new(),
+        value,
+        n_names: 0,
+    };
+    if generator.rng.u8(0..4) > 0 {
+        generator.declare_groups();
+    } else {
+        match generator.rng.u8(0..4) {
+            0 => generator.indices.extend(k.thread_position(["x"])),
+            1 => generator.indices.extend(k.thread_position(["x", "y", "z"])),
+            _ => generator.indices.extend(k.thread_position(["x", "y"])),
+        }
+    }
+    generator.block(0);
+}
+
+impl<'k> Generator<'k, '_> {
+    /// Declare group positions and shared arrays.
+    ///
+    /// This doesn't always declare all the positions that are needed to identify a thread.
+    fn declare_groups(&mut self) {
+        let k = self.k;
+        match self.rng.u8(0..4) {
+            0 => {}
+            1 => self.indices.extend(k.group_position(["x", "y"])),
+            _ => self.indices.extend(k.group_position(["x"])),
+        }
+        if self.rng.u8(0..4) > 0 {
+            self.local = Some(k.local_position("local"));
+            self.indices.extend(self.local);
+        }
+        if self.rng.bool() {
+            let subgroup = k.subgroup(SubgroupNames {
+                index: "subgroup",
+                lane: "lane",
+                count: "n_subgroups",
+            });
+            self.indices
+                .extend([subgroup.index, subgroup.lane, subgroup.count]);
+            self.subgroup = Some(subgroup);
+        }
+        self.group_size = Some(k.group_size());
+        self.uniforms.extend(self.group_size);
+        for i in 0..self.rng.usize(0..=2) {
+            let array = k.shared_array(&format!("array{i}"), self.rng.u32(1..=12));
+            self.arrays.push((array, ArrayUsage::Unused));
+        }
+    }
+
+    /// Record several statements. `depth` is the number of blocks that contain them.
+    fn block(&mut self, depth: usize) {
+        let max_len = if depth == 0 { 6 } else { 3 };
+        for _ in 0..self.rng.usize(1..=max_len) {
+            self.statement(depth);
+        }
+    }
+
+    fn statement(&mut self, depth: usize) {
+        let k = self.k;
+        let can_wait =
+            self.group_size.is_some() && (depth == 0 || self.ignores(Rule::WaitOutsideBlocks));
+        match self.rng.u8(0..12) {
+            0 => {
+                let index = self.expr(2);
+                let name = self.name();
+                k.let_(&name, self.input.load(index));
+            }
+            1..=3 => {
+                let Some(output) = self.outputs.last().copied() else {
+                    return;
+                };
+                if !self.ignores(Rule::SingleStore) {
+                    self.outputs.pop();
+                }
+                let index = self.store_index();
+                output.store(index, self.value);
+            }
+            4 => self.use_array(ArrayUsage::Loaded),
+            5 | 6 => self.use_array(ArrayUsage::Stored),
+            7 if can_wait => {
+                k.barrier();
+                for (_, usage) in &mut self.arrays {
+                    *usage = ArrayUsage::Unused;
+                }
+            }
+            8 if can_wait => {
+                let name = self.name();
+                k.let_(&name, k.subgroup_sum(self.value));
+            }
+            9 if depth < 3 => {
+                let condition = self.condition();
+                k.if_(condition, || self.block(depth + 1));
+            }
+            10.. if depth < 3 => self.for_loop(depth),
+            _ => {}
+        }
+    }
+
+    /// Load or store an element of a shared array, if there is one which can be used.
+    fn use_array(&mut self, usage: ArrayUsage) {
+        if self.arrays.is_empty() {
+            return;
+        }
+        let i = self.rng.usize(0..self.arrays.len());
+        let (array, previous) = self.arrays[i];
+        let is_allowed = match previous {
+            ArrayUsage::Unused => true,
+            ArrayUsage::Loaded => usage == ArrayUsage::Loaded,
+            ArrayUsage::Stored => false,
+        };
+        if !is_allowed && !self.ignores(Rule::Barriers) {
+            return;
+        }
+        self.arrays[i].1 = usage;
+        if usage == ArrayUsage::Stored {
+            let index = self.store_index();
+            array.store(index, self.value);
+        } else {
+            let index = self.expr(1);
+            let name = self.name();
+            self.k.let_(&name, array.load(index));
+            if self.ignores(Rule::Barriers) {
+                // This is unlikely to happen by chance in a launch which is otherwise safe.
+                let index = self.store_index();
+                array.store(index, self.value);
+            }
+        }
+    }
+
+    fn for_loop(&mut self, depth: usize) {
+        let k = self.k;
+        let name = self.name();
+        let end = if self.rng.u8(0..3) > 0 {
+            self.uniform()
+        } else {
+            self.expr(1)
+        };
+        // Choose the start and step.
+        let steps = match (self.rng.u8(0..4), self.local, self.group_size) {
+            (0 | 1, Some(local), Some(group_size)) => Some((local, group_size)),
+            (2, ..) => Some((self.expr(1), self.uniform())),
+            _ => None,
+        };
+        let body = |index| {
+            self.indices.push(index);
+            self.block(depth + 1);
+            self.indices.pop();
+        };
+        match steps {
+            Some((start, step)) => k.for_step(&name, start, end, step, body),
+            None => k.for_(&name, end, body),
+        }
+    }
+
+    fn condition(&mut self) -> Expr<'k, bool> {
+        let value = match (self.rng.u8(0..4), self.subgroup, self.local) {
+            (0 | 1, Some(subgroup), _) => subgroup.lane,
+            (0..=2, _, Some(local)) => local,
+            _ => self.expr(1),
+        };
+        let constant = if self.rng.u8(0..4) == 0 { 1 } else { 0 };
+        value.equals(constant)
+    }
+
+    fn ignores(&self, rule: Rule) -> bool {
+        self.ignored_rule == Some(rule)
+    }
+
+    /// Return an index for a store, which is linear unless this rule is ignored.
+    fn store_index(&mut self) -> Expr<'k, u32> {
+        if self.ignores(Rule::LinearStores) {
+            let [a, b] = [(); 2].map(|_| self.expr(0) + self.expr(0));
+            return a * b;
+        }
+        let mut indices = self.indices.clone();
+        self.rng.shuffle(&mut indices);
+        indices.truncate(self.rng.usize(1..=3));
+        let mut index = match indices.pop() {
+            Some(index) => index,
+            None => self.uniform(),
+        };
+        if self.rng.u8(0..4) == 0 {
+            index = index * self.uniform();
+        }
+        for other in indices {
+            index = if self.rng.bool() {
+                index * self.uniform() + other
+            } else {
+                index + other * self.uniform()
+            };
+        }
+        if self.rng.u8(0..4) == 0 {
+            index = index + self.uniform();
+        }
+        index
+    }
+
+    /// Return an integer expression which can be non-linear.
+    fn expr(&mut self, depth: usize) -> Expr<'k, u32> {
+        match self.rng.u8(0..6) {
+            0 | 1 if depth > 0 => self.expr(depth - 1) + self.expr(depth - 1),
+            2 if depth > 0 => self.expr(depth - 1) * self.expr(depth - 1),
+            3 => self.uniform(),
+            _ if self.indices.is_empty() => self.uniform(),
+            _ => self.indices[self.rng.usize(0..self.indices.len())],
+        }
+    }
+
+    fn uniform(&mut self) -> Expr<'k, u32> {
+        self.uniforms[self.rng.usize(0..self.uniforms.len())]
+    }
+
+    fn name(&mut self) -> String {
+        self.n_names += 1;
+        format!("v{}", self.n_names)
+    }
+}
+
+/// Random arguments for a launch, except for the lengths of buffers.
+#[derive(Debug)]
+struct Launch {
+    /// Number of threads or groups in each dimension.
+    count: Vec<u32>,
+    group_size: u32,
+    subgroup_size: u32,
+
+    /// The largest number of subgroups, which can be more than the actual number.
+    max_subgroups: u32,
+    params: Vec<u32>,
+}
+
+impl Launch {
+    fn random(kernel: &Kernel, rng: &mut Rng) -> Launch {
+        let group_size = match kernel.grid_kind {
+            Some(GridKind::Groups) => rng.u32(1..=6),
+            _ => 1,
+        };
+        let subgroup_size = rng.u32(1..=group_size);
+        let n_subgroups = group_size.div_ceil(subgroup_size);
+        let param = |rng: &mut Rng| match rng.u8(0..40) {
+            0 => u32::MAX - rng.u32(0..3),
+            1 => 1 << rng.u32(15..32),
+            2..8 => rng.u32(5..=12),
+            _ => rng.u32(0..=4),
+        };
+        Launch {
+            count: kernel
+                .grid_position
+                .iter()
+                .map(|_| rng.u32(1..=3))
+                .collect(),
+            group_size,
+            subgroup_size,
+            max_subgroups: rng.u32(n_subgroups..=group_size),
+            params: kernel.params.iter().map(|_| param(rng)).collect(),
+        }
+    }
+
+    fn grid(&self, kernel: &Kernel) -> Grid<'_> {
+        match kernel.grid_kind {
+            Some(GridKind::Groups) => Grid::Groups {
+                count: &self.count,
+                size: self.group_size,
+                subgroups: self.max_subgroups,
+            },
+            _ => Grid::Threads(&self.count),
+        }
+    }
+}
+
+/// Memory where threads can access the same element at the same time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum Memory {
+    /// A buffer, given its position in the kernel's list.
+    Buffer(usize),
+
+    /// A shared array, given its position in the kernel's list. Accesses in different groups, or
+    /// with a barrier between them, don't conflict.
+    Shared {
+        array: usize,
+        group: usize,
+        phase: usize,
+    },
+}
+
+/// The threads which accessed an element.
+struct Accesses {
+    first_thread: usize,
+    has_other_threads: bool,
+    has_store: bool,
+}
+
+/// What happened when a kernel was run.
+#[derive(Default)]
+struct Log {
+    accesses: HashMap<(Memory, u32), Accesses>,
+    problems: Vec<String>,
+
+    /// Number of statements that have been run.
+    n_statements: usize,
+}
+
+/// A launch runs too many statements to find out what it does.
+struct TooLong;
+
+/// Runs one thread of a kernel.
+///
+/// Integers don't depend on values in memory, so threads can run one after the other. This doesn't
+/// share code with the checks that it is used to test.
+struct Thread<'a> {
+    kernel: &'a Kernel,
+    launch: &'a Launch,
+    log: &'a mut Log,
+    index: usize,
+    group: usize,
+
+    /// Values of integer variables.
+    values: Vec<u32>,
+
+    /// Number of barriers and subgroup sums that the thread has reached.
+    n_barriers: usize,
+    n_subgroup_sums: usize,
+}
+
+impl Thread<'_> {
+    fn eval(&self, id: ExprId) -> u32 {
+        match self.kernel.exprs[id.0] {
+            ExprKind::Index(var) => self.values[var.0],
+            ExprKind::GroupSize => self.launch.group_size,
+            ExprKind::Param(param) => self.launch.params[param],
+            ExprKind::Add(x, y) => self.eval(x).wrapping_add(self.eval(y)),
+            ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
+            ExprKind::Var(_) | ExprKind::Div(..) | ExprKind::Equal(..) => {
+                panic!("expression is not an integer")
+            }
+        }
+    }
+
+    fn eval_condition(&self, id: ExprId) -> bool {
+        match self.kernel.exprs[id.0] {
+            ExprKind::Equal(x, value) => self.eval(x) == value,
+            _ => panic!("expression is not a condition"),
+        }
+    }
+
+    fn access(&mut self, memory: Memory, index: ExprId, is_store: bool) {
+        let index = self.eval(index);
+        let accesses = (self.log.accesses.entry((memory, index))).or_insert(Accesses {
+            first_thread: self.index,
+            has_other_threads: false,
+            has_store: false,
+        });
+        accesses.has_other_threads |= accesses.first_thread != self.index;
+        accesses.has_store |= is_store;
+    }
+
+    fn shared(&self, array: usize) -> Memory {
+        Memory::Shared {
+            array,
+            group: self.group,
+            phase: self.n_barriers,
+        }
+    }
+
+    fn run(&mut self, block: &[Stmt]) -> Result<(), TooLong> {
+        for stmt in block {
+            self.count_statement()?;
+            match stmt {
+                Stmt::Let { value, .. } => match value {
+                    Source::Buffer { buffer, index } => {
+                        self.access(Memory::Buffer(buffer.0), *index, false);
+                    }
+                    Source::Shared { array, index } => {
+                        self.access(self.shared(array.0), *index, false);
+                    }
+                    Source::SubgroupSum(_) => self.n_subgroup_sums += 1,
+                    Source::Var(_) => {}
+                },
+                Stmt::Store { buffer, index, .. } => {
+                    self.access(Memory::Buffer(buffer.0), *index, true);
+                }
+                Stmt::StoreShared { array, index, .. } => {
+                    self.access(self.shared(array.0), *index, true);
+                }
+                Stmt::Barrier => self.n_barriers += 1,
+                Stmt::If { condition, body } => {
+                    if self.eval_condition(*condition) {
+                        self.run(body)?;
+                    }
+                }
+                Stmt::For {
+                    index,
+                    end,
+                    steps,
+                    body,
+                } => {
+                    let start = steps.map_or(0, |steps| self.eval(steps.start));
+                    self.values[index.0] = start;
+                    while self.values[index.0] < self.eval(*end) {
+                        self.count_statement()?;
+                        self.run(body)?;
+                        let step = steps.map_or(1, |steps| self.eval(steps.step));
+                        let value = self.values[index.0];
+                        match value.checked_add(step) {
+                            Some(next) if next > value => self.values[index.0] = next,
+                            _ => {
+                                let name = &self.kernel.vars[index.0];
+                                (self.log.problems)
+                                    .push(format!("loop \"{name}\" may not terminate"));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Stmt::Var { .. }
+                | Stmt::Assign { .. }
+                | Stmt::AddAssign { .. }
+                | Stmt::Shared(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn count_statement(&mut self) -> Result<(), TooLong> {
+        self.log.n_statements += 1;
+        if self.log.n_statements > 10_000 {
+            return Err(TooLong);
+        }
+        Ok(())
+    }
+}
+
+/// Run all threads in a launch.
+fn run_kernel(kernel: &Kernel, launch: &Launch) -> Result<Log, TooLong> {
+    let mut log = Log::default();
+    let n_groups: u32 = launch.count.iter().product();
+    for group in 0..n_groups {
+        // Number of barriers and subgroup sums that the first thread in the group reached.
+        let mut expected = None;
+        for local in 0..launch.group_size {
+            let mut values = vec![0; kernel.vars.len()];
+            let mut set = |var: VarId, value| values[var.0] = value;
+            let mut rest = group;
+            for (var, size) in kernel.grid_position.iter().zip(&launch.count) {
+                set(*var, rest % size);
+                rest /= size;
+            }
+            if let Some(var) = kernel.local_position {
+                set(var, local);
+            }
+            if let Some(vars) = kernel.subgroup {
+                set(vars.index, local / launch.subgroup_size);
+                set(vars.lane, local % launch.subgroup_size);
+                set(vars.count, launch.group_size.div_ceil(launch.subgroup_size));
+            }
+            let mut thread = Thread {
+                kernel,
+                launch,
+                log: &mut log,
+                index: (group * launch.group_size + local) as usize,
+                group: group as usize,
+                values,
+                n_barriers: 0,
+                n_subgroup_sums: 0,
+            };
+            thread.run(&kernel.body)?;
+            let reached = (thread.n_barriers, thread.n_subgroup_sums);
+            if *expected.get_or_insert(reached) != reached {
+                (log.problems).push("threads reach different barriers".to_string());
+            }
+        }
+    }
+    Ok(log)
+}
+
+impl Log {
+    /// Return lengths which are close to the smallest ones that a launch needs.
+    fn random_buffer_lens(&self, kernel: &Kernel, rng: &mut Rng) -> Vec<usize> {
+        let mut lens = vec![0; kernel.buffers.len()];
+        for (memory, index) in self.accesses.keys() {
+            if let Memory::Buffer(buffer) = memory {
+                lens[*buffer] = lens[*buffer].max(*index as usize + 1);
+            }
+        }
+        for len in &mut lens {
+            match rng.u8(0..10) {
+                0 => *len = len.saturating_sub(1),
+                1 => *len += rng.usize(1..=4),
+                _ => {}
+            }
+        }
+        lens
+    }
+
+    /// Return a description of each way that a launch can cause undefined behavior.
+    fn find_problems(&self, kernel: &Kernel, buffer_lens: &[usize]) -> Vec<String> {
+        let mut problems = self.problems.clone();
+        for ((memory, index), accesses) in &self.accesses {
+            let len = match memory {
+                Memory::Buffer(buffer) => buffer_lens[*buffer],
+                Memory::Shared { array, .. } => kernel.shared_arrays[*array].len as usize,
+            };
+            if *index as usize >= len {
+                problems.push(format!("index {index} is out of bounds for {memory:?}"));
+            }
+            if accesses.has_store && accesses.has_other_threads {
+                problems.push(format!("threads race for index {index} of {memory:?}"));
+            }
+        }
+        problems.sort();
+        problems
+    }
+
+    /// Return true if several threads accessed memory which was stored.
+    fn has_parallel_stores(&self) -> bool {
+        let mut threads = (self.accesses.values())
+            .filter(|accesses| accesses.has_store)
+            .map(|accesses| accesses.first_thread);
+        let first = threads.next();
+        threads.any(|thread| Some(thread) != first)
+    }
+}
+
+#[test]
+fn test_accepted_launches_are_safe() {
+    const N_KERNELS: u64 = 4000;
+    const N_LAUNCHES: usize = 20;
+
+    // Number of launches where several threads store, which are accepted and rejected.
+    let mut n_accepted = 0;
+    let mut n_rejected = 0;
+
+    // Number of launches which are rejected although they are safe.
+    let mut n_safe_rejected = 0;
+
+    for seed in 0..N_KERNELS {
+        let rng = &mut Rng::with_seed(seed);
+        let ignored_rule = match rng.u8(0..12) {
+            0 => Some(Rule::LinearStores),
+            1 => Some(Rule::SingleStore),
+            2 => Some(Rule::Barriers),
+            3 => Some(Rule::WaitOutsideBlocks),
+            _ => None,
+        };
+        let mut record = || Kernel::record("test", |k| record_kernel(k, rng, ignored_rule));
+        let kernel = if ignored_rule.is_some() {
+            // A panic means that the kernel broke the rule.
+            match catch_unwind(AssertUnwindSafe(record)) {
+                Ok(kernel) => kernel,
+                Err(_) => continue,
+            }
+        } else {
+            record()
+        };
+        for _ in 0..N_LAUNCHES {
+            let launch = Launch::random(&kernel, rng);
+            let Ok(log) = run_kernel(&kernel, &launch) else {
+                continue;
+            };
+            let buffer_lens = log.random_buffer_lens(&kernel, rng);
+            let problems = log.find_problems(&kernel, &buffer_lens);
+            let result = kernel.check_launch(launch.grid(&kernel), &launch.params, &buffer_lens);
+            assert!(
+                result.is_err() || problems.is_empty(),
+                "launch was accepted, but is not safe\n\nproblems: {problems:#?}\nseed: {seed}\n\
+                 {launch:?}\nbuffer lengths: {buffer_lens:?}\n\n{}",
+                kernel.to_metal()
+            );
+            if log.has_parallel_stores() {
+                match result {
+                    Ok(()) => n_accepted += 1,
+                    Err(_) => n_rejected += 1,
+                }
+                if result.is_err() && problems.is_empty() {
+                    n_safe_rejected += 1;
+                }
+            }
+        }
+    }
+
+    println!("accepted {n_accepted}, rejected {n_rejected} ({n_safe_rejected} safe)");
+    // Make sure that the test can find problems. It can't if most launches are rejected.
+    assert!(
+        n_accepted > 5000,
+        "only {n_accepted} launches were accepted"
+    );
+}
