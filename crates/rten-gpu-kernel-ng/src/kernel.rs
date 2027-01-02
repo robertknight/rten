@@ -644,7 +644,7 @@ impl Kernel {
             | ExprKind::SignedInteger(_)
             | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
-            | ExprKind::CompareFloats(..)
+            | ExprKind::CompareValues(..)
             | ExprKind::Select { .. } => {
                 unreachable!("expression can't be evaluated")
             }
@@ -800,7 +800,7 @@ impl Kernel {
             | ExprKind::SignedInteger(_)
             | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
-            | ExprKind::CompareFloats(..)
+            | ExprKind::CompareValues(..)
             | ExprKind::Select { .. } => false,
         }
     }
@@ -822,7 +822,7 @@ impl Kernel {
             | ExprKind::SignedInteger(_)
             | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
-            | ExprKind::CompareFloats(..)
+            | ExprKind::CompareValues(..)
             | ExprKind::Select { .. } => false,
             ExprKind::Named(_, x) => self.is_uniform(x),
             ExprKind::Add(x, y)
@@ -861,7 +861,7 @@ impl Kernel {
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
             | ExprKind::ToSigned(_)
-            | ExprKind::CompareFloats(..)
+            | ExprKind::CompareValues(..)
             | ExprKind::Select { .. } => false,
         }
     }
@@ -1090,7 +1090,7 @@ impl Kernel {
             | ExprKind::DivInteger(x, y)
             | ExprKind::RemInteger(x, y)
             | ExprKind::Compare(_, x, y)
-            | ExprKind::CompareFloats(_, x, y) => {
+            | ExprKind::CompareValues(_, x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }

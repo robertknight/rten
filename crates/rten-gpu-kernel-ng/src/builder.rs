@@ -583,6 +583,7 @@ pub trait Value<'k, T>: Operand<'k, T> {}
 impl<'k, T> Value<'k, T> for Expr<'k, T> {}
 impl<'k> Value<'k, f32> for f32 {}
 impl<'k> Value<'k, u32> for u32 {}
+impl<'k> Value<'k, i32> for i32 {}
 
 /// A value that [`Builder::let_`] can assign to a variable. This is a [`Load`] or an expression.
 pub trait LetValue<'k> {
@@ -750,6 +751,12 @@ impl<'k> Expr<'k, u32> {
 }
 
 impl<'k> Expr<'k, i32> {
+    /// Return true if this is equal to another integer.
+    pub fn equals(self, other: impl Value<'k, i32>) -> Expr<'k, bool> {
+        let other = other.into_expr(self.builder, Private);
+        (self.builder).expr(ExprKind::CompareValues(CompareOp::Equal, self.id, other.id))
+    }
+
     /// Convert a value to an index which is less than `size`.
     ///
     /// Values which are negative or too large are replaced by `size - 1`. The result can't be used
@@ -812,7 +819,7 @@ impl<'k> Expr<'k, f32> {
 
     fn compare(self, op: CompareOp, other: impl Value<'k, f32>) -> Expr<'k, bool> {
         let other = other.into_expr(self.builder, Private);
-        (self.builder).expr(ExprKind::CompareFloats(op, self.id, other.id))
+        (self.builder).expr(ExprKind::CompareValues(op, self.id, other.id))
     }
 }
 

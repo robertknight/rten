@@ -122,8 +122,9 @@ pub(crate) enum ExprKind {
     /// Compare two integers.
     Compare(CompareOp, ExprId, ExprId),
 
-    /// Compare two floats. The result is false if one of them is NaN.
-    CompareFloats(CompareOp, ExprId, ExprId),
+    /// Compare two floats, or test whether two `i32` values are equal. The result is false if one of
+    /// them is NaN.
+    CompareValues(CompareOp, ExprId, ExprId),
 
     /// Return the first float if a condition is true, or the second one otherwise.
     Select {

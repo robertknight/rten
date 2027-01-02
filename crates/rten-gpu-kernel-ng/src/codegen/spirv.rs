@@ -484,7 +484,7 @@ impl Writer<'_> {
             ExprKind::Div(x, y) => ([op::F_DIV; 2], x, y),
             ExprKind::DivInteger(x, y) => ([op::U_DIV; 2], x, y),
             ExprKind::RemInteger(x, y) => ([op::U_MOD; 2], x, y),
-            ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
+            ExprKind::Compare(op, x, y) | ExprKind::CompareValues(op, x, y) => {
                 let [(x, ty), (y, _)] = [x, y].map(|id| self.write_expr(id));
                 let op = match (op, ty) {
                     (CompareOp::Equal, Type::F32) => op::F_ORD_EQUAL,

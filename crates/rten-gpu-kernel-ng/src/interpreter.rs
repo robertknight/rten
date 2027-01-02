@@ -927,6 +927,28 @@ mod tests {
         assert_eq!(less, [1., 0., 0., 0., 0., 0., 1., 0.]);
     }
 
+    #[test]
+    fn test_compare_integers() {
+        let kernel = Kernel::record("compare_integers", |k| {
+            let input = k.named_typed_input::<i32>("input");
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", input.load(i));
+            output.store(i, x.equals(-2).select(1.0, 0.0));
+        });
+        assert!(
+            kernel
+                .to_metal()
+                .contains("output[i] = x == -2 ? 1.0f : 0.0f;")
+        );
+        let input = [0, -2, 2, i32::MIN].map(i32::cast_unsigned).to_vec();
+        let mut buffers = [input, vec![0; 4]];
+        let result = kernel.run_with_bits(Grid::Threads(&[4]), &[], &mut buffers);
+        assert_eq!(result, Ok(()));
+        let output = buffers[1].iter().map(|x| f32::from_bits(*x));
+        assert!(output.eq([0., 1., 0., 0.]));
+    }
+
     /// Test operators with constants, and variables which contain an expression.
     #[test]
     fn test_float_expressions() {

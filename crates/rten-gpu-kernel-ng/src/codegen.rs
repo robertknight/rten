@@ -268,7 +268,7 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         }
         ExprKind::ToSigned(x) => format!("int({})", write_expr(kernel, language, *x)),
         ExprKind::ToFloat(x) => format!("float({})", write_expr(kernel, language, *x)),
-        ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
+        ExprKind::Compare(op, x, y) | ExprKind::CompareValues(op, x, y) => {
             let operator = match op {
                 CompareOp::Equal => "==",
                 CompareOp::Greater => ">",
@@ -315,7 +315,7 @@ fn write_binary(
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Select { .. } => 0,
-        ExprKind::Compare(..) | ExprKind::CompareFloats(..) => 1,
+        ExprKind::Compare(..) | ExprKind::CompareValues(..) => 1,
         ExprKind::Add(..) | ExprKind::Sub(..) => 2,
         ExprKind::Mul(..)
         | ExprKind::Div(..)
