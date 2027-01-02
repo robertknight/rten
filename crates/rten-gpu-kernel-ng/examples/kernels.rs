@@ -119,7 +119,7 @@ fn normalize(k: Builder) {
 
 /// Compute the softmax of each row of a matrix, using a group of threads for each row.
 fn softmax(k: Builder) {
-    record_softmax(k, false);
+    record_softmax(k, SoftmaxOptions::default());
 }
 
 /// Like [`softmax`], but adds a bias to the input first.
@@ -127,12 +127,42 @@ fn softmax(k: Builder) {
 /// The rows of the input have several dimensions, which the bias can be broadcast to. It has a
 /// stride for each of them, which is zero if it has the same elements for all positions.
 fn softmax_bias(k: Builder) {
-    record_softmax(k, true);
+    let options = SoftmaxOptions {
+        has_bias: true,
+        ..SoftmaxOptions::default()
+    };
+    record_softmax(k, options);
 }
 
-fn record_softmax(k: Builder, has_bias: bool) {
+/// Like [`softmax`], but returns zeros for rows where all elements are negative infinity. The
+/// result for these is otherwise NaN.
+fn softmax_flush_nans(k: Builder) {
+    let options = SoftmaxOptions {
+        flush_nans: true,
+        ..SoftmaxOptions::default()
+    };
+    record_softmax(k, options);
+}
+
+/// Compute the logarithm of [`softmax`].
+fn log_softmax(k: Builder) {
+    let options = SoftmaxOptions {
+        log: true,
+        ..SoftmaxOptions::default()
+    };
+    record_softmax(k, options);
+}
+
+#[derive(Default)]
+struct SoftmaxOptions {
+    has_bias: bool,
+    flush_nans: bool,
+    log: bool,
+}
+
+fn record_softmax(k: Builder, options: SoftmaxOptions) {
     let input = k.input("input");
-    let bias = has_bias.then(|| k.input("bias"));
+    let bias = options.has_bias.then(|| k.input("bias"));
     let output = k.output("output");
     let cols = k.param("cols");
     let [row] = k.group_position(["row"]);
@@ -173,7 +203,15 @@ fn record_softmax(k: Builder, has_bias: bool) {
     let total = group_sum(k, "total", thread_sum, subgroup);
 
     k.for_step("col", local, cols, k.group_size(), |col| {
-        output.store(row * cols + col, (load(col) - highest).exp() / total);
+        let x = load(col) - highest;
+        let result = if options.log {
+            x - total.ln()
+        } else if options.flush_nans {
+            total.greater_than(0.0).select(x.exp() / total, 0.0)
+        } else {
+            x.exp() / total
+        };
+        output.store(row * cols + col, result);
     });
 }
 
@@ -310,7 +348,7 @@ fn tiled_matmul(k: Builder) {
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 11] = [
+const KERNELS: [Example; 13] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
@@ -320,6 +358,8 @@ const KERNELS: [Example; 11] = [
     ("normalize", normalize),
     ("softmax", softmax),
     ("softmax_bias", softmax_bias),
+    ("softmax_flush_nans", softmax_flush_nans),
+    ("log_softmax", log_softmax),
     ("matmul", matmul),
     ("tiled_matmul", tiled_matmul),
 ];

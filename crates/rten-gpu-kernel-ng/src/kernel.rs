@@ -536,8 +536,10 @@ impl Kernel {
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
-            | ExprKind::Exp(_)
-            | ExprKind::Compare(..) => {
+            | ExprKind::Function(..)
+            | ExprKind::Compare(..)
+            | ExprKind::CompareFloats(..)
+            | ExprKind::Select { .. } => {
                 unreachable!("expression is not an integer")
             }
         }
@@ -685,8 +687,10 @@ impl Kernel {
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
-            | ExprKind::Exp(_)
-            | ExprKind::Compare(..) => false,
+            | ExprKind::Function(..)
+            | ExprKind::Compare(..)
+            | ExprKind::CompareFloats(..)
+            | ExprKind::Select { .. } => false,
         }
     }
 
@@ -700,8 +704,10 @@ impl Kernel {
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
-            | ExprKind::Exp(_)
-            | ExprKind::Compare(..) => false,
+            | ExprKind::Function(..)
+            | ExprKind::Compare(..)
+            | ExprKind::CompareFloats(..)
+            | ExprKind::Select { .. } => false,
             ExprKind::Named(_, x) => self.is_uniform(x),
             ExprKind::Add(x, y)
             | ExprKind::Mul(x, y)
@@ -728,12 +734,14 @@ impl Kernel {
             | ExprKind::DivInteger(x, y)
             | ExprKind::RemInteger(x, y)
             | ExprKind::Compare(_, x, y) => self.is_group_uniform(x) && self.is_group_uniform(y),
-            // Conditions don't depend on floats.
+            // This isn't tracked for floats.
             ExprKind::Constant(_)
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
-            | ExprKind::Exp(_) => false,
+            | ExprKind::Function(..)
+            | ExprKind::CompareFloats(..)
+            | ExprKind::Select { .. } => false,
         }
     }
 
@@ -938,11 +946,21 @@ impl Kernel {
             | ExprKind::Div(x, y)
             | ExprKind::DivInteger(x, y)
             | ExprKind::RemInteger(x, y)
-            | ExprKind::Compare(_, x, y) => {
+            | ExprKind::Compare(_, x, y)
+            | ExprKind::CompareFloats(_, x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Exp(x) => self.check_expr_scope(x),
+            ExprKind::Function(_, x) => self.check_expr_scope(x),
+            ExprKind::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                for id in [condition, if_true, if_false] {
+                    self.check_expr_scope(id);
+                }
+            }
         }
     }
 }
@@ -1764,6 +1782,18 @@ mod tests {
         Kernel::record("barrier_in_condition", |k| {
             let [local] = k.local_position(["local"]);
             k.if_(local.equals(0), || k.barrier());
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "barriers can't be used inside loops or conditions which depend on the thread"
+    )]
+    fn test_barrier_in_float_condition() {
+        Kernel::record("barrier_in_float_condition", |k| {
+            k.local_position(["local"]);
+            let x = k.let_("x", k.var("value", 1.0).get());
+            k.if_(x.greater_than(0.0), || k.barrier());
         });
     }
 

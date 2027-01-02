@@ -13,8 +13,8 @@ mod module;
 use module::{BuiltIn, Id, Module, StorageClass, Type, glsl, op};
 
 use crate::ir::{
-    Array, ArrayId, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedId, Source,
-    Stmt, VarId,
+    Array, ArrayId, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ReduceOp, SharedId,
+    Source, Stmt, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -399,9 +399,23 @@ impl Writer<'_> {
                 };
                 return (value, Type::F32);
             }
-            ExprKind::Exp(x) => {
+            ExprKind::Function(function, x) => {
+                let function = match function {
+                    Function::Exp => glsl::EXP,
+                    Function::Ln => glsl::LOG,
+                };
                 let (x, _) = self.write_expr(x);
-                return (self.module.glsl(glsl::EXP, &[x]), Type::F32);
+                return (self.module.glsl(function, &[x]), Type::F32);
+            }
+            ExprKind::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                let operands =
+                    [condition, if_true, if_false].map(|operand| self.write_expr(operand).0);
+                let result = (self.module).instruction(op::SELECT, Type::F32, &operands);
+                return (result, Type::F32);
             }
             // Instructions for integers and floats.
             ExprKind::Add(x, y) => ([op::I_ADD, op::F_ADD], x, y),
@@ -410,13 +424,16 @@ impl Writer<'_> {
             ExprKind::Div(x, y) => ([op::F_DIV; 2], x, y),
             ExprKind::DivInteger(x, y) => ([op::U_DIV; 2], x, y),
             ExprKind::RemInteger(x, y) => ([op::U_MOD; 2], x, y),
-            ExprKind::Compare(op, x, y) => {
-                let op = match op {
-                    CompareOp::Equal => op::I_EQUAL,
-                    CompareOp::Greater => op::U_GREATER_THAN,
-                    CompareOp::Less => op::U_LESS_THAN,
+            ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
+                let [(x, ty), (y, _)] = [x, y].map(|id| self.write_expr(id));
+                let op = match (op, ty) {
+                    (CompareOp::Equal, Type::F32) => op::F_ORD_EQUAL,
+                    (CompareOp::Equal, _) => op::I_EQUAL,
+                    (CompareOp::Greater, Type::F32) => op::F_ORD_GREATER_THAN,
+                    (CompareOp::Greater, _) => op::U_GREATER_THAN,
+                    (CompareOp::Less, Type::F32) => op::F_ORD_LESS_THAN,
+                    (CompareOp::Less, _) => op::U_LESS_THAN,
                 };
-                let [(x, _), (y, _)] = [x, y].map(|id| self.write_expr(id));
                 let result = self.module.instruction(op, Type::Bool, &[x, y]);
                 return (result, Type::Bool);
             }

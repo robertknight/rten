@@ -507,6 +507,9 @@ impl<'k> Generator<'k, '_> {
     }
 
     fn condition(&mut self) -> Expr<'k, bool> {
+        if self.rng.u8(0..8) == 0 {
+            return self.value.less_than(0.0);
+        }
         let value = match (
             self.rng.u8(0..4),
             self.subgroup,
@@ -766,8 +769,11 @@ impl Thread<'_> {
     }
 
     fn eval_condition(&self, id: ExprId) -> bool {
-        let ExprKind::Compare(op, x, y) = self.kernel.exprs[id.0] else {
-            panic!("expression is not a condition");
+        let (op, x, y) = match self.kernel.exprs[id.0] {
+            ExprKind::Compare(op, x, y) => (op, x, y),
+            // Floats could have any value, so use different results for threads in a group.
+            ExprKind::CompareFloats(..) => return !self.index.is_multiple_of(3),
+            _ => panic!("expression is not a condition"),
         };
         let [x, y] = [x, y].map(|id| self.eval(id));
         match op {

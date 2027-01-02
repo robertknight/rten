@@ -123,6 +123,6 @@ mod property_tests;
 pub use algorithms::{group_max, group_sum};
 pub use builder::{
     ArrayRef, Builder, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef, Subgroup,
-    SubgroupNames, Var,
+    SubgroupNames, Value, Var,
 };
 pub use kernel::{Grid, Kernel};

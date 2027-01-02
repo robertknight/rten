@@ -3,7 +3,7 @@
 //! Statements and expressions are almost the same in all languages. Each language has its own module
 //! for the code around them, such as the kernel's arguments.
 
-use crate::ir::{Array, CompareOp, ExprId, ExprKind, ReduceOp, Source, Stmt};
+use crate::ir::{Array, CompareOp, ExprId, ExprKind, Function, ReduceOp, Source, Stmt};
 use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
@@ -12,15 +12,21 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 14] = [
+pub(crate) const RESERVED_NAMES: [&str; 20] = [
     "GROUP_SIZE",
     "Params",
     "blockDim",
     "blockIdx",
+    "exp",
+    "expf",
+    "fmaxf",
     "grid_index",
     "grid_size",
     "group_position",
     "local_position",
+    "log",
+    "logf",
+    "max",
     "params",
     "subgroup_max",
     "subgroup_sum",
@@ -197,20 +203,31 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             write_binary(kernel, language, id, *x, "/", *y)
         }
         ExprKind::RemInteger(x, y) => write_binary(kernel, language, id, *x, "%", *y),
-        ExprKind::Exp(x) => {
-            let function = match language {
-                Language::Metal => "exp",
-                Language::Cuda => "expf",
+        ExprKind::Function(function, x) => {
+            let function = match (function, language) {
+                (Function::Exp, Language::Metal) => "exp",
+                (Function::Exp, Language::Cuda) => "expf",
+                (Function::Ln, Language::Metal) => "log",
+                (Function::Ln, Language::Cuda) => "logf",
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
-        ExprKind::Compare(op, x, y) => {
+        ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
             let operator = match op {
                 CompareOp::Equal => "==",
                 CompareOp::Greater => ">",
                 CompareOp::Less => "<",
             };
             write_binary(kernel, language, id, *x, operator, *y)
+        }
+        ExprKind::Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            let [condition, if_true, if_false] =
+                [condition, if_true, if_false].map(|id| write_expr(kernel, language, *id));
+            format!("{condition} ? {if_true} : {if_false}")
         }
     }
 }
@@ -241,12 +258,13 @@ fn write_binary(
 /// Return the precedence of an expression. Higher values bind more tightly.
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
-        ExprKind::Compare(..) => 0,
-        ExprKind::Add(..) | ExprKind::Sub(..) => 1,
+        ExprKind::Select { .. } => 0,
+        ExprKind::Compare(..) | ExprKind::CompareFloats(..) => 1,
+        ExprKind::Add(..) | ExprKind::Sub(..) => 2,
         ExprKind::Mul(..)
         | ExprKind::Div(..)
         | ExprKind::DivInteger(..)
-        | ExprKind::RemInteger(..) => 2,
+        | ExprKind::RemInteger(..) => 3,
         ExprKind::Index(_)
         | ExprKind::Named(..)
         | ExprKind::GroupSize
@@ -254,7 +272,7 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::Constant(_)
         | ExprKind::Integer(_)
         | ExprKind::Var(_)
-        | ExprKind::Exp(_) => 3,
+        | ExprKind::Function(..) => 4,
     }
 }
 
@@ -275,6 +293,9 @@ mod tests {
             let z = k.let_("z", highest.get());
             let w = k.let_("w", k.subgroup_max(z));
             output.store(local, (x - y).exp() * w);
+            let is_valid = (x + y).greater_than(0.0);
+            let result = is_valid.select((x + y).ln(), x.equals(y).select(0.0, w)) - w;
+            k.if_(x.less_than(y), || highest.set(result));
         });
         let metal = "
     const float x = a[local];
@@ -284,12 +305,16 @@ mod tests {
     const float z = highest;
     const float w = simd_max(z);
     output[local] = exp(x - y) * w;
+    if (x < y) {
+        highest = (x + y > 0.0f ? log(x + y) : x == y ? 0.0f : w) - w;
+    }
 }
 ";
         let cuda = metal
             .replace(" max(", " fmaxf(")
             .replace("simd_max", "subgroup_max")
-            .replace("exp(", "expf(");
+            .replace("exp(", "expf(")
+            .replace("log(", "logf(");
         for (source, expected) in [
             (kernel.to_metal(), metal.to_string()),
             (kernel.to_cuda(), cuda),

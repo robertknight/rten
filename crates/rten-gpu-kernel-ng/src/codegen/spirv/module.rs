@@ -50,10 +50,14 @@ pub mod op {
     pub const U_DIV: u32 = 134;
     pub const F_DIV: u32 = 136;
     pub const U_MOD: u32 = 137;
+    pub const SELECT: u32 = 169;
     pub const I_EQUAL: u32 = 170;
     pub const U_GREATER_THAN: u32 = 172;
     pub const U_GREATER_THAN_EQUAL: u32 = 174;
     pub const U_LESS_THAN: u32 = 176;
+    pub const F_ORD_EQUAL: u32 = 180;
+    pub const F_ORD_LESS_THAN: u32 = 184;
+    pub const F_ORD_GREATER_THAN: u32 = 186;
     pub const CONTROL_BARRIER: u32 = 224;
     pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
@@ -69,6 +73,7 @@ pub mod op {
 /// Functions from the GLSL.std.450 instruction set.
 pub mod glsl {
     pub const EXP: u32 = 27;
+    pub const LOG: u32 = 28;
     pub const F_MAX: u32 = 40;
 }
 

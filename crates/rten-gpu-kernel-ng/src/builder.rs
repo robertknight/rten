@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Rem, Sub};
 
 use crate::ir::{
-    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
-    SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ReduceOp,
+    SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -466,6 +466,14 @@ impl<'k> Operand<'k, f32> for Var<'k> {
     }
 }
 
+/// An operand which always has the same value in a thread. This can be an expression or a constant,
+/// but not a [`Var`].
+pub trait Value<'k, T>: Operand<'k, T> {}
+
+impl<'k, T> Value<'k, T> for Expr<'k, T> {}
+impl<'k> Value<'k, f32> for f32 {}
+impl<'k> Value<'k, u32> for u32 {}
+
 /// A value that [`Builder::let_`] can assign to a variable. This is a [`Load`] or an integer
 /// expression.
 pub trait LetValue<'k> {
@@ -595,7 +603,51 @@ impl_integer_division!(Rem, rem, RemInteger);
 impl<'k> Expr<'k, f32> {
     /// Compute the exponential function.
     pub fn exp(self) -> Expr<'k, f32> {
-        self.builder.expr(ExprKind::Exp(self.id))
+        self.function(Function::Exp)
+    }
+
+    /// Compute the natural logarithm.
+    pub fn ln(self) -> Expr<'k, f32> {
+        self.function(Function::Ln)
+    }
+
+    fn function(self, function: Function) -> Expr<'k, f32> {
+        self.builder.expr(ExprKind::Function(function, self.id))
+    }
+
+    /// Return true if this is equal to another float. This is false if either one is NaN.
+    pub fn equals(self, other: impl Value<'k, f32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Equal, other)
+    }
+
+    /// Return true if this is greater than another float. This is false if either one is NaN.
+    pub fn greater_than(self, other: impl Value<'k, f32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Greater, other)
+    }
+
+    /// Return true if this is less than another float. This is false if either one is NaN.
+    pub fn less_than(self, other: impl Value<'k, f32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Less, other)
+    }
+
+    fn compare(self, op: CompareOp, other: impl Value<'k, f32>) -> Expr<'k, bool> {
+        let other = other.into_expr(self.builder, Private);
+        (self.builder).expr(ExprKind::CompareFloats(op, self.id, other.id))
+    }
+}
+
+impl<'k> Expr<'k, bool> {
+    /// Return `if_true` if this is true, or `if_false` otherwise.
+    pub fn select(
+        self,
+        if_true: impl Value<'k, f32>,
+        if_false: impl Value<'k, f32>,
+    ) -> Expr<'k, f32> {
+        self.builder.expr(ExprKind::Select {
+            condition: self.id,
+            if_true: if_true.into_expr(self.builder, Private).id,
+            if_false: if_false.into_expr(self.builder, Private).id,
+        })
     }
 }
 

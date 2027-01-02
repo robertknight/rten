@@ -91,11 +91,30 @@ pub(crate) enum ExprKind {
     /// Compute the remainder of dividing two integers. The divisor is the same in all threads.
     RemInteger(ExprId, ExprId),
 
-    /// Compute the exponential function of a float.
-    Exp(ExprId),
+    /// Apply a function to a float.
+    Function(Function, ExprId),
 
     /// Compare two integers.
     Compare(CompareOp, ExprId, ExprId),
+
+    /// Compare two floats. The result is false if one of them is NaN.
+    CompareFloats(CompareOp, ExprId, ExprId),
+
+    /// Return the first float if a condition is true, or the second one otherwise.
+    Select {
+        condition: ExprId,
+        if_true: ExprId,
+        if_false: ExprId,
+    },
+}
+
+/// A function of a float.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Function {
+    Exp,
+
+    /// The natural logarithm.
+    Ln,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
