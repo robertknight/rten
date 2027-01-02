@@ -3,8 +3,28 @@
 use std::cell::RefCell;
 
 use crate::builder::Builder;
-use crate::ir::{Buffer, BufferId, ExprId, ExprKind, Source, Stmt, VarId};
+use crate::ir::{Buffer, BufferId, ExprId, ExprKind, GridKind, Source, Steps, Stmt, VarId};
 use crate::metal;
+
+/// The threads that a kernel is launched with.
+#[derive(Copy, Clone, Debug)]
+pub enum Grid<'a> {
+    /// Number of threads in each dimension of [`Builder::thread_position`].
+    ///
+    /// This is empty for kernels which don't use thread positions or groups. They are launched with
+    /// one thread.
+    Threads(&'a [u32]),
+
+    /// Groups of threads.
+    Groups {
+        /// Number of groups in each dimension of [`Builder::group_position`]. This is empty if the
+        /// kernel doesn't use it, in which case there is one group.
+        count: &'a [u32],
+
+        /// Number of threads in each group.
+        size: u32,
+    },
+}
 
 /// A recorded kernel.
 #[derive(Debug)]
@@ -21,8 +41,15 @@ pub struct Kernel {
     /// different loops.
     pub(crate) vars: Vec<String>,
 
-    /// Variables containing the thread's position in each dimension of the grid.
-    pub(crate) thread_position: Vec<VarId>,
+    /// What the grid contains, or `None` if the kernel doesn't use positions or the group size.
+    pub(crate) grid_kind: Option<GridKind>,
+
+    /// Variables containing the position of the thread or its group in each dimension of the grid.
+    pub(crate) grid_position: Vec<VarId>,
+
+    /// Variable containing the thread's position in its group.
+    pub(crate) local_position: Option<VarId>,
+    pub(crate) uses_group_size: bool,
     pub(crate) exprs: Vec<ExprKind>,
     pub(crate) body: Vec<Stmt>,
 
@@ -56,7 +83,10 @@ impl Kernel {
             buffers: Vec::new(),
             params: Vec::new(),
             vars: Vec::new(),
-            thread_position: Vec::new(),
+            grid_kind: None,
+            grid_position: Vec::new(),
+            local_position: None,
+            uses_group_size: false,
             exprs: Vec::new(),
             body: Vec::new(),
             names: metal::RESERVED_NAMES.map(str::to_string).to_vec(),
@@ -69,6 +99,9 @@ impl Kernel {
     }
 
     /// Return the source of a Metal library which contains this kernel.
+    ///
+    /// If the kernel uses [`Builder::group_size`], the function constant with index zero must be set
+    /// to the number of threads in each group.
     pub fn to_metal(&self) -> String {
         metal::write_kernel(self)
     }
@@ -76,24 +109,42 @@ impl Kernel {
     /// Check that a launch doesn't access elements outside of its buffers, and that threads don't
     /// store to the same element.
     ///
-    /// - `grid` is the number of threads in each dimension of [`Builder::thread_position`]. It is
-    ///   empty if the kernel doesn't use this.
-    /// - `params` and `buffer_lens` contain the value of each parameter and the number of elements
-    ///   in each buffer, in the order that the kernel declares them.
+    /// `params` and `buffer_lens` contain the value of each parameter and the number of elements in
+    /// each buffer, in the order that the kernel declares them.
     ///
-    /// Some launches are rejected even though their threads store to different elements. Strides
-    /// are only supported if each one skips all the elements that smaller strides can reach.
+    /// Some valid launches are rejected:
+    ///
+    /// - Strides in the index of a store are only supported if each one skips all the elements that
+    ///   smaller strides can reach.
+    /// - Loops are assumed to use all values which are less than the end, even if the start or step
+    ///   skips some of them.
     ///
     /// The caller must check that outputs don't overlap other buffers. An output can be the same
     /// buffer as an input if all loads from the input use the same index as the store.
     pub fn check_launch(
         &self,
-        grid: &[u32],
+        grid: Grid,
         params: &[u32],
         buffer_lens: &[usize],
     ) -> Result<(), String> {
+        let (kind, grid, group_size) = match grid {
+            Grid::Threads(count) => (GridKind::Threads, count, 1),
+            Grid::Groups { count, size } => (GridKind::Groups, count, size),
+        };
+        match (self.grid_kind.unwrap_or(GridKind::Threads), kind) {
+            (GridKind::Threads, GridKind::Groups) => {
+                return Err("kernel doesn't use groups".to_string());
+            }
+            (GridKind::Groups, GridKind::Threads) => {
+                return Err("kernel uses groups".to_string());
+            }
+            _ => {}
+        }
+        if group_size == 0 {
+            return Err("group size is zero".to_string());
+        }
         for (name, expected, actual) in [
-            ("grid dimensions", self.thread_position.len(), grid.len()),
+            ("grid dimensions", self.grid_position.len(), grid.len()),
             ("parameters", self.params.len(), params.len()),
             ("buffers", self.buffers.len(), buffer_lens.len()),
         ] {
@@ -107,10 +158,15 @@ impl Kernel {
         let mut launch = Launch {
             params,
             buffer_lens,
+            group_size,
             index_counts: vec![1; self.vars.len()],
+            divided_loops: Vec::new(),
         };
-        for (var, size) in self.thread_position.iter().zip(grid) {
+        for (var, size) in self.grid_position.iter().zip(grid) {
             launch.index_counts[var.0] = *size;
+        }
+        if let Some(var) = self.local_position {
+            launch.index_counts[var.0] = group_size;
         }
         self.check_block(&self.body, &mut launch)
     }
@@ -132,16 +188,32 @@ impl Kernel {
                         ));
                     }
                 }
-                Stmt::For { index, count, body } => {
-                    let count = self.max_value(*count, launch).ok_or_else(|| {
-                        let name = &self.vars[index.0];
-                        format!("count for loop \"{name}\" overflows")
-                    })?;
-                    // If the count is zero, no thread runs the body.
-                    if count > 0 {
-                        launch.index_counts[index.0] = count;
-                        self.check_block(body, launch)?;
-                        launch.index_counts[index.0] = 1;
+                Stmt::For {
+                    index,
+                    end,
+                    steps,
+                    body,
+                } => {
+                    let name = &self.vars[index.0];
+                    let max_end = (self.max_value(*end, launch))
+                        .ok_or_else(|| format!("end of loop \"{name}\" overflows"))?;
+                    if max_end == 0 {
+                        // No thread runs the body.
+                        continue;
+                    }
+                    if let Some(steps) = steps {
+                        self.check_steps(steps, max_end, launch)
+                            .map_err(|err| format!("{err} for loop \"{name}\""))?;
+                    }
+                    let is_divided = steps.is_some_and(|steps| self.divides_group(&steps));
+                    if is_divided {
+                        launch.divided_loops.push(*index);
+                    }
+                    launch.index_counts[index.0] = max_end;
+                    self.check_block(body, launch)?;
+                    launch.index_counts[index.0] = 1;
+                    if is_divided {
+                        launch.divided_loops.pop();
                     }
                 }
                 Stmt::Let {
@@ -154,6 +226,28 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// Check that a loop terminates and that its variable doesn't overflow.
+    fn check_steps(&self, steps: &Steps, max_end: u32, launch: &Launch) -> Result<(), String> {
+        (self.max_value(steps.start, launch)).ok_or("start overflows")?;
+        // This is the same in all threads.
+        let step = (self.max_value(steps.step, launch)).ok_or("step overflows")?;
+        if step == 0 {
+            return Err("step is zero".to_string());
+        }
+        // The last iteration adds the step to a value which is less than the end.
+        (max_end - 1).checked_add(step).ok_or("end is too large")?;
+        Ok(())
+    }
+
+    /// Return true if each value of a loop's variable is used by only one thread in a group.
+    fn divides_group(&self, steps: &Steps) -> bool {
+        let starts_from_local = match self.exprs[steps.start.0] {
+            ExprKind::Index(var) => self.local_position == Some(var),
+            _ => false,
+        };
+        starts_from_local && matches!(self.exprs[steps.step.0], ExprKind::GroupSize)
     }
 
     /// Check that an index is inside a buffer in all threads and iterations of loops.
@@ -174,19 +268,20 @@ impl Kernel {
     /// `None` if it can overflow.
     fn max_value(&self, id: ExprId, launch: &Launch) -> Option<u32> {
         // Operators on integers never decrease if an operand increases, so the result is largest
-        // when thread positions and loop variables are. If calculating this doesn't overflow, other
-        // values don't either.
-        self.eval(id, launch.params, &|var| launch.index_counts[var.0] - 1)
+        // when positions and loop variables are. If calculating this doesn't overflow, other values
+        // don't either.
+        self.eval(id, launch, &|var| launch.index_counts[var.0] - 1)
     }
 
     /// Return the value of an integer expression, or `None` if it overflows.
     ///
-    /// `index` returns the values of thread positions and loop variables.
-    fn eval(&self, id: ExprId, params: &[u32], index: &dyn Fn(VarId) -> u32) -> Option<u32> {
-        let eval = |id| self.eval(id, params, index);
+    /// `index` returns the values of positions and loop variables.
+    fn eval(&self, id: ExprId, launch: &Launch, index: &dyn Fn(VarId) -> u32) -> Option<u32> {
+        let eval = |id| self.eval(id, launch, index);
         match self.exprs[id.0] {
             ExprKind::Index(var) => Some(index(var)),
-            ExprKind::Param(param) => Some(params[param]),
+            ExprKind::GroupSize => Some(launch.group_size),
+            ExprKind::Param(param) => Some(launch.params[param]),
             ExprKind::Add(x, y) => eval(x)?.checked_add(eval(y)?),
             ExprKind::Mul(x, y) => eval(x)?.checked_mul(eval(y)?),
             ExprKind::Var(_) => unreachable!("expression is not an integer"),
@@ -198,19 +293,31 @@ impl Kernel {
     /// The index must not overflow in any thread.
     fn has_distinct_indices(&self, index: ExprId, launch: &Launch) -> bool {
         let eval = |values: &dyn Fn(VarId) -> u32| {
-            let value = self.eval(index, launch.params, values);
+            let value = self.eval(index, launch, values);
             value.expect("index overflows")
         };
         let offset = eval(&|_| 0);
+        let stride = |var| eval(&|other| u32::from(other == var)) - offset;
 
-        // Stride and largest value of each thread position and loop variable.
+        // The index must distinguish the threads in a group, even if the kernel doesn't declare the
+        // local position. It can use the local position, or the variable of a loop that the threads
+        // divide between them. If such a loop has only one value, only one thread stores.
+        let uses_local_position = self.local_position.is_some_and(|var| stride(var) > 0);
+        let uses_divided_loop = (launch.divided_loops.iter())
+            .any(|var| launch.index_counts[var.0] == 1 || stride(*var) > 0);
+        if launch.group_size > 1 && !uses_local_position && !uses_divided_loop {
+            return false;
+        }
+
+        // Stride and largest value of each position and loop variable.
         let mut dims = Vec::new();
         for (i, count) in launch.index_counts.iter().enumerate() {
             let var = VarId(i);
             if *count > 1 {
-                let stride = eval(&|other| u32::from(other == var)) - offset;
-                // A thread can store to the same element in several iterations of a loop.
-                if stride > 0 || self.thread_position.contains(&var) {
+                let stride = stride(var);
+                // Different values of other variables can have the same index, as a thread can store
+                // to an element repeatedly.
+                if stride > 0 || self.grid_position.contains(&var) {
                     dims.push((stride, count - 1));
                 }
             }
@@ -227,11 +334,11 @@ impl Kernel {
         })
     }
 
-    /// Return true if an integer expression is a sum of thread positions and loop variables
-    /// multiplied by strides, and an offset.
+    /// Return true if an integer expression is a sum of positions and loop variables multiplied by
+    /// strides, and an offset.
     pub(crate) fn is_linear(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::Index(_) | ExprKind::Param(_) => true,
+            ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) => true,
             ExprKind::Add(x, y) => self.is_linear(x) && self.is_linear(y),
             ExprKind::Mul(x, y) => {
                 (self.is_uniform(x) && self.is_linear(y))
@@ -243,12 +350,21 @@ impl Kernel {
 
     /// Return true if an integer expression has the same value in all threads and iterations of
     /// loops.
-    fn is_uniform(&self, id: ExprId) -> bool {
+    pub(crate) fn is_uniform(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::Param(_) => true,
+            ExprKind::GroupSize | ExprKind::Param(_) => true,
             ExprKind::Index(_) | ExprKind::Var(_) => false,
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => self.is_uniform(x) && self.is_uniform(y),
         }
+    }
+
+    /// Set what the grid contains. Panics if it was already set to something else.
+    pub(crate) fn set_grid_kind(&mut self, kind: GridKind) {
+        let previous = self.grid_kind.replace(kind);
+        assert!(
+            previous.is_none_or(|previous| previous == kind),
+            "kernels can't use both thread positions and groups"
+        );
     }
 
     /// Add a name that is used in the generated code.
@@ -289,7 +405,9 @@ impl Kernel {
     /// Panic if a variable was declared in a loop which has ended.
     pub(crate) fn check_var_scope(&self, var: VarId) {
         assert!(
-            self.scope.contains(&var) || self.thread_position.contains(&var),
+            self.scope.contains(&var)
+                || self.grid_position.contains(&var)
+                || self.local_position == Some(var),
             "variable \"{}\" is used outside of its loop",
             self.vars[var.0]
         );
@@ -299,7 +417,7 @@ impl Kernel {
     pub(crate) fn check_expr_scope(&self, id: ExprId) {
         match self.exprs[id.0] {
             ExprKind::Index(var) | ExprKind::Var(var) => self.check_var_scope(var),
-            ExprKind::Param(_) => {}
+            ExprKind::GroupSize | ExprKind::Param(_) => {}
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
@@ -313,9 +431,15 @@ struct Launch<'a> {
     params: &'a [u32],
     buffer_lens: &'a [usize],
 
-    /// Number of values that each thread position and loop variable can have. This is the largest
-    /// number for any thread, and is one for other variables.
+    group_size: u32,
+
+    /// Number of values that each position and loop variable can have. This is the largest number
+    /// for any thread, and is one for other variables.
     index_counts: Vec<u32>,
+
+    /// Variables of the loops containing the current statement, where each value is used by only one
+    /// thread in a group.
+    divided_loops: Vec<VarId>,
 }
 
 /// Panic if a name can't be used in generated code.
@@ -327,7 +451,7 @@ fn check_identifier(name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::Kernel;
+    use super::{Grid, Kernel};
     use crate::Builder;
 
     fn copy_2d(k: Builder) {
@@ -463,7 +587,7 @@ mod tests {
             expected,
         } in cases
         {
-            let result = kernel.check_launch(grid, params, buffer_lens);
+            let result = kernel.check_launch(Grid::Threads(grid), params, buffer_lens);
             assert_eq!(
                 result,
                 expected.map_err(|err| err.to_string()),
@@ -481,8 +605,11 @@ mod tests {
             let x = k.let_("x", input.load(i * i));
             output.store(i, x);
         });
-        assert_eq!(kernel.check_launch(&[4], &[], &[10, 4]), Ok(()));
-        let err = kernel.check_launch(&[4], &[], &[9, 4]).unwrap_err();
+        assert_eq!(
+            kernel.check_launch(Grid::Threads(&[4]), &[], &[10, 4]),
+            Ok(())
+        );
+        let err = (kernel.check_launch(Grid::Threads(&[4]), &[], &[9, 4])).unwrap_err();
         assert!(err.contains("index 9 is out of bounds"), "{err}");
     }
 
@@ -620,7 +747,221 @@ mod tests {
                 grid: &[],
                 params: &[1 << 16],
                 buffer_lens: &[],
-                expected: Err("count for loop \"i\" overflows"),
+                expected: Err("end of loop \"i\" overflows"),
+            },
+        ];
+        for Case {
+            kernel,
+            grid,
+            params,
+            buffer_lens,
+            expected,
+        } in cases
+        {
+            let kernel = Kernel::record("test", kernel);
+            let result = kernel.check_launch(Grid::Threads(grid), params, buffer_lens);
+            assert_eq!(
+                result,
+                expected.map_err(|err| err.to_string()),
+                "grid {grid:?} params {params:?} buffer_lens {buffer_lens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_groups() {
+        struct Case {
+            kernel: fn(Builder),
+            grid: Grid<'static>,
+            params: &'static [u32],
+            buffer_lens: &'static [usize],
+            expected: Result<(), &'static str>,
+        }
+
+        // Each group stores a row.
+        fn square_rows(k: Builder) {
+            let input = k.input("input");
+            let output = k.output("output");
+            let [cols, out_stride] = ["cols", "out_stride"].map(|name| k.param(name));
+            let [row] = k.group_position(["row"]);
+            let local = k.local_position("local");
+            k.for_step("col", local, cols, k.group_size(), |col| {
+                let x = k.let_("x", input.load(row * cols + col));
+                output.store(row * cols + col * out_stride, x * x);
+            });
+        }
+
+        // Each thread stores one element.
+        fn store_local(k: Builder) {
+            let output = k.output("output");
+            let stride = k.param("stride");
+            let [group] = k.group_position(["group"]);
+            let local = k.local_position("local");
+            let value = k.var("value", 1.0);
+            let x = k.let_("x", value.get());
+            output.store(group * k.group_size() + local * stride, x);
+        }
+
+        // All threads in a group store to the same element.
+        fn store_group(k: Builder) {
+            let output = k.output("output");
+            let [group] = k.group_position(["group"]);
+            let value = k.var("value", 1.0);
+            output.store(group, k.let_("x", value.get()));
+        }
+
+        // Threads in a group use the same values.
+        fn overlapping_loop(k: Builder) {
+            let output = k.output("output");
+            let [start, end, step] = ["start", "end", "step"].map(|name| k.param(name));
+            k.local_position("local");
+            let value = k.var("value", 1.0);
+            k.for_step("i", start, end, step, |i| {
+                let x = k.let_("x", value.get());
+                output.store(i, x);
+            });
+        }
+
+        let groups = |count, size| Grid::Groups { count, size };
+        let overlap = Err("threads may store to the same element of buffer \"output\"");
+        let cases = [
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 4),
+                params: &[10, 1],
+                buffer_lens: &[30, 30],
+                expected: Ok(()),
+            },
+            // There are more threads than columns.
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 32),
+                params: &[10, 1],
+                buffer_lens: &[30, 30],
+                expected: Ok(()),
+            },
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 32),
+                params: &[1, 0],
+                buffer_lens: &[3, 3],
+                expected: Ok(()),
+            },
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 4),
+                params: &[10, 1],
+                buffer_lens: &[29, 30],
+                expected: Err("index 29 is out of bounds for buffer \"input\" with length 29"),
+            },
+            // Each group stores a row to one element.
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 4),
+                params: &[10, 0],
+                buffer_lens: &[30, 30],
+                expected: overlap,
+            },
+            // Only one thread stores to each element.
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 1),
+                params: &[10, 0],
+                buffer_lens: &[30, 30],
+                expected: Ok(()),
+            },
+            // Rows of the output overlap.
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 4),
+                params: &[10, 2],
+                buffer_lens: &[30, 40],
+                expected: overlap,
+            },
+            // Adding the group size to the column would overflow.
+            Case {
+                kernel: square_rows,
+                grid: groups(&[1], 4),
+                params: &[u32::MAX - 2, 1],
+                buffer_lens: &[30, 30],
+                expected: Err("end is too large for loop \"col\""),
+            },
+            Case {
+                kernel: square_rows,
+                grid: groups(&[3], 0),
+                params: &[10, 1],
+                buffer_lens: &[30, 30],
+                expected: Err("group size is zero"),
+            },
+            Case {
+                kernel: square_rows,
+                grid: Grid::Threads(&[3]),
+                params: &[10, 1],
+                buffer_lens: &[30, 30],
+                expected: Err("kernel uses groups"),
+            },
+            Case {
+                kernel: store_local,
+                grid: groups(&[3], 4),
+                params: &[1],
+                buffer_lens: &[12],
+                expected: Ok(()),
+            },
+            Case {
+                kernel: store_local,
+                grid: groups(&[3], 4),
+                params: &[1],
+                buffer_lens: &[11],
+                expected: Err("index 11 is out of bounds for buffer \"output\" with length 11"),
+            },
+            Case {
+                kernel: store_local,
+                grid: groups(&[3], 4),
+                params: &[0],
+                buffer_lens: &[12],
+                expected: overlap,
+            },
+            Case {
+                kernel: store_group,
+                grid: groups(&[3], 4),
+                params: &[],
+                buffer_lens: &[3],
+                expected: overlap,
+            },
+            Case {
+                kernel: store_group,
+                grid: groups(&[3], 1),
+                params: &[],
+                buffer_lens: &[3],
+                expected: Ok(()),
+            },
+            Case {
+                kernel: overlapping_loop,
+                grid: groups(&[], 4),
+                params: &[0, 8, 4],
+                buffer_lens: &[8],
+                expected: overlap,
+            },
+            Case {
+                kernel: overlapping_loop,
+                grid: groups(&[], 1),
+                params: &[0, 8, 4],
+                buffer_lens: &[8],
+                expected: Ok(()),
+            },
+            Case {
+                kernel: overlapping_loop,
+                grid: groups(&[], 1),
+                params: &[0, 8, 0],
+                buffer_lens: &[8],
+                expected: Err("step is zero for loop \"i\""),
+            },
+            Case {
+                kernel: |_| {},
+                grid: groups(&[], 1),
+                params: &[],
+                buffer_lens: &[],
+                expected: Err("kernel doesn't use groups"),
             },
         ];
         for Case {
@@ -639,6 +980,25 @@ mod tests {
                 "grid {grid:?} params {params:?} buffer_lens {buffer_lens:?}"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "kernels can't use both thread positions and groups")]
+    fn test_threads_and_groups() {
+        Kernel::record("threads_and_groups", |k| {
+            k.thread_position(["i"]);
+            k.local_position("local");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "step for loop \"i\" can be different in each thread")]
+    fn test_varying_step() {
+        Kernel::record("varying_step", |k| {
+            let n = k.param("n");
+            let local = k.local_position("local");
+            k.for_step("i", local, n, local, |_| {});
+        });
     }
 
     #[test]

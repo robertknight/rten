@@ -25,8 +25,12 @@ pub(crate) struct Buffer {
 /// An expression, which has no side effects and doesn't access memory or mutable variables.
 #[derive(Debug)]
 pub(crate) enum ExprKind {
-    /// The position of the thread in a dimension of the grid, or the variable of a loop.
+    /// The position of the thread or its group in a dimension of the grid, the position of the
+    /// thread in its group, or the variable of a loop.
     Index(VarId),
+
+    /// The number of threads in each group.
+    GroupSize,
 
     /// A parameter, given its position in the kernel's list.
     Param(usize),
@@ -72,10 +76,27 @@ pub(crate) enum Stmt {
         value: ExprId,
     },
 
-    /// Run statements for each value of `index` from zero to `count - 1`.
+    /// Run statements for values of `index` which are less than `end`.
     For {
         index: VarId,
-        count: ExprId,
+        end: ExprId,
+
+        /// The values of `index` to use, or `None` for all integers starting from zero.
+        steps: Option<Steps>,
         body: Vec<Stmt>,
     },
+}
+
+/// The first value of a loop variable, and the amount which is added after each iteration.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Steps {
+    pub start: ExprId,
+    pub step: ExprId,
+}
+
+/// What the positions in a kernel's grid are.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum GridKind {
+    Threads,
+    Groups,
 }

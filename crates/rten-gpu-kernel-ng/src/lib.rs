@@ -38,7 +38,7 @@
 //! Kernels can have parameters and grids with several dimensions:
 //!
 //! ```
-//! use rten_gpu_kernel_ng::{Builder, Kernel};
+//! use rten_gpu_kernel_ng::{Builder, Grid, Kernel};
 //!
 //! /// Copies a matrix. There can be gaps between rows.
 //! fn copy_matrix(k: Builder) {
@@ -76,14 +76,14 @@
 //! ");
 //!
 //! // Copy two rows with three columns.
-//! let grid = [3, 2];
-//! assert!(kernel.check_launch(&grid, &[4, 3], &[7, 6]).is_ok());
+//! let grid = Grid::Threads(&[3, 2]);
+//! assert!(kernel.check_launch(grid, &[4, 3], &[7, 6]).is_ok());
 //!
 //! // The output is too small.
-//! assert!(kernel.check_launch(&grid, &[4, 3], &[7, 5]).is_err());
+//! assert!(kernel.check_launch(grid, &[4, 3], &[7, 5]).is_err());
 //!
 //! // Rows of the output overlap.
-//! assert!(kernel.check_launch(&grid, &[4, 2], &[7, 6]).is_err());
+//! assert!(kernel.check_launch(grid, &[4, 2], &[7, 6]).is_err());
 //! ```
 //!
 //! # Mapping to generated code
@@ -91,7 +91,8 @@
 //! - A kernel describes what one thread does.
 //! - Each call to [`Builder::let_`], [`Builder::var`], [`Output::store`], or a method which modifies
 //!   a [`Var`] generates one statement. Statements have the same order as the calls.
-//! - [`Builder::for_`] generates a loop, which contains the statements recorded by its closure.
+//! - [`Builder::for_`] and [`Builder::for_step`] generate a loop, which contains the statements
+//!   recorded by their closure.
 //! - Operators on an [`Expr`] don't generate statements. They build an expression, which is written
 //!   in each statement that uses it.
 //! - Buffers, parameters and variables have the names that the kernel gives them.
@@ -109,4 +110,4 @@ mod kernel;
 mod metal;
 
 pub use builder::{Builder, Expr, Input, Load, Output, Var};
-pub use kernel::Kernel;
+pub use kernel::{Grid, Kernel};

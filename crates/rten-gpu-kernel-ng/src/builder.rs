@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::{Add, Mul};
 
-use crate::ir::{Buffer, BufferId, ExprId, ExprKind, Source, Stmt, VarId};
+use crate::ir::{Buffer, BufferId, ExprId, ExprKind, GridKind, Source, Steps, Stmt, VarId};
 use crate::kernel::Kernel;
 
 /// Prevents values from being used in a different kernel than the one which created them.
@@ -62,24 +62,71 @@ impl<'k> Builder<'k> {
     /// Declare variables which contain the thread's position in each dimension of the grid that the
     /// kernel is launched with.
     ///
-    /// Kernels which don't call this are launched with a single thread.
+    /// Kernels which don't use this or groups are launched with a single thread.
     ///
-    /// Panics if this was already called, if a name is already used or is not an identifier, or
-    /// unless there are between one and three dimensions.
+    /// Panics if this was already called, if the kernel uses groups, if a name is already used or is
+    /// not an identifier, or unless there are between one and three dimensions.
     pub fn thread_position<const N: usize>(self, names: [&str; N]) -> [Expr<'k, u32>; N] {
+        self.grid_position(names, GridKind::Threads)
+    }
+
+    /// Declare variables which contain the position of the thread's group in each dimension of the
+    /// grid that the kernel is launched with.
+    ///
+    /// Panics if this was already called, if the kernel uses [`thread_position`], if a name is
+    /// already used or is not an identifier, or unless there are between one and three dimensions.
+    ///
+    /// [`thread_position`]: Self::thread_position
+    pub fn group_position<const N: usize>(self, names: [&str; N]) -> [Expr<'k, u32>; N] {
+        self.grid_position(names, GridKind::Groups)
+    }
+
+    fn grid_position<const N: usize>(self, names: [&str; N], kind: GridKind) -> [Expr<'k, u32>; N] {
         assert!((1..=3).contains(&N), "grids have one to three dimensions");
         let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(kind);
         assert!(
-            kernel.thread_position.is_empty(),
-            "thread position is already declared"
+            kernel.grid_position.is_empty(),
+            "position in the grid is already declared"
         );
         let vars = names.map(|name| {
             let name = kernel.declare(name);
             kernel.add_var(name)
         });
-        kernel.thread_position = vars.to_vec();
+        kernel.grid_position = vars.to_vec();
         drop(kernel);
         vars.map(|var| self.expr(ExprKind::Index(var)))
+    }
+
+    /// Declare a variable which contains the thread's position in its group.
+    ///
+    /// Panics if this was already called, if the kernel uses [`thread_position`], or if `name` is
+    /// already used or is not an identifier.
+    ///
+    /// [`thread_position`]: Self::thread_position
+    pub fn local_position(self, name: &str) -> Expr<'k, u32> {
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        assert!(
+            kernel.local_position.is_none(),
+            "local position is already declared"
+        );
+        let name = kernel.declare(name);
+        let var = kernel.add_var(name);
+        kernel.local_position = Some(var);
+        drop(kernel);
+        self.expr(ExprKind::Index(var))
+    }
+
+    /// Return the number of threads in each group. This is chosen when the kernel is launched.
+    ///
+    /// Panics if the kernel uses [`thread_position`](Self::thread_position).
+    pub fn group_size(self) -> Expr<'k, u32> {
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        kernel.uses_group_size = true;
+        drop(kernel);
+        self.expr(ExprKind::GroupSize)
     }
 
     /// Declare a constant variable which contains a loaded value.
@@ -114,15 +161,58 @@ impl<'k> Builder<'k> {
         }
     }
 
-    /// Run a loop, where the variable `name` has each value from zero to `count - 1`.
+    /// Run a loop, where the variable `name` has each value from zero to `end - 1`.
     ///
     /// `body` is called once, to record the statements in the loop. Variables that it declares can
     /// only be used inside the loop, and their names can be used again afterwards.
     ///
     /// Panics if `name` is already used or is not an identifier.
-    pub fn for_(self, name: &str, count: Expr<'k, u32>, body: impl FnOnce(Expr<'k, u32>)) {
+    pub fn for_(self, name: &str, end: Expr<'k, u32>, body: impl FnOnce(Expr<'k, u32>)) {
+        self.add_loop(name, end, None, body);
+    }
+
+    /// Run a loop, where the variable `name` starts from `start` and increases by `step` after each
+    /// iteration, while it is less than `end`.
+    ///
+    /// The threads in a group can divide values between them by starting from
+    /// [`local_position`](Self::local_position) and using [`group_size`](Self::group_size) as the
+    /// step. In this case, each value is only used by one thread in the group.
+    ///
+    /// See [`for_`](Self::for_) for details of `body`.
+    ///
+    /// Panics if `name` is already used or is not an identifier, or if `step` is not calculated from
+    /// only parameters and the group size.
+    pub fn for_step(
+        self,
+        name: &str,
+        start: Expr<'k, u32>,
+        end: Expr<'k, u32>,
+        step: Expr<'k, u32>,
+        body: impl FnOnce(Expr<'k, u32>),
+    ) {
+        let kernel = self.kernel.borrow();
+        kernel.check_expr_scope(start.id);
+        assert!(
+            kernel.is_uniform(step.id),
+            "step for loop \"{name}\" can be different in each thread"
+        );
+        drop(kernel);
+        let steps = Steps {
+            start: start.id,
+            step: step.id,
+        };
+        self.add_loop(name, end, Some(steps), body);
+    }
+
+    fn add_loop(
+        self,
+        name: &str,
+        end: Expr<'k, u32>,
+        steps: Option<Steps>,
+        body: impl FnOnce(Expr<'k, u32>),
+    ) {
         let mut kernel = self.kernel.borrow_mut();
-        kernel.check_expr_scope(count.id);
+        kernel.check_expr_scope(end.id);
         let n_outer_vars = kernel.scope.len();
         let index = kernel.declare_local(name);
         let outer_body = std::mem::take(&mut kernel.body);
@@ -135,7 +225,8 @@ impl<'k> Builder<'k> {
         let body = std::mem::replace(&mut kernel.body, outer_body);
         kernel.body.push(Stmt::For {
             index,
-            count: count.id,
+            end: end.id,
+            steps,
             body,
         });
     }
@@ -267,8 +358,8 @@ impl<'k> Output<'k> {
     /// Store an element.
     ///
     /// Each thread must store to a different element. To make it possible to check this, `index`
-    /// must be a sum of thread positions and loop variables multiplied by strides, and an optional
-    /// offset. Strides and offsets are calculated from parameters. [`Kernel::check_launch`] checks their values.
+    /// must be a sum of positions and loop variables multiplied by strides, and an optional
+    /// offset. Strides and offsets are calculated from parameters and the group size. [`Kernel::check_launch`] checks their values.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
     pub fn store(self, index: Expr<'k, u32>, value: Expr<'k, f32>) {

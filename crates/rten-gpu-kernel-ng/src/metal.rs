@@ -1,14 +1,23 @@
 //! Translates kernels to Metal.
 
-use crate::ir::{ExprId, ExprKind, Source, Stmt};
+use crate::ir::{ExprId, ExprKind, GridKind, Source, Stmt};
 use crate::kernel::Kernel;
 
 /// Names which are used by the generated code, in addition to those declared by kernels.
-pub(crate) const RESERVED_NAMES: [&str; 3] = ["Params", "params", "thread_position"];
+pub(crate) const RESERVED_NAMES: [&str; 5] = [
+    "GROUP_SIZE",
+    "Params",
+    "group_position",
+    "params",
+    "thread_position",
+];
 
 /// Implements [`Kernel::to_metal`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     let mut source = "#include <metal_stdlib>\nusing namespace metal;\n\n".to_string();
+    if kernel.uses_group_size {
+        source += "constant uint GROUP_SIZE [[function_constant(0)]];\n\n";
+    }
     let mut args = Vec::new();
     for (i, buffer) in kernel.buffers.iter().enumerate() {
         let qualifier = if buffer.is_output { "" } else { "const " };
@@ -25,22 +34,27 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         args.push(format!("constant Params& params [[buffer({binding})]]"));
     }
     let mut body = String::new();
-    match kernel.thread_position.as_slice() {
+    let (position, attribute) = match kernel.grid_kind {
+        Some(GridKind::Groups) => ("group_position", "threadgroup_position_in_grid"),
+        _ => ("thread_position", "thread_position_in_grid"),
+    };
+    match kernel.grid_position.as_slice() {
         [] => {}
         [var] => {
             let name = &kernel.vars[var.0];
-            args.push(format!("uint {name} [[thread_position_in_grid]]"));
+            args.push(format!("uint {name} [[{attribute}]]"));
         }
         vars => {
-            args.push(format!(
-                "uint{} thread_position [[thread_position_in_grid]]",
-                vars.len()
-            ));
+            args.push(format!("uint{} {position} [[{attribute}]]", vars.len()));
             for (var, field) in vars.iter().zip(["x", "y", "z"]) {
                 let name = &kernel.vars[var.0];
-                body += &format!("    const uint {name} = thread_position.{field};\n");
+                body += &format!("    const uint {name} = {position}.{field};\n");
             }
         }
+    }
+    if let Some(var) = kernel.local_position {
+        let name = &kernel.vars[var.0];
+        args.push(format!("uint {name} [[thread_index_in_threadgroup]]"));
     }
     write_block(kernel, &kernel.body, 1, &mut body);
 
@@ -86,11 +100,23 @@ fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut Stri
                 let buffer = &kernel.buffers[buffer.0].name;
                 format!("{buffer}[{}] = {};", expr(index), expr(value))
             }
-            Stmt::For { index, count, body } => {
+            Stmt::For {
+                index,
+                end,
+                steps,
+                body,
+            } => {
                 let index = &kernel.vars[index.0];
-                let count = expr(count);
+                let end = expr(end);
+                let (start, step) = match steps {
+                    Some(steps) => (
+                        expr(&steps.start),
+                        format!("{index} += {}", expr(&steps.step)),
+                    ),
+                    None => ("0u".to_string(), format!("{index}++")),
+                };
                 let mut text =
-                    format!("for (uint {index} = 0u; {index} < {count}; {index}++) {{\n");
+                    format!("for (uint {index} = {start}; {index} < {end}; {step}) {{\n");
                 write_block(kernel, body, indent + 1, &mut text);
                 text + &margin + "}"
             }
@@ -101,6 +127,7 @@ fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut Stri
 
 fn write_expr(kernel: &Kernel, id: ExprId) -> String {
     match &kernel.exprs[id.0] {
+        ExprKind::GroupSize => "GROUP_SIZE".to_string(),
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
         ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, id, *x, "+", *y),
@@ -129,7 +156,7 @@ fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Add(..) => 0,
         ExprKind::Mul(..) => 1,
-        ExprKind::Index(_) | ExprKind::Param(_) | ExprKind::Var(_) => 2,
+        ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Var(_) => 2,
     }
 }
 
@@ -203,6 +230,45 @@ mod tests {
     }
     const float total = sum;
     output[i] = total;
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+
+    #[test]
+    fn test_groups() {
+        let kernel = Kernel::record("groups", |k| {
+            let input = k.input("input");
+            let output = k.output("output");
+            let cols = k.param("cols");
+            let [row, matrix] = k.group_position(["row", "matrix"]);
+            let local = k.local_position("local");
+            k.for_step("col", local, cols, k.group_size(), |col| {
+                let x = k.let_("x", input.load(row * cols + col));
+                output.store(matrix * cols + col, x);
+            });
+        });
+        let source = kernel.to_metal();
+        let expected = "
+constant uint GROUP_SIZE [[function_constant(0)]];
+
+struct Params {
+    uint cols;
+};
+
+kernel void groups(
+    const device float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant Params& params [[buffer(2)]],
+    uint2 group_position [[threadgroup_position_in_grid]],
+    uint local [[thread_index_in_threadgroup]]
+) {
+    const uint row = group_position.x;
+    const uint matrix = group_position.y;
+    for (uint col = local; col < params.cols; col += GROUP_SIZE) {
+        const float x = input[row * params.cols + col];
+        output[matrix * params.cols + col] = x;
+    }
 }
 ";
         assert!(source.ends_with(expected), "{source}");
