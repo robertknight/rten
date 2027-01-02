@@ -839,6 +839,7 @@ impl Thread<'_> {
                     Source::Var(_) => {}
                 },
                 Stmt::LetInteger { var, value } => self.values[var.0] = self.eval(*value),
+                Stmt::LetFloat { .. } => {}
                 Stmt::Store { buffer, index, .. } => {
                     self.access(Memory::Buffer(buffer.0), *index, true);
                 }

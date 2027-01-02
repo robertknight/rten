@@ -841,6 +841,40 @@ mod tests {
         assert_eq!(less, [1., 0., 0., 0., 0., 0., 1., 0.]);
     }
 
+    /// Test operators with constants, and variables which contain an expression.
+    #[test]
+    fn test_float_expressions() {
+        let record = |k: Builder<'_>| {
+            let input = k.named_input("input");
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", input.load(i));
+            let y = k.let_("y", 1.0 / (x - 2.0));
+            // Modifying a variable doesn't change values that were calculated from it.
+            let sum = k.var("sum", y);
+            let z = k.let_("z", k.let_("old_sum", sum.get()) * 0.5);
+            sum.add_assign(x);
+            let new_sum = k.let_("new_sum", sum.get());
+            output.store(i, 3.0 - z + new_sum * (2.0 * x));
+        };
+        let kernel = Kernel::record("test", record);
+        let source = kernel.to_metal();
+        for line in [
+            "const float y = 1.0f / (x - 2.0f);",
+            "const float z = old_sum * 0.5f;",
+        ] {
+            assert!(source.contains(line), "{source}");
+        }
+        let mut buffers = [vec![3., 4., 1.], vec![0.; 3]];
+        let result = run(Grid::Threads(&[3]), &mut buffers, record);
+        assert_eq!(result, Ok(()));
+        let expected = [3f32, 4., 1.].map(|x| {
+            let y = 1. / (x - 2.);
+            3. - y * 0.5 + (y + x) * (2. * x)
+        });
+        assert_eq!(buffers[1], expected);
+    }
+
     /// Test errors for statements which [`Builder`] doesn't allow.
     #[test]
     fn test_invalid_kernels() {

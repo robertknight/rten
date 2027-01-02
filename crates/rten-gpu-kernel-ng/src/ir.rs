@@ -75,7 +75,7 @@ pub(crate) enum ExprKind {
     Constant(f32),
     Integer(u32),
 
-    /// A variable declared by [`Stmt::Let`] or [`Stmt::Var`].
+    /// A variable declared by [`Stmt::Let`], [`Stmt::LetFloat`] or [`Stmt::Var`].
     ///
     /// For a mutable variable, this is only used in the statement that it was created for, because
     /// the value can change afterwards.
@@ -165,6 +165,12 @@ pub(crate) enum Stmt {
 
     /// Declare a constant variable which contains an integer.
     LetInteger {
+        var: VarId,
+        value: ExprId,
+    },
+
+    /// Declare a constant variable which contains a float.
+    LetFloat {
         var: VarId,
         value: ExprId,
     },

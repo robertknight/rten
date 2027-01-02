@@ -272,10 +272,10 @@ impl<'k> Builder<'k> {
         self.expr(ExprKind::GroupSize)
     }
 
-    /// Declare a constant variable which contains a loaded value or an integer.
+    /// Declare a constant variable which contains a loaded value or the result of an expression.
     ///
-    /// Naming an integer makes the generated code easier to follow if it is used several times.
-    /// Otherwise its expression is written in each statement that uses it.
+    /// Use this for expressions which are used several times. Otherwise they are written in each
+    /// statement that uses them.
     ///
     /// Panics if `name` is already used or is not an identifier.
     pub fn let_<V: LetValue<'k>>(self, name: &str, value: V) -> Expr<'k, V::Type> {
@@ -508,8 +508,7 @@ impl<'k, T> Value<'k, T> for Expr<'k, T> {}
 impl<'k> Value<'k, f32> for f32 {}
 impl<'k> Value<'k, u32> for u32 {}
 
-/// A value that [`Builder::let_`] can assign to a variable. This is a [`Load`] or an integer
-/// expression.
+/// A value that [`Builder::let_`] can assign to a variable. This is a [`Load`] or an expression.
 pub trait LetValue<'k> {
     /// Type of the variable.
     type Type;
@@ -570,6 +569,22 @@ impl<'k> LetValue<'k> for Expr<'k, u32> {
     }
 }
 
+impl<'k> LetValue<'k> for Expr<'k, f32> {
+    type Type = f32;
+
+    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, f32> {
+        let mut kernel = k.kernel.borrow_mut();
+        kernel.check_expr_scope(self.id);
+        let var = kernel.declare_local(name);
+        kernel.body.push(Stmt::LetFloat {
+            var,
+            value: self.id,
+        });
+        drop(kernel);
+        k.expr(ExprKind::Var(var))
+    }
+}
+
 /// An expression with a value of type `T` in each thread.
 #[derive(Copy, Clone)]
 pub struct Expr<'k, T> {
@@ -578,22 +593,31 @@ pub struct Expr<'k, T> {
     ty: PhantomData<T>,
 }
 
-macro_rules! impl_operator {
-    ($trait:ident, $method:ident, $ty:ty) => {
-        impl<'k> $trait for Expr<'k, $ty> {
-            type Output = Expr<'k, $ty>;
+macro_rules! impl_float_operator {
+    ($trait:ident, $method:ident) => {
+        impl<'k, Rhs: Value<'k, f32>> $trait<Rhs> for Expr<'k, f32> {
+            type Output = Expr<'k, f32>;
 
-            fn $method(self, rhs: Self) -> Self {
+            fn $method(self, rhs: Rhs) -> Self {
+                let rhs = rhs.into_expr(self.builder, Private);
                 self.builder.expr(ExprKind::$trait(self.id, rhs.id))
+            }
+        }
+
+        impl<'k> $trait<Expr<'k, f32>> for f32 {
+            type Output = Expr<'k, f32>;
+
+            fn $method(self, rhs: Expr<'k, f32>) -> Expr<'k, f32> {
+                self.into_expr(rhs.builder, Private).$method(rhs)
             }
         }
     };
 }
 
-impl_operator!(Add, add, f32);
-impl_operator!(Sub, sub, f32);
-impl_operator!(Mul, mul, f32);
-impl_operator!(Div, div, f32);
+impl_float_operator!(Add, add);
+impl_float_operator!(Sub, sub);
+impl_float_operator!(Mul, mul);
+impl_float_operator!(Div, div);
 
 macro_rules! impl_integer_operator {
     ($trait:ident, $method:ident) => {

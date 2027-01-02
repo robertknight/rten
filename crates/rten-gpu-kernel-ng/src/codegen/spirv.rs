@@ -216,10 +216,10 @@ impl Writer<'_> {
                 let value = self.write_source(value);
                 self.declare(*var, value);
             }
-            Stmt::LetInteger { var, value } => {
-                let (value, _) = self.write_expr(*value);
+            Stmt::LetInteger { var, value } | Stmt::LetFloat { var, value } => {
+                let (value, ty) = self.write_expr(*value);
                 // The value can be the result of another variable, which has a different name.
-                let value = (self.module).instruction(op::COPY_OBJECT, Type::U32, &[value]);
+                let value = (self.module).instruction(op::COPY_OBJECT, ty, &[value]);
                 self.declare(*var, value);
             }
             Stmt::Var { var, initial } => {

@@ -302,11 +302,12 @@ impl KernelTemplate for Softmax {
             thread_sum.add_assign((load(col) - highest).exp());
         });
         let total = group_sum(k, "total", thread_sum, subgroup);
+        let log_total = self.log.then(|| k.let_("log_total", total.ln()));
 
         k.for_step("col", local, p.cols, k.group_size(), |col| {
             let x = load(col) - highest;
-            let result = if self.log {
-                x - total.ln()
+            let result = if let Some(log_total) = log_total {
+                x - log_total
             } else if self.flush_nans {
                 total.greater_than(0.0).select(x.exp() / total, 0.0)
             } else {

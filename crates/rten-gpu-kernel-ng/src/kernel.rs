@@ -468,6 +468,7 @@ impl Kernel {
                     }
                 }
                 Stmt::LetInteger { .. }
+                | Stmt::LetFloat { .. }
                 | Stmt::Let {
                     value: Source::Var(_) | Source::SubgroupReduce(..),
                     ..
@@ -947,6 +948,7 @@ impl Kernel {
                 }
                 Stmt::Let { .. }
                 | Stmt::LetInteger { .. }
+                | Stmt::LetFloat { .. }
                 | Stmt::Var { .. }
                 | Stmt::Assign { .. }
                 | Stmt::Update { .. }

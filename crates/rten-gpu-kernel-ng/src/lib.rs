@@ -146,7 +146,7 @@
 //! - Functions such as [`group_sum`] are ordinary functions that call these methods, so their
 //!   statements are part of the kernel.
 //! - Operators on an [`Expr`] don't generate statements. They build an expression, which is written
-//!   in each statement that uses it. [`Builder::let_`] gives an integer a name instead.
+//!   in each statement that uses it. [`Builder::let_`] gives an expression a name instead.
 //! - Buffers and variables have the names that the kernel gives them. Parameters are in a struct with
 //!   the same name and fields as the one in Rust.
 //!

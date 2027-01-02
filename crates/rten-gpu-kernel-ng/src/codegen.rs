@@ -95,6 +95,9 @@ fn write_block(
             Stmt::LetInteger { var, value } => {
                 format!("const uint {} = {};", kernel.vars[var.0], expr(value))
             }
+            Stmt::LetFloat { var, value } => {
+                format!("const float {} = {};", kernel.vars[var.0], expr(value))
+            }
             Stmt::Var { var, initial } => {
                 format!("float {} = {};", kernel.vars[var.0], expr(initial))
             }
