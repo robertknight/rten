@@ -5,7 +5,8 @@ use rten_gpu::{DimVec, GpuError, Grid, KernelCall, Tensor};
 use super::reduce::reduce_params;
 use crate::fusion::pending::{Computation, PendingOp, ScoreInputs};
 use crate::kernels::elementwise::{BatchNorm, BatchNormInputs, BatchNormParams, UnaryInputs};
-use crate::kernels::rows::{LayerNorm, LayerNormInputs, LayerNormParams, LpNorm};
+use crate::kernels::layer_norm::{LayerNorm, LayerNormInputs, LayerNormParams};
+use crate::kernels::rows::LpNorm;
 use crate::kernels::softmax::{Softmax, SoftmaxInputs, SoftmaxParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
@@ -228,16 +229,12 @@ impl OpEncoder<'_> {
             channels: to_u32(channels)?,
             epsilon,
         };
-        self.dispatch(
-            &op,
-            LayerNormInputs { a: &a, scale, bias },
-            &out,
-            &params,
-            Grid::Rows {
-                count: n_rows,
-                row_len,
-            },
-        )?;
+        let inputs = LayerNormInputs { a: &a, scale, bias };
+        let grid = Grid::Rows {
+            count: n_rows,
+            row_len,
+        };
+        self.dispatch_call(&KernelCall::from_ng(&op, inputs, &params), &out, grid)?;
         Ok(out)
     }
 

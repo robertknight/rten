@@ -12,6 +12,7 @@ use super::elementwise::{BatchNorm, Elementwise, Fill, Gather, Select};
 use super::images::{
     Col2Im, DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv, GridSample, Im2Col, Pool, Resize,
 };
+use super::layer_norm::LayerNorm;
 use super::matmul::{
     AttentionTile, BiasType, MatMulOutput, OutputOps, TileMatMul, TileSize, TiledAttention,
     TiledConv, TiledMatMul,
@@ -21,7 +22,7 @@ use super::positions::{
     ScatterElements, ScatterNd, Triangle, WindowSum,
 };
 use super::recurrent::{GruStep, LstmStep};
-use super::rows::{ArgMax, LayerNorm, LpNorm, Reduce};
+use super::rows::{ArgMax, LpNorm, Reduce};
 use super::softmax::Softmax;
 use super::sort::Sort;
 use super::winograd::{WinogradInput, WinogradOutput, WinogradWeights};
@@ -97,7 +98,7 @@ pub(crate) fn kernel_variants(
     add(&mut kernels, ReduceOp::ALL.map(|op| Reduce { op }));
     add(&mut kernels, [false, true].map(|min| ArgMax { min }));
     add(&mut kernels, [false, true].map(|l1| LpNorm { l1 }));
-    add(&mut kernels, LayerNorm::all());
+    kernels.extend(LayerNorm::all().map(|op| cached_ng_kernel(&op)));
     kernels.extend(Softmax::all().map(|op| cached_ng_kernel(&op)));
     add(
         &mut kernels,

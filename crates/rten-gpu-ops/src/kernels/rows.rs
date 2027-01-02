@@ -1,35 +1,13 @@
 //! Operations on rows.
 
-use rten_gpu_kernel::rows::InputValue;
-use rten_gpu_kernel::{
-    Chunk, Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying, inputs, params,
-};
+use rten_gpu_kernel::{Fields, KernelBuilder, KernelTemplate, Slots, Stored, params};
 
-#[cfg(test)]
-use super::all_flags;
 use super::elementwise::UnaryInputs;
 use crate::options::ReduceOp;
-
-inputs! {
-    /// Inputs of [`LayerNorm`].
-    pub(crate) struct LayerNormInputs<T> {
-        pub a: T,
-        pub scale: Option<T>,
-        pub bias: Option<T>,
-    }
-}
 
 params! {
     pub(crate) struct ReduceParams {
         pub row_len: u32,
-    }
-
-    pub(crate) struct LayerNormParams {
-        pub row_len: u32,
-
-        /// Number of channels for instance normalization. Each row is one channel.
-        pub channels: u32,
-        pub epsilon: f32,
     }
 }
 
@@ -154,100 +132,6 @@ impl KernelTemplate for LpNorm {
     }
 }
 
-/// The scale or bias for a normalization.
-enum Weights<'r> {
-    /// Contains an element for each position in a row.
-    Elements(Input<'r>),
-
-    /// Contains an element for each channel. Each row is one channel.
-    Channels(InputValue<'r>),
-}
-
-impl<'r> Weights<'r> {
-    fn load(&self, chunk: Chunk) -> Varying<'r, f32> {
-        match self {
-            Weights::Elements(input) => input.load(chunk),
-            Weights::Channels(input) => input.load().to_varying(),
-        }
-    }
-}
-
-/// Normalize each row, which is a channel for instance normalization.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LayerNorm {
-    pub has_scale: bool,
-    pub has_bias: bool,
-
-    /// Divide by the root mean square instead of subtracting the mean and dividing
-    /// by the standard deviation.
-    pub rms: bool,
-
-    /// The scale and bias have an element for each channel instead of each element in a row.
-    pub is_instance_norm: bool,
-}
-
-impl LayerNorm {
-    #[cfg(test)]
-    pub fn all() -> impl Iterator<Item = LayerNorm> {
-        all_flags().map(|[has_scale, has_bias, rms, is_instance_norm]| LayerNorm {
-            has_scale,
-            has_bias,
-            rms,
-            is_instance_norm,
-        })
-    }
-}
-
-impl KernelTemplate for LayerNorm {
-    const NAME: &'static str = "layer_norm";
-    type Inputs = LayerNormInputs;
-    type Params = LayerNormParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let row_len = p.row_len;
-        let rows = k.rows(row_len);
-        let a = rows.input(inputs.a);
-
-        let [scale, bias] = [inputs.scale, inputs.bias].map(|slot| {
-            if self.is_instance_norm {
-                Weights::Channels(rows.repeated_input_values(slot, p.channels))
-            } else {
-                Weights::Elements(rows.shared_input(slot))
-            }
-        });
-        let out = rows.output();
-
-        let float_len = r.param(row_len).to_f32();
-        let mean = (!self.rms).then(|| rows.sum(|c| a.load(c)) / float_len);
-        let centered = |c: Chunk| {
-            let x = a.load(c);
-            mean.map_or(x, |mean| x - mean)
-        };
-        let sum_squares = rows.sum(|c| {
-            let x = centered(c);
-            x * x
-        });
-        let variance = sum_squares / float_len;
-        let multiplier = 1.0 / (variance + r.param(p.epsilon)).sqrt();
-        out.store(|c| {
-            let mut x = centered(c) * multiplier;
-            if self.has_scale {
-                x = x * scale.load(c);
-            }
-            if self.has_bias {
-                x = x + bias.load(c);
-            }
-            x
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rten_gpu_kernel::Kernel;
@@ -255,9 +139,7 @@ mod tests {
     use rten_gpu_kernel::backend::LaunchGrid;
     use rten_gpu_kernel::interpreter::{Buffers, InputData, OutputData};
 
-    use super::{
-        ArgMax, LayerNorm, LayerNormInputs, LayerNormParams, Reduce, ReduceParams, UnaryInputs,
-    };
+    use super::{ArgMax, Reduce, ReduceParams, UnaryInputs};
     use crate::options::ReduceOp;
 
     const NEG_INF: f32 = f32::NEG_INFINITY;
@@ -310,68 +192,6 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(result, [1, 2, 2, 0], "{threads} threads");
-        }
-    }
-
-    #[test]
-    fn test_layer_norm() {
-        let [n_rows, row_len, channels] = [6, 5, 3];
-        let a: Vec<f32> = (0..n_rows * row_len).map(|i| (i * 7 % 13) as f32).collect();
-        let scale = [2., 3., 4., 5., 6.];
-        let bias = [1., -1., 2., -2., 3.];
-        let epsilon = 0.5f32;
-        let params = LayerNormParams {
-            row_len: row_len as u32,
-            channels: channels as u32,
-            epsilon,
-        };
-
-        for op in LayerNorm::all() {
-            let mut expected = Vec::new();
-            for (row, values) in a.chunks(row_len).enumerate() {
-                let average = |values: &[f32]| values.iter().sum::<f32>() / row_len as f32;
-                let mean = if op.rms { 0. } else { average(values) };
-                let squares: Vec<f32> = values.iter().map(|x| (x - mean).powi(2)).collect();
-                let deviation = (average(&squares) + epsilon).sqrt();
-                expected.extend(values.iter().enumerate().map(|(i, x)| {
-                    let index = if op.is_instance_norm {
-                        row % channels
-                    } else {
-                        i
-                    };
-                    let scale = if op.has_scale { scale[index] } else { 1. };
-                    let bias = if op.has_bias { bias[index] } else { 0. };
-                    (x - mean) / deviation * scale + bias
-                }));
-            }
-
-            let kernel = Kernel::from_template(&op);
-            let param_len = if op.is_instance_norm {
-                channels
-            } else {
-                row_len
-            };
-            let run = |param_len| {
-                let mut result = vec![0.; a.len()];
-                let inputs = LayerNormInputs {
-                    a: &a[..],
-                    scale: Some(&scale[..param_len]),
-                    bias: Some(&bias[..param_len]),
-                };
-                let mut buffers = Buffers::new(&kernel, inputs, &mut result);
-                kernel.run(params.as_bytes(), &mut buffers, LaunchGrid::Rows(n_rows), 4)?;
-                Ok::<_, String>(result)
-            };
-            for (actual, expected) in run(param_len).unwrap().iter().zip(&expected) {
-                assert!(
-                    (actual - expected).abs() < 1e-4,
-                    "{op:?} {actual} {expected}"
-                );
-            }
-
-            // The scale and bias are only required if they are used.
-            let is_valid = !op.has_scale && !op.has_bias;
-            assert_eq!(run(param_len - 1).is_ok(), is_valid, "{op:?}");
         }
     }
 }
