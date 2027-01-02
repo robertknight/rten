@@ -27,7 +27,7 @@ pub enum ElementType {
     I32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Buffer {
     pub name: String,
     pub ty: ElementType,
@@ -42,7 +42,7 @@ pub(crate) struct Buffer {
 }
 
 /// An array which is shared by the threads in a group.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SharedArray {
     pub name: String,
     pub ty: ElementType,
@@ -62,14 +62,14 @@ pub(crate) struct SharedUsage {
 }
 
 /// An array of floats where each thread has its own copy.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Array {
     pub var: VarId,
     pub len: u32,
 }
 
 /// An expression, which has no side effects and doesn't access memory.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ExprKind {
     /// A variable declared by the kernel's arguments, such as the position of the thread, or the
     /// variable of a loop.
@@ -197,7 +197,7 @@ pub(crate) enum ParamType {
 }
 
 /// A field of the struct that contains a kernel's parameters.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParamField {
     pub name: String,
     pub ty: ParamType,
@@ -249,7 +249,7 @@ pub(crate) enum ReduceOp {
 }
 
 /// A statement in the body of a kernel. Each one generates one statement.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Stmt {
     /// Declare a constant variable.
     Let {

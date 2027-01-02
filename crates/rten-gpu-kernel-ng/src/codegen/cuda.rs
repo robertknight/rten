@@ -1,6 +1,6 @@
 //! Translates kernels to CUDA.
 
-use super::{Language, element_type, params_struct, write_block};
+use super::{Language, element_type, params_struct, with_valid_names, write_block};
 use crate::ir::{Buffer, ElementType, GridKind, ReduceOp};
 use crate::kernel::Kernel;
 
@@ -36,6 +36,7 @@ __device__ {ty} subgroup_{name}({ty} value) {{
 
 /// Implements [`Kernel::to_cuda`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> String {
+    let kernel = &with_valid_names(kernel);
     let mut source = "typedef unsigned int uint;\n\n".to_string();
     source += &params_struct(kernel);
 

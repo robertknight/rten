@@ -1,11 +1,12 @@
 //! Translates kernels to Metal.
 
-use super::{Language, element_type, params_struct, write_block};
+use super::{Language, element_type, params_struct, with_valid_names, write_block};
 use crate::ir::{GridKind, VarId};
 use crate::kernel::Kernel;
 
 /// Implements [`Kernel::to_metal`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> String {
+    let kernel = &with_valid_names(kernel);
     let mut source = "#include <metal_stdlib>\nusing namespace metal;\n\n".to_string();
     if kernel.uses_group_size {
         source += "constant uint GROUP_SIZE [[function_constant(0)]];\n\n";

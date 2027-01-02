@@ -39,7 +39,7 @@ pub enum Grid<'a> {
 }
 
 /// A recorded kernel.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Kernel {
     pub(crate) name: String,
 
@@ -128,7 +128,7 @@ impl Kernel {
     /// Record a kernel, by calling `f` once. `params_name` is the name of the struct that contains
     /// its parameters.
     ///
-    /// Panics if a name is not an identifier, or is used by the generated code.
+    /// Panics if a name is not an identifier.
     fn record_with_params(
         name: &str,
         params_name: &str,
@@ -153,17 +153,15 @@ impl Kernel {
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
             body: Vec::new(),
-            names: (codegen::RESERVED_NAMES.iter().chain(&codegen::KEYWORDS))
-                .map(|name| name.to_string())
-                .collect(),
+            names: Vec::new(),
             scope: Vec::new(),
             depth: 0,
             varying_depth: 0,
             group_uniform_vars: Vec::new(),
             n_shared_stores: 0,
         };
-        kernel.name = kernel.declare(name);
-        kernel.params_name = kernel.declare(params_name);
+        kernel.name = codegen::valid_name(&kernel.declare(name));
+        kernel.params_name = codegen::valid_name(&kernel.declare(params_name));
         let kernel = RefCell::new(kernel);
         f(Builder::new(&kernel));
         kernel.into_inner()
@@ -1175,10 +1173,7 @@ impl Kernel {
     /// Panic if a name is already used or is not an identifier.
     fn check_unused(&self, name: &str) {
         check_identifier(name);
-        assert!(
-            !self.is_used(name),
-            "name \"{name}\" is already used or reserved"
-        );
+        assert!(!self.is_used(name), "name \"{name}\" is already used");
     }
 
     fn is_used(&self, name: &str) -> bool {
@@ -2706,13 +2701,54 @@ mod tests {
         });
     }
 
+    /// Test names which are keywords, or which the generated code uses.
     #[test]
-    #[should_panic(expected = "name \"half\" is already used or reserved")]
-    fn test_keyword() {
-        Kernel::record("keyword", |k| {
-            // This is a type in Metal.
-            k.named_input("half");
+    fn test_reserved_names() {
+        let kernel = Kernel::record("vertex", |k| {
+            let input = k.named_input("half");
+            let output = k.output();
+            let [int, params] = ["int", "params"].map(|name| k.param(name));
+            let [thread] = k.thread_position(["thread"]);
+            let max = k.let_("max", input.load(thread * int + params));
+            let array = k.array("float", 2);
+            array.store(1, max);
+            k.for_("kernel", 2, |kernel| {
+                let other = k.let_("kernel_", array.load(kernel));
+                output.store(thread * 2 + kernel, other);
+            });
         });
+        assert_eq!(kernel.name(), "vertex_");
+        let body = "
+    const float max_ = half_[thread_ * params.int_ + params.params_];
+    float float_[2] = {};
+    float_[1u] = max_;
+    for (uint kernel_ = 0u; kernel_ < 2u; kernel_++) {
+        const float kernel__ = float_[kernel_];
+        output[thread_ * 2u + kernel_] = kernel__;
+    }
+}
+";
+        let metal = kernel.to_metal();
+        assert!(metal.contains("kernel void vertex_("), "{metal}");
+        assert!(
+            metal.contains("    uint int_;\n    uint params_;\n"),
+            "{metal}"
+        );
+        assert!(
+            metal.contains("const device float* half_ [[buffer(0)]]"),
+            "{metal}"
+        );
+        assert!(
+            metal.contains("uint thread_ [[thread_position_in_grid]]"),
+            "{metal}"
+        );
+        assert!(metal.ends_with(body), "{metal}");
+        let cuda = kernel.to_cuda();
+        assert!(cuda.ends_with(body), "{cuda}");
+
+        // Errors contain the original name.
+        let err = (kernel.check_launch(Grid::Threads(&[2]), &[1, 0], &[1, 4])).unwrap_err();
+        assert!(err.contains("buffer \"half\""), "{err}");
     }
 
     #[test]

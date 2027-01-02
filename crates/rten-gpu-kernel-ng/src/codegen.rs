@@ -13,9 +13,9 @@ pub(crate) mod cuda;
 pub(crate) mod metal;
 pub(crate) mod spirv;
 
-/// Names which are used by the generated code in any language, in addition to those declared by
+/// Names which are used by the generated code in Metal or CUDA, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 45] = [
+const RESERVED_NAMES: [&str; 45] = [
     "GROUP_SIZE",
     "abs",
     "as_type",
@@ -63,9 +63,9 @@ pub(crate) const RESERVED_NAMES: [&str; 45] = [
     "warpSize",
 ];
 
-/// Keywords of C++, and keywords and types that Metal and CUDA add. Names can't be one of these.
+/// Keywords of C++, and keywords and types that Metal and CUDA add.
 #[rustfmt::skip]
-pub(crate) const KEYWORDS: [&str; 91] = [
+const KEYWORDS: [&str; 91] = [
     "alignas", "alignof", "and", "asm", "auto", "bfloat", "bool",
     "break", "case", "catch", "char", "class", "compl", "concept",
     "const", "constant", "consteval", "constexpr", "constinit", "continue", "decltype",
@@ -80,6 +80,44 @@ pub(crate) const KEYWORDS: [&str; 91] = [
     "uchar", "uint", "uint3", "ulong", "union", "unsigned", "ushort",
     "using", "vertex", "virtual", "void", "volatile", "while", "xor",
 ];
+
+/// Return the name to use in Metal and CUDA code for a name that a kernel declares.
+///
+/// This adds an underscore to names which have another meaning in either language. Different names
+/// always have different results.
+pub(crate) fn valid_name(name: &str) -> String {
+    // Include names which already end with underscores, so that the result for `kernel` is not the
+    // same as another name.
+    let base = name.trim_end_matches('_');
+    if RESERVED_NAMES.contains(&base) || KEYWORDS.contains(&base) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Return a copy of a kernel where all names can be used in Metal and CUDA code. See
+/// [`valid_name`].
+fn with_valid_names(kernel: &Kernel) -> Kernel {
+    let mut kernel = kernel.clone();
+    let buffers = kernel.buffers.iter_mut().map(|buffer| &mut buffer.name);
+    let shared_arrays = (kernel.shared_arrays.iter_mut()).map(|array| &mut array.name);
+    let param_fields = (kernel.param_fields.iter_mut()).map(|field| &mut field.name);
+    for name in (kernel.vars.iter_mut())
+        .chain(buffers)
+        .chain(shared_arrays)
+        .chain(param_fields)
+    {
+        *name = valid_name(name);
+    }
+    for param in &mut kernel.params {
+        // Elements of arrays have an index after the name.
+        let name_len = param.find('[').unwrap_or(param.len());
+        let name = valid_name(&param[..name_len]);
+        param.replace_range(..name_len, &name);
+    }
+    kernel
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum Language {
