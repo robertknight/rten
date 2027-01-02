@@ -1,36 +1,17 @@
 //! Operations on each element, or on pairs of elements.
 
-use rten_gpu::{DataType, GpuError, Grid, KernelCall, Tensor};
-use rten_gpu_kernel::KernelTemplate;
+use rten_gpu::{DataType, GpuError, KernelCall, Tensor};
+use rten_gpu_kernel_ng::KernelTemplate;
 
 use crate::fusion::expression::{Expression, Value};
 use crate::fusion::pending::{Computation, PendingOp};
-use crate::kernels::convert::{Compare, Convert, Logical};
-use crate::kernels::old_elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
+use crate::kernels::convert::{
+    BinaryInputs, BinaryParams, Compare, Convert, ConvertInputs, ConvertParams, Logical,
+};
 use crate::kernels::select::{Select, SelectInputs, SelectParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
 use crate::shape::{broadcast_shapes, elementwise_grid, merge_dims};
-
-/// Return the parameters and grid for an operation on pairs of elements from `a` and `b`,
-/// which are broadcast to the shape of `out`.
-fn binary_params(out: &Tensor, a: &Tensor, b: &Tensor) -> Result<(BinaryParams, Grid), GpuError> {
-    let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
-        out.shape(),
-        [
-            out.strides(),
-            &a.broadcast_strides(out.shape())?,
-            &b.broadcast_strides(out.shape())?,
-        ],
-    )?;
-    let params = BinaryParams {
-        shape,
-        out_strides,
-        a_strides,
-        b_strides,
-    };
-    Ok((params, elementwise_grid(&shape)))
-}
 
 impl OpEncoder<'_> {
     /// Apply an operation to each element of a tensor.
@@ -180,8 +161,15 @@ impl OpEncoder<'_> {
     /// Convert each element of a tensor.
     pub(super) fn convert(&mut self, op: Convert, a: &Tensor) -> Result<Tensor, GpuError> {
         let out = self.alloc_with_type(op.output_type(), a.shape())?;
-        let (params, grid) = binary_params(&out, a, a)?;
-        self.dispatch(&op, UnaryInputs { a }, &out, &params, grid)?;
+        let (shape, [out_strides, a_strides]) =
+            merge_dims(a.shape(), [out.strides(), a.strides()])?;
+        let params = ConvertParams {
+            shape,
+            out_strides,
+            a_strides,
+        };
+        let call = KernelCall::from_ng(&op, ConvertInputs { a }, &params);
+        self.dispatch_call(&call, &out, elementwise_grid(&shape))?;
         Ok(out)
     }
 
@@ -240,8 +228,22 @@ impl OpEncoder<'_> {
     ) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(a.shape(), b.shape())?;
         let out = self.alloc_with_type(DataType::Int32, &out_shape)?;
-        let (params, grid) = binary_params(&out, a, b)?;
-        self.dispatch(op, BinaryInputs { a, b }, &out, &params, grid)?;
+        let (shape, [out_strides, a_strides, b_strides]) = merge_dims(
+            &out_shape,
+            [
+                out.strides(),
+                &a.broadcast_strides(&out_shape)?,
+                &b.broadcast_strides(&out_shape)?,
+            ],
+        )?;
+        let params = BinaryParams {
+            shape,
+            out_strides,
+            a_strides,
+            b_strides,
+        };
+        let call = KernelCall::from_ng(op, BinaryInputs { a, b }, &params);
+        self.dispatch_call(&call, &out, elementwise_grid(&shape))?;
         Ok(out)
     }
 

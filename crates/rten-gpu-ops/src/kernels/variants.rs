@@ -65,11 +65,11 @@ pub(crate) fn kernel_variants(
         cached_ng_kernel(&Gather),
         cached_ng_kernel(&BatchNorm),
     ]);
-    add(&mut kernels, Convert::ALL);
+    kernels.extend(Convert::ALL.map(|op| cached_ng_kernel(&op)));
     for op in CompareOp::ALL {
-        add(&mut kernels, [false, true].map(|ints| Compare { op, ints }));
+        kernels.extend([false, true].map(|ints| cached_ng_kernel(&Compare { op, ints })));
     }
-    add(&mut kernels, LogicalOp::ALL.map(|op| Logical { op }));
+    kernels.extend(LogicalOp::ALL.map(|op| cached_ng_kernel(&Logical { op })));
 
     add(&mut kernels, [false, true].map(|upper| Triangle { upper }));
     add(

@@ -1,13 +1,43 @@
-//! Elementwise operations where the inputs or outputs are integers.
+//! Elementwise operations where the inputs or outputs are integers, using kernels which are written
+//! using [`rten_gpu_kernel_ng`].
 
 use rten_gpu::DataType;
-use rten_gpu_kernel::element::{Element, Ordered};
-use rten_gpu_kernel::grid::Grid;
-use rten_gpu_kernel::{Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying};
+use rten_gpu_kernel_ng::args::InputSlot;
+use rten_gpu_kernel_ng::{Builder, Element, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::old_elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
+use super::dims::{element_index, tensor_position};
 use crate::options::{CompareOp, LogicalOp};
 use crate::shape::MAX_DIMS;
+
+inputs! {
+    /// Input of [`Convert`].
+    pub(crate) struct ConvertInputs<T> {
+        pub a: T,
+    }
+
+    /// Inputs of kernels which combine pairs of elements.
+    pub(crate) struct BinaryInputs<T> {
+        pub a: T,
+        pub b: T,
+    }
+}
+
+params! {
+    /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
+    pub(crate) struct ConvertParams {
+        pub shape: [u32; MAX_DIMS],
+        pub out_strides: [u32; MAX_DIMS],
+        pub a_strides: [u32; MAX_DIMS],
+    }
+
+    /// Shapes and strides are described by [`ConvertParams`].
+    pub(crate) struct BinaryParams {
+        pub shape: [u32; MAX_DIMS],
+        pub out_strides: [u32; MAX_DIMS],
+        pub a_strides: [u32; MAX_DIMS],
+        pub b_strides: [u32; MAX_DIMS],
+    }
+}
 
 /// Convert each element, or copy it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -53,39 +83,59 @@ impl Convert {
 
 impl KernelTemplate for Convert {
     const NAME: &'static str = "convert";
-    type Inputs = UnaryInputs;
-    type Params = BinaryParams;
+    type Inputs = ConvertInputs;
+    type Params = ConvertParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
+        k: Builder<'k>,
+        inputs: Slots<ConvertInputs>,
+        p: Fields<'k, ConvertParams>,
+    ) {
+        let position = tensor_position(k, p.shape);
+        let index = element_index(position, p.a_strides);
+        let out_index = element_index(position, p.out_strides);
+        let load_int = || load::<i32>(k, inputs.a, "a_value", index);
+        let load_float = || load::<f32>(k, inputs.a, "a_value", index);
+        let store_int = |value| k.output::<i32>().store(out_index, value);
         match self {
-            Convert::CopyInts => record_convert::<i32, i32>(k, inputs, p, |x| x),
-            Convert::FloatToInt => record_convert::<f32, i32>(k, inputs, p, |x| x.to_i32()),
-            Convert::IntToFloat => record_convert::<i32, f32>(k, inputs, p, |x| x.to_f32()),
-            Convert::IsNan => record_convert::<f32, i32>(k, inputs, p, |x| x.eq(x).select(0, 1)),
-            Convert::IsInf => {
-                record_convert::<f32, i32>(k, inputs, p, |x| x.abs().gt(f32::MAX).select(1, 0))
+            Convert::CopyInts => store_int(load_int()),
+            Convert::FloatToInt => store_int(load_float().to_i32()),
+            Convert::IntToFloat => {
+                let value = load_int().to_f32();
+                k.output().store(out_index, value);
             }
-            Convert::IsZero => record_convert::<i32, i32>(k, inputs, p, |x| x.eq(0).select(1, 0)),
+            Convert::IsNan => {
+                let x = load_float();
+                store_int((!x.equals(x)).to_i32());
+            }
+            Convert::IsInf => store_int(load_float().abs().greater_than(f32::MAX).to_i32()),
+            Convert::IsZero => store_int(load_int().equals(0).to_i32()),
         }
     }
 }
 
-/// Record a kernel which applies `f` to each element.
-fn record_convert<A: Element, B: Element>(
-    k: KernelBuilder<'_>,
-    inputs: Slots<UnaryInputs>,
-    p: Fields<BinaryParams>,
-    f: fn(Varying<A>) -> Varying<B>,
-) -> Stored<'_> {
-    let grid = k.grid(p.shape);
-    let a = grid.input(inputs.a, p.a_strides);
-    let out = grid.output(p.out_strides);
-    out.store(|c| f(a.load(c)))
+/// Declare an input, and a variable which contains one of its elements.
+fn load<'k, T: Element>(
+    k: Builder<'k>,
+    input: InputSlot,
+    name: &str,
+    index: Expr<'k, u32>,
+) -> Expr<'k, T> {
+    k.let_(name, k.typed_input(input).load(index))
+}
+
+/// Load a pair of elements from the inputs at a position.
+fn load_pair<'k, T: Element>(
+    k: Builder<'k>,
+    inputs: Slots<BinaryInputs>,
+    p: Fields<'k, BinaryParams>,
+    position: [Expr<'k, u32>; MAX_DIMS],
+) -> [Expr<'k, T>; 2] {
+    [
+        load(k, inputs.a, "a_value", element_index(position, p.a_strides)),
+        load(k, inputs.b, "b_value", element_index(position, p.b_strides)),
+    ]
 }
 
 /// Compare pairs of elements. The result is one where the comparison is true, and zero otherwise.
@@ -97,45 +147,27 @@ pub(crate) struct Compare {
     pub ints: bool,
 }
 
-impl Compare {
-    fn record_with_type<'r, T: Ordered>(
-        &self,
-        inputs: Slots<BinaryInputs>,
-        p: Fields<BinaryParams>,
-        grid: Grid<'r, MAX_DIMS>,
-    ) -> Stored<'r> {
-        let a: Input<T> = grid.input(inputs.a, p.a_strides);
-        let b: Input<T> = grid.input(inputs.b, p.b_strides);
-        let out = grid.output(p.out_strides);
-        out.store(|c| {
-            let (x, y) = (a.load(c), b.load(c));
-            let is_equal = || x.eq(y).select::<i32>(1, 0);
-            match self.op {
-                CompareOp::Equal => is_equal(),
-                CompareOp::Less => x.lt(y).select(1, 0),
-                CompareOp::LessOrEqual => x.lt(y).select(1, is_equal()),
-            }
-        })
-    }
-}
-
 impl KernelTemplate for Compare {
     const NAME: &'static str = "compare";
     type Inputs = BinaryInputs;
     type Params = BinaryParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let grid = k.grid(p.shape);
-        if self.ints {
-            self.record_with_type::<i32>(inputs, p, grid)
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, p: Fields<'k, BinaryParams>) {
+        let position = tensor_position(k, p.shape);
+        let (is_less, is_equal) = if self.ints {
+            let [x, y] = load_pair::<i32>(k, inputs, p, position);
+            (x.less_than(y), x.equals(y))
         } else {
-            self.record_with_type::<f32>(inputs, p, grid)
-        }
+            let [x, y] = load_pair::<f32>(k, inputs, p, position);
+            (x.less_than(y), x.equals(y))
+        };
+        let result = match self.op {
+            CompareOp::Equal => is_equal,
+            CompareOp::Less => is_less,
+            CompareOp::LessOrEqual => is_less.or(is_equal),
+        };
+        let index = element_index(position, p.out_strides);
+        k.output().store(index, result.to_i32());
     }
 }
 
@@ -150,25 +182,15 @@ impl KernelTemplate for Logical {
     type Inputs = BinaryInputs;
     type Params = BinaryParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let grid = k.grid(p.shape);
-        let a: Input<i32> = grid.input(inputs.a, p.a_strides);
-        let b: Input<i32> = grid.input(inputs.b, p.b_strides);
-        let out = grid.output(p.out_strides);
-        out.store(|c| {
-            let x_is_false = a.load(c).eq(0);
-            let y_is_false = b.load(c).eq(0);
-            let y = y_is_false.select::<i32>(0, 1);
-            match self.op {
-                LogicalOp::And => x_is_false.select(0, y),
-                LogicalOp::Or => x_is_false.select(y, 1),
-                LogicalOp::Xor => x_is_false.select(y, y_is_false.select::<i32>(1, 0)),
-            }
-        })
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, p: Fields<'k, BinaryParams>) {
+        let position = tensor_position(k, p.shape);
+        let [x, y] = load_pair::<i32>(k, inputs, p, position).map(|value| !value.equals(0));
+        let result = match self.op {
+            LogicalOp::And => x.and(y),
+            LogicalOp::Or => x.or(y),
+            LogicalOp::Xor => !x.to_i32().equals(y.to_i32()),
+        };
+        let index = element_index(position, p.out_strides);
+        k.output().store(index, result.to_i32());
     }
 }

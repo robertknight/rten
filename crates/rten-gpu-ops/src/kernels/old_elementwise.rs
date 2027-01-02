@@ -1,34 +1,17 @@
-//! Inputs, parameters and math functions for kernels which are still written using
+//! Inputs and math functions for kernels which are still written using
 //! [`rten_gpu_kernel`]. The functions are copies of those in [`math`](super::math).
 
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_gpu_kernel::{Param, Recorder, Uniform, Varying, inputs, params};
+use rten_gpu_kernel::{Param, Recorder, Uniform, Varying, inputs};
 
 use crate::options::{N_ARGS, UnaryOp};
-use crate::shape::MAX_DIMS;
 
 inputs! {
     /// Input of kernels which have one.
     pub(crate) struct UnaryInputs<T> {
         pub a: T,
-    }
-
-    /// Inputs of kernels which combine pairs of elements.
-    pub(crate) struct BinaryInputs<T> {
-        pub a: T,
-        pub b: T,
-    }
-}
-
-params! {
-    /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
-    pub(crate) struct BinaryParams {
-        pub shape: [u32; MAX_DIMS],
-        pub out_strides: [u32; MAX_DIMS],
-        pub a_strides: [u32; MAX_DIMS],
-        pub b_strides: [u32; MAX_DIMS],
     }
 }
 
