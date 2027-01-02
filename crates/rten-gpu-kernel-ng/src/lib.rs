@@ -180,7 +180,7 @@ mod template;
 #[cfg(test)]
 mod property_tests;
 
-pub use algorithms::{group_max, group_sum};
+pub use algorithms::{group_max, group_min, group_product, group_sum};
 pub use args::{Fields, Slots};
 pub use builder::{
     ArrayRef, Builder, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef, Subgroup,

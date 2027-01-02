@@ -360,6 +360,8 @@ impl Writer<'_> {
         let previous = m.load(Type::F32, pointer);
         let result = match op {
             ReduceOp::Sum => m.instruction(op::F_ADD, Type::F32, &[previous, value]),
+            ReduceOp::Product => m.instruction(op::F_MUL, Type::F32, &[previous, value]),
+            ReduceOp::Min => m.glsl(glsl::F_MIN, &[previous, value]),
             ReduceOp::Max => m.glsl(glsl::F_MAX, &[previous, value]),
         };
         m.store(pointer, result);
@@ -375,6 +377,8 @@ impl Writer<'_> {
                 let (value, _) = self.write_expr(value);
                 let op = match op {
                     ReduceOp::Sum => op::GROUP_NON_UNIFORM_F_ADD,
+                    ReduceOp::Product => op::GROUP_NON_UNIFORM_F_MUL,
+                    ReduceOp::Min => op::GROUP_NON_UNIFORM_F_MIN,
                     ReduceOp::Max => op::GROUP_NON_UNIFORM_F_MAX,
                 };
                 let scope = self.module.u32(SCOPE_SUBGROUP);
@@ -418,6 +422,7 @@ impl Writer<'_> {
             }
             ExprKind::Function(function, x) => {
                 let function = match function {
+                    Function::Abs => glsl::F_ABS,
                     Function::Exp => glsl::EXP,
                     Function::Ln => glsl::LOG,
                     Function::Sqrt => glsl::SQRT,

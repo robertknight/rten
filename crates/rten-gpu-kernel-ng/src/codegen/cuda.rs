@@ -7,33 +7,26 @@ use crate::kernel::Kernel;
 /// Return the definition of a function which combines a value from each thread in a warp.
 ///
 /// All threads in the warp must call this.
-fn subgroup_function(op: ReduceOp) -> &'static str {
-    match op {
-        ReduceOp::Sum => {
-            "\
-// Return the sum of a value from each thread in a warp.
-__device__ float subgroup_sum(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
+fn subgroup_function(op: ReduceOp) -> String {
+    let other = "__shfl_xor_sync(0xffffffffu, value, offset)";
+    let (name, description, update) = match op {
+        ReduceOp::Sum => ("sum", "sum", format!("value += {other};")),
+        ReduceOp::Product => ("product", "product", format!("value *= {other};")),
+        ReduceOp::Min => ("min", "minimum", format!("value = fminf(value, {other});")),
+        ReduceOp::Max => ("max", "maximum", format!("value = fmaxf(value, {other});")),
+    };
+    format!(
+        "\
+// Return the {description} of a value from each thread in a warp.
+__device__ float subgroup_{name}(float value) {{
+    for (int offset = 16; offset > 0; offset /= 2) {{
+        {update}
+    }}
     return value;
-}
+}}
 
 "
-        }
-        ReduceOp::Max => {
-            "\
-// Return the maximum of a value from each thread in a warp.
-__device__ float subgroup_max(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
-    }
-    return value;
-}
-
-"
-        }
-    }
+    )
 }
 
 /// Implements [`Kernel::to_cuda`].
@@ -42,7 +35,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     source += &params_struct(kernel);
 
     for op in &kernel.subgroup_ops {
-        source += subgroup_function(*op);
+        source += &subgroup_function(*op);
     }
 
     let mut args = Vec::new();

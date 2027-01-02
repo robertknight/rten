@@ -14,13 +14,16 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 21] = [
+pub(crate) const RESERVED_NAMES: [&str; 27] = [
     "GROUP_SIZE",
+    "abs",
     "blockDim",
     "blockIdx",
     "exp",
     "expf",
+    "fabsf",
     "fmaxf",
+    "fminf",
     "grid_index",
     "grid_size",
     "group_position",
@@ -28,10 +31,13 @@ pub(crate) const RESERVED_NAMES: [&str; 21] = [
     "log",
     "logf",
     "max",
+    "min",
     "params",
     "sqrt",
     "sqrtf",
     "subgroup_max",
+    "subgroup_min",
+    "subgroup_product",
     "subgroup_sum",
     "threadIdx",
     "thread_position",
@@ -92,6 +98,10 @@ fn write_block(
                         let function = match (op, language) {
                             (ReduceOp::Sum, Language::Metal) => "simd_sum",
                             (ReduceOp::Sum, Language::Cuda) => "subgroup_sum",
+                            (ReduceOp::Product, Language::Metal) => "simd_product",
+                            (ReduceOp::Product, Language::Cuda) => "subgroup_product",
+                            (ReduceOp::Min, Language::Metal) => "simd_min",
+                            (ReduceOp::Min, Language::Cuda) => "subgroup_min",
                             (ReduceOp::Max, Language::Metal) => "simd_max",
                             (ReduceOp::Max, Language::Cuda) => "subgroup_max",
                         };
@@ -117,6 +127,9 @@ fn write_block(
                 let value = expr(value);
                 match (op, language) {
                     (ReduceOp::Sum, _) => format!("{var} += {value};"),
+                    (ReduceOp::Product, _) => format!("{var} *= {value};"),
+                    (ReduceOp::Min, Language::Metal) => format!("{var} = min({var}, {value});"),
+                    (ReduceOp::Min, Language::Cuda) => format!("{var} = fminf({var}, {value});"),
                     (ReduceOp::Max, Language::Metal) => format!("{var} = max({var}, {value});"),
                     (ReduceOp::Max, Language::Cuda) => format!("{var} = fmaxf({var}, {value});"),
                 }
@@ -220,6 +233,8 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         ExprKind::RemInteger(x, y) => write_binary(kernel, language, id, *x, "%", *y),
         ExprKind::Function(function, x) => {
             let function = match (function, language) {
+                (Function::Abs, Language::Metal) => "abs",
+                (Function::Abs, Language::Cuda) => "fabsf",
                 (Function::Exp, Language::Metal) => "exp",
                 (Function::Exp, Language::Cuda) => "expf",
                 (Function::Ln, Language::Metal) => "log",
@@ -313,6 +328,10 @@ mod tests {
             let z = k.let_("z", highest.get());
             let w = k.let_("w", k.subgroup_max(z));
             output.store(local, (x - y).exp() * w);
+            highest.min_assign(x.abs());
+            highest.mul_assign(x - y);
+            k.let_("lowest", k.subgroup_min(y.sqrt()));
+            k.let_("product", k.subgroup_product(x));
             let is_valid = (x + y).greater_than(0.0);
             let result = is_valid.select((x + y).ln(), x.equals(y).select(0.0, w)) - w;
             k.if_(x.less_than(y), || highest.set(result));
@@ -325,6 +344,10 @@ mod tests {
     const float z = highest;
     const float w = simd_max(z);
     output[local] = exp(x - y) * w;
+    highest = min(highest, abs(x));
+    highest *= x - y;
+    const float lowest = simd_min(sqrt(y));
+    const float product = simd_product(x);
     if (x < y) {
         highest = (x + y > 0.0f ? log(x + y) : x == y ? 0.0f : w) - w;
     }
@@ -332,7 +355,10 @@ mod tests {
 ";
         let cuda = metal
             .replace(" max(", " fmaxf(")
-            .replace("simd_max", "subgroup_max")
+            .replace(" min(", " fminf(")
+            .replace("simd_", "subgroup_")
+            .replace("abs(", "fabsf(")
+            .replace("sqrt(", "sqrtf(")
             .replace("exp(", "expf(")
             .replace("log(", "logf(");
         for (source, expected) in [

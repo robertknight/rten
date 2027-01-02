@@ -10,8 +10,7 @@ const MAX_SUBGROUPS: u32 = 32;
 /// which is the same in all of these threads.
 ///
 /// This adds the values in each subgroup. If there are several, it then uses a shared array to add
-/// the results. Launches
-/// fail if a group can have more than 32 subgroups, or if the group size is not a multiple of the
+/// the results. Launches fail if a group can have more than 32 subgroups, or if the group size is not a multiple of the
 /// smallest subgroup size.
 ///
 /// The names of the other variables that it declares start with `name`, except in its loop.
@@ -24,6 +23,30 @@ pub fn group_sum<'k>(
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
     group_reduce(k, name, ReduceOp::Sum, value, subgroup)
+}
+
+/// Return the product of a value from each thread in a group. This works in the same way as
+/// [`group_sum`].
+pub fn group_product<'k>(
+    k: Builder<'k>,
+    name: &str,
+    value: impl Operand<'k, f32>,
+    subgroup: Subgroup<'k>,
+) -> Expr<'k, f32> {
+    group_reduce(k, name, ReduceOp::Product, value, subgroup)
+}
+
+/// Return the minimum of a value from each thread in a group. This works in the same way as
+/// [`group_sum`].
+///
+/// The result is not specified if any of the values are NaN.
+pub fn group_min<'k>(
+    k: Builder<'k>,
+    name: &str,
+    value: impl Operand<'k, f32>,
+    subgroup: Subgroup<'k>,
+) -> Expr<'k, f32> {
+    group_reduce(k, name, ReduceOp::Min, value, subgroup)
 }
 
 /// Return the maximum of a value from each thread in a group. This works in the same way as
@@ -59,6 +82,8 @@ fn group_reduce<'k>(
 
         let initial = match op {
             ReduceOp::Sum => 0.0,
+            ReduceOp::Product => 1.0,
+            ReduceOp::Min => f32::MAX,
             ReduceOp::Max => f32::MIN,
         };
         result.set(initial);

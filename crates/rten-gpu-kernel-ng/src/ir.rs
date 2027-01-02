@@ -117,6 +117,8 @@ pub(crate) enum ExprKind {
 /// A function of a float.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum Function {
+    /// The absolute value.
+    Abs,
     Exp,
 
     /// The natural logarithm.
@@ -173,6 +175,10 @@ pub(crate) enum Source {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ReduceOp {
     Sum,
+    Product,
+
+    /// Compute the minimum. The result is not specified if any value is NaN.
+    Min,
 
     /// Compute the maximum. The result is not specified if any value is NaN.
     Max,

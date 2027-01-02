@@ -393,6 +393,8 @@ fn run_group(shader: &Shader, memory: &mut Memory, group: [u32; 3]) -> Result<()
                     let values = (subgroup.iter()).map(|thread| thread.value(value).float());
                     let reduced = match op {
                         op::GROUP_NON_UNIFORM_F_ADD => values.reduce(|x, y| x + y),
+                        op::GROUP_NON_UNIFORM_F_MUL => values.reduce(|x, y| x * y),
+                        op::GROUP_NON_UNIFORM_F_MIN => values.reduce(f32::min),
                         op::GROUP_NON_UNIFORM_F_MAX => values.reduce(f32::max),
                         _ => panic!("unsupported reduction {op}"),
                     };
@@ -457,7 +459,10 @@ impl Thread<'_> {
                 }
                 (op::CONTROL_BARRIER, _) => return Ok(Some(Wait::Barrier)),
                 (
-                    op::GROUP_NON_UNIFORM_F_ADD | op::GROUP_NON_UNIFORM_F_MAX,
+                    op::GROUP_NON_UNIFORM_F_ADD
+                    | op::GROUP_NON_UNIFORM_F_MUL
+                    | op::GROUP_NON_UNIFORM_F_MIN
+                    | op::GROUP_NON_UNIFORM_F_MAX,
                     [_, result, _, _, value],
                 ) => {
                     return Ok(Some(Wait::Reduce {
@@ -497,9 +502,11 @@ impl Thread<'_> {
                 (op::EXT_INST, [_, result, _, function, args @ ..]) => {
                     let arg = |index: usize| self.value(args[index]).float();
                     let value = match *function {
+                        glsl::F_ABS => arg(0).abs(),
                         glsl::EXP => arg(0).exp(),
                         glsl::LOG => arg(0).ln(),
                         glsl::SQRT => arg(0).sqrt(),
+                        glsl::F_MIN => arg(0).min(arg(1)),
                         glsl::F_MAX => arg(0).max(arg(1)),
                         function => panic!("unsupported function {function}"),
                     };

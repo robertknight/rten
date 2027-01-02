@@ -73,14 +73,18 @@ pub mod op {
     pub const RETURN: u32 = 253;
     pub const EXECUTION_MODE_ID: u32 = 331;
     pub const GROUP_NON_UNIFORM_F_ADD: u32 = 350;
+    pub const GROUP_NON_UNIFORM_F_MUL: u32 = 352;
+    pub const GROUP_NON_UNIFORM_F_MIN: u32 = 355;
     pub const GROUP_NON_UNIFORM_F_MAX: u32 = 358;
 }
 
 /// Functions from the GLSL.std.450 instruction set.
 pub mod glsl {
+    pub const F_ABS: u32 = 4;
     pub const EXP: u32 = 27;
     pub const LOG: u32 = 28;
     pub const SQRT: u32 = 31;
+    pub const F_MIN: u32 = 37;
     pub const F_MAX: u32 = 40;
 }
 

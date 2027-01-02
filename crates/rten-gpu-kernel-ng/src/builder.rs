@@ -241,6 +241,20 @@ impl<'k> Builder<'k> {
         self.subgroup_reduce(ReduceOp::Sum, value)
     }
 
+    /// Return the product of a value from each thread in the subgroup. This has the same
+    /// requirements as [`subgroup_sum`](Self::subgroup_sum).
+    pub fn subgroup_product(self, value: impl Operand<'k, f32>) -> Load<'k> {
+        self.subgroup_reduce(ReduceOp::Product, value)
+    }
+
+    /// Return the minimum of a value from each thread in the subgroup. This has the same
+    /// requirements as [`subgroup_sum`](Self::subgroup_sum).
+    ///
+    /// The result is not specified if any of the values are NaN.
+    pub fn subgroup_min(self, value: impl Operand<'k, f32>) -> Load<'k> {
+        self.subgroup_reduce(ReduceOp::Min, value)
+    }
+
     /// Return the maximum of a value from each thread in the subgroup. This has the same
     /// requirements as [`subgroup_sum`](Self::subgroup_sum).
     ///
@@ -665,6 +679,11 @@ impl<'k> Expr<'k, u32> {
 }
 
 impl<'k> Expr<'k, f32> {
+    /// Compute the absolute value.
+    pub fn abs(self) -> Expr<'k, f32> {
+        self.function(Function::Abs)
+    }
+
     /// Compute the exponential function.
     pub fn exp(self) -> Expr<'k, f32> {
         self.function(Function::Exp)
@@ -910,6 +929,18 @@ impl<'k> Var<'k> {
     /// Add to the value.
     pub fn add_assign(self, value: impl Operand<'k, f32>) {
         self.update(ReduceOp::Sum, value);
+    }
+
+    /// Multiply the value.
+    pub fn mul_assign(self, value: impl Operand<'k, f32>) {
+        self.update(ReduceOp::Product, value);
+    }
+
+    /// Replace the value with the minimum of itself and another value.
+    ///
+    /// The result is not specified if either is NaN.
+    pub fn min_assign(self, value: impl Operand<'k, f32>) {
+        self.update(ReduceOp::Min, value);
     }
 
     /// Replace the value with the maximum of itself and another value.
