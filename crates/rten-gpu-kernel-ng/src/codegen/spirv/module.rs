@@ -9,6 +9,10 @@ use std::collections::HashMap;
 const MAGIC: u32 = 0x0723_0203;
 const VERSION_1_6: u32 = 0x0001_0600;
 
+/// Number of words before the first instruction.
+#[cfg(any(test, feature = "interpreter"))]
+pub const HEADER_LEN: usize = 5;
+
 /// Instructions.
 pub mod op {
     pub const NAME: u32 = 5;

@@ -1006,6 +1006,11 @@ fn test_accepted_launches_are_safe() {
     // Number of launches which are rejected although they are safe.
     let mut n_safe_rejected = 0;
 
+    // Number of launches where the SPIR-V code was run, and those which load elements of shared
+    // arrays before they are stored.
+    let mut n_run = 0;
+    let mut n_early_loads = 0;
+
     for seed in 0..N_KERNELS {
         let rng = &mut Rng::with_seed(seed);
         let ignored_rule = match rng.u8(0..12) {
@@ -1041,6 +1046,23 @@ fn test_accepted_launches_are_safe() {
                  {launch:?}\nbuffer lengths: {buffer_lens:?}\n\n{}",
                 kernel.to_metal()
             );
+            // Some launches need buffers with billions of elements.
+            if result.is_ok() && buffer_lens.iter().all(|len| *len <= 10_000) {
+                // Check this again using the SPIR-V code. Loading elements of shared arrays before
+                // they are stored is allowed, but their values are unspecified.
+                let mut buffers: Vec<_> = buffer_lens.iter().map(|len| vec![0.0; *len]).collect();
+                let grid = launch.grid(&kernel);
+                let result = kernel.run_unchecked(grid, &launch.params, &mut buffers);
+                let is_early_load =
+                    (result.as_ref()).is_err_and(|err| err.starts_with("load before storing"));
+                n_run += 1;
+                n_early_loads += u32::from(is_early_load);
+                assert!(
+                    result.is_ok() || is_early_load,
+                    "SPIR-V code is not safe: {result:?}\n\nseed: {seed}\n{launch:?}\n\n{}",
+                    kernel.to_metal()
+                );
+            }
             if log.has_parallel_stores() {
                 match result {
                     Ok(()) => n_accepted += 1,
@@ -1054,6 +1076,7 @@ fn test_accepted_launches_are_safe() {
     }
 
     println!("accepted {n_accepted}, rejected {n_rejected} ({n_safe_rejected} safe)");
+    println!("ran {n_run} as SPIR-V ({n_early_loads} loaded shared arrays before storing)");
     // Make sure that the test can find problems. It can't if most launches are rejected.
     assert!(
         n_accepted > 5000,

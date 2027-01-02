@@ -103,6 +103,11 @@
 //! operator in an expression is a separate instruction. The instructions have the same order as the
 //! statements, and their results have the names of variables.
 //!
+//! # Testing
+//!
+//! With the `interpreter` feature, `Kernel::run` runs a kernel on the CPU. This uses the SPIR-V code, and
+//! reports errors for undefined behavior such as race conditions.
+//!
 //! # Safety
 //!
 //! [`Kernel::check_launch`] checks that a launch only accesses elements which are inside its
@@ -114,6 +119,8 @@
 mod algorithms;
 mod builder;
 mod codegen;
+#[cfg(any(test, feature = "interpreter"))]
+mod interpreter;
 mod ir;
 mod kernel;
 

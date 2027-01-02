@@ -8,7 +8,7 @@
 //! - Loops and conditions are groups of labelled blocks, which declare the block that follows them.
 //! - Names from the kernel are debug information for the results of instructions.
 
-mod module;
+pub(crate) mod module;
 
 use module::{BuiltIn, Id, Module, StorageClass, Type, glsl, op};
 
@@ -449,7 +449,7 @@ pub(crate) mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use super::module::op;
+    use super::module::{HEADER_LEN, op};
     use crate::{Builder, Kernel, SubgroupNames, group_max, group_sum};
 
     /// Check that a module is valid, using `spirv-val` from
@@ -477,7 +477,7 @@ pub(crate) mod tests {
     /// Return the instructions in the function of a module, without their operands.
     fn function_ops(code: &[u32]) -> Vec<u32> {
         let mut ops = Vec::new();
-        let mut rest = &code[5..];
+        let mut rest = &code[HEADER_LEN..];
         while let [first, ..] = rest {
             ops.push(first & 0xffff);
             rest = &rest[(first >> 16) as usize..];

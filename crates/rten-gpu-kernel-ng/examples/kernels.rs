@@ -395,3 +395,205 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rten_gpu_kernel_ng::{Grid, Kernel};
+
+    use super::KERNELS;
+
+    /// Return different values, where the sum of a few is small.
+    fn values(len: usize, seed: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + seed * 5) % 31) as f32 / 8.0 - 1.5)
+            .collect()
+    }
+
+    /// Run an example and return its output.
+    fn run(name: &str, grid: Grid, params: &[u32], inputs: &[&[f32]], out_len: usize) -> Vec<f32> {
+        let (_, record) = (KERNELS.iter())
+            .find(|(other, _)| *other == name)
+            .expect("kernel should exist");
+        let mut buffers: Vec<Vec<f32>> = inputs.iter().map(|input| input.to_vec()).collect();
+        // Use NaNs, so that tests fail if an element is not stored.
+        buffers.push(vec![f32::NAN; out_len]);
+        let result = Kernel::record(name, record).run(grid, params, &mut buffers);
+        assert_eq!(result, Ok(()), "{name}");
+        buffers.pop().unwrap()
+    }
+
+    /// Check that values are almost equal. NaNs are equal to each other.
+    #[track_caller]
+    fn assert_close(actual: &[f32], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+            let x = f64::from(*x);
+            let is_close = (x - y).abs() <= 1e-5 * y.abs().max(1e-3);
+            assert!(
+                is_close || x == *y || (x.is_nan() && y.is_nan()),
+                "index {i}: {x} vs {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_elementwise() {
+        let [a, b] = [1, 2].map(|seed| values(70, seed));
+        let grid = Grid::Threads(&[70]);
+        let squares: Vec<f32> = a.iter().map(|x| x * x).collect();
+        assert_eq!(run("square", grid, &[], &[&a], 70), squares);
+        let products: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
+        assert_eq!(run("multiply", grid, &[], &[&a, &b], 70), products);
+    }
+
+    #[test]
+    fn test_layout() {
+        let (rows, cols, stride) = (5, 7, 9);
+        let input = values(rows * stride, 1);
+        let params = [stride as u32, cols as u32];
+        let grid = Grid::Threads(&[cols as u32, rows as u32]);
+        let expected: Vec<f32> = (input.chunks(stride))
+            .flat_map(|row| &row[..cols])
+            .copied()
+            .collect();
+        let result = run("copy_matrix", grid, &params, &[&input], rows * cols);
+        assert_eq!(result, expected);
+
+        let matrices = 3;
+        let len = matrices * rows * cols;
+        let input = values(len, 1);
+        let grid = Grid::Threads(&[cols as u32, rows as u32, matrices as u32]);
+        let params = [rows as u32, cols as u32];
+        let result = run("transpose", grid, &params, &[&input], len);
+        for (i, x) in result.into_iter().enumerate() {
+            let (matrix, col, row) = (i / (rows * cols), i / rows % cols, i % rows);
+            assert_eq!(x, input[(matrix * rows + row) * cols + col]);
+        }
+    }
+
+    #[test]
+    fn test_rows() {
+        let (rows, cols) = (7, 100);
+        let input: Vec<f32> = values(rows * cols, 1).iter().map(|x| x + 2.0).collect();
+        let map_rows = |f: &dyn Fn(&[f64]) -> Vec<f64>| -> Vec<f64> {
+            let input: Vec<f64> = input.iter().map(|x| f64::from(*x)).collect();
+            input.chunks(cols).flat_map(f).collect()
+        };
+        let sum = |row: &[f64]| row.iter().sum::<f64>();
+
+        let grid = Grid::Threads(&[rows as u32]);
+        let result = run("sum_rows", grid, &[cols as u32], &[&input], rows);
+        assert_close(&result, &map_rows(&|row| vec![sum(row)]));
+
+        for_each_group(rows, |grid| {
+            let run = |name| run(name, grid, &[cols as u32], &[&input], input.len());
+            let expected = map_rows(&|row| row.iter().map(|x| x * x).collect());
+            assert_close(&run("square_rows"), &expected);
+            let expected = map_rows(&|row| row.iter().map(|x| x / sum(row)).collect());
+            assert_close(&run("normalize"), &expected);
+        });
+    }
+
+    /// Call a function with different sizes of groups and subgroups.
+    fn for_each_group(count: usize, f: impl Fn(Grid)) {
+        for (size, min_subgroup_size) in [(32, 32), (128, 32), (64, 8), (256, 16)] {
+            f(Grid::Groups {
+                count: &[count as u32],
+                size: &[size],
+                min_subgroup_size,
+            });
+        }
+    }
+
+    fn softmax(row: &[f64]) -> Vec<f64> {
+        let highest = row.iter().copied().fold(f64::MIN, f64::max);
+        let exp: Vec<f64> = row.iter().map(|x| (x - highest).exp()).collect();
+        let total: f64 = exp.iter().sum();
+        exp.iter().map(|x| x / total).collect()
+    }
+
+    #[test]
+    fn test_softmax() {
+        let cols = 100;
+        let row = values(cols, 1);
+        let mut input = row.clone();
+        // This overflows unless the maximum is subtracted.
+        input.extend(row.iter().map(|x| x + 1000.0));
+        // Mask some elements.
+        let mask = |(i, x): (usize, &f32)| if i % 3 > 0 { f32::NEG_INFINITY } else { *x };
+        input.extend(row.iter().enumerate().map(mask));
+        // Mask all elements.
+        input.extend(vec![f32::NEG_INFINITY; cols]);
+
+        let map_rows = |f: &dyn Fn(f64) -> f64| -> Vec<f64> {
+            let input: Vec<f64> = input.iter().map(|x| f64::from(*x)).collect();
+            input.chunks(cols).flat_map(softmax).map(f).collect()
+        };
+        for_each_group(4, |grid| {
+            let run = |name| run(name, grid, &[cols as u32], &[&input], input.len());
+            let result = run("softmax");
+            assert!(result[3 * cols..].iter().all(|x| x.is_nan()));
+            assert_close(&result, &map_rows(&|x| x));
+            let flushed = map_rows(&|x| if x.is_nan() { 0.0 } else { x });
+            assert_close(&run("softmax_flush_nans"), &flushed);
+            assert_close(&run("log_softmax"), &map_rows(&f64::ln));
+        });
+    }
+
+    #[test]
+    fn test_softmax_bias() {
+        // The shape of the input is [2, 2, 3, cols], and the shape of the bias is [2, 1, 3, cols].
+        // The bias has a stride of two in the last dimension.
+        let cols = 50;
+        let input = values(12 * cols, 1);
+        let bias = values(2 * 3 * cols * 2, 2);
+        let strides = [2, 2 * cols, 0, 6 * cols].map(|stride| stride as u32);
+        let [col_stride, stride0, stride1, stride2] = strides;
+        let params = [cols as u32, col_stride, 3, stride0, 2, stride1, 2, stride2];
+
+        let mut expected = Vec::new();
+        for (row, x) in input.chunks(cols).enumerate() {
+            let start = (row % 3) * 2 * cols + (row / 6) * 6 * cols;
+            let biased: Vec<f64> = (x.iter().enumerate())
+                .map(|(i, x)| f64::from(*x) + f64::from(bias[start + i * 2]))
+                .collect();
+            expected.extend(softmax(&biased));
+        }
+        for_each_group(12, |grid| {
+            let inputs = [input.as_slice(), &bias];
+            let result = run("softmax_bias", grid, &params, &inputs, input.len());
+            assert_close(&result, &expected);
+        });
+    }
+
+    #[test]
+    fn test_matmul() {
+        for [rows, cols, depth] in [[1, 1, 1], [5, 7, 6], [66, 5, 33], [7, 70, 20]] {
+            let a = values(rows * depth, 1);
+            let b = values(depth * cols, 2);
+            let element = |i: usize| -> f64 {
+                let (row, col) = (i / cols, i % cols);
+                (0..depth)
+                    .map(|i| f64::from(a[row * depth + i]) * f64::from(b[i * cols + col]))
+                    .sum()
+            };
+            let len = rows * cols;
+            let expected: Vec<f64> = (0..len).map(element).collect();
+
+            let inputs = [a.as_slice(), &b];
+            let [rows, cols, depth] = [rows, cols, depth].map(|size| size as u32);
+            let grid = Grid::Threads(&[cols, rows]);
+            assert_close(
+                &run("matmul", grid, &[cols, depth], &inputs, len),
+                &expected,
+            );
+            let grid = Grid::Groups {
+                count: &[cols.div_ceil(64), rows.div_ceil(64)],
+                size: &[16, 16],
+                min_subgroup_size: 32,
+            };
+            let result = run("tiled_matmul", grid, &[rows, cols, depth], &inputs, len);
+            assert_close(&result, &expected);
+        }
+    }
+}
