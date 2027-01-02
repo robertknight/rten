@@ -40,3 +40,21 @@ pub(super) fn element_index<'k>(
 pub(super) fn resolve_index<'k>(index: Expr<'k, i32>, size: Expr<'k, u32>) -> Expr<'k, i32> {
     index.less_than(0).select(index + size.to_i32(), index)
 }
+
+/// Convert a position that can be outside of a dimension to an index which is always inside.
+///
+/// Returns the index, and a condition which is true if the position is inside the dimension. This
+/// declares variables for the position and the index, whose names start with `name`.
+///
+/// Launches fail if the size is zero.
+pub(super) fn clamp_position<'k>(
+    k: Builder<'k>,
+    name: &str,
+    position: Expr<'k, i32>,
+    size: Expr<'k, u32>,
+) -> (Expr<'k, u32>, Expr<'k, bool>) {
+    let position = k.let_unique(&format!("{name}_position"), position);
+    let index = k.let_unique(name, position.clamp_index(size));
+    // Clamping changes positions which are outside of the dimension.
+    (index, index.to_i32().equals(position))
+}

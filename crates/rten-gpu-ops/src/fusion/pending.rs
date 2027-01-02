@@ -5,7 +5,7 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 use crate::algorithms::conv::{Conv, conv};
 use crate::algorithms::matmul::{Attention, Bias, MatMul, MatMulOptions, attention, matmul};
 use crate::fusion::expression::{Expression, Value};
-use crate::kernels::images::{DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams};
+use crate::kernels::depthwise_conv::{DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams};
 use crate::kernels::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::kernels::softmax::{Softmax, SoftmaxInputs, SoftmaxParams};
 use crate::options::{BinaryOp, UnaryOp};

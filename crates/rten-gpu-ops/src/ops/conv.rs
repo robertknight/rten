@@ -1,10 +1,11 @@
 //! Convolutions.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 
 use crate::algorithms::matmul::Bias;
 use crate::fusion::pending::Computation;
-use crate::kernels::images::{Col2Im, Col2ImInputs, DEPTHWISE_MAX_TILED_KERNEL, DEPTHWISE_TILE};
+use crate::kernels::depthwise_conv::{DEPTHWISE_MAX_TILED_KERNEL, DEPTHWISE_TILE};
+use crate::kernels::images::{Col2Im, Col2ImInputs};
 use crate::kernels::params::WindowParams;
 use crate::op_encoder::OpEncoder;
 use crate::options::{BinaryOp, UnaryOp, Window};
@@ -164,18 +165,17 @@ impl OpEncoder<'_> {
         let columns = self.matmul(&weights, &a, 1.)?;
         let bias = bias.map(|bias| self.contiguous(bias)).transpose()?;
         let out = self.alloc(&[batch, out_channels, out_h, out_w])?;
-        self.dispatch(
-            &Col2Im {
-                has_bias: bias.is_some(),
-            },
-            Col2ImInputs {
-                a: &columns,
-                bias: bias.as_ref(),
-            },
-            &out,
-            &params,
-            Grid::Elements([out_w, out_h, batch * out_channels]),
-        )?;
+        let op = Col2Im {
+            has_bias: bias.is_some(),
+        };
+        let inputs = Col2ImInputs {
+            a: &columns,
+            bias: bias.as_ref(),
+        };
+        let params = (&params).into();
+        let call = KernelCall::from_ng(&op, inputs, &params);
+        let grid = Grid::Elements([out_w, out_h, batch * out_channels]);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 }

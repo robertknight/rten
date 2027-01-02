@@ -9,12 +9,11 @@ use rten_gpu_kernel::KernelTemplate;
 use super::all_flags;
 use super::batch_norm::BatchNorm;
 use super::convert::{Compare, Convert, Logical};
+use super::depthwise_conv::{DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv};
 use super::elementwise::Elementwise;
 use super::fill::Fill;
 use super::gather::Gather;
-use super::images::{
-    Col2Im, DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv, GridSample, Im2Col, Pool, Resize,
-};
+use super::images::{Col2Im, GridSample, Im2Col, Pool, Resize};
 use super::layer_norm::LayerNorm;
 use super::matmul::{
     AttentionTile, BiasType, MatMulOutput, OutputOps, TileMatMul, TileSize, TiledAttention,
@@ -103,14 +102,11 @@ pub(crate) fn kernel_variants(
     add(&mut kernels, lstm_steps);
     add(&mut kernels, Sort::all());
 
-    add(&mut kernels, [Im2Col]);
-    add(
-        &mut kernels,
-        [false, true].map(|has_bias| Col2Im { has_bias }),
-    );
-    add(&mut kernels, PoolOp::ALL.map(|op| Pool { op }));
-    add(&mut kernels, [false, true].map(|cubic| Resize { cubic }));
-    add(&mut kernels, [GridSample]);
+    kernels.push(cached_ng_kernel(&Im2Col));
+    kernels.extend([false, true].map(|has_bias| cached_ng_kernel(&Col2Im { has_bias })));
+    kernels.extend(PoolOp::ALL.map(|op| cached_ng_kernel(&Pool { op })));
+    kernels.extend([false, true].map(|cubic| cached_ng_kernel(&Resize { cubic })));
+    kernels.push(cached_ng_kernel(&GridSample));
     let conv = DepthwiseConv {
         tiled_kernel: None,
         has_bias: false,

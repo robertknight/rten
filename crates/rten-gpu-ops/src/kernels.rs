@@ -1,11 +1,12 @@
 //! Kernels for each operation.
 //!
 //! Each kernel is a [`KernelTemplate`](rten_gpu_kernel_ng::KernelTemplate), except for those in
-//! [`images`], [`matmul`], [`recurrent`], [`sort`] and [`winograd`] which still use the
+//! [`depthwise_conv`], [`matmul`], [`recurrent`], [`sort`] and [`winograd`] which still use the
 //! one from [`rten_gpu_kernel`]. In [`positions`], the output depends on the positions of elements.
 
 pub(crate) mod batch_norm;
 pub(crate) mod convert;
+pub(crate) mod depthwise_conv;
 mod dims;
 pub(crate) mod elementwise;
 pub(crate) mod fill;

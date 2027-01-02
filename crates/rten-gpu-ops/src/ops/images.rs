@@ -1,11 +1,10 @@
 //! Pooling and resampling of images.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::images::{
-    GridSample, GridSampleInputs, GridSampleParams, Pool, Resize, ResizeParams,
+    GridSample, GridSampleInputs, GridSampleParams, ImageInputs, Pool, Resize, ResizeParams,
 };
-use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::params::WindowParams;
 use crate::op_encoder::OpEncoder;
 use crate::options::{Interpolation, PoolOp, ResizeAxis, Window};
@@ -31,7 +30,10 @@ impl OpEncoder<'_> {
         let out = self.alloc(&[batch, channels, out_h, out_w])?;
         let params = WindowParams::new([channels, in_h, in_w], channels, kernel_size, window)?;
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(&Pool { op }, UnaryInputs { a: &a }, &out, &params, grid)?;
+        let op = Pool { op };
+        let params = (&params).into();
+        let call = KernelCall::from_ng(&op, ImageInputs { a: &a }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 
@@ -57,9 +59,14 @@ impl OpEncoder<'_> {
         if batch != coords_batch {
             return Err(GpuError::InvalidArgument("batch sizes don't match"));
         }
+        let out_shape = [batch, channels, out_h, out_w];
+        if in_h * in_w == 0 {
+            // All positions are outside of the input.
+            return self.fill(&out_shape, 0.);
+        }
         let a = self.contiguous(a)?;
         let coords = self.contiguous(coords)?;
-        let out = self.alloc(&[batch, channels, out_h, out_w])?;
+        let out = self.alloc(&out_shape)?;
         let scale = |size: usize| size as f32 - if align_corners { 1. } else { 0. };
         let params = GridSampleParams {
             channels: to_u32(channels)?,
@@ -72,16 +79,12 @@ impl OpEncoder<'_> {
             offset: if align_corners { 0. } else { -0.5 },
         };
         let grid = Grid::Elements([out_w, out_h, batch * channels]);
-        self.dispatch(
-            &GridSample,
-            GridSampleInputs {
-                a: &a,
-                coords: &coords,
-            },
-            &out,
-            &params,
-            grid,
-        )?;
+        let inputs = GridSampleInputs {
+            a: &a,
+            coords: &coords,
+        };
+        let call = KernelCall::from_ng(&GridSample, inputs, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 
@@ -126,7 +129,8 @@ impl OpEncoder<'_> {
             cubic: matches!(interpolation, Interpolation::Cubic { .. }),
         };
         let grid = Grid::Elements([x.out_size, y.out_size, batch * channels]);
-        self.dispatch(&op, UnaryInputs { a: &a }, &out, &params, grid)?;
+        let call = KernelCall::from_ng(&op, ImageInputs { a: &a }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 }

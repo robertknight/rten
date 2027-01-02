@@ -1,9 +1,9 @@
 //! Operations which store elements at positions that are given by a tensor, using kernels which are
 //! written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
+use rten_gpu_kernel_ng::{Builder, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::dims::{element_index, resolve_index, tensor_position};
+use super::dims::{clamp_position, element_index, resolve_index, tensor_position};
 use crate::shape::MAX_DIMS;
 
 inputs! {
@@ -41,21 +41,6 @@ params! {
     }
 }
 
-/// Convert an index which was loaded from a tensor to a position in a dimension.
-///
-/// Returns the position, and a condition which is true if the index is valid. The position is always
-/// inside the dimension. Negative indices are relative to the end.
-fn checked_position<'k>(
-    k: Builder<'k>,
-    index: Expr<'k, i32>,
-    size: Expr<'k, u32>,
-) -> (Expr<'k, u32>, Expr<'k, bool>) {
-    let resolved = k.let_unique("resolved", resolve_index(index, size));
-    let position = k.let_unique("position", resolved.clamp_index(size));
-    // Clamping changes positions which are outside of the dimension.
-    (position, position.to_i32().equals(resolved))
-}
-
 /// Replace elements of the output, whose positions in one dimension are given by a tensor. Other
 /// elements are not changed.
 ///
@@ -84,7 +69,8 @@ impl KernelTemplate for ScatterElements {
             "index",
             indices.load(element_index(thread, p.indices_strides)),
         );
-        let (position, is_valid) = checked_position(k, index, p.axis_size);
+        let (position, is_valid) =
+            clamp_position(k, "target", resolve_index(index, p.axis_size), p.axis_size);
         k.if_(is_valid, || {
             let update = k.let_(
                 "update",
@@ -127,7 +113,9 @@ impl KernelTemplate for ScatterNd {
             .map(|dim| {
                 let index = indices.load(slice * self.index_len as u32 + dim as u32);
                 let index = k.let_unique("index", index);
-                let (position, is_valid) = checked_position(k, index, p.sizes[dim]);
+                let size = p.sizes[dim];
+                let (position, is_valid) =
+                    clamp_position(k, "target", resolve_index(index, size), size);
                 (position * p.strides[dim], is_valid)
             })
             .collect();

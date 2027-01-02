@@ -1,19 +1,12 @@
-//! Inputs and math functions for kernels which are still written using
+//! Math functions for kernels which are still written using
 //! [`rten_gpu_kernel`]. The functions are copies of those in [`math`](super::math).
 
 // Coefficients are written as they are in their sources.
 #![allow(clippy::excessive_precision)]
 
-use rten_gpu_kernel::{Param, Recorder, Uniform, Varying, inputs};
+use rten_gpu_kernel::{Param, Recorder, Uniform, Varying};
 
 use crate::options::{N_ARGS, UnaryOp};
-
-inputs! {
-    /// Input of kernels which have one.
-    pub(crate) struct UnaryInputs<T> {
-        pub a: T,
-    }
-}
 
 type Floats<'r> = Varying<'r, f32>;
 
