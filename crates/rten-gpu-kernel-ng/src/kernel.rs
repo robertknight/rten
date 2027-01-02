@@ -306,7 +306,11 @@ impl Kernel {
                             // No thread runs the body.
                             continue;
                         }
-                        launch.bounds.push((x, max_end - 1));
+                        if !self.is_uniform(x) {
+                            launch.bounds.push((x, max_end - 1));
+                        } else if self.max_value(x, launch).is_some_and(|x| x >= max_end) {
+                            continue;
+                        }
                     }
                     self.check_block(body, launch)?;
                     launch.bounds.truncate(n_bounds);
@@ -906,6 +910,9 @@ struct Launch<'a> {
 
     /// Largest values of expressions which are limited by conditions containing the current
     /// statement.
+    ///
+    /// This doesn't contain expressions which are the same in all threads, as their values are
+    /// known. They can be part of a stride, instead of a value which distinguishes threads.
     bounds: Vec<(ExprId, u32)>,
 }
 
@@ -1892,6 +1899,25 @@ mod tests {
             k.for_("i", n, |i| last = Some(k.let_("j", i * 2)));
             k.let_("x", input.load(last.unwrap()));
         });
+    }
+
+    #[test]
+    fn test_check_uniform_condition() {
+        // The condition must not affect how the stride `n` is checked.
+        let kernel = Kernel::record("uniform_condition", |k| {
+            let output = k.output("output");
+            let n = k.param("n");
+            let [x] = k.thread_position(["x"]);
+            k.if_(n.less_than(5), || {
+                k.for_("i", 2, |i| output.store(x + i * n, 1.0));
+            });
+        });
+        let check = |n, len| kernel.check_launch(Grid::Threads(&[4]), &[n], &[len]);
+        assert_eq!(check(4, 8), Ok(()));
+        let overlap = "threads may store to the same element of buffer \"output\"";
+        assert_eq!(check(1, 5), Err(overlap.to_string()));
+        // No thread runs the body.
+        assert_eq!(check(5, 0), Ok(()));
     }
 
     #[test]

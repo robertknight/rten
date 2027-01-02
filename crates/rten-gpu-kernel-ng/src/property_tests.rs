@@ -256,7 +256,12 @@ impl<'k> Generator<'k, '_> {
 
     /// Record a block which limits the value of an expression, and which can use it as an index.
     fn bounded_block(&mut self, depth: usize) {
-        let mut value = self.store_index();
+        let is_uniform = self.rng.u8(0..4) == 0;
+        let mut value = if is_uniform {
+            self.uniform()
+        } else {
+            self.store_index()
+        };
         if self.rng.u8(0..8) == 0 {
             // This can overflow to a value which is less than the end.
             value = value * (1 << self.rng.u32(30..32));
@@ -265,13 +270,38 @@ impl<'k> Generator<'k, '_> {
         let arrays = self.arrays.clone();
         self.varying_depth += 1;
         self.k.if_(value.less_than(end), || {
-            // Use this more often than the other indices.
-            self.indices.extend([value; 2]);
+            let [n_uniforms, n_indices] = [&self.uniforms, &self.indices].map(|list| list.len());
+            let list = if is_uniform {
+                &mut self.uniforms
+            } else {
+                &mut self.indices
+            };
+            // Use this more often than the other values.
+            list.extend([value; 2]);
+            if is_uniform {
+                self.store_with_stride(value);
+            }
             self.block(depth + 1);
-            self.indices.truncate(self.indices.len() - 2);
+            self.uniforms.truncate(n_uniforms);
+            self.indices.truncate(n_indices);
         });
         self.varying_depth -= 1;
         self.add_usage(arrays);
+    }
+
+    /// Record a loop which uses a value as the stride of its variable in an index for a store.
+    fn store_with_stride(&mut self, stride: Expr<'k, u32>) {
+        if self.indices.is_empty() || self.rng.bool() {
+            return;
+        }
+        let Some(output) = self.outputs.pop() else {
+            return;
+        };
+        let index = self.indices[self.rng.usize(0..self.indices.len())];
+        let name = self.name();
+        self.k.for_(&name, self.rng.u32(2..=3), |i| {
+            output.store(index + i * stride, self.value);
+        });
     }
 
     /// Record that arrays may have been used in a different way, if a block didn't run.
