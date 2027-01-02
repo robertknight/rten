@@ -421,6 +421,7 @@ impl Kernel {
                     value: Source::Array { array, index },
                     ..
                 }
+                | Stmt::StoreArray { array, index, .. }
                 | Stmt::AddAssignArray { array, index, .. } => {
                     let Array { var, len } = &self.arrays[array.0];
                     let array = (self.vars[var.0].as_str(), *len as usize);
@@ -1115,6 +1116,7 @@ impl Kernel {
                 | Stmt::Update { .. }
                 | Stmt::Store { .. }
                 | Stmt::Array(_)
+                | Stmt::StoreArray { .. }
                 | Stmt::AddAssignArray { .. }
                 | Stmt::Shared(_) => {}
             }
@@ -2473,6 +2475,41 @@ mod tests {
         assert_eq!(check(4), Ok(()));
         let expected = "index 4 is out of bounds for buffer \"array\" with length 4";
         assert_eq!(check(5), Err(expected.to_string()));
+
+        let kernel = Kernel::record("store_private_array", |k| k.array("array", 4).store(4, 1.0));
+        let result = kernel.check_launch(Grid::Threads(&[]), &[], &[]);
+        assert_eq!(result, Err(expected.to_string()));
+    }
+
+    /// Test threads which each store a tile of the output, by storing in a loop.
+    #[test]
+    fn test_check_thread_tiles() {
+        fn record(k: Builder, width: u32) {
+            let output = k.output();
+            let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
+            let [tile_x, tile_y] = k.thread_position(["tile_x", "tile_y"]);
+            k.for_("y", 2, |y| {
+                k.for_("x", width, |x| {
+                    let out_y = k.let_("out_y", tile_y * 2 + y);
+                    let out_x = k.let_("out_x", tile_x * 4 + x);
+                    k.if_(out_y.less_than(rows), || {
+                        k.if_(out_x.less_than(cols), || {
+                            output.store(out_y * cols + out_x, 1.0);
+                        });
+                    });
+                });
+            });
+        }
+        let check = |width, len| {
+            let kernel = Kernel::record("tiles", |k| record(k, width));
+            kernel.check_launch(Grid::Threads(&[3, 3]), &[5, 10], &[len])
+        };
+        assert_eq!(check(4, 50), Ok(()));
+        let expected = "index 49 is out of bounds for buffer \"output\" with length 49";
+        assert_eq!(check(4, 49), Err(expected.to_string()));
+        // The tiles overlap.
+        let expected = "threads may store to the same element of buffer \"output\"";
+        assert_eq!(check(5, 50), Err(expected.to_string()));
     }
 
     #[test]

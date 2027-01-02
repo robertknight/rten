@@ -298,6 +298,15 @@ impl Writer<'_> {
                 let zeros = self.module.global(op::CONSTANT_NULL, Some(ty), &[]);
                 self.module.store(pointer, zeros);
             }
+            Stmt::StoreArray {
+                array,
+                index,
+                value,
+            } => {
+                let pointer = self.array_element(*array, *index);
+                let (value, _) = self.write_expr(*value);
+                self.module.store(pointer, value);
+            }
             Stmt::AddAssignArray {
                 array,
                 index,
@@ -730,6 +739,7 @@ pub(crate) mod tests {
                 let array = k.array("array", 8);
                 shared.store(y * 8 + x, 0.5);
                 k.barrier();
+                array.store(0, 0.5);
                 array.add_assign(x, k.let_("value", shared.load(x * 8 + y)));
                 let value = k.let_("element", array.load(x));
                 k.if_((start + x).less_than(n), || {

@@ -269,7 +269,11 @@ impl<'k> Generator<'k, '_> {
                 let array = self.private_arrays[0];
                 let index = self.expr(1);
                 if self.rng.bool() {
-                    array.add_assign(index, self.value);
+                    if self.rng.bool() {
+                        array.add_assign(index, self.value);
+                    } else {
+                        array.store(index, self.value);
+                    }
                 } else {
                     let name = self.name();
                     k.let_(&name, array.load(index));
@@ -917,7 +921,8 @@ impl Thread<'_> {
                 Stmt::StoreShared { array, index, .. } => {
                     self.access(self.shared(array.0), *index, true);
                 }
-                Stmt::AddAssignArray { array, index, .. } => {
+                Stmt::StoreArray { array, index, .. }
+                | Stmt::AddAssignArray { array, index, .. } => {
                     self.access(self.private(array.0), *index, true);
                 }
                 Stmt::Barrier => self.n_barriers += 1,

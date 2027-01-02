@@ -298,6 +298,13 @@ pub(crate) enum Stmt {
     /// Declare an array where all elements are zero.
     Array(ArrayId),
 
+    /// Replace an element of an array.
+    StoreArray {
+        array: ArrayId,
+        index: ExprId,
+        value: ExprId,
+    },
+
     /// Add to an element of an array.
     AddAssignArray {
         array: ArrayId,

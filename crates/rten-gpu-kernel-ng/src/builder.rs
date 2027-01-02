@@ -61,7 +61,7 @@ impl<'k> Builder<'k> {
     fn add_input<T: Element>(self, name: &str) -> Input<'k, T> {
         Input {
             id: self.add_buffer(name, T::TYPE, false),
-            brand: PhantomData,
+            builder: self,
             ty: PhantomData,
         }
     }
@@ -1050,7 +1050,8 @@ pub struct SharedArrayRef<'k, T = f32> {
 impl<'k, T: Element> SharedArrayRef<'k, T> {
     /// Load an element. Use [`Builder::let_`] to get its value, which panics if the array was stored
     /// since the last barrier.
-    pub fn load(self, index: Expr<'k, u32>) -> Load<'k, T> {
+    pub fn load(self, index: impl Value<'k, u32>) -> Load<'k, T> {
+        let index = index.into_expr(self.builder, Private);
         Load {
             source: Source::Shared {
                 array: self.id,
@@ -1065,7 +1066,8 @@ impl<'k, T: Element> SharedArrayRef<'k, T> {
     ///
     /// Panics if the array was already used since the last barrier, or if `index` doesn't have the
     /// form described by [`Output::store`].
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
+    pub fn store(self, index: impl Value<'k, u32>, value: impl Operand<'k, T>) {
+        let index = index.into_expr(self.builder, Private);
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);
@@ -1096,7 +1098,8 @@ pub struct ArrayRef<'k> {
 
 impl<'k> ArrayRef<'k> {
     /// Load the current value of an element. Use [`Builder::let_`] to get the result.
-    pub fn load(self, index: Expr<'k, u32>) -> Load<'k> {
+    pub fn load(self, index: impl Value<'k, u32>) -> Load<'k> {
+        let index = index.into_expr(self.builder, Private);
         Load {
             source: Source::Array {
                 array: self.id,
@@ -1107,18 +1110,41 @@ impl<'k> ArrayRef<'k> {
         }
     }
 
-    /// Add to an element.
-    pub fn add_assign(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
-        let value = value.into_expr(self.builder, Private);
-        let mut kernel = self.builder.kernel.borrow_mut();
-        kernel.check_var_scope(kernel.arrays[self.id.0].var);
-        kernel.check_expr_scope(index.id);
-        kernel.check_expr_scope(value.id);
-        kernel.body.push(Stmt::AddAssignArray {
+    /// Replace an element.
+    pub fn store(self, index: impl Value<'k, u32>, value: impl Operand<'k, f32>) {
+        let (index, value) = self.operands(index, value);
+        (self.builder.kernel.borrow_mut().body).push(Stmt::StoreArray {
             array: self.id,
-            index: index.id,
-            value: value.id,
+            index,
+            value,
         });
+    }
+
+    /// Add to an element.
+    pub fn add_assign(self, index: impl Value<'k, u32>, value: impl Operand<'k, f32>) {
+        let (index, value) = self.operands(index, value);
+        (self.builder.kernel.borrow_mut().body).push(Stmt::AddAssignArray {
+            array: self.id,
+            index,
+            value,
+        });
+    }
+
+    /// Return the index and value for a statement which modifies an element.
+    ///
+    /// Panics if the array or the operands were declared in a block which has ended.
+    fn operands(
+        self,
+        index: impl Value<'k, u32>,
+        value: impl Operand<'k, f32>,
+    ) -> (ExprId, ExprId) {
+        let index = index.into_expr(self.builder, Private).id;
+        let value = value.into_expr(self.builder, Private).id;
+        let kernel = self.builder.kernel.borrow();
+        kernel.check_var_scope(kernel.arrays[self.id.0].var);
+        kernel.check_expr_scope(index);
+        kernel.check_expr_scope(value);
+        (index, value)
     }
 }
 
@@ -1126,13 +1152,14 @@ impl<'k> ArrayRef<'k> {
 #[derive(Copy, Clone)]
 pub struct Input<'k, T = f32> {
     id: BufferId,
-    brand: Brand<'k>,
+    builder: Builder<'k>,
     ty: PhantomData<T>,
 }
 
 impl<'k, T: Element> Input<'k, T> {
     /// Load an element. Use [`Builder::let_`] to get its value.
-    pub fn load(self, index: Expr<'k, u32>) -> Load<'k, T> {
+    pub fn load(self, index: impl Value<'k, u32>) -> Load<'k, T> {
+        let index = index.into_expr(self.builder, Private);
         Load {
             source: Source::Buffer {
                 buffer: self.id,
@@ -1246,7 +1273,8 @@ impl<'k, T: Element> Output<'k, T> {
     /// `x / 4 % 3` and `x / 12` do.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
+    pub fn store(self, index: impl Value<'k, u32>, value: impl Operand<'k, T>) {
+        let index = index.into_expr(self.builder, Private);
         {
             let kernel = self.builder.kernel.borrow();
             assert!(
@@ -1289,7 +1317,8 @@ impl<'k, T: Element> AtomicOutput<'k, T> {
     /// of their values. Unlike [`Output::store`], the index can have any form.
     ///
     /// Panics if the kernel already stores to this output.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
+    pub fn store(self, index: impl Value<'k, u32>, value: impl Operand<'k, T>) {
+        let index = index.into_expr(self.output.builder, Private);
         self.output.add_store(index, value);
     }
 }

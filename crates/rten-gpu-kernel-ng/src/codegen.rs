@@ -212,6 +212,15 @@ fn write_block(
                 let Array { var, len } = &kernel.arrays[array.0];
                 format!("float {}[{len}] = {{}};", kernel.vars[var.0])
             }
+            Stmt::StoreArray {
+                array,
+                index,
+                value,
+            } => {
+                let var = kernel.arrays[array.0].var;
+                let name = &kernel.vars[var.0];
+                format!("{name}[{}] = {};", expr(index), expr(value))
+            }
             Stmt::AddAssignArray {
                 array,
                 index,
