@@ -1,12 +1,15 @@
 //! Examples of kernels.
 //!
-//! This prints the source for the kernel with a given name, in Metal by default or in CUDA:
+//! This prints the source for the kernel with a given name, in Metal by default or in CUDA. It can
+//! also write a SPIR-V module, which is binary:
 //!
 //! ```sh
 //! cargo run -p rten-gpu-kernel-ng --example kernels square
 //! cargo run -p rten-gpu-kernel-ng --example kernels square cuda
+//! cargo run -p rten-gpu-kernel-ng --example kernels square spirv > square.spv
 //! ```
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use rten_gpu_kernel_ng::{Builder, Expr, Kernel, SubgroupNames, group_max, group_sum};
@@ -324,18 +327,31 @@ const KERNELS: [Example; 11] = [
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (name, to_source): (_, fn(&Kernel) -> String) = match args.as_slice() {
-        [name] | [name, "metal"] => (*name, Kernel::to_metal),
-        [name, "cuda"] => (*name, Kernel::to_cuda),
-        _ => ("", Kernel::to_metal),
+    let (name, language) = match args.as_slice() {
+        [name] => (*name, "metal"),
+        [name, language @ ("metal" | "cuda" | "spirv")] => (*name, *language),
+        _ => ("", ""),
     };
     let Some((name, record)) = KERNELS.iter().find(|(other, _)| *other == name) else {
-        eprintln!("Usage: kernels <name> [metal|cuda]\n\nKernels:");
+        eprintln!("Usage: kernels <name> [metal|cuda|spirv]\n\nKernels:");
         for (name, _) in KERNELS {
             eprintln!("  {name}");
         }
         return ExitCode::FAILURE;
     };
-    print!("{}", to_source(&Kernel::record(name, record)));
-    ExitCode::SUCCESS
+    let kernel = Kernel::record(name, record);
+    let code = match language {
+        "cuda" => kernel.to_cuda().into_bytes(),
+        "spirv" => (kernel.to_spirv().iter())
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+        _ => kernel.to_metal().into_bytes(),
+    };
+    match io::stdout().write_all(&code) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Failed to write output: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

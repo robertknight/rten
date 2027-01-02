@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use crate::builder::Builder;
-use crate::codegen::{self, cuda, metal};
+use crate::codegen::{self, cuda, metal, spirv};
 use crate::ir::{
     Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
     SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
@@ -66,6 +66,9 @@ pub struct Kernel {
 
     /// The subgroup reductions that the kernel uses.
     pub(crate) subgroup_ops: Vec<ReduceOp>,
+
+    /// Variables which can be modified.
+    pub(crate) mutable_vars: Vec<VarId>,
     pub(crate) arrays: Vec<Array>,
     pub(crate) shared_arrays: Vec<SharedArray>,
     pub(crate) exprs: Vec<ExprKind>,
@@ -120,6 +123,7 @@ impl Kernel {
             subgroup: None,
             uses_group_size: false,
             subgroup_ops: Vec::new(),
+            mutable_vars: Vec::new(),
             arrays: Vec::new(),
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
@@ -158,6 +162,25 @@ impl Kernel {
     /// - If the grid contains groups, each one is a block.
     pub fn to_cuda(&self) -> String {
         cuda::write_kernel(self)
+    }
+
+    /// Return a SPIR-V module for Vulkan which contains this kernel.
+    ///
+    /// - Buffers have the bindings 0, 1 and so on in descriptor set 0.
+    /// - Push constants contain the parameters. If the kernel uses its position in the grid, they
+    ///   are followed by three integers, which are the number of threads or groups in each
+    ///   dimension of the grid.
+    /// - The number of threads in each dimension of a group is set by the specialization constants
+    ///   with IDs 0, 1 and 2. Dimensions that the kernel doesn't use are always one, and there are
+    ///   no specialization constants if it [requires a size](Builder::require_group_size).
+    /// - Groups are numbered along the X dimension of the dispatch and then the Y dimension. There
+    ///   must be enough to contain all threads or groups in the grid, and extra ones do nothing.
+    ///   The total number of threads must fit in a `u32`.
+    /// - If the kernel uses subgroups, the pipeline must require full subgroups. The smallest size
+    ///   for [`Grid::Groups`] is the device's `minSubgroupSize`, because drivers can choose a
+    ///   different size for each shader.
+    pub fn to_spirv(&self) -> Vec<u32> {
+        spirv::write_kernel(self)
     }
 
     /// Check that a launch doesn't access elements outside of its buffers and arrays, and
@@ -863,6 +886,11 @@ impl Kernel {
         let var = self.add_var(name.to_string());
         self.scope.push(var);
         var
+    }
+
+    /// Return true if a variable is declared by [`Stmt::Var`].
+    pub(crate) fn is_mutable(&self, var: VarId) -> bool {
+        self.mutable_vars.contains(&var)
     }
 
     /// Add a variable without checking its name or adding it to the current scope.

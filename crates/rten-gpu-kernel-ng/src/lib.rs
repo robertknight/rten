@@ -99,6 +99,10 @@
 //!   in each statement that uses it. [`Builder::let_`] gives an integer a name instead.
 //! - Buffers, parameters and variables have the names that the kernel gives them.
 //!
+//! Metal and CUDA source has the same statements as the kernel. SPIR-V is a binary format, where each
+//! operator in an expression is a separate instruction. The instructions have the same order as the
+//! statements, and their results have the names of variables.
+//!
 //! # Safety
 //!
 //! [`Kernel::check_launch`] checks that a launch only accesses elements which are inside its

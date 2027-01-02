@@ -8,6 +8,7 @@ use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
 pub(crate) mod metal;
+pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.

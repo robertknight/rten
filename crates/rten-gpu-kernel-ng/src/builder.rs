@@ -256,6 +256,7 @@ impl<'k> Builder<'k> {
         let mut kernel = self.kernel.borrow_mut();
         kernel.check_expr_scope(initial.id);
         let var = kernel.declare_local(name);
+        kernel.mutable_vars.push(var);
         kernel.body.push(Stmt::Var {
             var,
             initial: initial.id,

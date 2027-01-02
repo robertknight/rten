@@ -1054,3 +1054,29 @@ fn test_accepted_launches_are_safe() {
         "only {n_accepted} launches were accepted"
     );
 }
+
+/// Test that random kernels are valid SPIR-V. This only checks the code, and doesn't run it.
+#[test]
+#[ignore = "requires spirv-val"]
+fn test_validate_spirv() {
+    const N_KERNELS: u64 = 1000;
+    const N_THREADS: u64 = 4;
+
+    std::thread::scope(|scope| {
+        for first in 0..N_THREADS {
+            scope.spawn(move || {
+                for seed in (first..N_KERNELS).step_by(N_THREADS as usize) {
+                    let rng = &mut Rng::with_seed(seed);
+                    let kernel = Kernel::record("test", |k| record_kernel(k, rng, None));
+                    let result = crate::codegen::spirv::tests::validate(&kernel.to_spirv());
+                    assert!(
+                        result.is_ok(),
+                        "seed: {seed}\n{}\n{}",
+                        result.unwrap_err(),
+                        kernel.to_metal()
+                    );
+                }
+            });
+        }
+    });
+}
