@@ -1,6 +1,6 @@
 //! Translates kernels to Metal.
 
-use crate::ir::{ExprId, ExprKind, Stmt};
+use crate::ir::{ExprId, ExprKind, Source, Stmt};
 use crate::kernel::Kernel;
 
 /// Names which are used by the generated code, in addition to those declared by kernels.
@@ -24,60 +24,85 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         let binding = kernel.buffers.len();
         args.push(format!("constant Params& params [[buffer({binding})]]"));
     }
-    let mut body = Vec::new();
+    let mut body = String::new();
     match kernel.thread_position.as_slice() {
         [] => {}
-        [name] => args.push(format!("uint {name} [[thread_position_in_grid]]")),
-        names => {
+        [var] => {
+            let name = &kernel.vars[var.0];
+            args.push(format!("uint {name} [[thread_position_in_grid]]"));
+        }
+        vars => {
             args.push(format!(
                 "uint{} thread_position [[thread_position_in_grid]]",
-                names.len()
+                vars.len()
             ));
-            for (name, field) in names.iter().zip(["x", "y", "z"]) {
-                body.push(format!("const uint {name} = thread_position.{field};"));
+            for (var, field) in vars.iter().zip(["x", "y", "z"]) {
+                let name = &kernel.vars[var.0];
+                body += &format!("    const uint {name} = thread_position.{field};\n");
             }
         }
     }
-    body.extend(kernel.body.iter().map(|stmt| write_stmt(kernel, stmt)));
+    write_block(kernel, &kernel.body, 1, &mut body);
 
     source += &format!(
         "kernel void {}(\n    {}\n) {{\n",
         kernel.name,
         args.join(",\n    ")
     );
-    for stmt in body {
-        source += &format!("    {stmt}\n");
-    }
+    source += &body;
     source += "}\n";
     source
 }
 
-fn write_stmt(kernel: &Kernel, stmt: &Stmt) -> String {
-    match stmt {
-        Stmt::Load { var, buffer, index } => {
-            let buffer = &kernel.buffers[buffer.0].name;
-            format!(
-                "const float {var} = {buffer}[{}];",
-                write_expr(kernel, *index)
-            )
-        }
-        Stmt::Store {
-            buffer,
-            index,
-            value,
-        } => {
-            let buffer = &kernel.buffers[buffer.0].name;
-            let [index, value] = [index, value].map(|id| write_expr(kernel, *id));
-            format!("{buffer}[{index}] = {value};")
-        }
+/// Write a list of statements.
+fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut String) {
+    let margin = "    ".repeat(indent);
+    let expr = |id: &ExprId| write_expr(kernel, *id);
+    for stmt in block {
+        let text = match stmt {
+            Stmt::Let { var, value } => {
+                let value = match value {
+                    Source::Buffer { buffer, index } => {
+                        format!("{}[{}]", kernel.buffers[buffer.0].name, expr(index))
+                    }
+                    Source::Var(var) => kernel.vars[var.0].clone(),
+                };
+                format!("const float {} = {value};", kernel.vars[var.0])
+            }
+            Stmt::Var { var, initial } => {
+                format!("float {} = {initial:?}f;", kernel.vars[var.0])
+            }
+            Stmt::Assign { var, value } => {
+                format!("{} = {};", kernel.vars[var.0], expr(value))
+            }
+            Stmt::AddAssign { var, value } => {
+                format!("{} += {};", kernel.vars[var.0], expr(value))
+            }
+            Stmt::Store {
+                buffer,
+                index,
+                value,
+            } => {
+                let buffer = &kernel.buffers[buffer.0].name;
+                format!("{buffer}[{}] = {};", expr(index), expr(value))
+            }
+            Stmt::For { index, count, body } => {
+                let index = &kernel.vars[index.0];
+                let count = expr(count);
+                let mut text =
+                    format!("for (uint {index} = 0u; {index} < {count}; {index}++) {{\n");
+                write_block(kernel, body, indent + 1, &mut text);
+                text + &margin + "}"
+            }
+        };
+        *source += &format!("{margin}{text}\n");
     }
 }
 
 fn write_expr(kernel: &Kernel, id: ExprId) -> String {
     match &kernel.exprs[id.0] {
-        ExprKind::ThreadPosition(dim) => kernel.thread_position[*dim].clone(),
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
-        ExprKind::Var(name) => name.clone(),
+        ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, id, *x, "+", *y),
         ExprKind::Mul(x, y) => write_binary(kernel, id, *x, "*", *y),
     }
@@ -104,7 +129,7 @@ fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Add(..) => 0,
         ExprKind::Mul(..) => 1,
-        ExprKind::ThreadPosition(_) | ExprKind::Param(_) | ExprKind::Var(_) => 2,
+        ExprKind::Index(_) | ExprKind::Param(_) | ExprKind::Var(_) => 2,
     }
 }
 
@@ -132,6 +157,52 @@ mod tests {
     out1[i] = x * x * x;
     const float y = b[i];
     out2[i] = x * (x * y);
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+
+    #[test]
+    fn test_loops() {
+        let kernel = Kernel::record("loops", |k| {
+            let input = k.input("input");
+            let output = k.output("output");
+            let [n, m] = ["n", "m"].map(|name| k.param(name));
+            let [i] = k.thread_position(["i"]);
+
+            let sum = k.var("sum", -0.5);
+            k.for_("j", n + m, |j| {
+                let partial = k.var("partial", 1e-7);
+                k.for_("k", j, |k_| {
+                    partial.add_assign(k.let_("x", input.load(j * m + k_)));
+                });
+                let y = k.let_("y", partial.get());
+                sum.set((y + y) * y);
+            });
+            // Names from the previous loop can be used again.
+            k.for_("j", n, |j| {
+                sum.add_assign(k.let_("x", input.load(j)));
+            });
+            output.store(i, k.let_("total", sum.get()));
+        });
+        let source = kernel.to_metal();
+        let expected = ") {
+    float sum = -0.5f;
+    for (uint j = 0u; j < params.n + params.m; j++) {
+        float partial = 1e-7f;
+        for (uint k = 0u; k < j; k++) {
+            const float x = input[j * params.m + k];
+            partial += x;
+        }
+        const float y = partial;
+        sum = (y + y) * y;
+    }
+    for (uint j = 0u; j < params.n; j++) {
+        const float x = input[j];
+        sum += x;
+    }
+    const float total = sum;
+    output[i] = total;
 }
 ";
         assert!(source.ends_with(expected), "{source}");

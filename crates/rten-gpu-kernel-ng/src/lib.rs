@@ -89,8 +89,9 @@
 //! # Mapping to generated code
 //!
 //! - A kernel describes what one thread does.
-//! - Each call to [`Builder::let_`] or [`Output::store`] generates one statement. Statements have
-//!   the same order as the calls.
+//! - Each call to [`Builder::let_`], [`Builder::var`], [`Output::store`], or a method which modifies
+//!   a [`Var`] generates one statement. Statements have the same order as the calls.
+//! - [`Builder::for_`] generates a loop, which contains the statements recorded by its closure.
 //! - Operators on an [`Expr`] don't generate statements. They build an expression, which is written
 //!   in each statement that uses it.
 //! - Buffers, parameters and variables have the names that the kernel gives them.
@@ -99,12 +100,13 @@
 //!
 //! [`Kernel::check_launch`] checks that a launch only accesses elements which are inside its
 //! buffers, and that threads store to different elements. Indices are ordinary expressions. Since
-//! the values of parameters are known at launch, this can calculate the range of each index.
+//! the values of parameters are known at launch, this can calculate the range of each index, for all
+//! threads and iterations of loops.
 
 mod builder;
 mod ir;
 mod kernel;
 mod metal;
 
-pub use builder::{Builder, Expr, Input, Load, Output};
+pub use builder::{Builder, Expr, Input, Load, Output, Var};
 pub use kernel::Kernel;
