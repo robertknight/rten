@@ -605,6 +605,12 @@ impl<'k> Generator<'k, '_> {
         if self.rng.u8(0..4) > 0 {
             return index;
         }
+        let index = if self.rng.bool() {
+            let offset = self.uniform();
+            self.maybe_named(index + offset)
+        } else {
+            index
+        };
         let [rem, quotient] = self.split(index);
         let rest = self.maybe_named(quotient);
         let mut parts = vec![rem];

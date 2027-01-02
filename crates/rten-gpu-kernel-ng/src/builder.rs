@@ -1270,7 +1270,7 @@ impl<'k, T: Element> Output<'k, T> {
     ///
     /// The sum can also use parts of a position or loop variable, which are calculated by dividing it
     /// and then optionally taking a remainder. These must determine the variable. For example `x % 4`,
-    /// `x / 4 % 3` and `x / 12` do.
+    /// `x / 4 % 3` and `x / 12` do. An offset can be added to the variable first.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
     pub fn store(self, index: impl Value<'k, u32>, value: impl Operand<'k, T>) {

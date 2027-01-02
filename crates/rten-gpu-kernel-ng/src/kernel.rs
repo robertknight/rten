@@ -705,8 +705,9 @@ impl Kernel {
             .collect();
         digits.sort_by_key(|digit| (digit.divisor, digit.size));
 
-        // The digits so far determine `var % range`. The next one extends this if it starts where
-        // they end.
+        // If two values of the variable have the same digits so far, their difference is a multiple
+        // of `range`. The next digit extends this if it starts where they end, because its quotients
+        // then differ by exactly the number of multiples. Offsets don't change these differences.
         let mut range = 1;
         for digit in digits {
             if digit.divisor == range {
@@ -730,6 +731,10 @@ impl Kernel {
                 size: u64::MAX,
             },
             ExprKind::Named(_, x) => self.digit(x, launch),
+            ExprKind::Add(x, y) => {
+                let is_offset = self.is_uniform(y);
+                self.digit(if is_offset { x } else { y }, launch)
+            }
             ExprKind::DivInteger(x, divisor) => {
                 let digit = self.digit(x, launch);
                 Digit {
@@ -857,12 +862,25 @@ impl Kernel {
         matches!(expr, ExprKind::DivInteger(..) | ExprKind::RemInteger(..)) && !self.is_uniform(id)
     }
 
-    /// Return true if an integer expression is a position or loop variable, or the result of
-    /// dividing one.
+    /// Return true if an integer expression is a position or loop variable, optionally with an
+    /// offset, or the result of dividing one.
     fn is_divided_var(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::Index(_) => true,
             ExprKind::Named(_, x) | ExprKind::DivInteger(x, _) => self.is_divided_var(x),
+            _ => self.is_offset_var(id),
+        }
+    }
+
+    /// Return true if an integer expression is a position or loop variable, optionally with an
+    /// offset.
+    fn is_offset_var(&self, id: ExprId) -> bool {
+        match self.exprs[id.0] {
+            ExprKind::Index(_) => true,
+            ExprKind::Named(_, x) => self.is_offset_var(x),
+            ExprKind::Add(x, y) => {
+                (self.is_uniform(y) && self.is_offset_var(x))
+                    || (self.is_uniform(x) && self.is_offset_var(y))
+            }
             _ => false,
         }
     }
@@ -870,7 +888,7 @@ impl Kernel {
     /// Return true if an integer expression is a sum of terms multiplied by strides, and an offset.
     ///
     /// Each term is a position or loop variable, or part of one. Parts have the form
-    /// `var / divisor % size`.
+    /// `(var + offset) / divisor % size`.
     pub(crate) fn is_linear(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
             ExprKind::Index(_)
@@ -1306,7 +1324,8 @@ enum Term {
     Digit(ExprId),
 }
 
-/// Part of the value of a position or loop variable, which is `var / divisor % size`.
+/// Part of the value of a position or loop variable, which is `(var + offset) / divisor % size`. The
+/// offset doesn't affect whether several parts determine the variable.
 ///
 /// Together, several of these can determine the variable. For example `x % 4`, `x / 4 % 3` and
 /// `x / 12` are like the digits of a number.
@@ -2454,6 +2473,42 @@ mod tests {
         // Dimensions with one element can have any stride.
         assert!(check(8, [1, 4, 1, 0, 3, 12]));
         assert!(check(6, [3, 1, 3, 1, 0, 3]));
+    }
+
+    /// Test all combinations of small sizes and offsets, by comparing the indices that threads use.
+    #[test]
+    fn test_store_parts_of_position_with_offset() {
+        let kernel = Kernel::record("store_parts", |k| {
+            let output = k.output();
+            let [width, divisor, height] = ["width", "divisor", "height"].map(|name| k.param(name));
+            let [x_offset, row_offset] = ["x_offset", "row_offset"].map(|name| k.param(name));
+            let [i] = k.thread_position(["i"]);
+            let x = (i + x_offset) % width;
+            let row = k.let_("row", (row_offset + i) / divisor);
+            output.store((row / height * height + row % height) * width + x, 1.0);
+        });
+        let mut n_unsafe = 0;
+        for n in 1..=12 {
+            for [width, divisor] in (0..16).map(|i| [i / 4 + 1, i % 4 + 1]) {
+                for [x_offset, row_offset] in (0..25).map(|i| [i / 5, i % 5]) {
+                    for height in 1..=3 {
+                        let params = [width, divisor, height, x_offset, row_offset];
+                        let result = kernel.check_launch(Grid::Threads(&[n]), &params, &[100]);
+                        let mut indices: Vec<u32> = (0..n)
+                            .map(|i| (i + row_offset) / divisor * width + (i + x_offset) % width)
+                            .collect();
+                        indices.sort();
+                        let is_safe = indices.is_sorted_by(|x, y| x < y);
+                        n_unsafe += u32::from(!is_safe);
+                        assert!(is_safe || result.is_err(), "{n} threads, params {params:?}");
+                        if width == divisor {
+                            assert_eq!(result, Ok(()), "{n} threads, params {params:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n_unsafe > 1000);
     }
 
     #[test]
