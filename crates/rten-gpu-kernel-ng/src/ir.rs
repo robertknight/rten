@@ -122,18 +122,27 @@ pub(crate) enum ExprKind {
     /// Convert an integer to the nearest float.
     ToFloat(ExprId),
 
-    /// Convert a `u32` to an `i32` with the same bits.
+    /// Convert a `u32` to an `i32` with the same bits, or a condition to one if it is true and zero
+    /// otherwise.
     ToSigned(ExprId),
 
-    /// Compare two integers.
+    /// Round a float towards zero and convert it to an `i32`.
+    RoundToSigned(ExprId),
+
+    /// Compare two `u32` values.
     Compare(CompareOp, ExprId, ExprId),
 
-    /// Compare two floats, or test whether two `i32` values are equal. The result is false if one of
-    /// them is NaN.
+    /// Compare two floats or two `i32` values. The result is false if one of them is NaN.
     CompareValues(CompareOp, ExprId, ExprId),
 
     /// Return true if two conditions are both true.
     And(ExprId, ExprId),
+
+    /// Return true if at least one of two conditions is true.
+    Or(ExprId, ExprId),
+
+    /// Return true if a condition is false.
+    Not(ExprId),
 
     /// Return the first float if a condition is true, or the second one otherwise.
     Select {

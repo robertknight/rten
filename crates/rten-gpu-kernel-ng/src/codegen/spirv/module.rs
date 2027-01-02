@@ -46,6 +46,8 @@ pub mod op {
     pub const MEMBER_DECORATE: u32 = 72;
     pub const COMPOSITE_EXTRACT: u32 = 81;
     pub const COPY_OBJECT: u32 = 83;
+    pub const CONVERT_F_TO_S: u32 = 110;
+    pub const CONVERT_S_TO_F: u32 = 111;
     pub const CONVERT_U_TO_F: u32 = 112;
     pub const BITCAST: u32 = 124;
     pub const F_NEGATE: u32 = 127;
@@ -58,12 +60,16 @@ pub mod op {
     pub const U_DIV: u32 = 134;
     pub const F_DIV: u32 = 136;
     pub const U_MOD: u32 = 137;
+    pub const LOGICAL_OR: u32 = 166;
     pub const LOGICAL_AND: u32 = 167;
+    pub const LOGICAL_NOT: u32 = 168;
     pub const SELECT: u32 = 169;
     pub const I_EQUAL: u32 = 170;
     pub const U_GREATER_THAN: u32 = 172;
+    pub const S_GREATER_THAN: u32 = 173;
     pub const U_GREATER_THAN_EQUAL: u32 = 174;
     pub const U_LESS_THAN: u32 = 176;
+    pub const S_LESS_THAN: u32 = 177;
     pub const F_ORD_EQUAL: u32 = 180;
     pub const F_ORD_LESS_THAN: u32 = 184;
     pub const F_ORD_GREATER_THAN: u32 = 186;
@@ -100,6 +106,8 @@ pub mod glsl {
     pub const F_MAX: u32 = 40;
     pub const S_MAX: u32 = 42;
     pub const FMA: u32 = 50;
+    pub const N_MIN: u32 = 79;
+    pub const N_MAX: u32 = 80;
 }
 
 mod capability {

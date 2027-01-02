@@ -439,13 +439,34 @@ impl Writer<'_> {
                 return (m.glsl(glsl::U_MIN, Type::U32, &[value, max]), Type::U32);
             }
             ExprKind::ToSigned(x) => {
+                let (x, ty) = self.write_expr(x);
+                let m = &mut self.module;
+                let value = if ty == Type::Bool {
+                    let values = [1, 0].map(|value| m.i32(value));
+                    m.instruction(op::SELECT, Type::I32, &[x, values[0], values[1]])
+                } else {
+                    m.instruction(op::BITCAST, Type::I32, &[x])
+                };
+                return (value, Type::I32);
+            }
+            ExprKind::RoundToSigned(x) => {
+                // The result of converting a value which is out of range is undefined. The upper
+                // limit is the largest float which fits.
                 let (x, _) = self.write_expr(x);
-                let value = self.module.instruction(op::BITCAST, Type::I32, &[x]);
+                let m = &mut self.module;
+                let [min, max] = [-2147483648.0, 2147483520.0].map(|limit| m.f32(limit));
+                let x = m.glsl(glsl::N_MAX, Type::F32, &[x, min]);
+                let x = m.glsl(glsl::N_MIN, Type::F32, &[x, max]);
+                let value = m.instruction(op::CONVERT_F_TO_S, Type::I32, &[x]);
                 return (value, Type::I32);
             }
             ExprKind::ToFloat(x) => {
-                let (x, _) = self.write_expr(x);
-                let value = (self.module).instruction(op::CONVERT_U_TO_F, Type::F32, &[x]);
+                let (x, ty) = self.write_expr(x);
+                let op = match ty {
+                    Type::I32 => op::CONVERT_S_TO_F,
+                    _ => op::CONVERT_U_TO_F,
+                };
+                let value = self.module.instruction(op, Type::F32, &[x]);
                 return (value, Type::F32);
             }
             ExprKind::Integer(value) => return (self.module.u32(value), Type::U32),
@@ -500,6 +521,16 @@ impl Writer<'_> {
                 let result = (self.module).instruction(op::LOGICAL_AND, Type::Bool, &operands);
                 return (result, Type::Bool);
             }
+            ExprKind::Or(x, y) => {
+                let operands = [x, y].map(|id| self.write_expr(id).0);
+                let result = (self.module).instruction(op::LOGICAL_OR, Type::Bool, &operands);
+                return (result, Type::Bool);
+            }
+            ExprKind::Not(x) => {
+                let (x, _) = self.write_expr(x);
+                let result = (self.module).instruction(op::LOGICAL_NOT, Type::Bool, &[x]);
+                return (result, Type::Bool);
+            }
             ExprKind::Select {
                 condition,
                 if_true,
@@ -523,8 +554,10 @@ impl Writer<'_> {
                     (CompareOp::Equal, Type::F32) => op::F_ORD_EQUAL,
                     (CompareOp::Equal, _) => op::I_EQUAL,
                     (CompareOp::Greater, Type::F32) => op::F_ORD_GREATER_THAN,
+                    (CompareOp::Greater, Type::I32) => op::S_GREATER_THAN,
                     (CompareOp::Greater, _) => op::U_GREATER_THAN,
                     (CompareOp::Less, Type::F32) => op::F_ORD_LESS_THAN,
+                    (CompareOp::Less, Type::I32) => op::S_LESS_THAN,
                     (CompareOp::Less, _) => op::U_LESS_THAN,
                 };
                 let result = self.module.instruction(op, Type::Bool, &[x, y]);

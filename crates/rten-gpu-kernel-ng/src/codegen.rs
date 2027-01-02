@@ -15,7 +15,7 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 39] = [
+pub(crate) const RESERVED_NAMES: [&str; 41] = [
     "GROUP_SIZE",
     "abs",
     "blockDim",
@@ -29,7 +29,9 @@ pub(crate) const RESERVED_NAMES: [&str; 39] = [
     "floorf",
     "fma",
     "fmaf",
+    "fmax",
     "fmaxf",
+    "fmin",
     "fminf",
     "grid_index",
     "grid_size",
@@ -312,6 +314,25 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         }
         ExprKind::MulAdd(x, y, z) => write_call(kernel, language, ["fma", "fmaf"], &[*x, *y, *z]),
         ExprKind::And(x, y) => write_binary(kernel, language, id, *x, "&&", *y),
+        ExprKind::Or(x, y) => write_binary(kernel, language, id, *x, "||", *y),
+        ExprKind::Not(x) => {
+            let operand = write_expr(kernel, language, *x);
+            if precedence(&kernel.exprs[x.0]) < PRIMARY {
+                format!("!({operand})")
+            } else {
+                format!("!{operand}")
+            }
+        }
+        ExprKind::RoundToSigned(x) => {
+            let x = write_expr(kernel, language, *x);
+            let [min, max] = match language {
+                Language::Metal => ["fmin", "fmax"],
+                Language::Cuda => ["fminf", "fmaxf"],
+            };
+            // The result of converting a value which is out of range is undefined in C++. The upper
+            // limit is the largest float which fits.
+            format!("int({min}({max}({x}, -2147483648.0f), 2147483520.0f))")
+        }
         ExprKind::ClampIndex { value, size } => {
             let [value, size] = [value, size].map(|id| write_expr(kernel, language, *id));
             format!("min(uint({value}), {size} - 1u)")
@@ -379,19 +400,20 @@ fn write_binary(
 }
 
 /// Precedence of expressions which never need parentheses as an operand.
-const PRIMARY: u32 = 5;
+const PRIMARY: u32 = 6;
 
 /// Return the precedence of an expression. Higher values bind more tightly.
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Select { .. } => 0,
-        ExprKind::And(..) => 1,
-        ExprKind::Compare(..) | ExprKind::CompareValues(..) => 2,
-        ExprKind::Add(..) | ExprKind::Sub(..) => 3,
+        ExprKind::Or(..) => 1,
+        ExprKind::And(..) => 2,
+        ExprKind::Compare(..) | ExprKind::CompareValues(..) => 3,
+        ExprKind::Add(..) | ExprKind::Sub(..) => 4,
         ExprKind::Mul(..)
         | ExprKind::Div(..)
         | ExprKind::DivInteger(..)
-        | ExprKind::RemInteger(..) => 4,
+        | ExprKind::RemInteger(..) => 5,
         ExprKind::Index(_)
         | ExprKind::Named(..)
         | ExprKind::GroupSize
@@ -399,6 +421,8 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::FloatParam(_)
         | ExprKind::ToFloat(_)
         | ExprKind::ToSigned(_)
+        | ExprKind::RoundToSigned(_)
+        | ExprKind::Not(_)
         | ExprKind::ClampIndex { .. }
         | ExprKind::SignedInteger(_)
         | ExprKind::Constant(_)
@@ -496,6 +520,33 @@ mod tests {
             .replace("pow(", "powf(")
             .replace("fma(", "fmaf(")
             .replace("tanh(", "tanhf(");
+        for (source, expected) in [
+            (kernel.to_metal(), metal.to_string()),
+            (kernel.to_cuda(), cuda),
+        ] {
+            assert!(source.ends_with(&expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_conditions() {
+        let kernel = Kernel::record("conditions", |k| {
+            let input = k.named_input("input");
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", input.load(i));
+            let y = k.let_("y", x.to_i32());
+            let is_nan = !x.equals(x);
+            let is_small = y.less_than(4).and(y.greater_than(-4).or(!is_nan));
+            output.store(i, is_small.to_i32());
+        });
+        let metal = "
+    const float x = input[i];
+    const int y = int(fmin(fmax(x, -2147483648.0f), 2147483520.0f));
+    output[i] = int(y < 4 && (y > -4 || !!(x == x)));
+}
+";
+        let cuda = metal.replace("fmin(", "fminf(").replace("fmax(", "fmaxf(");
         for (source, expected) in [
             (kernel.to_metal(), metal.to_string()),
             (kernel.to_cuda(), cuda),

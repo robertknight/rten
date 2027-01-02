@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Neg, Range, Rem, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Range, Rem, Sub};
 
 use crate::args::InputSlot;
 use crate::ir::{
@@ -760,10 +760,29 @@ impl<'k> Expr<'k, u32> {
 }
 
 impl<'k> Expr<'k, i32> {
+    /// Convert to the nearest float.
+    pub fn to_f32(self) -> Expr<'k, f32> {
+        self.builder.expr(ExprKind::ToFloat(self.id))
+    }
+
     /// Return true if this is equal to another integer.
     pub fn equals(self, other: impl Value<'k, i32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Equal, other)
+    }
+
+    /// Return true if this is greater than another integer.
+    pub fn greater_than(self, other: impl Value<'k, i32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Greater, other)
+    }
+
+    /// Return true if this is less than another integer.
+    pub fn less_than(self, other: impl Value<'k, i32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Less, other)
+    }
+
+    fn compare(self, op: CompareOp, other: impl Value<'k, i32>) -> Expr<'k, bool> {
         let other = other.into_expr(self.builder, Private);
-        (self.builder).expr(ExprKind::CompareValues(CompareOp::Equal, self.id, other.id))
+        (self.builder).expr(ExprKind::CompareValues(op, self.id, other.id))
     }
 
     /// Convert a value to an index which is less than `size`.
@@ -805,6 +824,13 @@ impl<'k> Expr<'k, f32> {
     /// Compute the square root.
     pub fn sqrt(self) -> Expr<'k, f32> {
         self.function(Function::Sqrt)
+    }
+
+    /// Round towards zero and convert to an integer.
+    ///
+    /// The result is not specified if this is NaN or doesn't fit in an `i32`.
+    pub fn to_i32(self) -> Expr<'k, i32> {
+        self.builder.expr(ExprKind::RoundToSigned(self.id))
     }
 
     /// Round up to an integer.
@@ -893,10 +919,28 @@ impl<'k> Neg for Expr<'k, f32> {
     }
 }
 
+impl<'k> Not for Expr<'k, bool> {
+    type Output = Expr<'k, bool>;
+
+    fn not(self) -> Expr<'k, bool> {
+        self.builder.expr(ExprKind::Not(self.id))
+    }
+}
+
 impl<'k> Expr<'k, bool> {
     /// Return true if this and another condition are both true.
     pub fn and(self, other: Expr<'k, bool>) -> Expr<'k, bool> {
         (self.builder).expr(ExprKind::And(self.id, other.id))
+    }
+
+    /// Return true if this or another condition is true, or both are.
+    pub fn or(self, other: Expr<'k, bool>) -> Expr<'k, bool> {
+        (self.builder).expr(ExprKind::Or(self.id, other.id))
+    }
+
+    /// Convert to an integer, which is one if this is true and zero otherwise.
+    pub fn to_i32(self) -> Expr<'k, i32> {
+        self.builder.expr(ExprKind::ToSigned(self.id))
     }
 
     /// Return `if_true` if this is true, or `if_false` otherwise.

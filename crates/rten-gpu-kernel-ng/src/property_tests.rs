@@ -812,7 +812,7 @@ impl Thread<'_> {
             ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
             ExprKind::DivInteger(x, y) => self.divide(x, y, u32::checked_div),
             ExprKind::RemInteger(x, y) => self.divide(x, y, u32::checked_rem),
-            // This has the same bits.
+            // This has the same bits. Kernels don't convert conditions.
             ExprKind::ToSigned(x) => self.eval(x),
             ExprKind::ClampIndex { value, size } => self.divide(value, size, |value, size| {
                 Some(value.min(size.checked_sub(1)?))

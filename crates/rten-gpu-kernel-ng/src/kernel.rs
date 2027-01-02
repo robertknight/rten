@@ -644,6 +644,9 @@ impl Kernel {
             | ExprKind::BinaryFunction(..)
             | ExprKind::MulAdd(..)
             | ExprKind::And(..)
+            | ExprKind::Or(..)
+            | ExprKind::Not(_)
+            | ExprKind::RoundToSigned(_)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -886,6 +889,9 @@ impl Kernel {
             | ExprKind::BinaryFunction(..)
             | ExprKind::MulAdd(..)
             | ExprKind::And(..)
+            | ExprKind::Or(..)
+            | ExprKind::Not(_)
+            | ExprKind::RoundToSigned(_)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -911,6 +917,9 @@ impl Kernel {
             | ExprKind::BinaryFunction(..)
             | ExprKind::MulAdd(..)
             | ExprKind::And(..)
+            | ExprKind::Or(..)
+            | ExprKind::Not(_)
+            | ExprKind::RoundToSigned(_)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -954,6 +963,9 @@ impl Kernel {
             | ExprKind::BinaryFunction(..)
             | ExprKind::MulAdd(..)
             | ExprKind::And(..)
+            | ExprKind::Or(..)
+            | ExprKind::Not(_)
+            | ExprKind::RoundToSigned(_)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
             | ExprKind::SignedInteger(_)
@@ -1201,7 +1213,8 @@ impl Kernel {
             | ExprKind::Compare(_, x, y)
             | ExprKind::CompareValues(_, x, y)
             | ExprKind::BinaryFunction(_, x, y)
-            | ExprKind::And(x, y) => {
+            | ExprKind::And(x, y)
+            | ExprKind::Or(x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
@@ -1209,9 +1222,11 @@ impl Kernel {
                 self.check_expr_scope(value);
                 self.check_expr_scope(size);
             }
-            ExprKind::Function(_, x) | ExprKind::ToFloat(x) | ExprKind::ToSigned(x) => {
-                self.check_expr_scope(x)
-            }
+            ExprKind::Function(_, x)
+            | ExprKind::ToFloat(x)
+            | ExprKind::ToSigned(x)
+            | ExprKind::RoundToSigned(x)
+            | ExprKind::Not(x) => self.check_expr_scope(x),
             ExprKind::MulAdd(x, y, z)
             | ExprKind::Select {
                 condition: x,

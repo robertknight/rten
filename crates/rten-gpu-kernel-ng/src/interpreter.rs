@@ -569,8 +569,9 @@ impl Thread<'_> {
                         glsl::EXP => arg(0).exp().into(),
                         glsl::LOG => arg(0).ln().into(),
                         glsl::SQRT => arg(0).sqrt().into(),
-                        glsl::F_MIN => arg(0).min(arg(1)).into(),
-                        glsl::F_MAX => arg(0).max(arg(1)).into(),
+                        // `f32::min` and `f32::max` return the other value if one is NaN.
+                        glsl::F_MIN | glsl::N_MIN => arg(0).min(arg(1)).into(),
+                        glsl::F_MAX | glsl::N_MAX => arg(0).max(arg(1)).into(),
                         function => panic!("unsupported function {function}"),
                     };
                     (*result, value)
@@ -581,6 +582,16 @@ impl Thread<'_> {
                 }
                 (op::F_NEGATE, [_, result, value]) => {
                     (*result, (-self.value(*value).float()).into())
+                }
+                (op::LOGICAL_NOT, [_, result, value]) => {
+                    (*result, Value::from(self.value(*value).scalar() == 0))
+                }
+                (op::CONVERT_F_TO_S, [_, result, value]) => {
+                    (*result, (self.value(*value).float() as i32).into())
+                }
+                (op::CONVERT_S_TO_F, [_, result, value]) => {
+                    let value = self.value(*value).scalar().cast_signed();
+                    (*result, (value as f32).into())
                 }
                 (op::CONVERT_U_TO_F, [_, result, value]) => {
                     (*result, (self.value(*value).scalar() as f32).into())
@@ -760,6 +771,7 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
         op::U_MOD => divide(u32::checked_rem)?,
         // Conditions are zero or one.
         op::LOGICAL_AND => integer(|x, y| x & y),
+        op::LOGICAL_OR => integer(|x, y| x | y),
         op::F_ADD => float(|x, y| x + y),
         op::F_SUB => float(|x, y| x - y),
         op::F_MUL => float(|x, y| x * y),
@@ -768,6 +780,8 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
         op::U_GREATER_THAN => compare_integers(u32::gt),
         op::U_GREATER_THAN_EQUAL => compare_integers(u32::ge),
         op::U_LESS_THAN => compare_integers(u32::lt),
+        op::S_GREATER_THAN => compare_integers(|x, y| x.cast_signed() > y.cast_signed()),
+        op::S_LESS_THAN => compare_integers(|x, y| x.cast_signed() < y.cast_signed()),
         op::F_ORD_EQUAL => compare_floats(f32::eq),
         op::F_ORD_GREATER_THAN => compare_floats(f32::gt),
         op::F_ORD_LESS_THAN => compare_floats(f32::lt),
@@ -978,6 +992,36 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         assert_eq!(buffers[1], [f32::EPSILON * f32::EPSILON]);
+    }
+
+    #[test]
+    fn test_conditions() {
+        type Function = for<'k> fn(Expr<'k, i32>, Expr<'k, i32>) -> Expr<'k, bool>;
+        let x = [-1, 1, 2, i32::MIN];
+        let y = [1, -1, 2, i32::MAX];
+        let cases: [(Function, [i32; 4]); 6] = [
+            (|x, y| x.less_than(y), [1, 0, 0, 1]),
+            (|x, y| x.greater_than(y), [0, 1, 0, 0]),
+            (|x, y| !x.equals(y), [1, 1, 0, 1]),
+            (|x, y| x.less_than(y).or(x.equals(y)), [1, 0, 1, 1]),
+            (|x, y| x.less_than(0).and(y.less_than(2)), [1, 0, 0, 0]),
+            // Conversions keep the sign.
+            (|x, y| x.to_f32().less_than(y.to_f32()), [1, 0, 0, 1]),
+        ];
+        for (i, (function, expected)) in cases.into_iter().enumerate() {
+            let kernel = Kernel::record("conditions", |k| {
+                let [x, y] = ["x", "y"].map(|name| k.named_typed_input::<i32>(name));
+                let output = k.output();
+                let [i] = k.thread_position(["i"]);
+                let x = k.let_("x_value", x.load(i));
+                let y = k.let_("y_value", y.load(i));
+                output.store(i, function(x, y).to_i32());
+            });
+            let mut buffers = [x, y, [0; 4]].map(|data| data.map(i32::cast_unsigned).to_vec());
+            let result = kernel.run_with_bits(Grid::Threads(&[4]), &[], &mut buffers);
+            assert_eq!(result, Ok(()));
+            assert_eq!(buffers[2], expected.map(i32::cast_unsigned), "case {i}");
+        }
     }
 
     #[test]
