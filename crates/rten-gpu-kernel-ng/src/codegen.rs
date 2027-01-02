@@ -4,7 +4,7 @@
 //! for the code around them, such as the kernel's arguments.
 
 use crate::ir::{
-    Array, BinaryFunction, CompareOp, ElementType, ExprId, ExprKind, Function, ParamField,
+    Array, BinaryFunction, Buffer, CompareOp, ElementType, ExprId, ExprKind, Function, ParamField,
     ParamType, ReduceOp, Source, Stmt,
 };
 use crate::kernel::Kernel;
@@ -15,9 +15,12 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 41] = [
+pub(crate) const RESERVED_NAMES: [&str; 45] = [
     "GROUP_SIZE",
     "abs",
+    "as_type",
+    "atomic_int",
+    "atomic_store_explicit",
     "blockDim",
     "blockIdx",
     "ceil",
@@ -40,6 +43,7 @@ pub(crate) const RESERVED_NAMES: [&str; 41] = [
     "log",
     "logf",
     "max",
+    "memory_order_relaxed",
     "min",
     "params",
     "pow",
@@ -185,8 +189,24 @@ fn write_block(
                 index,
                 value,
             } => {
-                let buffer = &kernel.buffers[buffer.0].name;
-                format!("{buffer}[{}] = {};", expr(index), expr(value))
+                let Buffer {
+                    name,
+                    ty,
+                    is_atomic,
+                    ..
+                } = &kernel.buffers[buffer.0];
+                let element = format!("{name}[{}]", expr(index));
+                let value = expr(value);
+                // For CUDA, atomic outputs are declared as volatile instead.
+                if *is_atomic && language == Language::Metal {
+                    let value = match ty {
+                        ElementType::F32 => format!("as_type<int>({value})"),
+                        ElementType::I32 => value,
+                    };
+                    format!("atomic_store_explicit(&{element}, {value}, memory_order_relaxed);")
+                } else {
+                    format!("{element} = {value};")
+                }
             }
             Stmt::Array(array) => {
                 let Array { var, len } = &kernel.arrays[array.0];
@@ -447,7 +467,7 @@ fn precedence(expr: &ExprKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::Kernel;
+    use crate::{Builder, Element, Kernel};
 
     #[test]
     fn test_math() {
@@ -582,6 +602,40 @@ mod tests {
 ";
         for source in [kernel.to_metal(), kernel.to_cuda()] {
             assert!(source.ends_with(body), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_atomic_output() {
+        fn record<T: Element>(k: Builder) {
+            let indices = k.named_typed_input::<i32>("indices");
+            let input = k.named_typed_input::<T>("input");
+            let output = k.atomic_output();
+            let [i] = k.thread_position(["i"]);
+            let index = k.let_("index", indices.load(i));
+            let x = k.let_("x", input.load(i));
+            output.store(index.clamp_index(8), x);
+        }
+        let floats = Kernel::record("scatter", record::<f32>);
+        let ints = Kernel::record("scatter", record::<i32>);
+
+        let source = floats.to_metal();
+        assert!(source.contains("    device atomic_int* output [[buffer(2)]]"));
+        let store = "
+    atomic_store_explicit(&output[min(uint(index), 8u - 1u)], as_type<int>(x), memory_order_relaxed);
+}
+";
+        assert!(source.ends_with(store), "{source}");
+        let source = ints.to_metal();
+        assert!(source.contains("    device atomic_int* output [[buffer(2)]]"));
+        let store = store.replace("as_type<int>(x)", "x");
+        assert!(source.ends_with(&store), "{source}");
+
+        let store = "\n    output[min(uint(index), 8u - 1u)] = x;\n}\n";
+        for (kernel, ty) in [(floats, "float"), (ints, "int")] {
+            let source = kernel.to_cuda();
+            assert!(source.contains(&format!("    volatile {ty}* output")));
+            assert!(source.ends_with(store), "{source}");
         }
     }
 

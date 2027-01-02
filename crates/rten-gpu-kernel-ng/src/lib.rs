@@ -173,6 +173,9 @@
 //! expressions. Since the values of parameters are known at launch, this can calculate the range of
 //! each index, for all threads and iterations of loops. If an index is only valid in some of them,
 //! the kernel has to use a condition like `row < rows`. See [`Expr::less_than`].
+//!
+//! If threads may have to store to the same element, because the indices come from a buffer, a kernel
+//! can use [`Builder::atomic_output`].
 
 mod algorithms;
 pub mod args;
@@ -190,8 +193,8 @@ mod property_tests;
 pub use algorithms::{group_max, group_min, group_product, group_sum};
 pub use args::{Fields, Slots};
 pub use builder::{
-    ArrayRef, Builder, Element, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef,
-    Subgroup, SubgroupNames, Value, Var,
+    ArrayRef, AtomicOutput, Builder, Element, Expr, Input, LetValue, Load, Operand, Output,
+    SharedArrayRef, Subgroup, SubgroupNames, Value, Var,
 };
 pub use ir::ElementType;
 pub use kernel::{Grid, Kernel};

@@ -14,7 +14,8 @@ use fastrand::Rng;
 
 use crate::ir::{CompareOp, ExprId, ExprKind, GridKind, Source, Stmt, VarId};
 use crate::{
-    ArrayRef, Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup, SubgroupNames,
+    ArrayRef, AtomicOutput, Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup,
+    SubgroupNames,
 };
 
 /// Rules which are checked when recording a kernel.
@@ -65,6 +66,9 @@ struct Generator<'k, 'r> {
     /// Outputs which have not been stored.
     outputs: Vec<Output<'k>>,
 
+    /// An output which several threads can store to, if it has not been stored.
+    atomic_output: Option<AtomicOutput<'k>>,
+
     /// Shared arrays, and how they have been used since the last barrier.
     arrays: Vec<(SharedArrayRef<'k>, ArrayUsage)>,
 
@@ -94,6 +98,7 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
     let outputs = ["output0", "output1"]
         .map(|name| k.named_output(name))
         .to_vec();
+    let atomic_output = Some(k.add_atomic_output("atomic_output"));
     let value = k.var("value", 1.0);
     let value = k.let_("one", value.get());
     let uniforms = (0..rng.usize(1..=3))
@@ -112,6 +117,7 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
         group_size: None,
         input,
         outputs,
+        atomic_output,
         arrays: Vec::new(),
         value,
         n_names: 0,
@@ -200,7 +206,7 @@ impl<'k> Generator<'k, '_> {
         let k = self.k;
         let can_wait = self.uses_groups
             && (self.varying_depth == 0 || self.ignores(Rule::GroupReachesBarriers));
-        match self.rng.u8(0..15) {
+        match self.rng.u8(0..16) {
             0 => {
                 let index = self.expr(2);
                 let name = self.name();
@@ -214,6 +220,13 @@ impl<'k> Generator<'k, '_> {
                     self.outputs.pop();
                 }
                 let index = self.store_index();
+                output.store(index, self.value);
+            }
+            15 => {
+                let Some(output) = self.atomic_output.take() else {
+                    return;
+                };
+                let index = self.expr(2);
                 output.store(index, self.value);
             }
             4 => self.use_array(ArrayUsage::Loaded),
@@ -681,7 +694,7 @@ impl<'k> Generator<'k, '_> {
 }
 
 /// Random arguments for a launch, except for the lengths of buffers.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Launch {
     /// Number of threads or groups in each dimension.
     count: Vec<u32>,
@@ -1036,7 +1049,10 @@ impl Log {
             if *index as usize >= len {
                 problems.push(format!("index {index} is out of bounds for {memory:?}"));
             }
-            if accesses.has_store && accesses.has_other_threads {
+            // Kernels don't load from outputs, so all accesses of an atomic one are atomic.
+            let is_atomic =
+                matches!(memory, Memory::Buffer(buffer) if kernel.buffers[*buffer].is_atomic);
+            if accesses.has_store && accesses.has_other_threads && !is_atomic {
                 problems.push(format!("threads race for index {index} of {memory:?}"));
             }
         }
@@ -1107,8 +1123,17 @@ fn test_accepted_launches_are_safe() {
                  {launch:?}\nbuffer lengths: {buffer_lens:?}\n\n{}",
                 kernel.to_metal()
             );
+            // The SPIR-V interpreter uses the smallest subgroups, which can make loops longer.
+            let has_short_loops = || {
+                let launch = Launch {
+                    subgroup_size: launch.min_subgroup_size,
+                    ..launch.clone()
+                };
+                run_kernel(&kernel, &launch).is_ok()
+            };
             // Some launches need buffers with billions of elements.
-            if result.is_ok() && buffer_lens.iter().all(|len| *len <= 10_000) {
+            let has_small_buffers = buffer_lens.iter().all(|len| *len <= 10_000);
+            if result.is_ok() && has_small_buffers && has_short_loops() {
                 // Check this again using the SPIR-V code. Loading elements of shared arrays before
                 // they are stored is allowed, but their values are unspecified.
                 let mut buffers: Vec<_> = buffer_lens.iter().map(|len| vec![0.0; *len]).collect();

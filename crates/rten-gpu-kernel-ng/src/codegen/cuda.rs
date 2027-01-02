@@ -1,7 +1,7 @@
 //! Translates kernels to CUDA.
 
 use super::{Language, element_type, params_struct, write_block};
-use crate::ir::{ElementType, GridKind, ReduceOp};
+use crate::ir::{Buffer, ElementType, GridKind, ReduceOp};
 use crate::kernel::Kernel;
 
 /// Return the definition of a function which combines a value from each thread in a warp.
@@ -45,7 +45,16 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
 
     let mut args = Vec::new();
     for buffer in &kernel.buffers {
-        let qualifier = if buffer.is_output { "" } else { "const " };
+        let qualifier = match buffer {
+            // Volatile stores are relaxed atomic operations in PTX.
+            Buffer {
+                is_atomic: true, ..
+            } => "volatile ",
+            Buffer {
+                is_output: true, ..
+            } => "",
+            _ => "const ",
+        };
         let ty = element_type(buffer.ty);
         args.push(format!("{qualifier}{ty}* {}", buffer.name));
     }

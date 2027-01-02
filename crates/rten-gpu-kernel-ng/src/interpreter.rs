@@ -323,21 +323,37 @@ impl<'a> Shader<'a> {
     }
 }
 
+/// A way to use an element.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Access {
+    Load,
+    Store,
+    AtomicStore,
+}
+
 /// Records which threads used an element, to find race conditions.
 #[derive(Copy, Clone, Debug, Default)]
 struct Accesses {
     /// The first thread which used the element, or `None` if it hasn't been used.
     first_thread: Option<u32>,
     has_other_threads: bool,
+    has_load: bool,
     has_store: bool,
+    has_atomic_store: bool,
 }
 
 impl Accesses {
     /// Record an access. Returns an error if it conflicts with another thread.
-    fn add(&mut self, thread: u32, is_store: bool) -> Result<(), &'static str> {
+    fn add(&mut self, thread: u32, access: Access) -> Result<(), &'static str> {
         self.has_other_threads |= *self.first_thread.get_or_insert(thread) != thread;
-        self.has_store |= is_store;
-        if self.has_store && self.has_other_threads {
+        match access {
+            Access::Load => self.has_load = true,
+            Access::Store => self.has_store = true,
+            Access::AtomicStore => self.has_atomic_store = true,
+        }
+        // Atomic stores don't conflict with each other.
+        let needs_one_thread = self.has_store || (self.has_load && self.has_atomic_store);
+        if needs_one_thread && self.has_other_threads {
             return Err("threads race for");
         }
         Ok(())
@@ -522,7 +538,12 @@ impl Thread<'_> {
                     }));
                 }
                 (op::STORE, [pointer, value]) => {
-                    self.store(memory, *pointer, self.value(*value))
+                    self.store(memory, *pointer, self.value(*value), Access::Store)
+                        .map_err(|err| self.access_error(memory.dispatch, err, *pointer))?;
+                    continue;
+                }
+                (op::ATOMIC_STORE, [pointer, _scope, _semantics, value]) => {
+                    self.store(memory, *pointer, self.value(*value), Access::AtomicStore)
                         .map_err(|err| self.access_error(memory.dispatch, err, *pointer))?;
                     continue;
                 }
@@ -628,12 +649,12 @@ impl Thread<'_> {
                 let element = buffer_element(buffer).ok_or(OUT_OF_BOUNDS)?;
                 let value = *memory.buffers[buffer].get(element).ok_or(OUT_OF_BOUNDS)?;
                 let thread = self.global_index(memory.dispatch);
-                memory.buffer_accesses[buffer][element].add(thread, false)?;
+                memory.buffer_accesses[buffer][element].add(thread, Access::Load)?;
                 value
             }
             Variable::Shared(array) => {
                 let element = memory.shared[array].get_mut(element).ok_or(OUT_OF_BOUNDS)?;
-                element.accesses.add(self.index, false)?;
+                element.accesses.add(self.index, Access::Load)?;
                 element.value.ok_or(NOT_STORED)?
             }
             Variable::Private(array) => {
@@ -649,6 +670,7 @@ impl Thread<'_> {
         memory: &mut Memory,
         pointer: Id,
         value: Value,
+        access: Access,
     ) -> Result<(), &'static str> {
         const OUT_OF_BOUNDS: &str = "store is out of bounds for";
 
@@ -674,11 +696,11 @@ impl Thread<'_> {
                 let dest = memory.buffers[buffer].get_mut(element);
                 *dest.ok_or(OUT_OF_BOUNDS)? = value;
                 let thread = self.global_index(memory.dispatch);
-                memory.buffer_accesses[buffer][element].add(thread, true)?;
+                memory.buffer_accesses[buffer][element].add(thread, access)?;
             }
             Variable::Shared(array) => {
                 let element = memory.shared[array].get_mut(element).ok_or(OUT_OF_BOUNDS)?;
-                element.accesses.add(self.index, true)?;
+                element.accesses.add(self.index, access)?;
                 element.value = Some(value);
             }
             Variable::Private(array) => {
@@ -1169,17 +1191,48 @@ mod tests {
 
     #[test]
     fn test_races() {
-        // The thread and whether it stores, for several accesses. Only the last one is an error.
+        use super::Access::{AtomicStore, Load, Store};
+
+        // The thread and what it does, for several accesses. Only the last one is an error.
         let races = [
-            [(0, true), (0, false), (1, false)],
-            [(0, false), (1, false), (0, true)],
-            [(0, false), (0, true), (1, true)],
+            [(0, Store), (0, Load), (1, Load)],
+            [(0, Load), (1, Load), (0, Store)],
+            [(0, Load), (0, Store), (1, Store)],
+            [(0, AtomicStore), (1, AtomicStore), (1, Load)],
+            [(0, AtomicStore), (1, AtomicStore), (0, Store)],
+            [(0, Load), (1, Load), (1, AtomicStore)],
         ];
         for race in races {
             let mut accesses = Accesses::default();
-            let results = race.map(|(thread, is_store)| accesses.add(thread, is_store).is_ok());
+            let results = race.map(|(thread, access)| accesses.add(thread, access).is_ok());
             assert_eq!(results, [true, true, false], "{race:?}");
         }
+    }
+
+    #[test]
+    fn test_atomic_output() {
+        let kernel = Kernel::record("scatter", |k| {
+            let indices = k.named_typed_input::<i32>("indices");
+            let output = k.atomic_output();
+            let [i] = k.thread_position(["i"]);
+            let size = k.param("size");
+            let index = k.let_("index", indices.load(i));
+            output.store(index.clamp_index(size), i.to_f32() + 1.5);
+        });
+        let indices = [2i32, 0, 2, -1].map(i32::cast_unsigned).to_vec();
+        let run = |size, len| {
+            let mut buffers = [indices.clone(), vec![0; len]];
+            kernel.run_with_bits(Grid::Threads(&[4]), &[size], &mut buffers)?;
+            let [_, output] = buffers;
+            Ok::<_, String>(output.into_iter().map(f32::from_bits).collect::<Vec<_>>())
+        };
+        let output = run(4, 4).unwrap();
+        // Two threads store to the third element.
+        assert!([1.5, 3.5].contains(&output[2]), "{output:?}");
+        assert_eq!([output[0], output[1], output[3]], [2.5, 0., 4.5]);
+
+        // Indices are still checked.
+        assert!(run(5, 4).unwrap_err().contains("out of bounds"));
     }
 
     /// Test that [`Kernel::run`] checks launches.

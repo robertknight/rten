@@ -33,6 +33,10 @@ pub(crate) struct Buffer {
     pub ty: ElementType,
     pub is_output: bool,
 
+    /// Whether stores to this output are atomic, so that several threads can store to the same
+    /// element.
+    pub is_atomic: bool,
+
     /// Whether there is a statement which stores to this buffer.
     pub is_stored: bool,
 }

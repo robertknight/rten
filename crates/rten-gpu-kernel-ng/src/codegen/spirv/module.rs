@@ -74,6 +74,7 @@ pub mod op {
     pub const F_ORD_LESS_THAN: u32 = 184;
     pub const F_ORD_GREATER_THAN: u32 = 186;
     pub const CONTROL_BARRIER: u32 = 224;
+    pub const ATOMIC_STORE: u32 = 228;
     pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
     pub const LABEL: u32 = 248;

@@ -13,7 +13,13 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     let mut args = Vec::new();
     for (i, buffer) in kernel.buffers.iter().enumerate() {
         let qualifier = if buffer.is_output { "" } else { "const " };
-        let (name, ty) = (&buffer.name, element_type(buffer.ty));
+        let name = &buffer.name;
+        // Atomic floats are not supported by all devices.
+        let ty = if buffer.is_atomic {
+            "atomic_int"
+        } else {
+            element_type(buffer.ty)
+        };
         args.push(format!("{qualifier}device {ty}* {name} [[buffer({i})]]"));
     }
     if !kernel.params.is_empty() {

@@ -13,25 +13,36 @@ pub(crate) mod module;
 use module::{BuiltIn, Id, Module, StorageClass, Type, decoration, glsl, op};
 
 use crate::ir::{
-    Array, ArrayId, BinaryFunction, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function,
-    GridKind, ReduceOp, SharedId, Source, Stmt, VarId,
+    Array, ArrayId, BinaryFunction, Buffer, BufferId, CompareOp, ElementType, ExprId, ExprKind,
+    Function, GridKind, ReduceOp, SharedId, Source, Stmt, VarId,
 };
 use crate::kernel::Kernel;
 
 const SELECTION_CONTROL_NONE: u32 = 0;
 const LOOP_CONTROL_NONE: u32 = 0;
 const GROUP_OPERATION_REDUCE: u32 = 0;
+const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
 const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x8;
 const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x100;
+
+/// Return the type that a buffer's elements are declared with.
+fn buffer_type(buffer: &Buffer) -> Type {
+    if buffer.is_atomic {
+        // Atomic operations on floats are an optional feature of devices.
+        Type::I32
+    } else {
+        buffer.ty.into()
+    }
+}
 
 /// Implements [`Kernel::to_spirv`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
     let mut module = Module::new();
     let buffers = (kernel.buffers.iter().enumerate())
         .map(|(binding, buffer)| {
-            let id = module.buffer(binding as u32, buffer.ty.into(), buffer.is_output);
+            let id = module.buffer(binding as u32, buffer_type(buffer), buffer.is_output);
             module.name(id, &buffer.name);
             id
         })
@@ -207,7 +218,7 @@ impl Writer<'_> {
         // Select the array inside the struct.
         let field = self.module.u32(0);
         let class = StorageClass::StorageBuffer;
-        let ty = self.kernel.buffers[buffer.0].ty.into();
+        let ty = buffer_type(&self.kernel.buffers[buffer.0]);
         (self.module).access(self.buffers[buffer.0], class, ty, &[field, index])
     }
 
@@ -263,8 +274,19 @@ impl Writer<'_> {
                 value,
             } => {
                 let pointer = self.buffer_element(*buffer, *index);
-                let (value, _) = self.write_expr(*value);
-                self.module.store(pointer, value);
+                let (value, ty) = self.write_expr(*value);
+                let m = &mut self.module;
+                if self.kernel.buffers[buffer.0].is_atomic {
+                    let value = match ty {
+                        Type::F32 => m.instruction(op::BITCAST, Type::I32, &[value]),
+                        _ => value,
+                    };
+                    // This doesn't order accesses to other elements.
+                    let [scope, semantics] = [SCOPE_DEVICE, 0].map(|value| m.u32(value));
+                    m.emit(op::ATOMIC_STORE, &[pointer, scope, semantics, value]);
+                } else {
+                    m.store(pointer, value);
+                }
             }
             Stmt::Array(array) => {
                 let Array { var, len } = &self.kernel.arrays[array.0];

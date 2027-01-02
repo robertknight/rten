@@ -73,6 +73,20 @@ impl<'k> Builder<'k> {
         self.add_output("output")
     }
 
+    /// Declare the buffer that the kernel writes, like [`output`](Self::output), for kernels where
+    /// several threads can store to the same element.
+    ///
+    /// Use [`output`](Self::output) if each thread stores to a different element.
+    pub fn atomic_output<T: Element>(self) -> AtomicOutput<'k, T> {
+        self.add_atomic_output("output")
+    }
+
+    pub(crate) fn add_atomic_output<T: Element>(self, name: &str) -> AtomicOutput<'k, T> {
+        let output = self.add_output(name);
+        self.kernel.borrow_mut().buffers[output.id.0].is_atomic = true;
+        AtomicOutput { output }
+    }
+
     /// Declare a buffer that the kernel writes, for tests which have several.
     #[cfg(test)]
     pub(crate) fn named_output<T: Element>(self, name: &str) -> Output<'k, T> {
@@ -492,6 +506,7 @@ impl<'k> Builder<'k> {
             name,
             ty,
             is_output,
+            is_atomic: false,
             is_stored: false,
         });
         BufferId(kernel.buffers.len() - 1)
@@ -1232,6 +1247,18 @@ impl<'k, T: Element> Output<'k, T> {
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
     pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
+        {
+            let kernel = self.builder.kernel.borrow();
+            assert!(
+                kernel.is_linear(index.id),
+                "index for storing to \"{}\" is not linear",
+                kernel.buffers[self.id.0].name
+            );
+        }
+        self.add_store(index, value);
+    }
+
+    fn add_store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);
@@ -1239,10 +1266,6 @@ impl<'k, T: Element> Output<'k, T> {
         let Buffer {
             name, is_stored, ..
         } = &kernel.buffers[self.id.0];
-        assert!(
-            kernel.is_linear(index.id),
-            "index for storing to \"{name}\" is not linear"
-        );
         assert!(!is_stored, "output \"{name}\" is already stored");
         kernel.buffers[self.id.0].is_stored = true;
         kernel.body.push(Stmt::Store {
@@ -1250,5 +1273,23 @@ impl<'k, T: Element> Output<'k, T> {
             index: index.id,
             value: value.id,
         });
+    }
+}
+
+/// A buffer that the kernel writes using atomic stores.
+#[derive(Copy, Clone)]
+pub struct AtomicOutput<'k, T = f32> {
+    output: Output<'k, T>,
+}
+
+impl<'k, T: Element> AtomicOutput<'k, T> {
+    /// Store an element.
+    ///
+    /// Several threads can store to the same element, in which case the result is an unspecified one
+    /// of their values. Unlike [`Output::store`], the index can have any form.
+    ///
+    /// Panics if the kernel already stores to this output.
+    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
+        self.output.add_store(index, value);
     }
 }

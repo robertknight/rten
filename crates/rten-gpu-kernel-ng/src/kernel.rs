@@ -300,7 +300,8 @@ impl Kernel {
     ///   skips some of them.
     ///
     /// The caller must check that outputs don't overlap other buffers. An output can be the same
-    /// buffer as an input if all loads from the input use the same index as the store.
+    /// buffer as an input if all loads from the input use the same index as the store. This doesn't
+    /// apply to atomic outputs, which can't overlap any input.
     pub fn check_launch(
         &self,
         grid: Grid,
@@ -426,8 +427,12 @@ impl Kernel {
                     self.check_index(array, *index, launch)?;
                 }
                 Stmt::Store { buffer, index, .. } => {
-                    let buffer = self.buffer_info(*buffer, launch);
-                    self.check_store(buffer, *index, Scope::Launch, launch)?;
+                    let info = self.buffer_info(*buffer, launch);
+                    if self.buffers[buffer.0].is_atomic {
+                        self.check_index(info, *index, launch)?;
+                    } else {
+                        self.check_store(info, *index, Scope::Launch, launch)?;
+                    }
                 }
                 Stmt::StoreShared { array, index, .. } => {
                     self.check_store(self.shared_info(*array), *index, Scope::Group, launch)?;
