@@ -8,7 +8,7 @@
 
 use std::process::ExitCode;
 
-use rten_gpu_kernel_ng::{Builder, Kernel};
+use rten_gpu_kernel_ng::{Builder, Kernel, SubgroupNames, group_sum};
 
 /// Square each element of a buffer.
 fn square(k: Builder) {
@@ -88,6 +88,33 @@ fn square_rows(k: Builder) {
     });
 }
 
+/// Divide each row of a matrix by its sum, using a group of threads for each row.
+fn normalize(k: Builder) {
+    let input = k.input("input");
+    let output = k.output("output");
+    let cols = k.param("cols");
+    let [row] = k.group_position(["row"]);
+    let local = k.local_position("local");
+    let subgroup = k.subgroup(SubgroupNames {
+        index: "subgroup",
+        lane: "lane",
+        count: "n_subgroups",
+    });
+
+    let sum = k.var("sum", 0.0);
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        sum.add_assign(x);
+    });
+    let thread_sum = k.let_("thread_sum", sum.get());
+    let total = group_sum(k, "total", thread_sum, subgroup);
+
+    k.for_step("col", local, cols, k.group_size(), |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        output.store(row * cols + col, x / total);
+    });
+}
+
 /// Multiply two matrices, using one thread for each element of the output.
 ///
 /// This is much slower than kernels which divide the matrices into tiles.
@@ -112,13 +139,14 @@ fn matmul(k: Builder) {
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 7] = [
+const KERNELS: [Example; 8] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
     ("transpose", transpose),
     ("sum_rows", sum_rows),
     ("square_rows", square_rows),
+    ("normalize", normalize),
     ("matmul", matmul),
 ];
 
