@@ -169,10 +169,98 @@ fn matmul(k: Builder) {
     output.store(row * cols + col, sum);
 }
 
+/// Multiply two matrices, using a group of threads for each tile of the output.
+///
+/// Groups must have 16x16 threads.
+fn tiled_matmul(k: Builder) {
+    // Number of rows and columns in each tile of the output.
+    const TILE: u32 = 64;
+
+    // Number of columns of `a` and rows of `b` to process at a time.
+    const TILE_DEPTH: u32 = 32;
+
+    // Number of rows, columns and part of the depth for each thread.
+    const THREAD_TILE: u32 = TILE / 16;
+    const THREAD_DEPTH: u32 = TILE_DEPTH / 16;
+
+    let a = k.input("a");
+    let b = k.input("b");
+    let output = k.output("output");
+    let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| k.param(name));
+    let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
+    let [thread_col, thread_row] = k.local_position(["thread_col", "thread_row"]);
+
+    let a_tile = k.shared_array("a_tile", TILE * TILE_DEPTH);
+    let b_tile = k.shared_array("b_tile", TILE_DEPTH * TILE);
+    let sums = k.array("sums", THREAD_TILE * THREAD_TILE);
+
+    k.for_step("start", 0, depth, TILE_DEPTH, |start| {
+        // Copy part of each input to shared memory. Elements outside of the matrices are zero.
+        k.for_("i", THREAD_TILE, |i| {
+            k.for_("j", THREAD_DEPTH, |j| {
+                let y = thread_row * THREAD_TILE + i;
+                let x = thread_col * THREAD_DEPTH + j;
+                let row = tile_row * TILE + y;
+                let col = start + x;
+                let value = k.var("value", 0.0);
+                k.if_(row.less_than(rows), || {
+                    k.if_(col.less_than(depth), || {
+                        value.set(k.let_("loaded", a.load(row * depth + col)));
+                    });
+                });
+                a_tile.store(y * TILE_DEPTH + x, value);
+            });
+        });
+        k.for_("i", THREAD_DEPTH, |i| {
+            k.for_("j", THREAD_TILE, |j| {
+                let y = thread_row * THREAD_DEPTH + i;
+                let x = thread_col * THREAD_TILE + j;
+                let row = start + y;
+                let col = tile_col * TILE + x;
+                let value = k.var("value", 0.0);
+                k.if_(row.less_than(depth), || {
+                    k.if_(col.less_than(cols), || {
+                        value.set(k.let_("loaded", b.load(row * cols + col)));
+                    });
+                });
+                b_tile.store(y * TILE + x, value);
+            });
+        });
+        k.barrier();
+
+        k.for_("d", TILE_DEPTH, |d| {
+            k.for_("i", THREAD_TILE, |i| {
+                let row = thread_row * THREAD_TILE + i;
+                let x = k.let_("x", a_tile.load(row * TILE_DEPTH + d));
+                k.for_("j", THREAD_TILE, |j| {
+                    let col = thread_col * THREAD_TILE + j;
+                    let y = k.let_("y", b_tile.load(d * TILE + col));
+                    sums.add_assign(i * THREAD_TILE + j, x * y);
+                });
+            });
+        });
+        // Finish reading the tiles before the next iteration replaces them.
+        k.barrier();
+    });
+
+    k.for_("i", THREAD_TILE, |i| {
+        k.for_("j", THREAD_TILE, |j| {
+            let row = tile_row * TILE + (thread_row * THREAD_TILE + i);
+            let col = tile_col * TILE + (thread_col * THREAD_TILE + j);
+            k.if_(row.less_than(rows), || {
+                k.if_(col.less_than(cols), || {
+                    let sum = k.let_("sum", sums.load(i * THREAD_TILE + j));
+                    output.store(row * cols + col, sum);
+                });
+            });
+        });
+    });
+}
+
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 9] = [
+const KERNELS: [Example; 10] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
@@ -182,6 +270,7 @@ const KERNELS: [Example; 9] = [
     ("normalize", normalize),
     ("softmax", softmax),
     ("matmul", matmul),
+    ("tiled_matmul", tiled_matmul),
 ];
 
 fn main() -> ExitCode {
