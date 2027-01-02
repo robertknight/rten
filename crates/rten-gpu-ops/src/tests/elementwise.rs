@@ -292,6 +292,43 @@ fn test_int_outputs() {
     assert!(result.is_err());
 }
 
+/// Test selecting elements when none of the dimensions can be merged.
+#[test]
+fn test_select_many_dims() {
+    let device = device();
+    let shape = [2, 3, 2, 3, 2, 3];
+    let len: usize = shape.iter().product();
+    let (a_data, b_data) = (values(len, 1), values(len, 2));
+    let a = device.tensor(&a_data, &shape).unwrap();
+    // Reverse the order of the dimensions.
+    let b_shape = [3, 2, 3, 2, 3, 2];
+    let b = device.tensor(&b_data, &b_shape).unwrap();
+    let b = b.permute(&[5, 4, 3, 2, 1, 0]).unwrap();
+    // The condition is broadcast in every second dimension.
+    let cond_data = [1i32, 0, 0, 1, 0, 1, 1, 1];
+    let cond = device.tensor(&cond_data, &[2, 1, 2, 1, 2, 1]).unwrap();
+
+    let result = eval(device, |enc| enc.select(&cond, &a, &b)).unwrap();
+
+    let expected: Vec<f32> = (0..len)
+        .map(|i| {
+            let mut position = [0; 6];
+            let mut rest = i;
+            for dim in (0..6).rev() {
+                position[dim] = rest % shape[dim];
+                rest /= shape[dim];
+            }
+            let [u, v, w, z, y, x] = position;
+            if cond_data[u * 4 + w * 2 + y] != 0 {
+                a_data[i]
+            } else {
+                b_data[((((x * 2 + y) * 3 + z) * 2 + w) * 3 + v) * 2 + u]
+            }
+        })
+        .collect();
+    assert_eq!(result, expected);
+}
+
 /// Test selecting elements using a condition that is broadcast.
 #[test]
 fn test_select() {

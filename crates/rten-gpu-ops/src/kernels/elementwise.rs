@@ -4,8 +4,8 @@
 #![allow(clippy::excessive_precision)]
 
 use rten_gpu_kernel::{
-    Fields, Input, KernelBuilder, KernelTemplate, NoInputs, Param, Recorder, Size, Slots, Stored,
-    Uniform, Varying, inputs, params,
+    Fields, Input, KernelBuilder, KernelTemplate, Param, Recorder, Slots, Stored, Uniform, Varying,
+    inputs, params,
 };
 
 use crate::fusion::expression::{MAX_ARGS, MAX_INPUTS, Operand, Step};
@@ -32,22 +32,6 @@ inputs! {
         pub d: Option<T>,
         pub e: Option<T>,
     }
-
-    /// Inputs of [`Select`].
-    pub(crate) struct SelectInputs<T> {
-        pub cond: T,
-        pub a: T,
-        pub b: T,
-    }
-
-    /// Inputs of [`BatchNorm`].
-    pub(crate) struct BatchNormInputs<T> {
-        pub a: T,
-        pub scale: T,
-        pub bias: T,
-        pub mean: T,
-        pub variance: T,
-    }
 }
 
 params! {
@@ -67,27 +51,6 @@ params! {
         pub out_strides: [u32; MAX_DIMS],
         pub a_strides: [u32; MAX_DIMS],
         pub b_strides: [u32; MAX_DIMS],
-    }
-
-    /// Shapes and strides are described by [`ElementwiseParams`].
-    pub(crate) struct SelectParams {
-        pub shape: [u32; MAX_DIMS],
-        pub cond_strides: [u32; MAX_DIMS],
-        pub a_strides: [u32; MAX_DIMS],
-        pub b_strides: [u32; MAX_DIMS],
-        pub out_strides: [u32; MAX_DIMS],
-    }
-
-    pub(crate) struct FillParams {
-        pub value: f32,
-    }
-
-    pub(crate) struct BatchNormParams {
-        pub channels: u32,
-
-        /// Number of elements in each channel.
-        pub channel_len: u32,
-        pub epsilon: f32,
     }
 }
 
@@ -140,89 +103,6 @@ impl KernelTemplate for Elementwise {
                 results.push(result);
             }
             *results.last().unwrap()
-        })
-    }
-}
-
-/// Copy elements from `a` where `cond` is not zero, and `b` otherwise.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Select;
-
-impl KernelTemplate for Select {
-    const NAME: &'static str = "select";
-    type Inputs = SelectInputs;
-    type Params = SelectParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let grid = k.grid(p.shape);
-        let cond: Input<i32> = grid.input(inputs.cond, p.cond_strides);
-        let a = grid.input(inputs.a, p.a_strides);
-        let b = grid.input(inputs.b, p.b_strides);
-        let out = grid.output::<f32>(p.out_strides);
-        out.store(|c| {
-            let is_zero = cond.load(c).eq(0);
-            is_zero.select(b.load(c), a.load(c))
-        })
-    }
-}
-
-/// Set each element to the same value.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Fill;
-
-impl KernelTemplate for Fill {
-    const NAME: &'static str = "fill";
-    type Inputs = NoInputs;
-    type Params = FillParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        _: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let out = grid.output([1, 0, 0]);
-        let value = r.param(p.value);
-        out.store(|_| value)
-    }
-}
-
-/// Normalize each channel of an `[N, C, ...]` tensor, given its mean and variance.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct BatchNorm;
-
-impl KernelTemplate for BatchNorm {
-    const NAME: &'static str = "batch_norm";
-    type Inputs = BatchNormInputs;
-    type Params = BatchNormParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let (channels, channel_len) = (p.channels, p.channel_len);
-        let grid = k.grid([channel_len.into(), channels.into(), Size::LAUNCH]);
-        let strides = [1.into(), channel_len.into(), channel_len * channels];
-        let a = grid.input(inputs.a, strides);
-        // These have one element for each channel.
-        let [scale, bias, mean, variance] =
-            [inputs.scale, inputs.bias, inputs.mean, inputs.variance]
-                .map(|slot| grid.input(slot, [0, 1, 0]));
-        let out = grid.output(strides);
-        let epsilon = r.param(p.epsilon);
-        out.store(|c| {
-            let multiplier = scale.load(c) / (variance.load(c) + epsilon).sqrt();
-            (a.load(c) - mean.load(c)) * multiplier + bias.load(c)
         })
     }
 }

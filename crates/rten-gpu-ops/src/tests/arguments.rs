@@ -1,12 +1,11 @@
 //! Tests for arguments which are invalid or empty.
 
 use rten_gpu::{BufferPool, DataType, Encoder, GpuError, Grid, KernelCall, Tensor};
-use rten_gpu_kernel::NoInputs;
 
 use super::{device, eval};
 use crate::algorithms::conv::{Conv, conv};
 use crate::algorithms::matmul::{MatMul, MatMulOptions, matmul};
-use crate::kernels::elementwise::{Fill, FillParams};
+use crate::kernels::fill::{Fill, FillParams};
 use crate::kernels::params::{MatMulParams, WindowParams};
 use crate::{BinaryOp, OpEncoder, PoolOp, ReduceOp, UnaryOp, Window};
 
@@ -221,7 +220,7 @@ fn test_empty_outputs() {
     let grid = Grid::Elements([4, 1, 1]);
     encoder
         .dispatch(
-            &KernelCall::new(&Fill, NoInputs, &FillParams { value: 5. }),
+            &KernelCall::from_ng(&Fill, (), &FillParams { value: 5. }),
             &out,
             grid,
         )

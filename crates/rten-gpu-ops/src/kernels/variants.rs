@@ -7,8 +7,10 @@ use rten_gpu::testing::{cached_kernel, cached_ng_kernel};
 use rten_gpu_kernel::KernelTemplate;
 
 use super::all_flags;
+use super::batch_norm::BatchNorm;
 use super::convert::{Compare, Convert, Logical};
-use super::elementwise::{BatchNorm, Elementwise, Fill, Select};
+use super::elementwise::Elementwise;
+use super::fill::Fill;
 use super::gather::Gather;
 use super::images::{
     Col2Im, DEPTHWISE_MAX_TILED_KERNEL, DepthwiseConv, GridSample, Im2Col, Pool, Resize,
@@ -24,6 +26,7 @@ use super::positions::{
 };
 use super::recurrent::{GruStep, LstmStep};
 use super::reduce::{ArgMax, LpNorm, Reduce};
+use super::select::Select;
 use super::softmax::Softmax;
 use super::sort::Sort;
 use super::winograd::{WinogradInput, WinogradOutput, WinogradWeights};
@@ -62,10 +65,12 @@ pub(crate) fn kernel_variants(
         &mut kernels,
         BinaryOp::ALL.map(|op| elementwise(2, binary(op))),
     );
-    add(&mut kernels, [Select]);
-    add(&mut kernels, [Fill]);
-    kernels.push(cached_ng_kernel(&Gather));
-    add(&mut kernels, [BatchNorm]);
+    kernels.extend([
+        cached_ng_kernel(&Select),
+        cached_ng_kernel(&Fill),
+        cached_ng_kernel(&Gather),
+        cached_ng_kernel(&BatchNorm),
+    ]);
     add(&mut kernels, Convert::ALL);
     for op in CompareOp::ALL {
         add(&mut kernels, [false, true].map(|ints| Compare { op, ints }));

@@ -1,10 +1,11 @@
 //! Operations which generate tensors from their arguments, and [`triangle`](OpEncoder::triangle),
 //! which uses diagonals in the same way.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 use rten_gpu_kernel::NoInputs;
 
-use crate::kernels::elementwise::{Fill, FillParams, UnaryInputs};
+use crate::kernels::elementwise::UnaryInputs;
+use crate::kernels::fill::{Fill, FillParams};
 use crate::kernels::positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, OneHot, OneHotInputs, OneHotParams, Range,
     RangeParams, Triangle,
@@ -35,13 +36,8 @@ impl OpEncoder<'_> {
     /// Create a tensor where every element is `value`.
     pub(crate) fn fill(&mut self, shape: &[usize], value: f32) -> Result<Tensor, GpuError> {
         let out = self.alloc(shape)?;
-        self.dispatch(
-            &Fill,
-            NoInputs,
-            &out,
-            &FillParams { value },
-            Grid::Elements([out.len(), 1, 1]),
-        )?;
+        let call = KernelCall::from_ng(&Fill, (), &FillParams { value });
+        self.dispatch_call(&call, &out, Grid::Elements([out.len(), 1, 1]))?;
         Ok(out)
     }
 

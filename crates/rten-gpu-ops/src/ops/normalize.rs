@@ -4,7 +4,7 @@ use rten_gpu::{DimVec, GpuError, Grid, KernelCall, Tensor};
 
 use super::reduce::reduce_params;
 use crate::fusion::pending::{Computation, PendingOp, ScoreInputs};
-use crate::kernels::elementwise::{BatchNorm, BatchNormInputs, BatchNormParams};
+use crate::kernels::batch_norm::{BatchNorm, BatchNormInputs, BatchNormParams};
 use crate::kernels::layer_norm::{LayerNorm, LayerNormInputs, LayerNormParams};
 use crate::kernels::reduce::{LpNorm, ReduceInputs};
 use crate::kernels::softmax::{Softmax, SoftmaxInputs, SoftmaxParams};
@@ -278,7 +278,11 @@ impl OpEncoder<'_> {
             mean: &mean,
             variance: &variance,
         };
-        self.dispatch(&BatchNorm, inputs, &out, &params, grid)?;
+        self.dispatch_call(
+            &KernelCall::from_ng(&BatchNorm, inputs, &params),
+            &out,
+            grid,
+        )?;
         Ok(out)
     }
 
