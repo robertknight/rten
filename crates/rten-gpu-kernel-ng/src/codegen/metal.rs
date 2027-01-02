@@ -1,16 +1,8 @@
 //! Translates kernels to Metal.
 
-use crate::ir::{ExprId, ExprKind, GridKind, Source, Stmt};
+use super::{Language, params_struct, write_block};
+use crate::ir::GridKind;
 use crate::kernel::Kernel;
-
-/// Names which are used by the generated code, in addition to those declared by kernels.
-pub(crate) const RESERVED_NAMES: [&str; 5] = [
-    "GROUP_SIZE",
-    "Params",
-    "group_position",
-    "params",
-    "thread_position",
-];
 
 /// Implements [`Kernel::to_metal`].
 pub(crate) fn write_kernel(kernel: &Kernel) -> String {
@@ -25,11 +17,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         args.push(format!("{qualifier}device float* {name} [[buffer({i})]]"));
     }
     if !kernel.params.is_empty() {
-        source += "struct Params {\n";
-        for name in &kernel.params {
-            source += &format!("    uint {name};\n");
-        }
-        source += "};\n\n";
+        source += &params_struct(kernel);
         let binding = kernel.buffers.len();
         args.push(format!("constant Params& params [[buffer({binding})]]"));
     }
@@ -65,7 +53,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
             args.push(format!("uint {} [[{attribute}]]", kernel.vars[var.0]));
         }
     }
-    write_block(kernel, &kernel.body, 1, &mut body);
+    write_block(kernel, Language::Metal, &kernel.body, 1, &mut body);
 
     source += &format!(
         "kernel void {}(\n    {}\n) {{\n",
@@ -75,123 +63,6 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     source += &body;
     source += "}\n";
     source
-}
-
-/// Write a list of statements.
-fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut String) {
-    let margin = "    ".repeat(indent);
-    let expr = |id: &ExprId| write_expr(kernel, *id);
-    for stmt in block {
-        let text = match stmt {
-            Stmt::Let { var, value } => {
-                let value = match value {
-                    Source::Buffer { buffer, index } => {
-                        format!("{}[{}]", kernel.buffers[buffer.0].name, expr(index))
-                    }
-                    Source::Shared { array, index } => {
-                        format!("{}[{}]", kernel.shared_arrays[array.0].name, expr(index))
-                    }
-                    Source::Var(var) => kernel.vars[var.0].clone(),
-                    Source::SubgroupSum(value) => format!("simd_sum({})", expr(value)),
-                };
-                format!("const float {} = {value};", kernel.vars[var.0])
-            }
-            Stmt::Var { var, initial } => {
-                format!("float {} = {initial:?}f;", kernel.vars[var.0])
-            }
-            Stmt::Assign { var, value } => {
-                format!("{} = {};", kernel.vars[var.0], expr(value))
-            }
-            Stmt::AddAssign { var, value } => {
-                format!("{} += {};", kernel.vars[var.0], expr(value))
-            }
-            Stmt::Store {
-                buffer,
-                index,
-                value,
-            } => {
-                let buffer = &kernel.buffers[buffer.0].name;
-                format!("{buffer}[{}] = {};", expr(index), expr(value))
-            }
-            Stmt::Shared(array) => {
-                let array = &kernel.shared_arrays[array.0];
-                format!("threadgroup float {}[{}];", array.name, array.len)
-            }
-            Stmt::StoreShared {
-                array,
-                index,
-                value,
-            } => {
-                let array = &kernel.shared_arrays[array.0].name;
-                format!("{array}[{}] = {};", expr(index), expr(value))
-            }
-            Stmt::Barrier => "threadgroup_barrier(mem_flags::mem_threadgroup);".to_string(),
-            Stmt::If { condition, body } => {
-                let mut text = format!("if ({}) {{\n", expr(condition));
-                write_block(kernel, body, indent + 1, &mut text);
-                text + &margin + "}"
-            }
-            Stmt::For {
-                index,
-                end,
-                steps,
-                body,
-            } => {
-                let index = &kernel.vars[index.0];
-                let end = expr(end);
-                let (start, step) = match steps {
-                    Some(steps) => (
-                        expr(&steps.start),
-                        format!("{index} += {}", expr(&steps.step)),
-                    ),
-                    None => ("0u".to_string(), format!("{index}++")),
-                };
-                let mut text =
-                    format!("for (uint {index} = {start}; {index} < {end}; {step}) {{\n");
-                write_block(kernel, body, indent + 1, &mut text);
-                text + &margin + "}"
-            }
-        };
-        *source += &format!("{margin}{text}\n");
-    }
-}
-
-fn write_expr(kernel: &Kernel, id: ExprId) -> String {
-    match &kernel.exprs[id.0] {
-        ExprKind::GroupSize => "GROUP_SIZE".to_string(),
-        ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
-        ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
-        ExprKind::Add(x, y) => write_binary(kernel, id, *x, "+", *y),
-        ExprKind::Mul(x, y) => write_binary(kernel, id, *x, "*", *y),
-        ExprKind::Div(x, y) => write_binary(kernel, id, *x, "/", *y),
-        ExprKind::Equal(x, value) => format!("{} == {value}u", write_expr(kernel, *x)),
-    }
-}
-
-/// Write an expression with two operands, using parentheses only where they are needed to preserve
-/// the order of operations.
-fn write_binary(kernel: &Kernel, id: ExprId, x: ExprId, operator: &str, y: ExprId) -> String {
-    let [precedence, x_precedence, y_precedence] =
-        [id, x, y].map(|id| precedence(&kernel.exprs[id.0]));
-    let [mut x, mut y] = [x, y].map(|id| write_expr(kernel, id));
-    if x_precedence < precedence {
-        x = format!("({x})");
-    }
-    // Operators are left-associative.
-    if y_precedence <= precedence {
-        y = format!("({y})");
-    }
-    format!("{x} {operator} {y}")
-}
-
-/// Return the precedence of an expression. Higher values bind more tightly.
-fn precedence(expr: &ExprKind) -> u32 {
-    match expr {
-        ExprKind::Equal(..) => 0,
-        ExprKind::Add(..) => 1,
-        ExprKind::Mul(..) | ExprKind::Div(..) => 2,
-        ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Var(_) => 3,
-    }
 }
 
 #[cfg(test)]

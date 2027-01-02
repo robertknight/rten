@@ -9,7 +9,8 @@ const MAX_SUBGROUPS: u32 = 32;
 /// in all of these threads.
 ///
 /// This adds the values in each subgroup, and then uses a shared array to add the results. Launches
-/// fail if a group can have more than 32 subgroups.
+/// fail if a group can have more than 32 subgroups, or if the group size is not a multiple of the
+/// smallest subgroup size.
 ///
 /// The names of the other variables that it declares start with `name`, except in its loop.
 ///

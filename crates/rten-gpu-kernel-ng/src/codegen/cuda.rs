@@ -1,0 +1,227 @@
+//! Translates kernels to CUDA.
+
+use super::{Language, params_struct, write_block};
+use crate::ir::GridKind;
+use crate::kernel::Kernel;
+
+/// Adds a value from each thread in a warp. All threads in the warp must call this.
+const SUBGROUP_SUM: &str = "\
+// Add a value from each thread in a warp.
+__device__ float subgroup_sum(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+";
+
+/// Implements [`Kernel::to_cuda`].
+pub(crate) fn write_kernel(kernel: &Kernel) -> String {
+    let mut source = "typedef unsigned int uint;\n\n".to_string();
+    source += &params_struct(kernel);
+
+    if kernel.uses_subgroup_sum {
+        source += SUBGROUP_SUM;
+    }
+
+    let mut args = Vec::new();
+    for buffer in &kernel.buffers {
+        let qualifier = if buffer.is_output { "" } else { "const " };
+        args.push(format!("{qualifier}float* {}", buffer.name));
+    }
+    if !kernel.params.is_empty() {
+        args.push("const Params params".to_string());
+    }
+
+    // Statements which declare the position of the thread.
+    let mut lines = Vec::new();
+    let position: Vec<&str> = (kernel.grid_position.iter())
+        .map(|var| kernel.vars[var.0].as_str())
+        .collect();
+    let index = match kernel.grid_kind {
+        Some(GridKind::Groups) => "blockIdx.x",
+        _ => "blockIdx.x * blockDim.x + threadIdx.x",
+    };
+    // Grids are launched with one dimension, because CUDA limits the size of the others.
+    match position.as_slice() {
+        [] => {}
+        [x] => lines.push(format!("const uint {x} = {index};")),
+        [x, y] => lines.extend([
+            format!("const uint grid_index = {index};"),
+            format!("const uint {x} = grid_index % grid_size.x;"),
+            format!("const uint {y} = grid_index / grid_size.x;"),
+        ]),
+        [x, y, z] => lines.extend([
+            format!("const uint grid_index = {index};"),
+            format!("const uint {x} = grid_index % grid_size.x;"),
+            format!("const uint {y} = grid_index / grid_size.x % grid_size.y;"),
+            format!("const uint {z} = grid_index / grid_size.x / grid_size.y;"),
+        ]),
+        _ => unreachable!("grids have at most three dimensions"),
+    }
+    let is_thread_grid = kernel.grid_kind == Some(GridKind::Threads);
+    if is_thread_grid && let Some(last) = position.last() {
+        // The number of threads is a multiple of the block size, so there can be too many.
+        let field = ["x", "y", "z"][position.len() - 1];
+        lines.push(format!("if ({last} >= grid_size.{field}) return;"));
+    }
+    if is_thread_grid || position.len() > 1 {
+        args.push("const uint3 grid_size".to_string());
+    }
+    if let Some(var) = kernel.local_position {
+        let name = &kernel.vars[var.0];
+        lines.push(format!("const uint {name} = threadIdx.x;"));
+    }
+    if let Some(vars) = kernel.subgroup {
+        for (var, value) in [
+            (vars.index, "threadIdx.x / warpSize"),
+            (vars.lane, "threadIdx.x % warpSize"),
+            (vars.count, "blockDim.x / warpSize"),
+        ] {
+            lines.push(format!("const uint {} = {value};", kernel.vars[var.0]));
+        }
+    }
+
+    source += &format!(
+        "extern \"C\" __global__ void {}(\n    {}\n) {{\n",
+        kernel.name,
+        args.join(",\n    ")
+    );
+    for line in lines {
+        source += &format!("    {line}\n");
+    }
+    write_block(kernel, Language::Cuda, &kernel.body, 1, &mut source);
+    source += "}\n";
+    source
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Builder, Kernel, SubgroupNames, group_sum};
+
+    #[test]
+    fn test_thread_positions() {
+        struct Case {
+            kernel: fn(Builder),
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                kernel: |k| {
+                    let output = k.output("output");
+                    let [i] = k.thread_position(["i"]);
+                    let one = k.let_("one", k.var("value", 1.0).get());
+                    output.store(i, one);
+                },
+                expected: "\
+typedef unsigned int uint;
+
+extern \"C\" __global__ void test(
+    float* output,
+    const uint3 grid_size
+) {
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= grid_size.x) return;
+    float value = 1.0f;
+    const float one = value;
+    output[i] = one;
+}
+",
+            },
+            Case {
+                kernel: |k| {
+                    let input = k.input("input");
+                    let output = k.output("output");
+                    let stride = k.param("stride");
+                    let [x, y, z] = k.thread_position(["x", "y", "z"]);
+                    let value = k.let_("value", input.load(x));
+                    output.store((z * stride + y) * stride + x, value);
+                },
+                expected: "\
+typedef unsigned int uint;
+
+struct Params {
+    uint stride;
+};
+
+extern \"C\" __global__ void test(
+    const float* input,
+    float* output,
+    const Params params,
+    const uint3 grid_size
+) {
+    const uint grid_index = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint x = grid_index % grid_size.x;
+    const uint y = grid_index / grid_size.x % grid_size.y;
+    const uint z = grid_index / grid_size.x / grid_size.y;
+    if (z >= grid_size.z) return;
+    const float value = input[x];
+    output[(z * params.stride + y) * params.stride + x] = value;
+}
+",
+            },
+        ];
+        for Case { kernel, expected } in cases {
+            assert_eq!(Kernel::record("test", kernel).to_cuda(), expected);
+        }
+    }
+
+    #[test]
+    fn test_groups() {
+        let kernel = Kernel::record("test", |k| {
+            let input = k.input("input");
+            let output = k.output("output");
+            let cols = k.param("cols");
+            let [row, matrix] = k.group_position(["row", "matrix"]);
+            let local = k.local_position("local");
+            let subgroup = k.subgroup(SubgroupNames {
+                index: "subgroup",
+                lane: "lane",
+                count: "n_subgroups",
+            });
+            let x = k.let_("x", input.load(local));
+            let total = group_sum(k, "total", x, subgroup);
+            k.for_step("col", local, cols, k.group_size(), |col| {
+                output.store((matrix * cols + row) * cols + col, total);
+            });
+        });
+        let source = kernel.to_cuda();
+        let expected = "\
+    return value;
+}
+
+extern \"C\" __global__ void test(
+    const float* input,
+    float* output,
+    const Params params,
+    const uint3 grid_size
+) {
+    const uint grid_index = blockIdx.x;
+    const uint row = grid_index % grid_size.x;
+    const uint matrix = grid_index / grid_size.x;
+    const uint local = threadIdx.x;
+    const uint subgroup = threadIdx.x / warpSize;
+    const uint lane = threadIdx.x % warpSize;
+    const uint n_subgroups = blockDim.x / warpSize;
+    const float x = input[local];
+    __shared__ float total_partials[32];
+    const float total_partial = subgroup_sum(x);
+    if (lane == 0u) {
+        total_partials[subgroup] = total_partial;
+    }
+    __syncthreads();
+    float total_sum = 0.0f;
+    for (uint i = 0u; i < n_subgroups; i++) {
+        const float partial = total_partials[i];
+        total_sum += partial;
+    }
+    const float total = total_sum;
+    for (uint col = local; col < params.cols; col += blockDim.x) {
+        output[(matrix * params.cols + row) * params.cols + col] = total;
+    }
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+}

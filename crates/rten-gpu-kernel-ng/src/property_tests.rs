@@ -314,21 +314,24 @@ struct Launch {
     /// Number of threads or groups in each dimension.
     count: Vec<u32>,
     group_size: u32,
-    subgroup_size: u32,
+    min_subgroup_size: u32,
 
-    /// The largest number of subgroups, which can be more than the actual number.
-    max_subgroups: u32,
+    /// The actual size of subgroups, which can be larger than the smallest one.
+    subgroup_size: u32,
     params: Vec<u32>,
 }
 
 impl Launch {
     fn random(kernel: &Kernel, rng: &mut Rng) -> Launch {
+        let min_subgroup_size = rng.u32(1..=3);
         let group_size = match kernel.grid_kind {
+            // Kernels which use subgroups need a multiple of the smallest size.
+            Some(GridKind::Groups) if rng.u8(0..8) > 0 => {
+                min_subgroup_size * rng.u32(1..=6 / min_subgroup_size)
+            }
             Some(GridKind::Groups) => rng.u32(1..=6),
             _ => 1,
         };
-        let subgroup_size = rng.u32(1..=group_size);
-        let n_subgroups = group_size.div_ceil(subgroup_size);
         let param = |rng: &mut Rng| match rng.u8(0..40) {
             0 => u32::MAX - rng.u32(0..3),
             1 => 1 << rng.u32(15..32),
@@ -342,8 +345,8 @@ impl Launch {
                 .map(|_| rng.u32(1..=3))
                 .collect(),
             group_size,
-            subgroup_size,
-            max_subgroups: rng.u32(n_subgroups..=group_size),
+            min_subgroup_size,
+            subgroup_size: min_subgroup_size * rng.u32(1..=2),
             params: kernel.params.iter().map(|_| param(rng)).collect(),
         }
     }
@@ -353,7 +356,7 @@ impl Launch {
             Some(GridKind::Groups) => Grid::Groups {
                 count: &self.count,
                 size: self.group_size,
-                subgroups: self.max_subgroups,
+                min_subgroup_size: self.min_subgroup_size,
             },
             _ => Grid::Threads(&self.count),
         }
@@ -465,7 +468,17 @@ impl Thread<'_> {
                     Source::Shared { array, index } => {
                         self.access(self.shared(array.0), *index, false);
                     }
-                    Source::SubgroupSum(_) => self.n_subgroup_sums += 1,
+                    Source::SubgroupSum(_) => {
+                        self.n_subgroup_sums += 1;
+                        let Launch {
+                            group_size,
+                            min_subgroup_size,
+                            ..
+                        } = self.launch;
+                        if !group_size.is_multiple_of(*min_subgroup_size) {
+                            (self.log.problems).push("subgroup is not complete".to_string());
+                        }
+                    }
                     Source::Var(_) => {}
                 },
                 Stmt::Store { buffer, index, .. } => {

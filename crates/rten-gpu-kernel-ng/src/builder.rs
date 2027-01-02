@@ -216,6 +216,7 @@ impl<'k> Builder<'k> {
             Source::SubgroupSum(value) => {
                 kernel.check_expr_scope(value);
                 kernel.check_not_nested("subgroup sums");
+                kernel.uses_subgroup_sum = true;
             }
         }
         let var = kernel.declare_local(name);

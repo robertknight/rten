@@ -108,9 +108,9 @@
 
 mod algorithms;
 mod builder;
+mod codegen;
 mod ir;
 mod kernel;
-mod metal;
 
 #[cfg(test)]
 mod property_tests;

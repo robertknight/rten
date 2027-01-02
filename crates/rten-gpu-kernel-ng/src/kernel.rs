@@ -3,11 +3,11 @@
 use std::cell::RefCell;
 
 use crate::builder::Builder;
+use crate::codegen::{self, cuda, metal};
 use crate::ir::{
     Buffer, BufferId, ExprId, ExprKind, GridKind, SharedArray, SharedId, SharedUsage, Source,
     Steps, Stmt, SubgroupVars, VarId,
 };
-use crate::metal;
 
 /// The threads that a kernel is launched with.
 #[derive(Copy, Clone, Debug)]
@@ -27,8 +27,10 @@ pub enum Grid<'a> {
         /// Number of threads in each group.
         size: u32,
 
-        /// The largest number of subgroups that a group can contain. This depends on the GPU.
-        subgroups: u32,
+        /// The smallest size that subgroups can have on the GPU. This is the warp size for CUDA.
+        ///
+        /// If the kernel uses subgroups, `size` must be a multiple of this.
+        min_subgroup_size: u32,
     },
 }
 
@@ -57,6 +59,7 @@ pub struct Kernel {
     pub(crate) local_position: Option<VarId>,
     pub(crate) subgroup: Option<SubgroupVars>,
     pub(crate) uses_group_size: bool,
+    pub(crate) uses_subgroup_sum: bool,
     pub(crate) shared_arrays: Vec<SharedArray>,
     pub(crate) exprs: Vec<ExprKind>,
     pub(crate) body: Vec<Stmt>,
@@ -99,10 +102,11 @@ impl Kernel {
             local_position: None,
             subgroup: None,
             uses_group_size: false,
+            uses_subgroup_sum: false,
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
             body: Vec::new(),
-            names: metal::RESERVED_NAMES.map(str::to_string).to_vec(),
+            names: codegen::RESERVED_NAMES.map(str::to_string).to_vec(),
             scope: Vec::new(),
             depth: 0,
         };
@@ -118,6 +122,21 @@ impl Kernel {
     /// to the number of threads in each group.
     pub fn to_metal(&self) -> String {
         metal::write_kernel(self)
+    }
+
+    /// Return CUDA source which contains this kernel.
+    ///
+    /// The arguments are the buffers, parameters if there are any, and the number of threads or
+    /// groups in each dimension of the grid as a `uint3`. The last one is not used by kernels whose
+    /// grid contains groups and has one dimension, or which don't use their position in the grid.
+    ///
+    /// Blocks must be launched with one dimension:
+    ///
+    /// - If the grid contains threads, there must be enough blocks to contain all of them. The total
+    ///   number of threads, including the unused ones in the last block, must fit in a `u32`.
+    /// - If the grid contains groups, each one is a block.
+    pub fn to_cuda(&self) -> String {
+        cuda::write_kernel(self)
     }
 
     /// Check that a launch doesn't access elements outside of its buffers and shared arrays, and
@@ -141,13 +160,13 @@ impl Kernel {
         params: &[u32],
         buffer_lens: &[usize],
     ) -> Result<(), String> {
-        let (kind, grid, group_size, subgroups) = match grid {
+        let (kind, grid, group_size, min_subgroup_size) = match grid {
             Grid::Threads(count) => (GridKind::Threads, count, 1, 1),
             Grid::Groups {
                 count,
                 size,
-                subgroups,
-            } => (GridKind::Groups, count, size, subgroups),
+                min_subgroup_size,
+            } => (GridKind::Groups, count, size, min_subgroup_size),
         };
         match (self.grid_kind.unwrap_or(GridKind::Threads), kind) {
             (GridKind::Threads, GridKind::Groups) => {
@@ -161,9 +180,14 @@ impl Kernel {
         if group_size == 0 {
             return Err("group size is zero".to_string());
         }
-        if subgroups == 0 || subgroups > group_size {
+        if min_subgroup_size == 0 {
+            return Err("subgroup size is zero".to_string());
+        }
+        // Subgroup operations are undefined in CUDA if some threads in a warp don't exist.
+        let uses_subgroups = self.subgroup.is_some() || self.uses_subgroup_sum;
+        if uses_subgroups && !group_size.is_multiple_of(min_subgroup_size) {
             return Err(format!(
-                "group with {group_size} threads can't have {subgroups} subgroups"
+                "group size {group_size} is not a multiple of subgroup size {min_subgroup_size}"
             ));
         }
         for (name, expected, actual) in [
@@ -192,12 +216,13 @@ impl Kernel {
             launch.index_counts[var.0] = group_size;
         }
         if let Some(vars) = self.subgroup {
-            launch.index_counts[vars.index.0] = subgroups;
+            let max_subgroups = group_size / min_subgroup_size;
+            launch.index_counts[vars.index.0] = max_subgroups;
             // The size of subgroups isn't known, but they can't be larger than the group.
             launch.index_counts[vars.lane.0] = group_size;
             // The number of subgroups can have any value up to the largest one.
             launch.index_counts[vars.count.0] =
-                subgroups.checked_add(1).ok_or("too many subgroups")?;
+                max_subgroups.checked_add(1).ok_or("too many subgroups")?;
         }
         self.check_block(&self.body, &mut launch)
     }
@@ -961,7 +986,7 @@ mod tests {
         let groups = |count, size| Grid::Groups {
             count,
             size,
-            subgroups: 1,
+            min_subgroup_size: 32,
         };
         let overlap = Err("threads may store to the same element of buffer \"output\"");
         let cases = [
@@ -1127,7 +1152,6 @@ mod tests {
         struct Case {
             kernel: fn(Builder),
             size: u32,
-            subgroups: u32,
             expected: Result<(), &'static str>,
         }
 
@@ -1225,80 +1249,81 @@ mod tests {
             Case {
                 kernel: store_local,
                 size: 64,
-                subgroups: 2,
                 expected: Ok(()),
             },
             Case {
                 kernel: store_local,
                 size: 65,
-                subgroups: 2,
                 expected: Err("index 64 is out of bounds for buffer \"array\" with length 64"),
             },
             Case {
                 kernel: store_group_offset,
                 size: 32,
-                subgroups: 1,
                 expected: Ok(()),
             },
             Case {
                 kernel: store_subgroup,
                 size: 128,
-                subgroups: 4,
                 expected: Ok(()),
             },
             Case {
                 kernel: store_subgroup,
-                size: 128,
-                subgroups: 5,
+                size: 160,
                 expected: Err("index 4 is out of bounds for buffer \"array\" with length 4"),
             },
             Case {
                 kernel: store_subgroup_without_condition,
                 size: 128,
-                subgroups: 4,
                 expected: overlap,
             },
             Case {
                 kernel: store_subgroup_wrong_condition,
                 size: 128,
-                subgroups: 4,
                 expected: overlap,
             },
             Case {
                 kernel: store_after_condition,
                 size: 32,
-                subgroups: 1,
                 expected: overlap,
             },
             Case {
                 kernel: store_output,
                 size: 32,
-                subgroups: 1,
                 expected: Ok(()),
             },
             Case {
                 kernel: store_output_sum_condition,
                 size: 32,
-                subgroups: 1,
                 expected: Err("threads may store to the same element of buffer \"output\""),
             },
             Case {
                 kernel: load_subgroups,
                 size: 128,
-                subgroups: 4,
                 expected: Ok(()),
             },
             Case {
                 kernel: load_subgroups,
-                size: 128,
-                subgroups: 5,
+                size: 160,
                 expected: Err("index 4 is out of bounds for buffer \"array\" with length 4"),
             },
             Case {
                 kernel: load_subgroups,
-                size: 4,
-                subgroups: 5,
-                expected: Err("group with 4 threads can't have 5 subgroups"),
+                size: 48,
+                expected: Err("group size 48 is not a multiple of subgroup size 32"),
+            },
+            Case {
+                kernel: |k| {
+                    k.let_("sum", k.subgroup_sum(one(k)));
+                    k.group_position(["group"]);
+                },
+                size: 48,
+                expected: Err("group size 48 is not a multiple of subgroup size 32"),
+            },
+            // Kernels which don't use subgroups support any size.
+            Case {
+                kernel: store_local,
+                size: 48,
+                expected: Ok(()),
             },
         ];
         for (
@@ -1306,7 +1331,6 @@ mod tests {
             Case {
                 kernel,
                 size,
-                subgroups,
                 expected,
             },
         ) in cases.into_iter().enumerate()
@@ -1315,7 +1339,7 @@ mod tests {
             let grid = Grid::Groups {
                 count: &[3],
                 size,
-                subgroups,
+                min_subgroup_size: 32,
             };
             let params = vec![0; kernel.params.len()];
             let buffer_lens = vec![3; kernel.buffers.len()];
