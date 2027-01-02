@@ -2,10 +2,10 @@
 
 use rten_gpu::{GpuError, Grid, Tensor};
 
-use crate::kernels::elementwise::UnaryInputs;
 use crate::kernels::images::{
     GridSample, GridSampleInputs, GridSampleParams, Pool, Resize, ResizeParams,
 };
+use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::params::WindowParams;
 use crate::op_encoder::OpEncoder;
 use crate::options::{Interpolation, PoolOp, ResizeAxis, Window};

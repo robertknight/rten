@@ -2,7 +2,7 @@
 
 use rten_gpu::{DataType, GpuError, Grid, KernelCall, Tensor};
 
-use crate::kernels::elementwise::UnaryInputs;
+use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::positions::{WindowSum, WindowSumParams};
 use crate::kernels::reduce::{ArgMax, Reduce, ReduceInputs, ReduceParams};
 use crate::op_encoder::OpEncoder;

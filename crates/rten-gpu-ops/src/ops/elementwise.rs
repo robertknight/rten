@@ -6,7 +6,7 @@ use rten_gpu_kernel::KernelTemplate;
 use crate::fusion::expression::{Expression, Value};
 use crate::fusion::pending::{Computation, PendingOp};
 use crate::kernels::convert::{Compare, Convert, Logical};
-use crate::kernels::elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
+use crate::kernels::old_elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
 use crate::kernels::select::{Select, SelectInputs, SelectParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::{BinaryOp, CompareOp, LogicalOp, UnaryOp};
@@ -251,8 +251,7 @@ impl OpEncoder<'_> {
     pub fn select(&mut self, cond: &Tensor, a: &Tensor, b: &Tensor) -> Result<Tensor, GpuError> {
         let out_shape = broadcast_shapes(cond.shape(), &broadcast_shapes(a.shape(), b.shape())?)?;
         let out = self.alloc(&out_shape)?;
-        // The output is contiguous, so its strides can be calculated from the shape.
-        let (shape, [cond_strides, a_strides, b_strides, _]) = merge_dims(
+        let (shape, [cond_strides, a_strides, b_strides, out_strides]) = merge_dims(
             &out_shape,
             [
                 &cond.broadcast_strides(&out_shape)?,
@@ -266,6 +265,7 @@ impl OpEncoder<'_> {
             cond_strides,
             a_strides,
             b_strides,
+            out_strides,
         };
         let grid = elementwise_grid(&shape);
         let call = KernelCall::from_ng(&Select, SelectInputs { cond, a, b }, &params);

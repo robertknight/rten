@@ -6,7 +6,7 @@ use rten_gpu_kernel::{
     Fields, KernelBuilder, KernelTemplate, Recorder, Size, Slots, Stored, Varying, inputs, params,
 };
 
-use super::elementwise::sigmoid;
+use super::old_elementwise::sigmoid;
 
 inputs! {
     /// Inputs of [`GruStep`].

@@ -7,7 +7,7 @@ use rten_gpu_kernel::{
     Varying, inputs, params,
 };
 
-use super::elementwise::UnaryInputs;
+use super::old_elementwise::UnaryInputs;
 use crate::shape::MAX_DIMS;
 
 inputs! {

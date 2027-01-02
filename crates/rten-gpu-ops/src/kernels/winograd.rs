@@ -7,8 +7,8 @@ use rten_gpu_kernel::{
     Fields, KernelBuilder, KernelTemplate, Size, Slots, Stored, Varying, inputs, params,
 };
 
-use super::elementwise::{apply_unary, load_args};
 use super::images::image_dims;
+use super::old_elementwise::{apply_unary, load_args};
 use crate::options::{N_ARGS, UnaryOp};
 
 inputs! {

@@ -4,7 +4,7 @@ use rten_gpu::{DimVec, GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::elementwise::{Elementwise, ElementwiseInputs, ElementwiseParams};
 use crate::options::{BinaryOp, UnaryOp};
-use crate::shape::{elementwise_grid, merge_dims};
+use crate::shape::{MAX_DIMS, elementwise_grid, merge_dims};
 
 /// Maximum number of tensors that an expression can read.
 ///
@@ -114,13 +114,15 @@ impl Expression {
             *strides = input.strides();
         }
         let (shape, [out_strides, input_strides @ ..]) = merge_dims(out.shape(), strides)?;
+        let mut flat_strides = [0; MAX_INPUTS * MAX_DIMS];
+        flat_strides.copy_from_slice(input_strides.as_flattened());
         Ok(Expression {
             steps,
             inputs,
             params: ElementwiseParams {
                 shape,
                 out_strides,
-                input_strides,
+                input_strides: flat_strides,
                 args: [0.; MAX_ARGS],
             },
             grid: elementwise_grid(&shape),
@@ -163,7 +165,7 @@ impl Expression {
             d: input(3),
             e: input(4),
         };
-        f(&KernelCall::new(&kernel, inputs, &params), self.grid)
+        f(&KernelCall::from_ng(&kernel, inputs, &params), self.grid)
     }
 }
 

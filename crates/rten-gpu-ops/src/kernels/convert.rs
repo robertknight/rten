@@ -5,7 +5,7 @@ use rten_gpu_kernel::element::{Element, Ordered};
 use rten_gpu_kernel::grid::Grid;
 use rten_gpu_kernel::{Fields, Input, KernelBuilder, KernelTemplate, Slots, Stored, Varying};
 
-use super::elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
+use super::old_elementwise::{BinaryInputs, BinaryParams, UnaryInputs};
 use crate::options::{CompareOp, LogicalOp};
 use crate::shape::MAX_DIMS;
 

@@ -7,7 +7,7 @@ use rten_gpu_kernel::{
     Varying, inputs, params,
 };
 
-use super::elementwise::{UnaryInputs, apply_unary, load_args};
+use super::old_elementwise::{UnaryInputs, apply_unary, load_args};
 use super::params::WindowParams;
 use crate::options::{N_ARGS, PoolOp, UnaryOp};
 

@@ -4,8 +4,8 @@
 use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 use rten_gpu_kernel::NoInputs;
 
-use crate::kernels::elementwise::UnaryInputs;
 use crate::kernels::fill::{Fill, FillParams};
+use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, OneHot, OneHotInputs, OneHotParams, Range,
     RangeParams, Triangle,

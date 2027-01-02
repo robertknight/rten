@@ -57,14 +57,8 @@ pub(crate) fn kernel_variants(
         n_inputs,
         steps: vec![step],
     };
-    add(
-        &mut kernels,
-        activations.map(|op| elementwise(1, unary(op))),
-    );
-    add(
-        &mut kernels,
-        BinaryOp::ALL.map(|op| elementwise(2, binary(op))),
-    );
+    kernels.extend(activations.map(|op| cached_ng_kernel(&elementwise(1, unary(op)))));
+    kernels.extend(BinaryOp::ALL.map(|op| cached_ng_kernel(&elementwise(2, binary(op)))));
     kernels.extend([
         cached_ng_kernel(&Select),
         cached_ng_kernel(&Fill),

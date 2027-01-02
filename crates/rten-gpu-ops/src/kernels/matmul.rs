@@ -7,8 +7,8 @@ use rten_gpu_kernel::{
     Uniform, Varying, inputs, params,
 };
 
-use super::elementwise::{apply_unary, load_args};
 use super::images::{image_dims, window_position, window_x, window_y};
+use super::old_elementwise::{apply_unary, load_args};
 use super::params::{AttentionParams, MatMulParams, WindowParams};
 use crate::options::{N_ARGS, UnaryOp};
 

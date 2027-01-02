@@ -1,0 +1,35 @@
+//! Positions in tensors with more dimensions than a grid of threads.
+//!
+//! Shapes, strides and positions are innermost first.
+
+use rten_gpu_kernel_ng::{Builder, Expr};
+
+use crate::shape::MAX_DIMS;
+
+/// Declare the position of each thread in a tensor.
+///
+/// The kernel must be launched with [`elementwise_grid`](crate::shape::elementwise_grid).
+pub(super) fn tensor_position<'k>(
+    k: Builder<'k>,
+    shape: [Expr<'k, u32>; MAX_DIMS],
+) -> [Expr<'k, u32>; MAX_DIMS] {
+    // Threads have three dimensions. The last one contains all of the outer dimensions.
+    let [x, y, outer] = k.thread_position(["x", "y", "outer"]);
+    let z = k.let_("z", outer % shape[2]);
+    let w = k.let_("w", outer / shape[2] % shape[3]);
+    let rest = k.let_("rest", outer / shape[2] / shape[3]);
+    let v = k.let_("v", rest % shape[4]);
+    let u = k.let_("u", rest / shape[4]);
+    [x, y, z, w, v, u]
+}
+
+/// Return the index of the element at a position in a tensor.
+pub(super) fn element_index<'k>(
+    position: [Expr<'k, u32>; MAX_DIMS],
+    strides: [Expr<'k, u32>; MAX_DIMS],
+) -> Expr<'k, u32> {
+    (std::iter::zip(position, strides))
+        .map(|(position, stride)| position * stride)
+        .reduce(|sum, offset| sum + offset)
+        .expect("should have at least one dimension")
+}

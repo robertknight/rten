@@ -4,11 +4,11 @@ use rten_gpu::{Encoder, GpuError, Grid, KernelCall, Tensor};
 
 use crate::algorithms::matmul::{Bias, MatMul, MatMulMethod, MatMulOptions, matmul, matmul_grid};
 use crate::algorithms::winograd::{conv_winograd, use_winograd};
-use crate::kernels::elementwise::UnaryInputs;
 use crate::kernels::images::Im2Col;
 use crate::kernels::matmul::{
     BiasType, MatMulInputs, OutputOps, TileConvParams, TileMatMul, TiledConv,
 };
+use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::params::{MatMulParams, WindowParams};
 use crate::options::UnaryOp;
 use crate::shape::to_u32;
