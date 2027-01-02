@@ -2,8 +2,7 @@
 
 use rten_gpu::{DataType, GpuError, Grid, KernelCall, Tensor};
 
-use crate::kernels::old_elementwise::UnaryInputs;
-use crate::kernels::positions::{WindowSum, WindowSumParams};
+use crate::kernels::positions::{WindowSum, WindowSumInputs, WindowSumParams};
 use crate::kernels::reduce::{ArgMax, Reduce, ReduceInputs, ReduceParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::ReduceOp;
@@ -108,13 +107,9 @@ impl OpEncoder<'_> {
                 offset: (exclusive && step == 1).into(),
             };
             let out = self.alloc(a.shape())?;
-            self.dispatch(
-                &WindowSum { reverse },
-                UnaryInputs { a: &result },
-                &out,
-                &params,
-                grid,
-            )?;
+            let op = WindowSum { reverse };
+            let inputs = WindowSumInputs { a: &result };
+            self.dispatch_call(&KernelCall::from_ng(&op, inputs, &params), &out, grid)?;
             result = out;
             step *= count;
             if step >= len {

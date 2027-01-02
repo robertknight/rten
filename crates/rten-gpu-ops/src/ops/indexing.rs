@@ -5,8 +5,10 @@ use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 use crate::kernels::gather::{Gather, GatherInputs, GatherParams};
 use crate::kernels::positions::{
     GatherElements, GatherElementsInputs, GatherElementsParams, ReverseSequence,
-    ReverseSequenceInputs, ReverseSequenceParams, ScatterElements, ScatterElementsParams,
-    ScatterInputs, ScatterNd, ScatterNdParams,
+    ReverseSequenceInputs, ReverseSequenceParams,
+};
+use crate::kernels::scatter::{
+    ScatterElements, ScatterElementsParams, ScatterInputs, ScatterNd, ScatterNdParams,
 };
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
@@ -94,14 +96,9 @@ impl OpEncoder<'_> {
             axis_size: to_u32(axis_size)?,
             axis_stride: to_u32(a.strides()[dim])?,
         };
-        let grid = elementwise_grid(&shape);
-        self.dispatch(
-            &GatherElements,
-            GatherElementsInputs { a: &a, indices },
-            &out,
-            &params,
-            grid,
-        )?;
+        let inputs = GatherElementsInputs { a: &a, indices };
+        let call = KernelCall::from_ng(&GatherElements, inputs, &params);
+        self.dispatch_call(&call, &out, elementwise_grid(&shape))?;
         Ok(out)
     }
 
@@ -246,21 +243,16 @@ impl OpEncoder<'_> {
         let params = ReverseSequenceParams {
             item_len: to_u32(item_len)?,
             seq_len: to_u32(seq_len)?,
-            batch: to_u32(batch)?,
             time_stride: to_u32(a.strides()[1])?,
             batch_stride: to_u32(a.strides()[0])?,
         };
         let grid = Grid::Elements([item_len, seq_len, batch]);
-        self.dispatch(
-            &ReverseSequence,
-            ReverseSequenceInputs {
-                a: &a,
-                lengths: &lengths,
-            },
-            &out,
-            &params,
-            grid,
-        )?;
+        let inputs = ReverseSequenceInputs {
+            a: &a,
+            lengths: &lengths,
+        };
+        let call = KernelCall::from_ng(&ReverseSequence, inputs, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 }

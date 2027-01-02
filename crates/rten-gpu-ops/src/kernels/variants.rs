@@ -22,10 +22,11 @@ use super::matmul::{
 };
 use super::positions::{
     DiagonalPart, FillDiagonal, GatherElements, OneHot, Range, ReverseSequence, RotaryEmbedding,
-    ScatterElements, ScatterNd, Triangle, WindowSum,
+    Triangle, WindowSum,
 };
 use super::recurrent::{GruStep, LstmStep};
 use super::reduce::{ArgMax, LpNorm, Reduce};
+use super::scatter::{ScatterElements, ScatterNd};
 use super::select::Select;
 use super::softmax::Softmax;
 use super::sort::Sort;
@@ -71,28 +72,25 @@ pub(crate) fn kernel_variants(
     }
     kernels.extend(LogicalOp::ALL.map(|op| cached_ng_kernel(&Logical { op })));
 
-    add(&mut kernels, [false, true].map(|upper| Triangle { upper }));
-    add(
-        &mut kernels,
+    kernels.extend([false, true].map(|upper| cached_ng_kernel(&Triangle { upper })));
+    kernels.extend(
         [DiagonalPart::On, DiagonalPart::Above, DiagonalPart::Below]
-            .map(|part| FillDiagonal { part }),
+            .map(|part| cached_ng_kernel(&FillDiagonal { part })),
     );
-    add(&mut kernels, [Range]);
-    add(&mut kernels, [GatherElements]);
-    add(&mut kernels, [OneHot]);
-    add(&mut kernels, [ReverseSequence]);
+    kernels.extend([
+        cached_ng_kernel(&Range),
+        cached_ng_kernel(&GatherElements),
+        cached_ng_kernel(&OneHot),
+        cached_ng_kernel(&ReverseSequence),
+    ]);
+    kernels.extend([false, true].map(|reverse| cached_ng_kernel(&WindowSum { reverse })));
+    kernels.extend(
+        [false, true].map(|interleaved| cached_ng_kernel(&RotaryEmbedding { interleaved })),
+    );
     add(&mut kernels, [ScatterElements]);
     add(
         &mut kernels,
         (1..=MAX_DIMS).map(|index_len| ScatterNd { index_len }),
-    );
-    add(
-        &mut kernels,
-        [false, true].map(|reverse| WindowSum { reverse }),
-    );
-    add(
-        &mut kernels,
-        [false, true].map(|interleaved| RotaryEmbedding { interleaved }),
     );
 
     kernels.extend(ReduceOp::ALL.map(|op| cached_ng_kernel(&Reduce { op })));

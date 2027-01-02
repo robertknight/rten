@@ -1,6 +1,6 @@
 //! Rotary position embeddings.
 
-use rten_gpu::{GpuError, Grid, Tensor};
+use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
 
 use crate::kernels::positions::{RotaryEmbedding, RotaryEmbeddingInputs, RotaryEmbeddingParams};
 use crate::op_encoder::OpEncoder;
@@ -38,13 +38,8 @@ impl OpEncoder<'_> {
         let out = self.alloc(a.shape())?;
         let grid = Grid::Elements([size, heads, seq_len * batch]);
         let op = RotaryEmbedding { interleaved };
-        self.dispatch(
-            &op,
-            RotaryEmbeddingInputs { a, cos, sin },
-            &out,
-            &params,
-            grid,
-        )?;
+        let call = KernelCall::from_ng(&op, RotaryEmbeddingInputs { a, cos, sin }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 }

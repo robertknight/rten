@@ -2,13 +2,11 @@
 //! which uses diagonals in the same way.
 
 use rten_gpu::{GpuError, Grid, KernelCall, Tensor};
-use rten_gpu_kernel::NoInputs;
 
 use crate::kernels::fill::{Fill, FillParams};
-use crate::kernels::old_elementwise::UnaryInputs;
 use crate::kernels::positions::{
     DiagonalParams, DiagonalPart, FillDiagonal, OneHot, OneHotInputs, OneHotParams, Range,
-    RangeParams, Triangle,
+    RangeParams, Triangle, TriangleInputs,
 };
 use crate::op_encoder::OpEncoder;
 use crate::shape::{split_last_array, to_u32};
@@ -45,7 +43,8 @@ impl OpEncoder<'_> {
     pub fn range(&mut self, start: f32, step: f32, len: usize) -> Result<Tensor, GpuError> {
         let out = self.alloc(&[len])?;
         let params = RangeParams { start, step };
-        self.dispatch(&Range, NoInputs, &out, &params, Grid::Elements([len, 1, 1]))?;
+        let call = KernelCall::from_ng(&Range, (), &params);
+        self.dispatch_call(&call, &out, Grid::Elements([len, 1, 1]))?;
         Ok(out)
     }
 
@@ -69,13 +68,8 @@ impl OpEncoder<'_> {
             off_value,
         };
         let grid = Grid::Elements([depth, indices.len(), 1]);
-        self.dispatch(
-            &OneHot,
-            OneHotInputs { indices: &indices },
-            &out,
-            &params,
-            grid,
-        )?;
+        let call = KernelCall::from_ng(&OneHot, OneHotInputs { indices: &indices }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 
@@ -102,13 +96,9 @@ impl OpEncoder<'_> {
         let grid = Grid::Elements([cols, rows, outer_shape.iter().product()]);
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(
-            &Triangle { upper },
-            UnaryInputs { a: &a },
-            &out,
-            &params,
-            grid,
-        )?;
+        let op = Triangle { upper };
+        let call = KernelCall::from_ng(&op, TriangleInputs { a: &a }, &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 
@@ -142,7 +132,9 @@ impl OpEncoder<'_> {
         let out = self.alloc(&shape)?;
         let [rows, cols] = shape;
         let grid = Grid::Elements([cols, rows, 1]);
-        self.dispatch(&FillDiagonal { part }, NoInputs, &out, &params, grid)?;
+        let op = FillDiagonal { part };
+        let call = KernelCall::from_ng(&op, (), &params);
+        self.dispatch_call(&call, &out, grid)?;
         Ok(out)
     }
 }

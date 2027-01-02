@@ -1,16 +1,17 @@
 //! Operations which use the positions of elements, or load elements from positions that they
-//! compute.
+//! compute. The kernels are written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel::grid::{Coord, IndexedInput};
-use rten_gpu_kernel::{
-    Fields, Input, KernelBuilder, KernelTemplate, NoInputs, Param, Recorder, Size, Slots, Stored,
-    Varying, inputs, params,
-};
+use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::old_elementwise::UnaryInputs;
+use super::dims::{element_index, tensor_position};
 use crate::shape::MAX_DIMS;
 
 inputs! {
+    /// Input of [`Triangle`].
+    pub(crate) struct TriangleInputs<T> {
+        pub a: T,
+    }
+
     /// Inputs of [`GatherElements`].
     pub(crate) struct GatherElementsInputs<T> {
         pub a: T,
@@ -28,10 +29,9 @@ inputs! {
         pub lengths: T,
     }
 
-    /// Inputs of [`ScatterElements`] and [`ScatterNd`].
-    pub(crate) struct ScatterInputs<T> {
-        pub indices: T,
-        pub updates: T,
+    /// Input of [`WindowSum`].
+    pub(crate) struct WindowSumInputs<T> {
+        pub a: T,
     }
 
     /// Inputs of [`RotaryEmbedding`].
@@ -84,7 +84,6 @@ params! {
         /// Number of elements for each time step.
         pub item_len: u32,
         pub seq_len: u32,
-        pub batch: u32,
         pub time_stride: u32,
         pub batch_stride: u32,
     }
@@ -104,31 +103,6 @@ params! {
         pub offset: u32,
     }
 
-    /// Shapes and strides are innermost first. Shapes are padded at the end with ones.
-    pub(crate) struct ScatterElementsParams {
-        /// Shape of the indices and updates.
-        pub shape: [u32; MAX_DIMS],
-        pub indices_strides: [u32; MAX_DIMS],
-        pub updates_strides: [u32; MAX_DIMS],
-
-        /// Strides of the output, which are zero for the indexed dimension.
-        pub out_strides: [u32; MAX_DIMS],
-
-        /// Size and stride of the output's indexed dimension.
-        pub axis_size: u32,
-        pub axis_stride: u32,
-    }
-
-    pub(crate) struct ScatterNdParams {
-        /// Number of elements to replace for each index.
-        pub slice_len: u32,
-
-        /// Sizes and strides of the output's indexed dimensions, outermost first. Only the first
-        /// [`ScatterNd::index_len`] entries are used.
-        pub sizes: [u32; MAX_DIMS],
-        pub strides: [u32; MAX_DIMS],
-    }
-
     pub(crate) struct RotaryEmbeddingParams {
         /// Size and strides of the dimensions of the input. The innermost is first.
         pub shape: [u32; 4],
@@ -146,29 +120,20 @@ params! {
 /// Return the positions of an element relative to the first row of a matrix and to a diagonal.
 ///
 /// These are equal for elements on the diagonal. The first is larger for elements above it.
-fn diagonal_positions<'r>(
-    r: &'r Recorder,
-    p: Fields<DiagonalParams>,
-    col: Coord,
-    row: Coord,
-) -> [Varying<'r, u32>; 2] {
+fn diagonal_positions<'k>(
+    p: Fields<'k, DiagonalParams>,
+    col: Expr<'k, u32>,
+    row: Expr<'k, u32>,
+) -> [Expr<'k, u32>; 2] {
     // Add the number of rows to both, so that they aren't negative.
-    [
-        col.position(r) + r.param(p.rows),
-        row.position(r) + r.param(p.offset),
-    ]
+    [col + p.rows, row + p.offset]
 }
 
 /// Convert an index to a position in a dimension. Negative indices are relative to the end.
-fn resolve_index<'r>(
-    r: &'r Recorder,
-    index: Varying<'r, i32>,
-    size: Param<u32>,
-) -> Varying<'r, u32> {
-    let position = index.to_u32();
-    // Adding the size to a negative value which was converted wraps to the position.
-    let from_end = position + r.param(size);
-    index.lt(0).select::<u32>(from_end, position)
+///
+/// The result is outside of the dimension if the index is out of range.
+fn resolve_index<'k>(index: Expr<'k, i32>, size: Expr<'k, u32>) -> Expr<'k, i32> {
+    index.less_than(0).select(index + size.to_i32(), index)
 }
 
 /// Copy the elements of matrices on one side of a diagonal, and set the others to a constant.
@@ -180,32 +145,28 @@ pub(crate) struct Triangle {
 
 impl KernelTemplate for Triangle {
     const NAME: &'static str = "triangle";
-    type Inputs = UnaryInputs;
+    type Inputs = TriangleInputs;
     type Params = DiagonalParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let (rows, cols) = (p.rows, p.cols);
-        let grid = k.grid([cols.into(), rows.into(), Size::LAUNCH]);
-        let strides = [1.into(), cols.into(), rows * cols];
-        let a = grid.input::<f32>(inputs.a, strides);
-        let out = grid.output(strides);
-        let [col, row, _] = grid.coords();
-        let value = r.param(p.value);
-        out.store(|c| {
-            let [position, diagonal] = diagonal_positions(r, p, col, row);
-            let is_outside = if self.upper {
-                position.lt(diagonal)
-            } else {
-                position.gt(diagonal)
-            };
-            is_outside.select(value, a.load(c))
-        })
+        k: Builder<'k>,
+        inputs: Slots<TriangleInputs>,
+        p: Fields<'k, DiagonalParams>,
+    ) {
+        let a = k.input(inputs.a);
+        let output = k.output();
+        let [col, row, matrix] = k.thread_position(["col", "row", "matrix"]);
+
+        let index = k.let_("index", (matrix * p.rows + row) * p.cols + col);
+        let x = k.let_("x", a.load(index));
+        let [position, diagonal] = diagonal_positions(p, col, row);
+        let is_outside = if self.upper {
+            position.less_than(diagonal)
+        } else {
+            position.greater_than(diagonal)
+        };
+        output.store(index, is_outside.select(p.value, x));
     }
 }
 
@@ -231,29 +192,20 @@ pub(crate) struct FillDiagonal {
 
 impl KernelTemplate for FillDiagonal {
     const NAME: &'static str = "fill_diagonal";
-    type Inputs = NoInputs;
+    type Inputs = ();
     type Params = DiagonalParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        _: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let (rows, cols) = (p.rows, p.cols);
-        let grid = k.grid([cols.into(), rows.into(), Size::from(1)]);
-        let out = grid.output([Size::from(1), cols.into(), 0.into()]);
-        let [col, row, _] = grid.coords();
-        let value = r.param(p.value);
-        out.store(|_| {
-            let [position, diagonal] = diagonal_positions(r, p, col, row);
-            match self.part {
-                DiagonalPart::On => position.eq(diagonal).select::<f32>(value, 0.0),
-                DiagonalPart::Above => position.lt(diagonal).select::<f32>(0.0, value),
-                DiagonalPart::Below => position.gt(diagonal).select::<f32>(0.0, value),
-            }
-        })
+    fn record<'k>(&self, k: Builder<'k>, _: Slots<()>, p: Fields<'k, DiagonalParams>) {
+        let output = k.output();
+        let [col, row] = k.thread_position(["col", "row"]);
+
+        let [position, diagonal] = diagonal_positions(p, col, row);
+        let value = match self.part {
+            DiagonalPart::On => position.equals(diagonal).select(p.value, 0.0),
+            DiagonalPart::Above => position.less_than(diagonal).select(0.0, p.value),
+            DiagonalPart::Below => position.greater_than(diagonal).select(0.0, p.value),
+        };
+        output.store(row * p.cols + col, value);
     }
 }
 
@@ -263,21 +215,13 @@ pub(crate) struct Range;
 
 impl KernelTemplate for Range {
     const NAME: &'static str = "range";
-    type Inputs = NoInputs;
+    type Inputs = ();
     type Params = RangeParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        _: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid([Size::LAUNCH, 1.into(), 1.into()]);
-        let out = grid.output([1, 0, 0]);
-        let [index, _, _] = grid.coords();
-        let [start, step] = [p.start, p.step].map(|param| r.param(param));
-        out.store(|_| index.position(r).to_f32().mul_add(step, start))
+    fn record<'k>(&self, k: Builder<'k>, _: Slots<()>, p: Fields<'k, RangeParams>) {
+        let output = k.output();
+        let [i] = k.thread_position(["i"]);
+        output.store(i, i.to_f32().mul_add(p.step, p.start));
     }
 }
 
@@ -292,25 +236,28 @@ impl KernelTemplate for GatherElements {
     type Inputs = GatherElementsInputs;
     type Params = GatherElementsParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(p.shape);
-        let strides = p.a_strides.map(Size::from);
-        let outer: Vec<_> = std::iter::zip(grid.coords(), strides).collect();
-        let size = p.axis_size;
-        let axis = [size.into(), p.axis_stride.into()];
-        let a: IndexedInput<f32, 1> = grid.indexed_input(inputs.a, &outer, [axis]);
-        let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
-        let out = grid.output(p.out_strides);
-        out.store(|c| {
-            let position = resolve_index(r, indices.load(c), size);
-            a.load_clamped([position])
-        })
+        k: Builder<'k>,
+        inputs: Slots<GatherElementsInputs>,
+        p: Fields<'k, GatherElementsParams>,
+    ) {
+        let a = k.input(inputs.a);
+        let indices = k.typed_input::<i32>(inputs.indices);
+        let output = k.output();
+        let position = tensor_position(k, p.shape);
+
+        let index = k.let_(
+            "index",
+            indices.load(element_index(position, p.indices_strides)),
+        );
+        let axis_position = k.let_(
+            "axis_position",
+            resolve_index(index, p.axis_size).clamp_index(p.axis_size),
+        );
+        let outer = element_index(position, p.a_strides);
+        let value = k.let_("value", a.load(outer + axis_position * p.axis_stride));
+        output.store(element_index(position, p.out_strides), value);
     }
 }
 
@@ -325,23 +272,14 @@ impl KernelTemplate for OneHot {
     type Inputs = OneHotInputs;
     type Params = OneHotParams;
 
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let depth = p.depth;
-        let grid = k.grid([depth.into(), Size::LAUNCH, 1.into()]);
-        let indices: Input<i32> = grid.input(inputs.indices, [0, 1, 0]);
-        let out = grid.output([Size::from(1), depth.into(), 0.into()]);
-        let [col, _, _] = grid.coords();
-        let [on, off] = [p.on_value, p.off_value].map(|param| r.param(param));
-        out.store(|c| {
-            let position = resolve_index(r, indices.load(c), depth);
-            col.position(r).eq(position).select::<f32>(on, off)
-        })
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<OneHotInputs>, p: Fields<'k, OneHotParams>) {
+        let indices = k.typed_input::<i32>(inputs.indices);
+        let output = k.output();
+        let [col, row] = k.thread_position(["col", "row"]);
+
+        let index = k.let_("index", indices.load(row));
+        let is_on = col.to_i32().equals(resolve_index(index, p.depth));
+        output.store(row * p.depth + col, is_on.select(p.on_value, p.off_value));
     }
 }
 
@@ -355,30 +293,24 @@ impl KernelTemplate for ReverseSequence {
     type Inputs = ReverseSequenceInputs;
     type Params = ReverseSequenceParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let [item_len, seq_len, batch] = [p.item_len, p.seq_len, p.batch];
-        let grid = k.grid([item_len, seq_len, batch]);
-        let [element, time, item] = grid.coords();
-        let a: IndexedInput<f32, 1> = grid.indexed_input(
-            inputs.a,
-            &[(element, 1.into()), (item, p.batch_stride.into())],
-            [[seq_len.into(), p.time_stride.into()]],
-        );
-        let lengths: Input<i32> = grid.input(inputs.lengths, [0, 0, 1]);
-        let out = grid.output([1.into(), item_len.into(), item_len * seq_len]);
-        out.store(|c| {
-            let time = time.position(r);
-            let len = lengths.load(c).to_u32();
-            let reversed = len - 1 - time;
-            let time = time.lt(len).select::<u32>(reversed, time);
-            a.load_clamped([time])
-        })
+        k: Builder<'k>,
+        inputs: Slots<ReverseSequenceInputs>,
+        p: Fields<'k, ReverseSequenceParams>,
+    ) {
+        let a = k.input(inputs.a);
+        let lengths = k.typed_input::<i32>(inputs.lengths);
+        let output = k.output();
+        let [element, time, item] = k.thread_position(["element", "time", "item"]);
+
+        let len = k.let_("len", lengths.load(item));
+        let step = k.let_("step", time.to_i32());
+        let source = step.less_than(len).select(len - 1 - step, step);
+        let source = k.let_("source", source.clamp_index(p.seq_len));
+        let index = item * p.batch_stride + source * p.time_stride + element;
+        let x = k.let_("x", a.load(index));
+        output.store((item * p.seq_len + time) * p.item_len + element, x);
     }
 }
 
@@ -394,122 +326,35 @@ pub(crate) struct WindowSum {
 
 impl KernelTemplate for WindowSum {
     const NAME: &'static str = "window_sum";
-    type Inputs = UnaryInputs;
+    type Inputs = WindowSumInputs;
     type Params = WindowSumParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let (item_len, len) = (p.item_len, p.len);
-        let grid = k.grid([item_len.into(), len.into(), Size::LAUNCH]);
-        let [element, position, outer] = grid.coords();
-        let a: IndexedInput<f32, 1> = grid.indexed_input(
-            inputs.a,
-            &[(element, 1.into()), (outer, item_len * len)],
-            [[len.into(), item_len.into()]],
-        );
-        let out = grid.output([1.into(), item_len.into(), item_len * len]);
-        let [count, step, offset] = [p.count, p.step, p.offset].map(|param| r.param(param));
-        out.store(|_| {
-            let position = position.position(r);
-            r.sum_over(count, |k| {
-                let distance = k * step + offset;
-                let position = if self.reverse {
-                    position + distance
-                } else {
-                    // Positions before the start wrap, so they are outside of the input.
-                    position - distance
-                };
-                a.load_or([position], 0.)
-            })
-        })
-    }
-}
+        k: Builder<'k>,
+        inputs: Slots<WindowSumInputs>,
+        p: Fields<'k, WindowSumParams>,
+    ) {
+        let a = k.input(inputs.a);
+        let output = k.output();
+        let [element, position, outer] = k.thread_position(["element", "position", "outer"]);
 
-/// Replace elements of the output, whose positions in one dimension are given by a tensor. Other
-/// elements are not changed.
-///
-/// Negative positions are relative to the end of the dimension. Updates whose position is out of
-/// range are ignored.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ScatterElements;
-
-impl KernelTemplate for ScatterElements {
-    const NAME: &'static str = "scatter_elements";
-    type Inputs = ScatterInputs;
-    type Params = ScatterElementsParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(p.shape);
-        let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
-        let updates: Input = grid.input(inputs.updates, p.updates_strides);
-        let strides = p.out_strides.map(Size::from);
-        let outer: Vec<_> = std::iter::zip(grid.coords(), strides).collect();
-        let size = p.axis_size;
-        let out = grid.indexed_output(&outer, &[[size.into(), p.axis_stride.into()]]);
-        out.store(|c| {
-            let position = resolve_index(r, indices.load(c), size);
-            (vec![position], updates.load(c))
-        })
-    }
-}
-
-/// Replace slices of the output, whose positions in the first dimensions are given by a tensor.
-/// Other elements are not changed.
-///
-/// Negative positions are relative to the end of the dimension. Slices whose position is out of
-/// range are ignored.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ScatterNd {
-    /// Number of dimensions which are indexed. This is at most [`MAX_DIMS`].
-    pub index_len: usize,
-}
-
-impl KernelTemplate for ScatterNd {
-    const NAME: &'static str = "scatter_nd";
-    type Inputs = ScatterInputs;
-    type Params = ScatterNdParams;
-
-    fn record<'r>(
-        &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let slice_len = p.slice_len;
-        let grid = k.grid([slice_len.into(), Size::LAUNCH, 1.into()]);
-        let [element, update, _] = grid.coords();
-        let index_len = Size::from(self.index_len as u32);
-        let indices: IndexedInput<i32, 1> = grid.indexed_input(
-            inputs.indices,
-            &[(update, index_len)],
-            [[index_len, 1.into()]],
-        );
-        let updates: Input =
-            grid.input(inputs.updates, [Size::from(1), slice_len.into(), 0.into()]);
-        let sizes = &p.sizes[..self.index_len];
-        let dims: Vec<_> = std::iter::zip(sizes, p.strides)
-            .map(|(size, stride)| [(*size).into(), stride.into()])
-            .collect();
-        let out = grid.indexed_output(&[(element, 1.into())], &dims);
-        out.store(|c| {
-            let positions = sizes.iter().enumerate().map(|(i, size)| {
-                let index = indices.load_clamped([r.constant(i as u32).to_varying()]);
-                resolve_index(r, index, *size)
+        let sum = k.var("sum", 0.0);
+        k.for_("i", p.count, |i| {
+            let distance = k.let_("distance", i * p.step + p.offset).to_i32();
+            let source = if self.reverse {
+                position.to_i32() + distance
+            } else {
+                position.to_i32() - distance
+            };
+            let source = k.let_("source", source);
+            let is_inside = (source.greater_than(-1)).and(source.less_than(p.len.to_i32()));
+            k.if_(is_inside, || {
+                let row = outer * p.len + source.clamp_index(p.len);
+                sum.add_assign(k.let_("x", a.load(row * p.item_len + element)));
             });
-            (positions.collect(), updates.load(c))
-        })
+        });
+        output.store((outer * p.len + position) * p.item_len + element, sum);
     }
 }
 
@@ -526,58 +371,48 @@ impl KernelTemplate for RotaryEmbedding {
     type Inputs = RotaryEmbeddingInputs;
     type Params = RotaryEmbeddingParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let shape = p.shape;
-        let grid = k.grid(shape);
-        let [element, head, step, item] = grid.coords();
-        let [stride, head_stride, step_stride, item_stride] = p.a_strides;
-        let a: IndexedInput<f32, 1> = grid.indexed_input(
-            inputs.a,
-            &[
-                (head, head_stride.into()),
-                (step, step_stride.into()),
-                (item, item_stride.into()),
-            ],
-            [[shape[0].into(), stride.into()]],
-        );
-        let pairs = p.pairs;
-        let [cos, sin] =
-            [(inputs.cos, p.cos_strides), (inputs.sin, p.sin_strides)].map(|(slot, strides)| {
-                let [pair_stride, step_stride, item_stride] = strides;
-                let outer = [(step, step_stride.into()), (item, item_stride.into())];
-                let input: IndexedInput<f32, 1> =
-                    grid.indexed_input(slot, &outer, [[pairs.into(), pair_stride.into()]]);
-                input
-            });
-        let [size, heads, steps, _] = shape;
-        let out = grid.output([1.into(), size.into(), size * heads, size * heads * steps]);
+        k: Builder<'k>,
+        inputs: Slots<RotaryEmbeddingInputs>,
+        p: Fields<'k, RotaryEmbeddingParams>,
+    ) {
+        let [a, cos, sin] = [inputs.a, inputs.cos, inputs.sin].map(|slot| k.input(slot));
+        let output = k.output();
+        let [element, head, outer] = k.thread_position(["element", "head", "outer"]);
+        let [size, heads, seq_len, _] = p.shape;
+        let step = k.let_("step", outer % seq_len);
+        let item = k.let_("item", outer / seq_len);
 
-        out.store(|_| {
-            let position = element.position(r);
-            let pairs = r.param(pairs);
+        let [stride, head_stride, step_stride, item_stride] = p.a_strides;
+        let row = k.let_(
+            "row",
+            head * head_stride + step * step_stride + item * item_stride,
+        );
+        let x = k.let_("x", a.load(row + element * stride));
+        let result = k.var("result", x);
+        let n_rotated = p.pairs * 2;
+        k.if_(element.less_than(n_rotated), || {
             // Find the pair, and the other element in it.
-            let (pair, is_first, other) = if self.interleaved {
-                let is_first = (position % 2).eq(0);
-                let other = is_first.select::<u32>(position + 1, position - 1);
-                (position / 2, is_first, other)
+            let (pair, other, is_first) = if self.interleaved {
+                let pair = k.let_("pair", element / 2);
+                (pair, pair * 2 + (element + 1) % 2, (element % 2).equals(0))
             } else {
-                let is_first = position.lt(pairs);
-                let pair = is_first.select::<u32>(position, position - pairs);
-                let other = is_first.select::<u32>(position + pairs, pair);
-                (pair, is_first, other)
+                let pair = k.let_("pair", element % p.pairs);
+                let other = (element + p.pairs) % n_rotated;
+                (pair, other, element.less_than(p.pairs))
             };
-            let x = a.load_clamped([position]);
-            let y = a.load_clamped([other]);
-            let y = is_first.select::<f32>(-y, y);
-            let rotated = x * cos.load_clamped([pair]) + y * sin.load_clamped([pair]);
-            let is_rotated = position.lt(pairs + pairs);
-            is_rotated.select::<f32>(rotated, x)
-        })
+            let y = k.let_("y", a.load(row + other * stride));
+            let [cos, sin] = [
+                ("cos_value", cos, p.cos_strides),
+                ("sin_value", sin, p.sin_strides),
+            ]
+            .map(|(name, input, [pair_stride, step_stride, item_stride])| {
+                let index = pair * pair_stride + step * step_stride + item * item_stride;
+                k.let_(name, input.load(index))
+            });
+            result.set(x * cos + is_first.select(-y, y) * sin);
+        });
+        output.store((outer * heads + head) * size + element, result);
     }
 }
