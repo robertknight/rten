@@ -16,13 +16,17 @@ pub(crate) struct Buffer {
 }
 
 /// An expression, which has no side effects and doesn't access memory.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum ExprKind {
-    /// The position of the thread in the launch.
-    ThreadPosition,
+    /// The position of the thread in a dimension of the grid.
+    ThreadPosition(usize),
+
+    /// A parameter, given its position in the kernel's list.
+    Param(usize),
 
     /// A variable declared by an earlier statement.
     Var(String),
+    Add(ExprId, ExprId),
     Mul(ExprId, ExprId),
 }
 

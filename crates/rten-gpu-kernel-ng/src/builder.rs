@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::Mul;
+use std::ops::{Add, Mul};
 
 use crate::ir::{Buffer, BufferId, ExprId, ExprKind, Stmt};
 use crate::kernel::Kernel;
@@ -47,16 +47,38 @@ impl<'k> Builder<'k> {
         }
     }
 
-    /// Return the position of the thread in the launch, as a variable with the given name.
+    /// Declare an integer that is passed to the kernel when it is launched.
     ///
-    /// Panics if this was already called, or if `name` is already used or is not an identifier.
-    pub fn thread_position(self, name: &str) -> Expr<'k, u32> {
+    /// Panics if `name` is already used or is not an identifier.
+    pub fn param(self, name: &str) -> Expr<'k, u32> {
         let mut kernel = self.kernel.borrow_mut();
         let name = kernel.declare(name);
-        let previous = kernel.thread_position.replace(name);
-        assert!(previous.is_none(), "thread position is already declared");
+        kernel.params.push(name);
+        let index = kernel.params.len() - 1;
         drop(kernel);
-        self.expr(ExprKind::ThreadPosition)
+        self.expr(ExprKind::Param(index))
+    }
+
+    /// Declare variables which contain the thread's position in each dimension of the grid that the
+    /// kernel is launched with.
+    ///
+    /// Kernels which don't call this are launched with a single thread.
+    ///
+    /// Panics if this was already called, if a name is already used or is not an identifier, or
+    /// unless there are between one and three dimensions.
+    pub fn thread_position<const N: usize>(self, names: [&str; N]) -> [Expr<'k, u32>; N] {
+        assert!((1..=3).contains(&N), "grids have one to three dimensions");
+        let mut kernel = self.kernel.borrow_mut();
+        assert!(
+            kernel.thread_position.is_empty(),
+            "thread position is already declared"
+        );
+        for name in names {
+            let name = kernel.declare(name);
+            kernel.thread_position.push(name);
+        }
+        drop(kernel);
+        std::array::from_fn(|dim| self.expr(ExprKind::ThreadPosition(dim)))
     }
 
     /// Declare a variable which contains a loaded element.
@@ -100,13 +122,21 @@ pub struct Expr<'k, T> {
     ty: PhantomData<T>,
 }
 
-impl<'k> Mul for Expr<'k, f32> {
-    type Output = Expr<'k, f32>;
+macro_rules! impl_operator {
+    ($trait:ident, $method:ident, $ty:ty) => {
+        impl<'k> $trait for Expr<'k, $ty> {
+            type Output = Expr<'k, $ty>;
 
-    fn mul(self, rhs: Self) -> Self {
-        self.builder.expr(ExprKind::Mul(self.id, rhs.id))
-    }
+            fn $method(self, rhs: Self) -> Self {
+                self.builder.expr(ExprKind::$trait(self.id, rhs.id))
+            }
+        }
+    };
 }
+
+impl_operator!(Add, add, u32);
+impl_operator!(Mul, mul, u32);
+impl_operator!(Mul, mul, f32);
 
 /// A buffer that the kernel reads.
 #[derive(Copy, Clone)]
@@ -146,8 +176,22 @@ pub struct Output<'k> {
 
 impl<'k> Output<'k> {
     /// Store an element.
+    ///
+    /// Each thread must store to a different element. To make it possible to check this, `index`
+    /// must be a sum of thread positions multiplied by strides, and an optional offset. Strides and
+    /// offsets are calculated from parameters. [`Kernel::check_launch`] checks their values.
+    ///
+    /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
     pub fn store(self, index: Expr<'k, u32>, value: Expr<'k, f32>) {
         let mut kernel = self.builder.kernel.borrow_mut();
+        let name = &kernel.buffers[self.id.0].name;
+        assert!(
+            kernel.is_linear(index.id),
+            "index for storing to \"{name}\" is not linear"
+        );
+        let is_stored = (kernel.body.iter())
+            .any(|stmt| matches!(stmt, Stmt::Store { buffer, .. } if *buffer == self.id));
+        assert!(!is_stored, "output \"{name}\" is already stored");
         kernel.body.push(Stmt::Store {
             buffer: self.id,
             index: index.id,
