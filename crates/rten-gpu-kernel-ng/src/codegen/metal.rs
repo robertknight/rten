@@ -19,7 +19,10 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     if !kernel.params.is_empty() {
         source += &params_struct(kernel);
         let binding = kernel.buffers.len();
-        args.push(format!("constant Params& params [[buffer({binding})]]"));
+        args.push(format!(
+            "constant {}& params [[buffer({binding})]]",
+            kernel.params_name
+        ));
     }
     let mut body = String::new();
     let (position, attribute) = match kernel.grid_kind {
@@ -86,10 +89,10 @@ mod tests {
     #[test]
     fn test_statement_order() {
         let kernel = Kernel::record("products", |k| {
-            let a = k.input("a");
-            let b = k.input("b");
-            let out1 = k.output("out1");
-            let out2 = k.output("out2");
+            let a = k.named_input("a");
+            let b = k.named_input("b");
+            let out1 = k.named_output("out1");
+            let out2 = k.named_output("out2");
             let [i] = k.thread_position(["i"]);
 
             let x = k.let_("x", a.load(i));
@@ -111,8 +114,8 @@ mod tests {
     #[test]
     fn test_loops() {
         let kernel = Kernel::record("loops", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [n, m] = ["n", "m"].map(|name| k.param(name));
             let [i] = k.thread_position(["i"]);
 
@@ -157,8 +160,8 @@ mod tests {
     #[test]
     fn test_groups() {
         let kernel = Kernel::record("groups", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let cols = k.param("cols");
             let [row, matrix] = k.group_position(["row", "matrix"]);
             let [local] = k.local_position(["local"]);
@@ -196,8 +199,8 @@ kernel void groups(
     #[test]
     fn test_group_sum() {
         let kernel = Kernel::record("group_sum", |k| {
-            let output = k.output("output");
-            let [a, b] = ["a", "b"].map(|name| k.input(name));
+            let output = k.output();
+            let [a, b] = ["a", "b"].map(|name| k.named_input(name));
             let [row] = k.group_position(["row"]);
             let [local] = k.local_position(["local"]);
             let subgroup = k.subgroup(SubgroupNames {
@@ -246,7 +249,7 @@ kernel void groups(
     #[test]
     fn test_parentheses() {
         let kernel = Kernel::record("parentheses", |k| {
-            let input = k.input("input");
+            let input = k.named_input("input");
             let [a, b] = ["a", "b"].map(|name| k.param(name));
             let [x, y, z] = k.thread_position(["x", "y", "z"]);
             k.let_("v0", input.load(x * a + y * b + z));
@@ -271,7 +274,7 @@ kernel void groups(
     #[test]
     fn test_group_dims() {
         let kernel = Kernel::record("group_dims", |k| {
-            let output = k.output("output");
+            let output = k.output();
             let n = k.param("n");
             let [tile] = k.group_position(["tile"]);
             let [x, y, z] = k.local_position(["x", "y", "z"]);

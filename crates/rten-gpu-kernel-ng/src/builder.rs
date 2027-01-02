@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Rem, Sub};
 
+use crate::args::InputSlot;
 use crate::ir::{
     Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ReduceOp,
     SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
@@ -30,36 +31,69 @@ impl<'k> Builder<'k> {
         }
     }
 
-    /// Declare a buffer that the kernel reads.
+    /// Declare a buffer that the kernel reads, which has the same name as the input.
     ///
-    /// Panics if `name` is already used or is not an identifier.
-    pub fn input(self, name: &str) -> Input<'k> {
+    /// Panics if the name is already used or is not an identifier.
+    pub fn input(self, input: InputSlot) -> Input<'k> {
+        self.add_input(input.name())
+    }
+
+    /// Declare a buffer that the kernel reads, for tests which don't have a
+    /// [`KernelTemplate`](crate::KernelTemplate).
+    #[cfg(test)]
+    pub(crate) fn named_input(self, name: &str) -> Input<'k> {
+        self.add_input(name)
+    }
+
+    fn add_input(self, name: &str) -> Input<'k> {
         Input {
             id: self.add_buffer(name, false),
             brand: PhantomData,
         }
     }
 
-    /// Declare a buffer that the kernel writes.
+    /// Declare the buffer that the kernel writes, which is named `output`.
     ///
-    /// Panics if `name` is already used or is not an identifier.
-    pub fn output(self, name: &str) -> Output<'k> {
+    /// Panics if this was already called, or if the name is used for something else.
+    pub fn output(self) -> Output<'k> {
+        self.add_output("output")
+    }
+
+    /// Declare a buffer that the kernel writes, for tests which have several.
+    #[cfg(test)]
+    pub(crate) fn named_output(self, name: &str) -> Output<'k> {
+        self.add_output(name)
+    }
+
+    fn add_output(self, name: &str) -> Output<'k> {
         Output {
             id: self.add_buffer(name, true),
             builder: self,
         }
     }
 
-    /// Declare an integer that is passed to the kernel when it is launched.
+    /// Declare an integer that is passed to the kernel when it is launched, for tests which don't have
+    /// a [`KernelTemplate`](crate::KernelTemplate).
+    #[cfg(test)]
+    pub(crate) fn param(self, name: &str) -> Expr<'k, u32> {
+        let mut params = self.add_param_field(name, None);
+        params.next().unwrap()
+    }
+
+    /// Add a field to the kernel's parameters. `len` is the number of elements if it is an array.
     ///
-    /// Panics if `name` is already used or is not an identifier.
-    pub fn param(self, name: &str) -> Expr<'k, u32> {
+    /// Returns an expression for each integer that the field contains.
+    pub(crate) fn add_param_field(
+        self,
+        name: &str,
+        len: Option<usize>,
+    ) -> impl Iterator<Item = Expr<'k, u32>> {
         let mut kernel = self.kernel.borrow_mut();
-        let name = kernel.declare(name);
-        kernel.params.push(name);
-        let index = kernel.params.len() - 1;
+        let start = kernel.params.len();
+        kernel.add_param_field(name, len);
+        let indices = start..kernel.params.len();
         drop(kernel);
-        self.expr(ExprKind::Param(index))
+        indices.map(move |index| self.expr(ExprKind::Param(index)))
     }
 
     /// Declare variables which contain the thread's position in each dimension of the grid that the

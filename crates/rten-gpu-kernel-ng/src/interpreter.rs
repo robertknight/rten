@@ -695,7 +695,7 @@ mod tests {
     fn test_positions() {
         let mut buffers = [vec![0.0; 8], vec![0.0; 8]];
         let result = run(GROUPS, &mut buffers, |k| {
-            let [subgroups, lanes] = ["subgroups", "lanes"].map(|name| k.output(name));
+            let [subgroups, lanes] = ["subgroups", "lanes"].map(|name| k.named_output(name));
             let [group] = k.group_position(["group"]);
             let [local] = k.local_position(["local"]);
             let subgroup = k.subgroup(SubgroupNames {
@@ -728,17 +728,17 @@ mod tests {
             Case {
                 record: |k| {
                     let [local] = k.local_position(["local"]);
-                    k.let_("x", k.input("input").load(local * 3));
+                    k.let_("x", k.named_input("input").load(local * 3));
                 },
                 expected: "load is out of bounds for element 9 of \"input\" in thread 3 of group [0, 0, 0]",
             },
             Case {
                 record: |k| {
                     let [group] = k.group_position(["group"]);
-                    k.input("input");
+                    k.named_input("input");
                     k.if_(group.equals(1), || {
                         let [local] = k.local_position(["local"]);
-                        k.output("output").store(local * 3, 1.0);
+                        k.output().store(local * 3, 1.0);
                     });
                 },
                 expected: "store is out of bounds for element 9 of \"output\" in thread 3 of group [1, 0, 0]",
@@ -746,7 +746,7 @@ mod tests {
             Case {
                 record: |k| {
                     let [local] = k.local_position(["local"]);
-                    k.input("input");
+                    k.named_input("input");
                     k.let_("x", k.array("array", 2).load(local));
                 },
                 expected: "load is out of bounds for element 2 of \"array\" in thread 2 of group [0, 0, 0]",
@@ -754,7 +754,7 @@ mod tests {
             Case {
                 record: |k| {
                     let [local] = k.local_position(["local"]);
-                    k.input("input");
+                    k.named_input("input");
                     k.shared_array("shared", 2).store(local, 1.0);
                 },
                 expected: "store is out of bounds for element 2 of \"shared\" in thread 2 of group [0, 0, 0]",
@@ -762,7 +762,7 @@ mod tests {
             Case {
                 record: |k| {
                     let [local] = k.local_position(["local"]);
-                    k.input("input");
+                    k.named_input("input");
                     k.let_("x", k.shared_array("shared", 4).load(local));
                 },
                 expected: "load before storing to element 0 of \"shared\" in thread 0 of group [0, 0, 0]",
@@ -771,8 +771,8 @@ mod tests {
             Case {
                 record: |k| {
                     let [group] = k.group_position(["group"]);
-                    k.input("input");
-                    k.output("output").store(group, 1.0);
+                    k.named_input("input");
+                    k.output().store(group, 1.0);
                 },
                 expected: "threads race for element 0 of \"output\" in thread 1 of group [0, 0, 0]",
             },
@@ -781,15 +781,15 @@ mod tests {
                 record: |k| {
                     k.group_position(["group"]);
                     let [local] = k.local_position(["local"]);
-                    k.input("input");
-                    k.output("output").store(local, 1.0);
+                    k.named_input("input");
+                    k.output().store(local, 1.0);
                 },
                 expected: "threads race for element 0 of \"output\" in thread 0 of group [1, 0, 0]",
             },
             Case {
                 record: |k| {
                     let [group] = k.group_position(["group"]);
-                    k.input("input");
+                    k.named_input("input");
                     k.shared_array("shared", 2).store(group, 1.0);
                 },
                 expected: "threads race for element 0 of \"shared\" in thread 1 of group [0, 0, 0]",
@@ -797,7 +797,7 @@ mod tests {
             Case {
                 record: |k| {
                     let zero = k.group_size() / 5;
-                    k.let_("x", k.input("input").load(zero / zero));
+                    k.let_("x", k.named_input("input").load(zero / zero));
                 },
                 expected: "integer is divided by zero",
             },
@@ -822,7 +822,7 @@ mod tests {
         let empty = || vec![0.0; 8];
         let mut buffers = [a, b, empty(), empty(), empty()];
         let result = run(Grid::Threads(&[8]), &mut buffers, |k| {
-            let [a, b] = ["a", "b"].map(|name| k.input(name));
+            let [a, b] = ["a", "b"].map(|name| k.named_input(name));
             let [i] = k.thread_position(["i"]);
             let x = k.let_("x", a.load(i));
             let y = k.let_("y", b.load(i));
@@ -831,7 +831,7 @@ mod tests {
                 ("greater", x.greater_than(y)),
                 ("less", x.less_than(y)),
             ] {
-                k.output(name).store(i, condition.select(1.0, 0.0));
+                k.named_output(name).store(i, condition.select(1.0, 0.0));
             }
         });
         assert_eq!(result, Ok(()));
@@ -846,7 +846,7 @@ mod tests {
     fn test_invalid_kernels() {
         let run = |add_stmt: fn(ExprId) -> Stmt| {
             let mut kernel = Kernel::record("test", |k| {
-                k.input("input");
+                k.named_input("input");
                 let [local] = k.local_position(["local"]);
                 let _ = local.equals(0);
             });
@@ -890,8 +890,8 @@ mod tests {
     #[test]
     fn test_check_launch() {
         let kernel = Kernel::record("square", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [i] = k.thread_position(["i"]);
             let x = k.let_("x", input.load(i));
             output.store(i, x * x);

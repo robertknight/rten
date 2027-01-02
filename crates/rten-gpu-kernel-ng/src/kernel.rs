@@ -2,12 +2,14 @@
 
 use std::cell::RefCell;
 
+use crate::args::{FieldBuilder, InputValues, Inputs, Params};
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal, spirv};
 use crate::ir::{
     Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
     SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
+use crate::template::KernelTemplate;
 
 /// The threads that a kernel is launched with.
 #[derive(Copy, Clone, Debug)]
@@ -43,8 +45,15 @@ pub struct Kernel {
     /// Buffers in the order they were declared, which is also the order they are bound in.
     pub(crate) buffers: Vec<Buffer>,
 
-    /// Names of parameters in the order they were declared.
+    /// The expression for each integer in the struct that contains the parameters, such as `len` or
+    /// `shape[0]`.
     pub(crate) params: Vec<String>,
+
+    /// Name of the struct that contains the parameters.
+    pub(crate) params_name: String,
+
+    /// Name of each field in the struct, and its length if it is an array.
+    pub(crate) param_fields: Vec<(String, Option<usize>)>,
 
     /// Names of all local variables. Several variables can have the same name if they are in
     /// different blocks.
@@ -94,27 +103,43 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Record a kernel, by calling `f` once.
+    /// Record the variant of a kernel that a template describes.
     ///
-    /// Values can't be used in a different kernel than the one which created them:
+    /// Panics if the kernel is invalid.
+    pub fn from_template<K: KernelTemplate>(template: &K) -> Kernel {
+        let kernel = Self::record_with_params(K::NAME, K::Params::NAME, |k| {
+            let params = K::Params::fields(FieldBuilder::new(k));
+            template.record(k, K::Inputs::slots(), params);
+        });
+        let n_outputs = kernel.buffers.iter().filter(|b| b.is_output).count();
+        assert!(
+            n_outputs == 1 && kernel.buffers.last().is_some_and(|b| b.is_output),
+            "kernel should declare one output, after its inputs"
+        );
+        kernel
+    }
+
+    /// Record a kernel without using a template, for tests.
+    #[cfg(test)]
+    pub(crate) fn record(name: &str, f: impl for<'k> FnOnce(Builder<'k>)) -> Kernel {
+        Self::record_with_params(name, "Params", f)
+    }
+
+    /// Record a kernel, by calling `f` once. `params_name` is the name of the struct that contains
+    /// its parameters.
     ///
-    /// ```compile_fail,E0521
-    /// use rten_gpu_kernel_ng::Kernel;
-    ///
-    /// Kernel::record("outer", |outer| {
-    ///     let i = outer.param("i");
-    ///     Kernel::record("inner", |inner| {
-    ///         let _ = inner.input("input").load(i);
-    ///     });
-    /// });
-    /// ```
-    ///
-    /// Panics if `name` is not an identifier, or is used by the generated code.
-    pub fn record(name: &str, f: impl for<'k> FnOnce(Builder<'k>)) -> Kernel {
+    /// Panics if a name is not an identifier, or is used by the generated code.
+    fn record_with_params(
+        name: &str,
+        params_name: &str,
+        f: impl for<'k> FnOnce(Builder<'k>),
+    ) -> Kernel {
         let mut kernel = Kernel {
             name: String::new(),
             buffers: Vec::new(),
             params: Vec::new(),
+            params_name: String::new(),
+            param_fields: Vec::new(),
             vars: Vec::new(),
             grid_kind: None,
             grid_position: Vec::new(),
@@ -136,9 +161,33 @@ impl Kernel {
             n_shared_stores: 0,
         };
         kernel.name = kernel.declare(name);
+        kernel.params_name = kernel.declare(params_name);
         let kernel = RefCell::new(kernel);
         f(Builder::new(&kernel));
         kernel.into_inner()
+    }
+
+    /// Return the values of the inputs that the kernel declares, in the same order. The buffers for a
+    /// launch are these inputs followed by the output.
+    ///
+    /// Fails if an input is missing, or if there is a value for one that the kernel doesn't declare.
+    pub fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> Result<Vec<T>, String> {
+        let mut values: Vec<_> = (inputs.values())
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        let bound: Result<Vec<T>, String> = (self.buffers.iter())
+            .filter(|buffer| !buffer.is_output)
+            .map(|buffer| {
+                let index = values.iter().position(|(name, _)| *name == buffer.name);
+                let index = index.ok_or_else(|| format!("missing input \"{}\"", buffer.name))?;
+                Ok(values.remove(index).1)
+            })
+            .collect();
+        let bound = bound?;
+        match values.first() {
+            Some((name, _)) => Err(format!("input \"{name}\" is not used by the kernel")),
+            None => Ok(bound),
+        }
     }
 
     /// Return the source of a Metal library which contains this kernel.
@@ -186,8 +235,8 @@ impl Kernel {
     /// Check that a launch doesn't access elements outside of its buffers and arrays, and
     /// that threads don't store to the same element.
     ///
-    /// `params` and `buffer_lens` contain the value of each parameter and the number of elements in
-    /// each buffer, in the order that the kernel declares them.
+    /// `params` contains the [values](Params::values) of the kernel's parameters. `buffer_lens`
+    /// contains the number of elements in each buffer, in the order that the kernel declares them.
     ///
     /// Some valid launches are rejected:
     ///
@@ -877,6 +926,21 @@ impl Kernel {
         }
     }
 
+    /// Add a field to the struct that contains the parameters. See [`Builder::add_param_field`].
+    ///
+    /// Panics if `name` is not an identifier, or if this is an array with no elements.
+    pub(crate) fn add_param_field(&mut self, name: &str, len: Option<usize>) {
+        check_identifier(name);
+        match len {
+            Some(len) => {
+                assert!(len > 0, "parameter \"{name}\" has no elements");
+                (self.params).extend((0..len).map(|i| format!("{name}[{i}]")));
+            }
+            None => self.params.push(name.to_string()),
+        }
+        self.param_fields.push((name.to_string(), len));
+    }
+
     /// Add a name that is used in the generated code.
     ///
     /// Panics if it is already used or is not an identifier.
@@ -1042,8 +1106,8 @@ mod tests {
     use crate::{Builder, Expr, SubgroupNames};
 
     fn copy_2d(k: Builder) {
-        let input = k.input("input");
-        let output = k.output("output");
+        let input = k.named_input("input");
+        let output = k.output();
         let in_stride = k.param("in_stride");
         let [x_stride, y_stride] = ["x_stride", "y_stride"].map(|name| k.param(name));
         let offset = k.param("offset");
@@ -1186,8 +1250,8 @@ mod tests {
     #[test]
     fn test_nonlinear_load() {
         let kernel = Kernel::record("nonlinear", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [i] = k.thread_position(["i"]);
             let x = k.let_("x", input.load(i * i));
             output.store(i, x);
@@ -1211,8 +1275,8 @@ mod tests {
         }
 
         fn sum_rows(k: Builder) {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let cols = k.param("cols");
             let [row] = k.thread_position(["row"]);
             let sum = k.var("sum", 0.0);
@@ -1224,8 +1288,8 @@ mod tests {
 
         // The number of iterations is different in each thread.
         fn sum_triangle(k: Builder) {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [row] = k.thread_position(["row"]);
             let sum = k.var("sum", 0.0);
             k.for_("col", row, |col| {
@@ -1236,7 +1300,7 @@ mod tests {
 
         // Each thread stores several elements.
         fn store_blocks(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [len, thread_stride, stride] =
                 ["len", "thread_stride", "stride"].map(|name| k.param(name));
             let [i] = k.thread_position(["i"]);
@@ -1367,8 +1431,8 @@ mod tests {
 
         // Each group stores a row.
         fn square_rows(k: Builder) {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [cols, out_stride] = ["cols", "out_stride"].map(|name| k.param(name));
             let [row] = k.group_position(["row"]);
             let [local] = k.local_position(["local"]);
@@ -1380,7 +1444,7 @@ mod tests {
 
         // Each thread stores one element.
         fn store_local(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let stride = k.param("stride");
             let [group] = k.group_position(["group"]);
             let [local] = k.local_position(["local"]);
@@ -1391,7 +1455,7 @@ mod tests {
 
         // All threads in a group store to the same element.
         fn store_group(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [group] = k.group_position(["group"]);
             let value = k.var("value", 1.0);
             output.store(group, k.let_("x", value.get()));
@@ -1399,7 +1463,7 @@ mod tests {
 
         // Threads in a group use the same values.
         fn overlapping_loop(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [start, end, step] = ["start", "end", "step"].map(|name| k.param(name));
             k.local_position(["local"]);
             let value = k.var("value", 1.0);
@@ -1645,7 +1709,7 @@ mod tests {
 
         // One thread in each group stores.
         fn store_output(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [group] = k.group_position(["group"]);
             let [local] = k.local_position(["local"]);
             let one = one(k);
@@ -1654,7 +1718,7 @@ mod tests {
 
         // The condition can be true for several threads.
         fn store_output_sum_condition(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [group] = k.group_position(["group"]);
             let [local] = k.local_position(["local"]);
             let one = one(k);
@@ -1823,7 +1887,7 @@ mod tests {
 
         // Each group stores a tile with 4x4 elements. Tiles can extend past the end of the matrix.
         fn tiles(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
             let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
             let [x, y] = k.local_position(["x", "y"]);
@@ -1836,7 +1900,7 @@ mod tests {
 
         // The condition on columns is missing, so threads store to the next row.
         fn unlimited_cols(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
             let [tile_row] = k.group_position(["tile_row"]);
             let [x, y] = k.local_position(["x", "y"]);
@@ -1846,7 +1910,7 @@ mod tests {
 
         // Tiles overlap.
         fn overlapping_tiles(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let n = k.param("n");
             let [tile] = k.group_position(["tile"]);
             let [x, y] = k.local_position(["x", "y"]);
@@ -1856,7 +1920,7 @@ mod tests {
 
         // The limit doesn't apply after the condition.
         fn use_after_condition(k: Builder) {
-            let input = k.input("input");
+            let input = k.named_input("input");
             let n = k.param("n");
             let [x, _] = k.local_position(["x", "y"]);
             k.if_(x.less_than(n), || {
@@ -1987,7 +2051,7 @@ mod tests {
     #[should_panic(expected = "variable \"j\" is used outside of the block that declares it")]
     fn test_named_integer_scope() {
         Kernel::record("named_integer_scope", |k| {
-            let input = k.input("input");
+            let input = k.named_input("input");
             let n = k.param("n");
             let mut last = None;
             k.for_("i", n, |i| last = Some(k.let_("j", i * 2)));
@@ -1999,7 +2063,7 @@ mod tests {
     fn test_check_uniform_condition() {
         // The condition must not affect how the stride `n` is checked.
         let kernel = Kernel::record("uniform_condition", |k| {
-            let output = k.output("output");
+            let output = k.output();
             let n = k.param("n");
             let [x] = k.thread_position(["x"]);
             k.if_(n.less_than(5), || {
@@ -2017,8 +2081,8 @@ mod tests {
     #[test]
     fn test_check_division() {
         let kernel = Kernel::record("division", |k| {
-            let [a, b, c] = ["a", "b", "c"].map(|name| k.input(name));
-            let output = k.output("output");
+            let [a, b, c] = ["a", "b", "c"].map(|name| k.named_input(name));
+            let output = k.output();
             let [n, m] = ["n", "m"].map(|name| k.param(name));
             let [x] = k.thread_position(["x"]);
             k.let_("quotient", a.load(x / n));
@@ -2059,7 +2123,7 @@ mod tests {
     #[should_panic(expected = "index for storing to \"output\" is not linear")]
     fn test_store_remainder() {
         Kernel::record("store_remainder", |k| {
-            let output = k.output("output");
+            let output = k.output();
             let [x] = k.thread_position(["x"]);
             output.store(x % 4, 1.0);
         });
@@ -2204,7 +2268,7 @@ mod tests {
     #[should_panic(expected = "variable \"x\" is used outside of the block that declares it")]
     fn test_use_after_loop() {
         Kernel::record("use_after_loop", |k| {
-            let input = k.input("input");
+            let input = k.named_input("input");
             let n = k.param("n");
             let sum = k.var("sum", 0.0);
             let mut last = None;
@@ -2221,7 +2285,7 @@ mod tests {
     #[should_panic(expected = "variable \"i\" is used outside of the block that declares it")]
     fn test_use_index_after_loop() {
         Kernel::record("use_index_after_loop", |k| {
-            let input = k.input("input");
+            let input = k.named_input("input");
             let n = k.param("n");
             let mut last = None;
             k.for_("i", n, |i| last = Some(i));
@@ -2244,8 +2308,8 @@ mod tests {
     #[should_panic(expected = "index for storing to \"output\" is not linear")]
     fn test_nonlinear_store() {
         Kernel::record("nonlinear", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [i] = k.thread_position(["i"]);
             let x = k.let_("x", input.load(i));
             output.store(i * i, x);
@@ -2256,8 +2320,8 @@ mod tests {
     #[should_panic(expected = "output \"output\" is already stored")]
     fn test_store_twice() {
         Kernel::record("store_twice", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let offset = k.param("offset");
             let [i] = k.thread_position(["i"]);
             let x = k.let_("x", input.load(i));
@@ -2270,7 +2334,7 @@ mod tests {
     #[should_panic(expected = "name \"x\" is already used")]
     fn test_duplicate_name() {
         Kernel::record("duplicate", |k| {
-            k.input("x");
+            k.named_input("x");
             k.thread_position(["x"]);
         });
     }
@@ -2279,7 +2343,7 @@ mod tests {
     #[should_panic(expected = "\"a b\" is not an identifier")]
     fn test_invalid_name() {
         Kernel::record("invalid", |k| {
-            k.input("a b");
+            k.named_input("a b");
         });
     }
 }

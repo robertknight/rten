@@ -12,9 +12,8 @@ pub(crate) mod spirv;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 20] = [
+pub(crate) const RESERVED_NAMES: [&str; 19] = [
     "GROUP_SIZE",
-    "Params",
     "blockDim",
     "blockIdx",
     "exp",
@@ -47,10 +46,13 @@ fn params_struct(kernel: &Kernel) -> String {
     if kernel.params.is_empty() {
         return String::new();
     }
-    let fields: String = (kernel.params.iter())
-        .map(|name| format!("    uint {name};\n"))
+    let fields: String = (kernel.param_fields.iter())
+        .map(|(name, len)| match len {
+            Some(len) => format!("    uint {name}[{len}];\n"),
+            None => format!("    uint {name};\n"),
+        })
         .collect();
-    format!("struct Params {{\n{fields}}};\n\n")
+    format!("struct {} {{\n{fields}}};\n\n", kernel.params_name)
 }
 
 /// Write a list of statements.
@@ -283,8 +285,8 @@ mod tests {
     #[test]
     fn test_math() {
         let kernel = Kernel::record("math", |k| {
-            let [a, b] = ["a", "b"].map(|name| k.input(name));
-            let output = k.output("output");
+            let [a, b] = ["a", "b"].map(|name| k.named_input(name));
+            let output = k.output();
             let [local] = k.local_position(["local"]);
             let x = k.let_("x", a.load(local));
             let y = k.let_("y", b.load(local));

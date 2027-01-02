@@ -51,7 +51,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         args.push(format!("{qualifier}float* {}", buffer.name));
     }
     if !kernel.params.is_empty() {
-        args.push("const Params params".to_string());
+        args.push(format!("const {} params", kernel.params_name));
     }
 
     // Statements which declare the position of the thread.
@@ -129,7 +129,7 @@ mod tests {
         let cases = [
             Case {
                 kernel: |k| {
-                    let output = k.output("output");
+                    let output = k.output();
                     let [i] = k.thread_position(["i"]);
                     let one = k.let_("one", k.var("value", 1.0).get());
                     output.store(i, one);
@@ -151,8 +151,8 @@ extern \"C\" __global__ void test(
             },
             Case {
                 kernel: |k| {
-                    let input = k.input("input");
-                    let output = k.output("output");
+                    let input = k.named_input("input");
+                    let output = k.output();
                     let stride = k.param("stride");
                     let [x, y, z] = k.thread_position(["x", "y", "z"]);
                     let value = k.let_("value", input.load(x));
@@ -190,8 +190,8 @@ extern \"C\" __global__ void test(
     #[test]
     fn test_groups() {
         let kernel = Kernel::record("test", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let cols = k.param("cols");
             let [row, matrix] = k.group_position(["row", "matrix"]);
             let [local] = k.local_position(["local"]);
@@ -251,7 +251,7 @@ extern \"C\" __global__ void test(
     #[test]
     fn test_group_dims() {
         let kernel = Kernel::record("group_dims", |k| {
-            let output = k.output("output");
+            let output = k.output();
             let n = k.param("n");
             let [tile] = k.group_position(["tile"]);
             let [x, y, z] = k.local_position(["x", "y", "z"]);

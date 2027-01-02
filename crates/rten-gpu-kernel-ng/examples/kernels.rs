@@ -12,356 +12,485 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use rten_gpu_kernel_ng::{Builder, Expr, Kernel, SubgroupNames, group_max, group_sum};
+use rten_gpu_kernel_ng::{
+    Builder, Expr, Fields, Kernel, KernelTemplate, Slots, SubgroupNames, group_max, group_sum,
+    inputs, params,
+};
+
+inputs! {
+    /// Inputs of kernels which only have one.
+    struct UnaryInputs<T> {
+        input: T,
+    }
+
+    struct BinaryInputs<T> {
+        a: T,
+        b: T,
+    }
+
+    struct SoftmaxInputs<T> {
+        input: T,
+        bias: Option<T>,
+    }
+}
+
+/// Number of dimensions that the rows of [`SoftmaxInputs::input`] can have.
+const OUTER_DIMS: usize = 3;
+
+params! {
+    struct CopyParams {
+        in_stride: u32,
+        out_stride: u32,
+    }
+
+    struct TransposeParams {
+        rows: u32,
+        cols: u32,
+    }
+
+    /// Parameters of kernels which process the rows of a matrix.
+    struct RowParams {
+        cols: u32,
+    }
+
+    struct SoftmaxParams {
+        cols: u32,
+        bias_stride: u32,
+
+        /// Shape of the rows, and the strides of the bias for these dimensions. The innermost
+        /// dimension is first.
+        outer_shape: [u32; OUTER_DIMS],
+        bias_outer_strides: [u32; OUTER_DIMS],
+    }
+
+    struct MatMulParams {
+        rows: u32,
+        cols: u32,
+
+        /// Number of columns in the first matrix.
+        depth: u32,
+    }
+}
 
 /// Square each element of a buffer.
-fn square(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let [i] = k.thread_position(["i"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Square;
 
-    let x = k.let_("x", input.load(i));
-    output.store(i, x * x);
+impl KernelTemplate for Square {
+    const NAME: &'static str = "square";
+    type Inputs = UnaryInputs;
+    type Params = ();
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<UnaryInputs>, _: ()) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [i] = k.thread_position(["i"]);
+
+        let x = k.let_("x", input.load(i));
+        output.store(i, x * x);
+    }
 }
 
 /// Multiply the elements of two buffers.
-fn multiply(k: Builder) {
-    let a = k.input("a");
-    let b = k.input("b");
-    let output = k.output("output");
-    let [i] = k.thread_position(["i"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Multiply;
 
-    let x = k.let_("x", a.load(i));
-    let y = k.let_("y", b.load(i));
-    output.store(i, x * y);
+impl KernelTemplate for Multiply {
+    const NAME: &'static str = "multiply";
+    type Inputs = BinaryInputs;
+    type Params = ();
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, _: ()) {
+        let a = k.input(inputs.a);
+        let b = k.input(inputs.b);
+        let output = k.output();
+        let [i] = k.thread_position(["i"]);
+
+        let x = k.let_("x", a.load(i));
+        let y = k.let_("y", b.load(i));
+        output.store(i, x * y);
+    }
 }
 
 /// Copy a matrix. There can be gaps between rows.
-fn copy_matrix(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let in_stride = k.param("in_stride");
-    let out_stride = k.param("out_stride");
-    let [col, row] = k.thread_position(["col", "row"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CopyMatrix;
 
-    let x = k.let_("x", input.load(row * in_stride + col));
-    output.store(row * out_stride + col, x);
+impl KernelTemplate for CopyMatrix {
+    const NAME: &'static str = "copy_matrix";
+    type Inputs = UnaryInputs;
+    type Params = CopyParams;
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<UnaryInputs>, p: Fields<'k, CopyParams>) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [col, row] = k.thread_position(["col", "row"]);
+
+        let x = k.let_("x", input.load(row * p.in_stride + col));
+        output.store(row * p.out_stride + col, x);
+    }
 }
 
 /// Transpose each matrix in a batch.
 ///
 /// The grid has the shape of the input, and all elements are contiguous.
-fn transpose(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let rows = k.param("rows");
-    let cols = k.param("cols");
-    let [col, row, matrix] = k.thread_position(["col", "row", "matrix"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Transpose;
 
-    let x = k.let_("x", input.load((matrix * rows + row) * cols + col));
-    output.store((matrix * cols + col) * rows + row, x);
+impl KernelTemplate for Transpose {
+    const NAME: &'static str = "transpose";
+    type Inputs = UnaryInputs;
+    type Params = TransposeParams;
+
+    fn record<'k>(
+        &self,
+        k: Builder<'k>,
+        inputs: Slots<UnaryInputs>,
+        p: Fields<'k, TransposeParams>,
+    ) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [col, row, matrix] = k.thread_position(["col", "row", "matrix"]);
+
+        let x = k.let_("x", input.load((matrix * p.rows + row) * p.cols + col));
+        output.store((matrix * p.cols + col) * p.rows + row, x);
+    }
 }
 
 /// Sum each row of a matrix.
-fn sum_rows(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let cols = k.param("cols");
-    let [row] = k.thread_position(["row"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SumRows;
 
-    let sum = k.var("sum", 0.0);
-    k.for_("col", cols, |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        sum.add_assign(x);
-    });
-    output.store(row, sum);
+impl KernelTemplate for SumRows {
+    const NAME: &'static str = "sum_rows";
+    type Inputs = UnaryInputs;
+    type Params = RowParams;
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<UnaryInputs>, p: Fields<'k, RowParams>) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [row] = k.thread_position(["row"]);
+
+        let sum = k.var("sum", 0.0);
+        k.for_("col", p.cols, |col| {
+            let x = k.let_("x", input.load(row * p.cols + col));
+            sum.add_assign(x);
+        });
+        output.store(row, sum);
+    }
 }
 
 /// Square each element of a matrix, using a group of threads for each row.
-fn square_rows(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let cols = k.param("cols");
-    let [row] = k.group_position(["row"]);
-    let [local] = k.local_position(["local"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SquareRows;
 
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        output.store(row * cols + col, x * x);
-    });
+impl KernelTemplate for SquareRows {
+    const NAME: &'static str = "square_rows";
+    type Inputs = UnaryInputs;
+    type Params = RowParams;
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<UnaryInputs>, p: Fields<'k, RowParams>) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [row] = k.group_position(["row"]);
+        let [local] = k.local_position(["local"]);
+
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            let x = k.let_("x", input.load(row * p.cols + col));
+            output.store(row * p.cols + col, x * x);
+        });
+    }
 }
 
 /// Divide each row of a matrix by its sum, using a group of threads for each row.
-fn normalize(k: Builder) {
-    let input = k.input("input");
-    let output = k.output("output");
-    let cols = k.param("cols");
-    let [row] = k.group_position(["row"]);
-    let [local] = k.local_position(["local"]);
-    let subgroup = k.subgroup(SubgroupNames {
-        index: "subgroup",
-        lane: "lane",
-        count: "n_subgroups",
-    });
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Normalize;
 
-    let thread_sum = k.var("thread_sum", 0.0);
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        thread_sum.add_assign(x);
-    });
-    let total = group_sum(k, "total", thread_sum, subgroup);
+impl KernelTemplate for Normalize {
+    const NAME: &'static str = "normalize";
+    type Inputs = UnaryInputs;
+    type Params = RowParams;
 
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        output.store(row * cols + col, x / total);
-    });
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<UnaryInputs>, p: Fields<'k, RowParams>) {
+        let input = k.input(inputs.input);
+        let output = k.output();
+        let [row] = k.group_position(["row"]);
+        let [local] = k.local_position(["local"]);
+        let subgroup = k.subgroup(SubgroupNames {
+            index: "subgroup",
+            lane: "lane",
+            count: "n_subgroups",
+        });
+
+        let thread_sum = k.var("thread_sum", 0.0);
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            let x = k.let_("x", input.load(row * p.cols + col));
+            thread_sum.add_assign(x);
+        });
+        let total = group_sum(k, "total", thread_sum, subgroup);
+
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            let x = k.let_("x", input.load(row * p.cols + col));
+            output.store(row * p.cols + col, x / total);
+        });
+    }
 }
 
 /// Compute the softmax of each row of a matrix, using a group of threads for each row.
-fn softmax(k: Builder) {
-    record_softmax(k, SoftmaxOptions::default());
-}
-
-/// Like [`softmax`], but adds a bias to the input first.
-///
-/// The rows of the input have several dimensions, which the bias can be broadcast to. It has a
-/// stride for each of them, which is zero if it has the same elements for all positions.
-fn softmax_bias(k: Builder) {
-    let options = SoftmaxOptions {
-        has_bias: true,
-        ..SoftmaxOptions::default()
-    };
-    record_softmax(k, options);
-}
-
-/// Like [`softmax`], but returns zeros for rows where all elements are negative infinity. The
-/// result for these is otherwise NaN.
-fn softmax_flush_nans(k: Builder) {
-    let options = SoftmaxOptions {
-        flush_nans: true,
-        ..SoftmaxOptions::default()
-    };
-    record_softmax(k, options);
-}
-
-/// Compute the logarithm of [`softmax`].
-fn log_softmax(k: Builder) {
-    let options = SoftmaxOptions {
-        log: true,
-        ..SoftmaxOptions::default()
-    };
-    record_softmax(k, options);
-}
-
-#[derive(Default)]
-struct SoftmaxOptions {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Softmax {
+    /// Add a bias to the input first.
+    ///
+    /// The rows of the input have several dimensions, which the bias can be broadcast to. It has a
+    /// stride for each of them, which is zero if it has the same elements for all positions.
     has_bias: bool,
+
+    /// Return zeros for rows where all elements are negative infinity, instead of NaNs.
     flush_nans: bool,
+
+    /// Return the logarithm of the result.
     log: bool,
 }
 
-fn record_softmax(k: Builder, options: SoftmaxOptions) {
-    let input = k.input("input");
-    let bias = options.has_bias.then(|| k.input("bias"));
-    let output = k.output("output");
-    let cols = k.param("cols");
-    let [row] = k.group_position(["row"]);
-    let [local] = k.local_position(["local"]);
-    let subgroup = k.subgroup(SubgroupNames {
-        index: "subgroup",
-        lane: "lane",
-        count: "n_subgroups",
-    });
+impl KernelTemplate for Softmax {
+    const NAME: &'static str = "softmax";
+    type Inputs = SoftmaxInputs;
+    type Params = SoftmaxParams;
 
-    let bias = bias.map(|bias| {
-        let stride = k.param("bias_stride");
-        (bias, broadcast_offset(k, row), stride)
-    });
-    // Load an element in the group's row.
-    let load = |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        match bias {
-            Some((bias, offset, stride)) => {
-                x + k.let_("bias_value", bias.load(offset + col * stride))
+    fn record<'k>(
+        &self,
+        k: Builder<'k>,
+        inputs: Slots<SoftmaxInputs>,
+        p: Fields<'k, SoftmaxParams>,
+    ) {
+        let input = k.input(inputs.input);
+        let bias = self.has_bias.then(|| k.input(inputs.bias));
+        let output = k.output();
+        let [row] = k.group_position(["row"]);
+        let [local] = k.local_position(["local"]);
+        let subgroup = k.subgroup(SubgroupNames {
+            index: "subgroup",
+            lane: "lane",
+            count: "n_subgroups",
+        });
+
+        let bias = bias.map(|bias| {
+            let offset = broadcast_offset(row, p.outer_shape, p.bias_outer_strides);
+            (bias, k.let_("bias_offset", offset))
+        });
+        // Load an element in the group's row.
+        let load = |col| {
+            let x = k.let_("x", input.load(row * p.cols + col));
+            match bias {
+                Some((bias, offset)) => {
+                    x + k.let_("bias_value", bias.load(offset + col * p.bias_stride))
+                }
+                None => x,
             }
-            None => x,
-        }
-    };
-
-    // Find the highest value, which is subtracted to avoid overflow. This is finite even if all
-    // elements are negative infinity.
-    let thread_max = k.var("thread_max", f32::MIN);
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        thread_max.max_assign(load(col));
-    });
-    let highest = group_max(k, "highest", thread_max, subgroup);
-
-    let thread_sum = k.var("thread_sum", 0.0);
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        thread_sum.add_assign((load(col) - highest).exp());
-    });
-    let total = group_sum(k, "total", thread_sum, subgroup);
-
-    k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = load(col) - highest;
-        let result = if options.log {
-            x - total.ln()
-        } else if options.flush_nans {
-            total.greater_than(0.0).select(x.exp() / total, 0.0)
-        } else {
-            x.exp() / total
         };
-        output.store(row * cols + col, result);
-    });
+
+        // Find the highest value, which is subtracted to avoid overflow. This is finite even if all
+        // elements are negative infinity.
+        let thread_max = k.var("thread_max", f32::MIN);
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            thread_max.max_assign(load(col));
+        });
+        let highest = group_max(k, "highest", thread_max, subgroup);
+
+        let thread_sum = k.var("thread_sum", 0.0);
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            thread_sum.add_assign((load(col) - highest).exp());
+        });
+        let total = group_sum(k, "total", thread_sum, subgroup);
+
+        k.for_step("col", local, p.cols, k.group_size(), |col| {
+            let x = load(col) - highest;
+            let result = if self.log {
+                x - total.ln()
+            } else if self.flush_nans {
+                total.greater_than(0.0).select(x.exp() / total, 0.0)
+            } else {
+                x.exp() / total
+            };
+            output.store(row * p.cols + col, result);
+        });
+    }
 }
 
-/// Return the offset of a row in a buffer which is broadcast to several dimensions.
-///
-/// This declares a parameter for the size and stride of each dimension, starting from the innermost
-/// one.
-fn broadcast_offset<'k>(k: Builder<'k>, row: Expr<'k, u32>) -> Expr<'k, u32> {
-    const DIMS: usize = 3;
-
-    let dims: [_; DIMS] = std::array::from_fn(|dim| {
-        ["size", "bias_stride"].map(|name| k.param(&format!("{name}{dim}")))
-    });
+/// Return the offset of a row in a buffer which is broadcast to several dimensions, given the shape
+/// and the buffer's strides. The innermost dimension is first.
+fn broadcast_offset<'k, const N: usize>(
+    row: Expr<'k, u32>,
+    shape: [Expr<'k, u32>; N],
+    strides: [Expr<'k, u32>; N],
+) -> Expr<'k, u32> {
     let mut rest = row;
-    let offsets = dims.map(|[size, stride]| {
-        let position = rest % size;
-        rest = rest / size;
-        position * stride
+    let offsets = std::array::from_fn::<_, N, _>(|dim| {
+        let position = rest % shape[dim];
+        rest = rest / shape[dim];
+        position * strides[dim]
     });
     let offset = offsets.into_iter().reduce(|sum, offset| sum + offset);
-    k.let_("bias_offset", offset.expect("there are no dimensions"))
+    offset.expect("there are no dimensions")
 }
 
 /// Multiply two matrices, using one thread for each element of the output.
 ///
 /// This is much slower than kernels which divide the matrices into tiles.
-fn matmul(k: Builder) {
-    let a = k.input("a");
-    let b = k.input("b");
-    let output = k.output("output");
-    let cols = k.param("cols");
-    let depth = k.param("depth");
-    let [col, row] = k.thread_position(["col", "row"]);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MatMul;
 
-    let sum = k.var("sum", 0.0);
-    k.for_("i", depth, |i| {
-        let x = k.let_("x", a.load(row * depth + i));
-        let y = k.let_("y", b.load(i * cols + col));
-        sum.add_assign(x * y);
-    });
-    output.store(row * cols + col, sum);
+impl KernelTemplate for MatMul {
+    const NAME: &'static str = "matmul";
+    type Inputs = BinaryInputs;
+    type Params = MatMulParams;
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, p: Fields<'k, MatMulParams>) {
+        let a = k.input(inputs.a);
+        let b = k.input(inputs.b);
+        let output = k.output();
+        let [col, row] = k.thread_position(["col", "row"]);
+
+        let sum = k.var("sum", 0.0);
+        k.for_("i", p.depth, |i| {
+            let x = k.let_("x", a.load(row * p.depth + i));
+            let y = k.let_("y", b.load(i * p.cols + col));
+            sum.add_assign(x * y);
+        });
+        output.store(row * p.cols + col, sum);
+    }
 }
 
 /// Multiply two matrices, using a group of threads for each tile of the output.
-fn tiled_matmul(k: Builder) {
-    // Number of rows and columns in each tile of the output.
-    const TILE: u32 = 64;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TiledMatMul;
 
-    // Number of columns of `a` and rows of `b` to process at a time.
-    const TILE_DEPTH: u32 = 32;
+impl KernelTemplate for TiledMatMul {
+    const NAME: &'static str = "tiled_matmul";
+    type Inputs = BinaryInputs;
+    type Params = MatMulParams;
 
-    // Number of threads in each dimension of a group.
-    const GROUP: u32 = 16;
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, p: Fields<'k, MatMulParams>) {
+        // Number of p.rows and columns in each tile of the output.
+        const TILE: u32 = 64;
 
-    // Number of rows, columns and part of the depth for each thread.
-    const THREAD_TILE: u32 = TILE / GROUP;
-    const THREAD_DEPTH: u32 = TILE_DEPTH / GROUP;
+        // Number of columns of `a` and p.rows of `b` to process at a time.
+        const TILE_DEPTH: u32 = 32;
 
-    let a = k.input("a");
-    let b = k.input("b");
-    let output = k.output("output");
-    let [rows, cols, depth] = ["rows", "cols", "depth"].map(|name| k.param(name));
-    let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
-    let [thread_col, thread_row] = k.local_position(["thread_col", "thread_row"]);
+        // Number of threads in each dimension of a group.
+        const GROUP: u32 = 16;
 
-    k.require_group_size([GROUP, GROUP]);
-    let a_tile = k.shared_array("a_tile", TILE * TILE_DEPTH);
-    let b_tile = k.shared_array("b_tile", TILE_DEPTH * TILE);
-    let sums = k.array("sums", THREAD_TILE * THREAD_TILE);
+        // Number of p.rows, columns and part of the p.depth for each thread.
+        const THREAD_TILE: u32 = TILE / GROUP;
+        const THREAD_DEPTH: u32 = TILE_DEPTH / GROUP;
 
-    k.for_step("start", 0, depth, TILE_DEPTH, |start| {
-        // Copy part of each input to shared memory. Elements outside of the matrices are zero.
-        k.for_("i", THREAD_TILE, |i| {
-            k.for_("j", THREAD_DEPTH, |j| {
-                let y = k.let_("y", thread_row * THREAD_TILE + i);
-                let x = k.let_("x", thread_col * THREAD_DEPTH + j);
-                let row = k.let_("row", tile_row * TILE + y);
-                let col = k.let_("col", start + x);
-                let value = k.var("value", 0.0);
-                k.if_(row.less_than(rows), || {
-                    k.if_(col.less_than(depth), || {
-                        value.set(k.let_("loaded", a.load(row * depth + col)));
-                    });
-                });
-                a_tile.store(y * TILE_DEPTH + x, value);
-            });
-        });
-        k.for_("i", THREAD_DEPTH, |i| {
-            k.for_("j", THREAD_TILE, |j| {
-                let y = k.let_("y", thread_row * THREAD_DEPTH + i);
-                let x = k.let_("x", thread_col * THREAD_TILE + j);
-                let row = k.let_("row", start + y);
-                let col = k.let_("col", tile_col * TILE + x);
-                let value = k.var("value", 0.0);
-                k.if_(row.less_than(depth), || {
-                    k.if_(col.less_than(cols), || {
-                        value.set(k.let_("loaded", b.load(row * cols + col)));
-                    });
-                });
-                b_tile.store(y * TILE + x, value);
-            });
-        });
-        k.barrier();
+        let a = k.input(inputs.a);
+        let b = k.input(inputs.b);
+        let output = k.output();
+        let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
+        let [thread_col, thread_row] = k.local_position(["thread_col", "thread_row"]);
 
-        k.for_("d", TILE_DEPTH, |d| {
+        k.require_group_size([GROUP, GROUP]);
+        let a_tile = k.shared_array("a_tile", TILE * TILE_DEPTH);
+        let b_tile = k.shared_array("b_tile", TILE_DEPTH * TILE);
+        let sums = k.array("sums", THREAD_TILE * THREAD_TILE);
+
+        k.for_step("start", 0, p.depth, TILE_DEPTH, |start| {
+            // Copy part of each input to shared memory. Elements outside of the matrices are zero.
             k.for_("i", THREAD_TILE, |i| {
-                let row = k.let_("row", thread_row * THREAD_TILE + i);
-                let x = k.let_("x", a_tile.load(row * TILE_DEPTH + d));
+                k.for_("j", THREAD_DEPTH, |j| {
+                    let y = k.let_("y", thread_row * THREAD_TILE + i);
+                    let x = k.let_("x", thread_col * THREAD_DEPTH + j);
+                    let row = k.let_("row", tile_row * TILE + y);
+                    let col = k.let_("col", start + x);
+                    let value = k.var("value", 0.0);
+                    k.if_(row.less_than(p.rows), || {
+                        k.if_(col.less_than(p.depth), || {
+                            value.set(k.let_("loaded", a.load(row * p.depth + col)));
+                        });
+                    });
+                    a_tile.store(y * TILE_DEPTH + x, value);
+                });
+            });
+            k.for_("i", THREAD_DEPTH, |i| {
                 k.for_("j", THREAD_TILE, |j| {
-                    let col = k.let_("col", thread_col * THREAD_TILE + j);
-                    let y = k.let_("y", b_tile.load(d * TILE + col));
-                    sums.add_assign(i * THREAD_TILE + j, x * y);
+                    let y = k.let_("y", thread_row * THREAD_DEPTH + i);
+                    let x = k.let_("x", thread_col * THREAD_TILE + j);
+                    let row = k.let_("row", start + y);
+                    let col = k.let_("col", tile_col * TILE + x);
+                    let value = k.var("value", 0.0);
+                    k.if_(row.less_than(p.depth), || {
+                        k.if_(col.less_than(p.cols), || {
+                            value.set(k.let_("loaded", b.load(row * p.cols + col)));
+                        });
+                    });
+                    b_tile.store(y * TILE + x, value);
                 });
             });
-        });
-        // Finish reading the tiles before the next iteration replaces them.
-        k.barrier();
-    });
+            k.barrier();
 
-    k.for_("i", THREAD_TILE, |i| {
-        k.for_("j", THREAD_TILE, |j| {
-            let row = k.let_("row", tile_row * TILE + (thread_row * THREAD_TILE + i));
-            let col = k.let_("col", tile_col * TILE + (thread_col * THREAD_TILE + j));
-            k.if_(row.less_than(rows), || {
-                k.if_(col.less_than(cols), || {
-                    let sum = k.let_("sum", sums.load(i * THREAD_TILE + j));
-                    output.store(row * cols + col, sum);
+            k.for_("d", TILE_DEPTH, |d| {
+                k.for_("i", THREAD_TILE, |i| {
+                    let row = k.let_("row", thread_row * THREAD_TILE + i);
+                    let x = k.let_("x", a_tile.load(row * TILE_DEPTH + d));
+                    k.for_("j", THREAD_TILE, |j| {
+                        let col = k.let_("col", thread_col * THREAD_TILE + j);
+                        let y = k.let_("y", b_tile.load(d * TILE + col));
+                        sums.add_assign(i * THREAD_TILE + j, x * y);
+                    });
+                });
+            });
+            // Finish reading the tiles before the next iteration replaces them.
+            k.barrier();
+        });
+
+        k.for_("i", THREAD_TILE, |i| {
+            k.for_("j", THREAD_TILE, |j| {
+                let row = k.let_("row", tile_row * TILE + (thread_row * THREAD_TILE + i));
+                let col = k.let_("col", tile_col * TILE + (thread_col * THREAD_TILE + j));
+                k.if_(row.less_than(p.rows), || {
+                    k.if_(col.less_than(p.cols), || {
+                        let sum = k.let_("sum", sums.load(i * THREAD_TILE + j));
+                        output.store(row * p.cols + col, sum);
+                    });
                 });
             });
         });
-    });
+    }
 }
 
-/// The name of a kernel and the function that records it.
-type Example = (&'static str, fn(Builder));
+/// The name of an example and a function that records it.
+type Example = (&'static str, fn() -> Kernel);
 
 const KERNELS: [Example; 13] = [
-    ("square", square),
-    ("multiply", multiply),
-    ("copy_matrix", copy_matrix),
-    ("transpose", transpose),
-    ("sum_rows", sum_rows),
-    ("square_rows", square_rows),
-    ("normalize", normalize),
-    ("softmax", softmax),
-    ("softmax_bias", softmax_bias),
-    ("softmax_flush_nans", softmax_flush_nans),
-    ("log_softmax", log_softmax),
-    ("matmul", matmul),
-    ("tiled_matmul", tiled_matmul),
+    ("square", || Kernel::from_template(&Square)),
+    ("multiply", || Kernel::from_template(&Multiply)),
+    ("copy_matrix", || Kernel::from_template(&CopyMatrix)),
+    ("transpose", || Kernel::from_template(&Transpose)),
+    ("sum_rows", || Kernel::from_template(&SumRows)),
+    ("square_rows", || Kernel::from_template(&SquareRows)),
+    ("normalize", || Kernel::from_template(&Normalize)),
+    ("softmax", || Kernel::from_template(&Softmax::default())),
+    ("softmax_bias", || {
+        Kernel::from_template(&Softmax {
+            has_bias: true,
+            ..Softmax::default()
+        })
+    }),
+    ("softmax_flush_nans", || {
+        Kernel::from_template(&Softmax {
+            flush_nans: true,
+            ..Softmax::default()
+        })
+    }),
+    ("log_softmax", || {
+        Kernel::from_template(&Softmax {
+            log: true,
+            ..Softmax::default()
+        })
+    }),
+    ("matmul", || Kernel::from_template(&MatMul)),
+    ("tiled_matmul", || Kernel::from_template(&TiledMatMul)),
 ];
 
 fn main() -> ExitCode {
@@ -372,14 +501,14 @@ fn main() -> ExitCode {
         [name, language @ ("metal" | "cuda" | "spirv")] => (*name, *language),
         _ => ("", ""),
     };
-    let Some((name, record)) = KERNELS.iter().find(|(other, _)| *other == name) else {
+    let Some((_, record)) = KERNELS.iter().find(|(other, _)| *other == name) else {
         eprintln!("Usage: kernels <name> [metal|cuda|spirv]\n\nKernels:");
         for (name, _) in KERNELS {
             eprintln!("  {name}");
         }
         return ExitCode::FAILURE;
     };
-    let kernel = Kernel::record(name, record);
+    let kernel = record();
     let code = match language {
         "cuda" => kernel.to_cuda().into_bytes(),
         "spirv" => (kernel.to_spirv().iter())
@@ -398,9 +527,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu_kernel_ng::{Grid, Kernel};
+    use rten_gpu_kernel_ng::args::{Inputs, Params};
+    use rten_gpu_kernel_ng::{Grid, Kernel, KernelTemplate};
 
-    use super::KERNELS;
+    use super::{
+        BinaryInputs, CopyMatrix, CopyParams, MatMul, MatMulParams, Multiply, Normalize, RowParams,
+        Softmax, SoftmaxInputs, SoftmaxParams, Square, SquareRows, SumRows, TiledMatMul, Transpose,
+        TransposeParams, UnaryInputs,
+    };
 
     /// Return different values, where the sum of a few is small.
     fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -409,16 +543,23 @@ mod tests {
             .collect()
     }
 
-    /// Run an example and return its output.
-    fn run(name: &str, grid: Grid, params: &[u32], inputs: &[&[f32]], out_len: usize) -> Vec<f32> {
-        let (_, record) = (KERNELS.iter())
-            .find(|(other, _)| *other == name)
-            .expect("kernel should exist");
+    type InputSlices<'a, K> = <<K as KernelTemplate>::Inputs as Inputs>::Values<&'a [f32]>;
+
+    /// Run a kernel and return its output.
+    fn run<K: KernelTemplate>(
+        template: &K,
+        grid: Grid,
+        params: K::Params,
+        inputs: InputSlices<K>,
+        out_len: usize,
+    ) -> Vec<f32> {
+        let kernel = Kernel::from_template(template);
+        let inputs = kernel.bind_inputs(&inputs).unwrap();
         let mut buffers: Vec<Vec<f32>> = inputs.iter().map(|input| input.to_vec()).collect();
         // Use NaNs, so that tests fail if an element is not stored.
         buffers.push(vec![f32::NAN; out_len]);
-        let result = Kernel::record(name, record).run(grid, params, &mut buffers);
-        assert_eq!(result, Ok(()), "{name}");
+        let result = kernel.run(grid, &params.values(), &mut buffers);
+        assert_eq!(result, Ok(()), "{template:?}");
         buffers.pop().unwrap()
     }
 
@@ -441,30 +582,48 @@ mod tests {
         let [a, b] = [1, 2].map(|seed| values(70, seed));
         let grid = Grid::Threads(&[70]);
         let squares: Vec<f32> = a.iter().map(|x| x * x).collect();
-        assert_eq!(run("square", grid, &[], &[&a], 70), squares);
+        assert_eq!(
+            run(&Square, grid, (), UnaryInputs { input: &a }, 70),
+            squares
+        );
         let products: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
-        assert_eq!(run("multiply", grid, &[], &[&a, &b], 70), products);
+        assert_eq!(
+            run(&Multiply, grid, (), BinaryInputs { a: &a, b: &b }, 70),
+            products
+        );
     }
 
     #[test]
     fn test_layout() {
         let (rows, cols, stride) = (5, 7, 9);
         let input = values(rows * stride, 1);
-        let params = [stride as u32, cols as u32];
+        let params = CopyParams {
+            in_stride: stride as u32,
+            out_stride: cols as u32,
+        };
         let grid = Grid::Threads(&[cols as u32, rows as u32]);
         let expected: Vec<f32> = (input.chunks(stride))
             .flat_map(|row| &row[..cols])
             .copied()
             .collect();
-        let result = run("copy_matrix", grid, &params, &[&input], rows * cols);
+        let result = run(
+            &CopyMatrix,
+            grid,
+            params,
+            UnaryInputs { input: &input },
+            rows * cols,
+        );
         assert_eq!(result, expected);
 
         let matrices = 3;
         let len = matrices * rows * cols;
         let input = values(len, 1);
         let grid = Grid::Threads(&[cols as u32, rows as u32, matrices as u32]);
-        let params = [rows as u32, cols as u32];
-        let result = run("transpose", grid, &params, &[&input], len);
+        let params = TransposeParams {
+            rows: rows as u32,
+            cols: cols as u32,
+        };
+        let result = run(&Transpose, grid, params, UnaryInputs { input: &input }, len);
         for (i, x) in result.into_iter().enumerate() {
             let (matrix, col, row) = (i / (rows * cols), i / rows % cols, i % rows);
             assert_eq!(x, input[(matrix * rows + row) * cols + col]);
@@ -481,16 +640,25 @@ mod tests {
         };
         let sum = |row: &[f64]| row.iter().sum::<f64>();
 
+        let params = RowParams { cols: cols as u32 };
+        let inputs = UnaryInputs {
+            input: input.as_slice(),
+        };
         let grid = Grid::Threads(&[rows as u32]);
-        let result = run("sum_rows", grid, &[cols as u32], &[&input], rows);
+        let result = run(&SumRows, grid, params, inputs, rows);
         assert_close(&result, &map_rows(&|row| vec![sum(row)]));
 
         for_each_group(rows, |grid| {
-            let run = |name| run(name, grid, &[cols as u32], &[&input], input.len());
             let expected = map_rows(&|row| row.iter().map(|x| x * x).collect());
-            assert_close(&run("square_rows"), &expected);
+            assert_close(
+                &run(&SquareRows, grid, params, inputs, input.len()),
+                &expected,
+            );
             let expected = map_rows(&|row| row.iter().map(|x| x / sum(row)).collect());
-            assert_close(&run("normalize"), &expected);
+            assert_close(
+                &run(&Normalize, grid, params, inputs, input.len()),
+                &expected,
+            );
         });
     }
 
@@ -530,13 +698,35 @@ mod tests {
             input.chunks(cols).flat_map(softmax).map(f).collect()
         };
         for_each_group(4, |grid| {
-            let run = |name| run(name, grid, &[cols as u32], &[&input], input.len());
-            let result = run("softmax");
+            let run = |op| {
+                let params = SoftmaxParams {
+                    cols: cols as u32,
+                    ..SoftmaxParams::default()
+                };
+                let inputs = SoftmaxInputs {
+                    input: input.as_slice(),
+                    bias: None,
+                };
+                run(&op, grid, params, inputs, input.len())
+            };
+            let result = run(Softmax::default());
             assert!(result[3 * cols..].iter().all(|x| x.is_nan()));
             assert_close(&result, &map_rows(&|x| x));
             let flushed = map_rows(&|x| if x.is_nan() { 0.0 } else { x });
-            assert_close(&run("softmax_flush_nans"), &flushed);
-            assert_close(&run("log_softmax"), &map_rows(&f64::ln));
+            assert_close(
+                &run(Softmax {
+                    flush_nans: true,
+                    ..Softmax::default()
+                }),
+                &flushed,
+            );
+            assert_close(
+                &run(Softmax {
+                    log: true,
+                    ..Softmax::default()
+                }),
+                &map_rows(&f64::ln),
+            );
         });
     }
 
@@ -547,9 +737,20 @@ mod tests {
         let cols = 50;
         let input = values(12 * cols, 1);
         let bias = values(2 * 3 * cols * 2, 2);
-        let strides = [2, 2 * cols, 0, 6 * cols].map(|stride| stride as u32);
-        let [col_stride, stride0, stride1, stride2] = strides;
-        let params = [cols as u32, col_stride, 3, stride0, 2, stride1, 2, stride2];
+        let params = SoftmaxParams {
+            cols: cols as u32,
+            bias_stride: 2,
+            outer_shape: [3, 2, 2],
+            bias_outer_strides: [2 * cols, 0, 6 * cols].map(|stride| stride as u32),
+        };
+        let inputs = SoftmaxInputs {
+            input: input.as_slice(),
+            bias: Some(bias.as_slice()),
+        };
+        let op = Softmax {
+            has_bias: true,
+            ..Softmax::default()
+        };
 
         let mut expected = Vec::new();
         for (row, x) in input.chunks(cols).enumerate() {
@@ -560,8 +761,7 @@ mod tests {
             expected.extend(softmax(&biased));
         }
         for_each_group(12, |grid| {
-            let inputs = [input.as_slice(), &bias];
-            let result = run("softmax_bias", grid, &params, &inputs, input.len());
+            let result = run(&op, grid, params, inputs, input.len());
             assert_close(&result, &expected);
         });
     }
@@ -580,19 +780,20 @@ mod tests {
             let len = rows * cols;
             let expected: Vec<f64> = (0..len).map(element).collect();
 
-            let inputs = [a.as_slice(), &b];
+            let inputs = BinaryInputs {
+                a: a.as_slice(),
+                b: b.as_slice(),
+            };
             let [rows, cols, depth] = [rows, cols, depth].map(|size| size as u32);
+            let params = MatMulParams { rows, cols, depth };
             let grid = Grid::Threads(&[cols, rows]);
-            assert_close(
-                &run("matmul", grid, &[cols, depth], &inputs, len),
-                &expected,
-            );
+            assert_close(&run(&MatMul, grid, params, inputs, len), &expected);
             let grid = Grid::Groups {
                 count: &[cols.div_ceil(64), rows.div_ceil(64)],
                 size: &[16, 16],
                 min_subgroup_size: 32,
             };
-            let result = run("tiled_matmul", grid, &[rows, cols, depth], &inputs, len);
+            let result = run(&TiledMatMul, grid, params, inputs, len);
             assert_close(&result, &expected);
         }
     }

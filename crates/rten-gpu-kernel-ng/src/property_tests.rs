@@ -90,8 +90,10 @@ enum ArrayUsage {
 
 /// Record a random kernel.
 fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
-    let input = k.input("input");
-    let outputs = ["output0", "output1"].map(|name| k.output(name)).to_vec();
+    let input = k.named_input("input");
+    let outputs = ["output0", "output1"]
+        .map(|name| k.named_output(name))
+        .to_vec();
     let value = k.var("value", 1.0);
     let value = k.let_("one", value.get());
     let uniforms = (0..rng.usize(1..=3))

@@ -489,8 +489,8 @@ pub(crate) mod tests {
     #[test]
     fn test_statements() {
         let kernel = Kernel::record("statements", |k| {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let [local] = k.local_position(["local"]);
             let x = k.let_("x", input.load(local));
             k.if_(local.less_than(4), || output.store(local, x * x));
@@ -525,20 +525,20 @@ pub(crate) mod tests {
     #[ignore = "requires spirv-val"]
     fn test_validate() {
         fn no_grid(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             output.store(k.param("n"), 1.0);
         }
 
         fn threads(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let [n, m] = ["n", "m"].map(|name| k.param(name));
             let [x, y, z] = k.thread_position(["x", "y", "z"]);
             output.store((z * m + y) * n + x, 1.0);
         }
 
         fn rows(k: Builder) {
-            let input = k.input("input");
-            let output = k.output("output");
+            let input = k.named_input("input");
+            let output = k.output();
             let cols = k.param("cols");
             let [row] = k.group_position(["row"]);
             let [local] = k.local_position(["local"]);
@@ -557,7 +557,7 @@ pub(crate) mod tests {
         }
 
         fn tiles(k: Builder) {
-            let output = k.output("output");
+            let output = k.output();
             let n = k.param("n");
             let [tile] = k.group_position(["tile"]);
             let [x, y] = k.local_position(["x", "y"]);
