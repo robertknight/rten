@@ -22,8 +22,7 @@ use super::positions::{
     ScatterElements, ScatterNd, Triangle, WindowSum,
 };
 use super::recurrent::{GruStep, LstmStep};
-use super::reduce::{LpNorm, Reduce};
-use super::rows::ArgMax;
+use super::reduce::{ArgMax, LpNorm, Reduce};
 use super::softmax::Softmax;
 use super::sort::Sort;
 use super::winograd::{WinogradInput, WinogradOutput, WinogradWeights};
@@ -97,7 +96,7 @@ pub(crate) fn kernel_variants(
     );
 
     kernels.extend(ReduceOp::ALL.map(|op| cached_ng_kernel(&Reduce { op })));
-    add(&mut kernels, [false, true].map(|min| ArgMax { min }));
+    kernels.extend([false, true].map(|min| cached_ng_kernel(&ArgMax { min })));
     kernels.extend([false, true].map(|l1| cached_ng_kernel(&LpNorm { l1 })));
     kernels.extend(LayerNorm::all().map(|op| cached_ng_kernel(&op)));
     kernels.extend(Softmax::all().map(|op| cached_ng_kernel(&op)));

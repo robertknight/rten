@@ -8,7 +8,7 @@ use rten_gpu_kernel_ng::{
 use crate::options::ReduceOp;
 
 inputs! {
-    /// Inputs of [`Reduce`] and [`LpNorm`].
+    /// Inputs of [`Reduce`], [`ArgMax`] and [`LpNorm`].
     pub(crate) struct ReduceInputs<T> {
         pub a: T,
     }
@@ -87,6 +87,68 @@ impl KernelTemplate for Reduce {
     }
 }
 
+/// Find the position of the first maximum or minimum in each row, using a group of threads for each
+/// one.
+///
+/// The result is not specified for rows which contain NaNs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ArgMax {
+    /// Find the minimum instead of the maximum.
+    pub min: bool,
+}
+
+impl KernelTemplate for ArgMax {
+    const NAME: &'static str = "arg_max";
+    type Inputs = ReduceInputs;
+    type Params = ReduceParams;
+
+    fn record<'k>(&self, k: Builder<'k>, inputs: Slots<ReduceInputs>, p: Fields<'k, ReduceParams>) {
+        let a = k.input(inputs.a);
+        let output = k.output();
+        let [row] = k.group_position(["row"]);
+        let [local] = k.local_position(["local"]);
+        let subgroup = k.subgroup(SubgroupNames {
+            index: "subgroup",
+            lane: "lane",
+            count: "n_subgroups",
+        });
+        // Load an element. Replace infinities with the nearest finite value, because the reduction
+        // below returns a finite value for rows which only contain these.
+        let load = |col| {
+            let x = k.let_("x", a.load(row * p.row_len + col));
+            let finite = if self.min {
+                x.greater_than(f32::MAX).select(f32::MAX, x)
+            } else {
+                x.less_than(f32::MIN).select(f32::MIN, x)
+            };
+            k.let_("finite", finite)
+        };
+
+        let thread_best = k.var("thread_best", if self.min { f32::MAX } else { f32::MIN });
+        k.for_step("col", local, p.row_len, k.group_size(), |col| {
+            if self.min {
+                thread_best.min_assign(load(col));
+            } else {
+                thread_best.max_assign(load(col));
+            }
+        });
+        let best = if self.min {
+            group_min(k, "best", thread_best, subgroup)
+        } else {
+            group_max(k, "best", thread_best, subgroup)
+        };
+
+        let thread_first = k.var("thread_first", i32::MAX);
+        k.for_step("col", local, p.row_len, k.group_size(), |col| {
+            k.if_(load(col).equals(best), || {
+                thread_first.min_assign(col.to_i32());
+            });
+        });
+        let first = group_min(k, "first", thread_first, subgroup);
+        k.if_(local.equals(0), || output.store(row, first));
+    }
+}
+
 /// Divide each row by its L1 or L2 norm, using a group of threads for each one. Rows whose norm is
 /// zero are set to zero.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -131,7 +193,7 @@ mod tests {
     use rten_gpu_kernel_ng::args::Params;
     use rten_gpu_kernel_ng::{Grid, Kernel, KernelTemplate};
 
-    use super::{LpNorm, Reduce, ReduceInputs, ReduceParams};
+    use super::{ArgMax, LpNorm, Reduce, ReduceInputs, ReduceParams};
     use crate::options::ReduceOp;
 
     /// Run a kernel using groups with one or several subgroups.
@@ -175,6 +237,36 @@ mod tests {
             (ReduceOp::Product, [-48., 6.]),
         ] {
             check(&Reduce { op }, &a, &expected);
+        }
+    }
+
+    #[test]
+    fn test_arg_max() {
+        const INF: f32 = f32::INFINITY;
+        let a = [
+            [1., 5., 2., 5., 3.],
+            [-3., -2., -1., -4., -1.],
+            [-INF, -INF, -4., -INF, -5.],
+            [-INF; 5],
+            [1., 2., INF, 3., INF],
+        ];
+        for min in [false, true] {
+            let kernel = Kernel::from_template(&ArgMax { min });
+            let sign = if min { -1. } else { 1. };
+            for (group_size, min_subgroup_size) in [(1, 1), (4, 2), (4, 4), (32, 4)] {
+                let a = a.as_flattened().iter().map(|x| (x * sign).to_bits());
+                let mut buffers = [a.collect(), vec![0; 5]];
+                let grid = Grid::Groups {
+                    count: &[5],
+                    size: &[group_size],
+                    min_subgroup_size,
+                };
+                let params = ReduceParams { row_len: 5 };
+                kernel
+                    .run_with_bits(grid, &params.values(), &mut buffers)
+                    .unwrap();
+                assert_eq!(buffers[1], [1, 2, 2, 0, 2], "{min} {group_size}");
+            }
         }
     }
 
