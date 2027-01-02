@@ -639,6 +639,8 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::AddSigned(..)
+            | ExprKind::SubSigned(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::BinaryFunction(..)
@@ -884,6 +886,8 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::AddSigned(..)
+            | ExprKind::SubSigned(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::BinaryFunction(..)
@@ -912,6 +916,8 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::AddSigned(..)
+            | ExprKind::SubSigned(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::BinaryFunction(..)
@@ -958,6 +964,8 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::AddSigned(..)
+            | ExprKind::SubSigned(..)
             | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::BinaryFunction(..)
@@ -1210,6 +1218,8 @@ impl Kernel {
             | ExprKind::Div(x, y)
             | ExprKind::DivInteger(x, y)
             | ExprKind::RemInteger(x, y)
+            | ExprKind::AddSigned(x, y)
+            | ExprKind::SubSigned(x, y)
             | ExprKind::Compare(_, x, y)
             | ExprKind::CompareValues(_, x, y)
             | ExprKind::BinaryFunction(_, x, y)

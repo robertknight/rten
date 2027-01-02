@@ -724,6 +724,23 @@ macro_rules! impl_integer_operator {
 impl_integer_operator!(Add, add);
 impl_integer_operator!(Mul, mul);
 
+macro_rules! impl_signed_operator {
+    ($trait:ident, $method:ident, $kind:ident) => {
+        /// The result wraps if it overflows.
+        impl<'k, Rhs: Value<'k, i32>> $trait<Rhs> for Expr<'k, i32> {
+            type Output = Expr<'k, i32>;
+
+            fn $method(self, rhs: Rhs) -> Self {
+                let rhs = rhs.into_expr(self.builder, Private);
+                self.builder.expr(ExprKind::$kind(self.id, rhs.id))
+            }
+        }
+    };
+}
+
+impl_signed_operator!(Add, add, AddSigned);
+impl_signed_operator!(Sub, sub, SubSigned);
+
 macro_rules! impl_integer_division {
     ($trait:ident, $method:ident, $kind:ident) => {
         /// Launches fail if the divisor is zero.
@@ -944,11 +961,11 @@ impl<'k> Expr<'k, bool> {
     }
 
     /// Return `if_true` if this is true, or `if_false` otherwise.
-    pub fn select(
+    pub fn select<T: Element>(
         self,
-        if_true: impl Value<'k, f32>,
-        if_false: impl Value<'k, f32>,
-    ) -> Expr<'k, f32> {
+        if_true: impl Value<'k, T>,
+        if_false: impl Value<'k, T>,
+    ) -> Expr<'k, T> {
         self.builder.expr(ExprKind::Select {
             condition: self.id,
             if_true: if_true.into_expr(self.builder, Private).id,

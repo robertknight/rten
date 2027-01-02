@@ -1025,6 +1025,26 @@ mod tests {
     }
 
     #[test]
+    fn test_signed_arithmetic() {
+        let kernel = Kernel::record("signed_arithmetic", |k| {
+            let [x, y] = ["x", "y"].map(|name| k.named_typed_input::<i32>(name));
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x_value", x.load(i));
+            let y = k.let_("y_value", y.load(i));
+            output.store(i, x.less_than(0).select(x + y, x - y));
+        });
+        // The last two overflow.
+        let x = [-3, 3, -1, i32::MIN, i32::MAX];
+        let y = [1, 5, 4, -1, -1];
+        let mut buffers = [x, y, [0; 5]].map(|data| data.map(i32::cast_unsigned).to_vec());
+        let result = kernel.run_with_bits(Grid::Threads(&[5]), &[], &mut buffers);
+        assert_eq!(result, Ok(()));
+        let expected = [-2, -2, 3, i32::MAX, i32::MIN];
+        assert_eq!(buffers[2], expected.map(i32::cast_unsigned));
+    }
+
+    #[test]
     fn test_compare_integers() {
         let kernel = Kernel::record("compare_integers", |k| {
             let input = k.named_typed_input::<i32>("input");

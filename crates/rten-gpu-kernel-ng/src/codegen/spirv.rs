@@ -536,15 +536,17 @@ impl Writer<'_> {
                 if_true,
                 if_false,
             } => {
-                let operands =
-                    [condition, if_true, if_false].map(|operand| self.write_expr(operand).0);
-                let result = (self.module).instruction(op::SELECT, Type::F32, &operands);
-                return (result, Type::F32);
+                let [(condition, _), (if_true, ty), (if_false, _)] =
+                    [condition, if_true, if_false].map(|operand| self.write_expr(operand));
+                let operands = [condition, if_true, if_false];
+                return (self.module.instruction(op::SELECT, ty, &operands), ty);
             }
             // Instructions for integers and floats.
             ExprKind::Add(x, y) => ([op::I_ADD, op::F_ADD], x, y),
             ExprKind::Mul(x, y) => ([op::I_MUL, op::F_MUL], x, y),
             ExprKind::Sub(x, y) => ([op::F_SUB; 2], x, y),
+            ExprKind::AddSigned(x, y) => ([op::I_ADD; 2], x, y),
+            ExprKind::SubSigned(x, y) => ([op::I_SUB; 2], x, y),
             ExprKind::Div(x, y) => ([op::F_DIV; 2], x, y),
             ExprKind::DivInteger(x, y) => ([op::U_DIV; 2], x, y),
             ExprKind::RemInteger(x, y) => ([op::U_MOD; 2], x, y),

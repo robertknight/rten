@@ -333,6 +333,15 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             // limit is the largest float which fits.
             format!("int({min}({max}({x}, -2147483648.0f), 2147483520.0f))")
         }
+        ExprKind::AddSigned(x, y) | ExprKind::SubSigned(x, y) => {
+            let operator = match kernel.exprs[id.0] {
+                ExprKind::AddSigned(..) => "+",
+                _ => "-",
+            };
+            let [x, y] = [x, y].map(|id| write_expr(kernel, language, *id));
+            // Use unsigned integers, because overflow of signed ones is undefined in C++.
+            format!("int(uint({x}) {operator} uint({y}))")
+        }
         ExprKind::ClampIndex { value, size } => {
             let [value, size] = [value, size].map(|id| write_expr(kernel, language, *id));
             format!("min(uint({value}), {size} - 1u)")
@@ -419,6 +428,8 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::GroupSize
         | ExprKind::Param(_)
         | ExprKind::FloatParam(_)
+        | ExprKind::AddSigned(..)
+        | ExprKind::SubSigned(..)
         | ExprKind::ToFloat(_)
         | ExprKind::ToSigned(_)
         | ExprKind::RoundToSigned(_)
@@ -552,6 +563,25 @@ mod tests {
             (kernel.to_cuda(), cuda),
         ] {
             assert!(source.ends_with(&expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_signed_arithmetic() {
+        let kernel = Kernel::record("signed_arithmetic", |k| {
+            let input = k.named_typed_input::<i32>("input");
+            let output = k.output();
+            let [i] = k.thread_position(["i"]);
+            let x = k.let_("x", input.load(i));
+            output.store(i, x.less_than(0).select(x + 8, x - 1 - x));
+        });
+        let body = "
+    const int x = input[i];
+    output[i] = x < 0 ? int(uint(x) + uint(8)) : int(uint(int(uint(x) - uint(1))) - uint(x));
+}
+";
+        for source in [kernel.to_metal(), kernel.to_cuda()] {
+            assert!(source.ends_with(body), "{source}");
         }
     }
 

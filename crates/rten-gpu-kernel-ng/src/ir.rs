@@ -103,6 +103,12 @@ pub(crate) enum ExprKind {
     /// Compute the remainder of dividing two integers. The divisor is the same in all threads.
     RemInteger(ExprId, ExprId),
 
+    /// Add two `i32` values, wrapping if the result overflows.
+    AddSigned(ExprId, ExprId),
+
+    /// Subtract two `i32` values, wrapping if the result overflows.
+    SubSigned(ExprId, ExprId),
+
     /// Return `min(value as u32, size - 1)`, given an `i32` value. The size is the same in all threads
     /// and is not zero.
     ClampIndex {
@@ -144,7 +150,7 @@ pub(crate) enum ExprKind {
     /// Return true if a condition is false.
     Not(ExprId),
 
-    /// Return the first float if a condition is true, or the second one otherwise.
+    /// Return the first float or `i32` if a condition is true, or the second one otherwise.
     Select {
         condition: ExprId,
         if_true: ExprId,
