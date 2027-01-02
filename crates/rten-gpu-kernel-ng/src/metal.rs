@@ -56,6 +56,15 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         let name = &kernel.vars[var.0];
         args.push(format!("uint {name} [[thread_index_in_threadgroup]]"));
     }
+    if let Some(vars) = kernel.subgroup {
+        for (var, attribute) in [
+            (vars.index, "simdgroup_index_in_threadgroup"),
+            (vars.lane, "thread_index_in_simdgroup"),
+            (vars.count, "simdgroups_per_threadgroup"),
+        ] {
+            args.push(format!("uint {} [[{attribute}]]", kernel.vars[var.0]));
+        }
+    }
     write_block(kernel, &kernel.body, 1, &mut body);
 
     source += &format!(
@@ -79,7 +88,11 @@ fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut Stri
                     Source::Buffer { buffer, index } => {
                         format!("{}[{}]", kernel.buffers[buffer.0].name, expr(index))
                     }
+                    Source::Shared { array, index } => {
+                        format!("{}[{}]", kernel.shared_arrays[array.0].name, expr(index))
+                    }
                     Source::Var(var) => kernel.vars[var.0].clone(),
+                    Source::SubgroupSum(value) => format!("simd_sum({})", expr(value)),
                 };
                 format!("const float {} = {value};", kernel.vars[var.0])
             }
@@ -99,6 +112,24 @@ fn write_block(kernel: &Kernel, block: &[Stmt], indent: usize, source: &mut Stri
             } => {
                 let buffer = &kernel.buffers[buffer.0].name;
                 format!("{buffer}[{}] = {};", expr(index), expr(value))
+            }
+            Stmt::Shared(array) => {
+                let array = &kernel.shared_arrays[array.0];
+                format!("threadgroup float {}[{}];", array.name, array.len)
+            }
+            Stmt::StoreShared {
+                array,
+                index,
+                value,
+            } => {
+                let array = &kernel.shared_arrays[array.0].name;
+                format!("{array}[{}] = {};", expr(index), expr(value))
+            }
+            Stmt::Barrier => "threadgroup_barrier(mem_flags::mem_threadgroup);".to_string(),
+            Stmt::If { condition, body } => {
+                let mut text = format!("if ({}) {{\n", expr(condition));
+                write_block(kernel, body, indent + 1, &mut text);
+                text + &margin + "}"
             }
             Stmt::For {
                 index,
@@ -132,6 +163,8 @@ fn write_expr(kernel: &Kernel, id: ExprId) -> String {
         ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, id, *x, "+", *y),
         ExprKind::Mul(x, y) => write_binary(kernel, id, *x, "*", *y),
+        ExprKind::Div(x, y) => write_binary(kernel, id, *x, "/", *y),
+        ExprKind::Equal(x, value) => format!("{} == {value}u", write_expr(kernel, *x)),
     }
 }
 
@@ -154,15 +187,16 @@ fn write_binary(kernel: &Kernel, id: ExprId, x: ExprId, operator: &str, y: ExprI
 /// Return the precedence of an expression. Higher values bind more tightly.
 fn precedence(expr: &ExprKind) -> u32 {
     match expr {
-        ExprKind::Add(..) => 0,
-        ExprKind::Mul(..) => 1,
-        ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Var(_) => 2,
+        ExprKind::Equal(..) => 0,
+        ExprKind::Add(..) => 1,
+        ExprKind::Mul(..) | ExprKind::Div(..) => 2,
+        ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Var(_) => 3,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::Kernel;
+    use crate::{Kernel, SubgroupNames, group_sum};
 
     #[test]
     fn test_statement_order() {
@@ -268,6 +302,53 @@ kernel void groups(
     for (uint col = local; col < params.cols; col += GROUP_SIZE) {
         const float x = input[row * params.cols + col];
         output[matrix * params.cols + col] = x;
+    }
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+
+    #[test]
+    fn test_group_sum() {
+        let kernel = Kernel::record("group_sum", |k| {
+            let output = k.output("output");
+            let [a, b] = ["a", "b"].map(|name| k.input(name));
+            let [row] = k.group_position(["row"]);
+            let local = k.local_position("local");
+            let subgroup = k.subgroup(SubgroupNames {
+                index: "subgroup",
+                lane: "lane",
+                count: "n_subgroups",
+            });
+            let x = k.let_("x", a.load(local));
+            let y = k.let_("y", b.load(local));
+            let total = group_sum(k, "total", x / (y / x), subgroup);
+            k.if_(local.equals(0), || output.store(row, total));
+        });
+        let source = kernel.to_metal();
+        let expected = "
+    uint row [[threadgroup_position_in_grid]],
+    uint local [[thread_index_in_threadgroup]],
+    uint subgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint n_subgroups [[simdgroups_per_threadgroup]]
+) {
+    const float x = a[local];
+    const float y = b[local];
+    threadgroup float total_partials[32];
+    const float total_partial = simd_sum(x / (y / x));
+    if (lane == 0u) {
+        total_partials[subgroup] = total_partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sum = 0.0f;
+    for (uint i = 0u; i < n_subgroups; i++) {
+        const float partial = total_partials[i];
+        total_sum += partial;
+    }
+    const float total = total_sum;
+    if (local == 0u) {
+        output[row] = total;
     }
 }
 ";

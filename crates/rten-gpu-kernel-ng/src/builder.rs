@@ -2,9 +2,12 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Mul};
+use std::ops::{Add, Div, Mul};
 
-use crate::ir::{Buffer, BufferId, ExprId, ExprKind, GridKind, Source, Steps, Stmt, VarId};
+use crate::ir::{
+    Buffer, BufferId, ExprId, ExprKind, GridKind, SharedArray, SharedId, SharedUsage, Source,
+    Steps, Stmt, SubgroupVars, VarId,
+};
 use crate::kernel::Kernel;
 
 /// Prevents values from being used in a different kernel than the one which created them.
@@ -118,6 +121,75 @@ impl<'k> Builder<'k> {
         self.expr(ExprKind::Index(var))
     }
 
+    /// Declare variables which contain the thread's position in the subgroups of its group.
+    ///
+    /// Panics if this was already called, if the kernel uses [`thread_position`], or if a name is
+    /// already used or is not an identifier.
+    ///
+    /// [`thread_position`]: Self::thread_position
+    pub fn subgroup(self, names: SubgroupNames) -> Subgroup<'k> {
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        assert!(kernel.subgroup.is_none(), "subgroup is already declared");
+        let [index, lane, count] = [names.index, names.lane, names.count].map(|name| {
+            let name = kernel.declare(name);
+            kernel.add_var(name)
+        });
+        kernel.subgroup = Some(SubgroupVars { index, lane, count });
+        drop(kernel);
+        let [index, lane, count] = [index, lane, count].map(|var| self.expr(ExprKind::Index(var)));
+        Subgroup { index, lane, count }
+    }
+
+    /// Declare an array which is shared by the threads in a group. Its elements are not
+    /// initialized.
+    ///
+    /// Panics if this is used inside a loop or condition, if the kernel uses
+    /// [`thread_position`](Self::thread_position), or if `name` is already used or is not an
+    /// identifier.
+    pub fn shared_array(self, name: &str, len: u32) -> SharedArrayRef<'k> {
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        kernel.check_not_nested("shared arrays");
+        let name = kernel.declare(name);
+        kernel.shared_arrays.push(SharedArray {
+            name,
+            len,
+            usage: SharedUsage::Unused,
+        });
+        let id = SharedId(kernel.shared_arrays.len() - 1);
+        kernel.body.push(Stmt::Shared(id));
+        SharedArrayRef { id, builder: self }
+    }
+
+    /// Wait until all threads in the group reach this statement. Values that they stored in shared
+    /// arrays can be loaded afterwards.
+    ///
+    /// Panics if this is used inside a loop or condition, where some threads might not reach it, or
+    /// if the kernel uses [`thread_position`](Self::thread_position).
+    pub fn barrier(self) {
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        kernel.check_not_nested("barriers");
+        for array in &mut kernel.shared_arrays {
+            array.usage = SharedUsage::Unused;
+        }
+        kernel.body.push(Stmt::Barrier);
+    }
+
+    /// Add a value from each thread in the subgroup. Use [`let_`](Self::let_) to get the result,
+    /// which is the same in all of these threads.
+    ///
+    /// `let_` panics if this is used inside a loop or condition, where some threads might not reach
+    /// it. This panics if the kernel uses [`thread_position`](Self::thread_position).
+    pub fn subgroup_sum(self, value: Expr<'k, f32>) -> Load<'k> {
+        self.kernel.borrow_mut().set_grid_kind(GridKind::Groups);
+        Load {
+            source: Source::SubgroupSum(value.id),
+            brand: PhantomData,
+        }
+    }
+
     /// Return the number of threads in each group. This is chosen when the kernel is launched.
     ///
     /// Panics if the kernel uses [`thread_position`](Self::thread_position).
@@ -136,7 +208,15 @@ impl<'k> Builder<'k> {
         let mut kernel = self.kernel.borrow_mut();
         match value.source {
             Source::Buffer { index, .. } => kernel.check_expr_scope(index),
+            Source::Shared { array, index } => {
+                kernel.check_expr_scope(index);
+                kernel.use_shared(array, SharedUsage::Loaded);
+            }
             Source::Var(var) => kernel.check_var_scope(var),
+            Source::SubgroupSum(value) => {
+                kernel.check_expr_scope(value);
+                kernel.check_not_nested("subgroup sums");
+            }
         }
         let var = kernel.declare_local(name);
         kernel.body.push(Stmt::Let {
@@ -213,22 +293,48 @@ impl<'k> Builder<'k> {
     ) {
         let mut kernel = self.kernel.borrow_mut();
         kernel.check_expr_scope(end.id);
-        let n_outer_vars = kernel.scope.len();
         let index = kernel.declare_local(name);
-        let outer_body = std::mem::take(&mut kernel.body);
         drop(kernel);
-
-        body(self.expr(ExprKind::Index(index)));
+        let body = self.record_block(|| body(self.expr(ExprKind::Index(index))));
 
         let mut kernel = self.kernel.borrow_mut();
-        kernel.scope.truncate(n_outer_vars);
-        let body = std::mem::replace(&mut kernel.body, outer_body);
+        // Remove the loop's variable.
+        kernel.scope.pop();
         kernel.body.push(Stmt::For {
             index,
             end: end.id,
             steps,
             body,
         });
+    }
+
+    /// Run statements if `condition` is true.
+    ///
+    /// `body` is called once, to record the statements. Variables that it declares can only be used
+    /// inside it.
+    pub fn if_(self, condition: Expr<'k, bool>, body: impl FnOnce()) {
+        self.kernel.borrow().check_expr_scope(condition.id);
+        let body = self.record_block(body);
+        self.kernel.borrow_mut().body.push(Stmt::If {
+            condition: condition.id,
+            body,
+        });
+    }
+
+    /// Return the statements that are recorded by a function.
+    fn record_block(self, f: impl FnOnce()) -> Vec<Stmt> {
+        let mut kernel = self.kernel.borrow_mut();
+        let n_outer_vars = kernel.scope.len();
+        let outer_body = std::mem::take(&mut kernel.body);
+        kernel.depth += 1;
+        drop(kernel);
+
+        f();
+
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.depth -= 1;
+        kernel.scope.truncate(n_outer_vars);
+        std::mem::replace(&mut kernel.body, outer_body)
     }
 
     fn add_buffer(self, name: &str, is_output: bool) -> BufferId {
@@ -277,6 +383,79 @@ impl_operator!(Add, add, u32);
 impl_operator!(Add, add, f32);
 impl_operator!(Mul, mul, u32);
 impl_operator!(Mul, mul, f32);
+impl_operator!(Div, div, f32);
+
+impl<'k> Expr<'k, u32> {
+    /// Return true if this is equal to a constant.
+    pub fn equals(self, value: u32) -> Expr<'k, bool> {
+        self.builder.expr(ExprKind::Equal(self.id, value))
+    }
+}
+
+/// Names of the variables declared by [`Builder::subgroup`].
+#[derive(Copy, Clone, Debug)]
+pub struct SubgroupNames<'a> {
+    pub index: &'a str,
+    pub lane: &'a str,
+    pub count: &'a str,
+}
+
+/// The position of a thread in the subgroups of its group.
+#[derive(Copy, Clone)]
+pub struct Subgroup<'k> {
+    /// Position of the subgroup in the group.
+    pub index: Expr<'k, u32>,
+
+    /// Position of the thread in the subgroup.
+    pub lane: Expr<'k, u32>,
+
+    /// Number of subgroups in the group.
+    pub count: Expr<'k, u32>,
+}
+
+/// An array which is shared by the threads in a group.
+///
+/// Between barriers, an array can either be loaded, or be stored by one statement. Each thread must
+/// store to different elements, and the index has the same restrictions as for [`Output::store`].
+#[derive(Copy, Clone)]
+pub struct SharedArrayRef<'k> {
+    id: SharedId,
+    builder: Builder<'k>,
+}
+
+impl<'k> SharedArrayRef<'k> {
+    /// Load an element. Use [`Builder::let_`] to get its value, which panics if the array was stored
+    /// since the last barrier.
+    pub fn load(self, index: Expr<'k, u32>) -> Load<'k> {
+        Load {
+            source: Source::Shared {
+                array: self.id,
+                index: index.id,
+            },
+            brand: PhantomData,
+        }
+    }
+
+    /// Store an element.
+    ///
+    /// Panics if the array was already used since the last barrier, or if `index` is not linear.
+    pub fn store(self, index: Expr<'k, u32>, value: Expr<'k, f32>) {
+        let mut kernel = self.builder.kernel.borrow_mut();
+        kernel.check_expr_scope(index.id);
+        kernel.check_expr_scope(value.id);
+        assert!(
+            kernel.is_linear(index.id),
+            "index for storing to \"{}\" is not linear",
+            kernel.shared_arrays[self.id.0].name
+        );
+        kernel.use_shared(self.id, SharedUsage::Stored);
+        kernel.body.push(Stmt::StoreShared {
+            array: self.id,
+            index: index.id,
+            value: value.id,
+        });
+    }
+}
 
 /// A buffer that the kernel reads.
 #[derive(Copy, Clone)]
@@ -298,7 +477,7 @@ impl<'k> Input<'k> {
     }
 }
 
-/// A value to load from a buffer or a [`Var`].
+/// A value to load from a buffer, a shared array or a [`Var`], or the result of a subgroup sum.
 ///
 /// This is not an [`Expr`], because the result can depend on when the load happens. Assigning it to
 /// a variable using [`Builder::let_`] makes this explicit.
