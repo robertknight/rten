@@ -8,6 +8,10 @@ pub(crate) struct BufferId(pub usize);
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct SharedId(pub usize);
 
+/// Identifies an [`Array`] by its position in the kernel's list.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct ArrayId(pub usize);
+
 /// Identifies an [`ExprKind`] by its position in the kernel's list.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct ExprId(pub usize);
@@ -36,12 +40,20 @@ pub(crate) struct SharedArray {
     pub usage: SharedUsage,
 }
 
-/// Later values are more restrictive.
-#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]
-pub(crate) enum SharedUsage {
-    Unused,
-    Loaded,
-    Stored,
+/// How a shared array may have been used.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedUsage {
+    pub is_loaded: bool,
+
+    /// The [`Stmt::StoreShared`] statements which stored to the array.
+    pub stores: Vec<usize>,
+}
+
+/// An array of floats where each thread has its own copy.
+#[derive(Debug)]
+pub(crate) struct Array {
+    pub var: VarId,
+    pub len: u32,
 }
 
 /// An expression, which has no side effects and doesn't access memory.
@@ -58,6 +70,7 @@ pub(crate) enum ExprKind {
     Param(usize),
 
     Constant(f32),
+    Integer(u32),
 
     /// A variable declared by [`Stmt::Let`] or [`Stmt::Var`].
     ///
@@ -72,14 +85,15 @@ pub(crate) enum ExprKind {
     /// Compute the exponential function of a float.
     Exp(ExprId),
 
-    /// Compare an integer with a constant.
-    Compare(CompareOp, ExprId, u32),
+    /// Compare two integers.
+    Compare(CompareOp, ExprId, ExprId),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum CompareOp {
     Equal,
     Greater,
+    Less,
 }
 
 /// A value whose result depends on when it is read.
@@ -91,6 +105,10 @@ pub(crate) enum Source {
     },
     Shared {
         array: SharedId,
+        index: ExprId,
+    },
+    Array {
+        array: ArrayId,
         index: ExprId,
     },
     Var(VarId),
@@ -139,9 +157,21 @@ pub(crate) enum Stmt {
         value: ExprId,
     },
 
+    /// Declare an array where all elements are zero.
+    Array(ArrayId),
+
+    /// Add to an element of an array.
+    AddAssignArray {
+        array: ArrayId,
+        index: ExprId,
+        value: ExprId,
+    },
+
     /// Declare a shared array.
     Shared(SharedId),
     StoreShared {
+        /// Identifies this statement.
+        id: usize,
         array: SharedId,
         index: ExprId,
         value: ExprId,

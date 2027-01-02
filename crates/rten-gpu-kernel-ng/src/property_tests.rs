@@ -12,7 +12,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use fastrand::Rng;
 
 use crate::ir::{CompareOp, ExprId, ExprKind, GridKind, Source, Stmt, VarId};
-use crate::{Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup, SubgroupNames};
+use crate::{
+    ArrayRef, Builder, Expr, Grid, Input, Kernel, Output, SharedArrayRef, Subgroup, SubgroupNames,
+};
 
 /// Rules which are checked when recording a kernel.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -45,10 +47,13 @@ struct Generator<'k, 'r> {
 
     /// Positions, and the variables of loops that contain the current statement.
     indices: Vec<Expr<'k, u32>>,
-    local: Option<Expr<'k, u32>>,
+    /// Positions in the group.
+    local: Vec<Expr<'k, u32>>,
     subgroup: Option<Subgroup<'k>>,
 
-    /// The group size, if the kernel uses groups.
+    uses_groups: bool,
+
+    /// The group size, if the kernel can use it.
     group_size: Option<Expr<'k, u32>>,
     input: Input<'k>,
 
@@ -62,8 +67,11 @@ struct Generator<'k, 'r> {
     value: Expr<'k, f32>,
     n_names: usize,
 
-    /// Number of blocks containing the current statement where threads in a group can behave
-    /// differently, or which can run several times.
+    /// Private arrays.
+    private_arrays: Vec<ArrayRef<'k>>,
+
+    /// Number of blocks containing the current statement which threads in a group can run a
+    /// different number of times.
     varying_depth: usize,
 }
 
@@ -90,16 +98,22 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
         ignored_rule,
         uniforms,
         indices: Vec::new(),
-        local: None,
+        local: Vec::new(),
         subgroup: None,
+        uses_groups: false,
         group_size: None,
         input,
         outputs,
         arrays: Vec::new(),
         value,
         n_names: 0,
+        private_arrays: Vec::new(),
         varying_depth: 0,
     };
+    for i in 0..generator.rng.usize(0..=1) {
+        let array = k.array(&format!("private{i}"), generator.rng.u32(1..=12));
+        generator.private_arrays.push(array);
+    }
     if generator.ignores(Rule::Barriers) || generator.rng.u8(0..4) > 0 {
         generator.declare_groups();
     } else {
@@ -111,6 +125,9 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
     }
     if generator.ignores(Rule::Barriers) {
         generator.use_array_without_barrier();
+    }
+    if generator.ignores(Rule::GroupReachesBarriers) && !generator.local.is_empty() {
+        generator.wait_in_varying_loop();
     }
     generator.block(0);
 }
@@ -126,11 +143,15 @@ impl<'k> Generator<'k, '_> {
             1 => self.indices.extend(k.group_position(["x", "y"])),
             _ => self.indices.extend(k.group_position(["x"])),
         }
-        if self.rng.u8(0..4) > 0 {
-            self.local = Some(k.local_position("local"));
-            self.indices.extend(self.local);
+        match self.rng.u8(0..6) {
+            0 => {}
+            1 | 2 => self.local.extend(k.local_position(["local_x", "local_y"])),
+            _ => self.local.extend(k.local_position(["local"])),
         }
-        if self.rng.bool() {
+        self.indices.extend(&self.local);
+        // Subgroups and the group size are not supported if there are several dimensions.
+        let has_one_dim = self.local.len() <= 1;
+        if has_one_dim && self.rng.bool() {
             let subgroup = k.subgroup(SubgroupNames {
                 index: "subgroup",
                 lane: "lane",
@@ -140,8 +161,11 @@ impl<'k> Generator<'k, '_> {
                 .extend([subgroup.index, subgroup.lane, subgroup.count]);
             self.subgroup = Some(subgroup);
         }
-        self.group_size = Some(k.group_size());
-        self.uniforms.extend(self.group_size);
+        self.uses_groups = true;
+        if has_one_dim {
+            self.group_size = Some(k.group_size());
+            self.uniforms.extend(self.group_size);
+        }
         let min_arrays = usize::from(self.ignores(Rule::Barriers));
         for i in 0..self.rng.usize(min_arrays..=2) {
             let array = k.shared_array(&format!("array{i}"), self.rng.u32(1..=12));
@@ -159,9 +183,9 @@ impl<'k> Generator<'k, '_> {
 
     fn statement(&mut self, depth: usize) {
         let k = self.k;
-        let can_wait = self.group_size.is_some()
+        let can_wait = self.uses_groups
             && (self.varying_depth == 0 || self.ignores(Rule::GroupReachesBarriers));
-        match self.rng.u8(0..12) {
+        match self.rng.u8(0..14) {
             0 => {
                 let index = self.expr(2);
                 let name = self.name();
@@ -185,7 +209,7 @@ impl<'k> Generator<'k, '_> {
                     *usage = ArrayUsage::Unused;
                 }
             }
-            8 if can_wait => {
+            8 if can_wait && self.local.len() <= 1 => {
                 let name = self.name();
                 k.let_(&name, k.subgroup_sum(self.value));
             }
@@ -200,15 +224,50 @@ impl<'k> Generator<'k, '_> {
                 self.varying_depth += usize::from(!is_uniform);
                 k.if_(condition, || self.block(depth + 1));
                 self.varying_depth -= usize::from(!is_uniform);
-                // The body might not run.
-                for ((_, usage), (_, previous)) in self.arrays.iter_mut().zip(arrays) {
-                    if previous > *usage {
-                        *usage = previous;
-                    }
+                self.add_usage(arrays);
+            }
+            10 | 11 if depth < 3 => self.for_loop(depth),
+            12 if depth < 3 => self.bounded_block(depth),
+            13 if !self.private_arrays.is_empty() => {
+                let array = self.private_arrays[0];
+                let index = self.expr(1);
+                if self.rng.bool() {
+                    array.add_assign(index, self.value);
+                } else {
+                    let name = self.name();
+                    k.let_(&name, array.load(index));
                 }
             }
-            10.. if depth < 3 => self.for_loop(depth),
             _ => {}
+        }
+    }
+
+    /// Record a block which limits the value of an expression, and which can use it as an index.
+    fn bounded_block(&mut self, depth: usize) {
+        let mut value = self.store_index();
+        if self.rng.u8(0..8) == 0 {
+            // This can overflow to a value which is less than the end.
+            value = value * (1 << self.rng.u32(30..32));
+        }
+        let end = self.uniform();
+        let arrays = self.arrays.clone();
+        self.varying_depth += 1;
+        self.k.if_(value.less_than(end), || {
+            // Use this more often than the other indices.
+            self.indices.extend([value; 2]);
+            self.block(depth + 1);
+            self.indices.truncate(self.indices.len() - 2);
+        });
+        self.varying_depth -= 1;
+        self.add_usage(arrays);
+    }
+
+    /// Record that arrays may have been used in a different way, if a block didn't run.
+    fn add_usage(&mut self, arrays: Vec<(SharedArrayRef<'k>, ArrayUsage)>) {
+        for ((_, usage), (_, previous)) in self.arrays.iter_mut().zip(arrays) {
+            if previous > *usage {
+                *usage = previous;
+            }
         }
     }
 
@@ -249,10 +308,31 @@ impl<'k> Generator<'k, '_> {
             1 => [true, false],
             _ => [false, true],
         };
+        if self.rng.bool() {
+            let n = self.uniform();
+            k.for_("iteration", n, |_| {
+                self.use_array_twice(array, uses_store);
+                if self.rng.bool() {
+                    k.barrier();
+                }
+            });
+        } else {
+            self.use_array_twice(array, uses_store);
+        }
+    }
+
+    fn use_array_twice(&mut self, array: SharedArrayRef<'k>, uses_store: [bool; 2]) {
+        let k = self.k;
         for (i, is_store) in uses_store.into_iter().enumerate() {
-            if i == 1 && self.rng.bool() {
-                let condition = self.uniform_condition();
-                k.if_(condition, || k.barrier());
+            if i == 1 {
+                match self.rng.u8(0..3) {
+                    0 => {}
+                    1 => k.barrier(),
+                    _ => {
+                        let condition = self.uniform_condition();
+                        k.if_(condition, || k.barrier());
+                    }
+                }
             }
             if is_store {
                 let index = self.store_index();
@@ -265,7 +345,59 @@ impl<'k> Generator<'k, '_> {
         }
     }
 
+    /// Record a loop containing a barrier, where threads run a different number of iterations.
+    ///
+    /// This does nothing in some kernels, so that it doesn't hide other ways to break the rule.
+    fn wait_in_varying_loop(&mut self) {
+        let k = self.k;
+        let local = self.local[0];
+        let n = self.uniform();
+        match self.rng.u8(0..4) {
+            0 => k.for_("iteration", local, |_| k.barrier()),
+            1 => k.for_step("iteration", local, n, 1, |_| k.barrier()),
+            // Let the other statements break the rule.
+            _ => {}
+        }
+    }
+
+    /// Record a loop where all threads in a group run the same iterations.
+    fn uniform_loop(&mut self, depth: usize) {
+        let k = self.k;
+        let name = self.name();
+        let end = self.uniform();
+        let arrays = self.arrays.clone();
+        // Either the body starts by waiting for the previous iteration, or it ends by waiting so
+        // that the next one can use arrays.
+        let waits_first = self.rng.bool();
+        let step = self.rng.bool().then(|| self.rng.u32(1..=3));
+        let body = |index| {
+            self.indices.push(index);
+            if waits_first {
+                k.barrier();
+                for (_, usage) in &mut self.arrays {
+                    *usage = ArrayUsage::Unused;
+                }
+            }
+            self.block(depth + 1);
+            if !waits_first {
+                k.barrier();
+                for (_, usage) in &mut self.arrays {
+                    *usage = ArrayUsage::Unused;
+                }
+            }
+            self.indices.pop();
+        };
+        match step {
+            Some(step) => k.for_step(&name, 0, end, step, body),
+            None => k.for_(&name, end, body),
+        }
+        self.add_usage(arrays);
+    }
+
     fn for_loop(&mut self, depth: usize) {
+        if self.uses_groups && self.varying_depth == 0 && self.rng.bool() {
+            return self.uniform_loop(depth);
+        }
         let k = self.k;
         let name = self.name();
         let end = if self.rng.u8(0..3) > 0 {
@@ -274,9 +406,25 @@ impl<'k> Generator<'k, '_> {
             self.expr(1)
         };
         // Choose the start and step.
-        let steps = match (self.rng.u8(0..4), self.local, self.group_size) {
-            (0 | 1, Some(local), Some(group_size)) => Some((local, group_size)),
-            (2, ..) => Some((self.expr(1), self.uniform())),
+        let local = self.local.first().copied();
+        if self.rng.u8(0..16) == 0 {
+            // The variable overflows after a few iterations.
+            let start = self.expr(1);
+            let end = u32::MAX - self.rng.u32(0..3);
+            let step = 1 << self.rng.u32(29..32);
+            k.for_step(&name, start, end, step, |_| {
+                self.varying_depth += 1;
+                self.block(depth + 1);
+                self.varying_depth -= 1;
+            });
+            return;
+        }
+        let steps = match (self.rng.u8(0..8), local, self.group_size) {
+            (0..=2, Some(local), Some(group_size)) => Some((local, group_size)),
+            // Different threads can use the same values.
+            (3, Some(local), _) => Some((local, self.uniform())),
+            (4, _, Some(group_size)) => Some((self.expr(1), group_size)),
+            (5, ..) => Some((self.expr(1), self.uniform())),
             _ => None,
         };
         let body = |index| {
@@ -306,7 +454,11 @@ impl<'k> Generator<'k, '_> {
     }
 
     fn condition(&mut self) -> Expr<'k, bool> {
-        let value = match (self.rng.u8(0..4), self.subgroup, self.local) {
+        let value = match (
+            self.rng.u8(0..4),
+            self.subgroup,
+            self.local.first().copied(),
+        ) {
             (0 | 1, Some(subgroup), _) => subgroup.lane,
             (0..=2, _, Some(local)) => local,
             _ => self.expr(1),
@@ -340,7 +492,11 @@ impl<'k> Generator<'k, '_> {
             None => self.uniform(),
         };
         if self.rng.u8(0..4) == 0 {
-            index = index * self.uniform();
+            index = if self.rng.bool() {
+                index * self.uniform()
+            } else {
+                index * self.rng.u32(1..=4)
+            };
         }
         for other in indices {
             index = if self.rng.bool() {
@@ -381,6 +537,8 @@ impl<'k> Generator<'k, '_> {
 struct Launch {
     /// Number of threads or groups in each dimension.
     count: Vec<u32>,
+    /// Number of threads in each dimension of a group.
+    group_shape: Vec<u32>,
     group_size: u32,
     min_subgroup_size: u32,
 
@@ -392,13 +550,18 @@ struct Launch {
 impl Launch {
     fn random(kernel: &Kernel, rng: &mut Rng) -> Launch {
         let min_subgroup_size = rng.u32(1..=3);
-        let group_size = match kernel.grid_kind {
+        let group_shape = match kernel.grid_kind {
+            Some(GridKind::Groups) if kernel.local_position.len() > 1 => {
+                (kernel.local_position.iter())
+                    .map(|_| rng.u32(1..=3))
+                    .collect()
+            }
             // Kernels which use subgroups need a multiple of the smallest size.
             Some(GridKind::Groups) if rng.u8(0..8) > 0 => {
-                min_subgroup_size * rng.u32(1..=6 / min_subgroup_size)
+                vec![min_subgroup_size * rng.u32(1..=6 / min_subgroup_size)]
             }
-            Some(GridKind::Groups) => rng.u32(1..=6),
-            _ => 1,
+            Some(GridKind::Groups) => vec![rng.u32(1..=6)],
+            _ => vec![1],
         };
         let param = |rng: &mut Rng| match rng.u8(0..40) {
             0 => u32::MAX - rng.u32(0..3),
@@ -412,7 +575,8 @@ impl Launch {
                 .iter()
                 .map(|_| rng.u32(1..=3))
                 .collect(),
-            group_size,
+            group_size: group_shape.iter().product(),
+            group_shape,
             min_subgroup_size,
             subgroup_size: min_subgroup_size * rng.u32(1..=2),
             params: kernel.params.iter().map(|_| param(rng)).collect(),
@@ -423,7 +587,7 @@ impl Launch {
         match kernel.grid_kind {
             Some(GridKind::Groups) => Grid::Groups {
                 count: &self.count,
-                size: self.group_size,
+                size: &self.group_shape,
                 min_subgroup_size: self.min_subgroup_size,
             },
             _ => Grid::Threads(&self.count),
@@ -436,6 +600,9 @@ impl Launch {
 enum Memory {
     /// A buffer, given its position in the kernel's list.
     Buffer(usize),
+
+    /// A thread's copy of an array, given the array's position in the kernel's list.
+    Private { array: usize, thread: usize },
 
     /// A shared array, given its position in the kernel's list. Accesses in different groups, or
     /// with a barrier between them, don't conflict.
@@ -491,6 +658,7 @@ impl Thread<'_> {
             ExprKind::Index(var) => self.values[var.0],
             ExprKind::GroupSize => self.launch.group_size,
             ExprKind::Param(param) => self.launch.params[param],
+            ExprKind::Integer(value) => value,
             ExprKind::Add(x, y) => self.eval(x).wrapping_add(self.eval(y)),
             ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
             _ => panic!("expression is not an integer"),
@@ -498,10 +666,14 @@ impl Thread<'_> {
     }
 
     fn eval_condition(&self, id: ExprId) -> bool {
-        match self.kernel.exprs[id.0] {
-            ExprKind::Compare(CompareOp::Equal, x, value) => self.eval(x) == value,
-            ExprKind::Compare(CompareOp::Greater, x, value) => self.eval(x) > value,
-            _ => panic!("expression is not a condition"),
+        let ExprKind::Compare(op, x, y) = self.kernel.exprs[id.0] else {
+            panic!("expression is not a condition");
+        };
+        let [x, y] = [x, y].map(|id| self.eval(id));
+        match op {
+            CompareOp::Equal => x == y,
+            CompareOp::Greater => x > y,
+            CompareOp::Less => x < y,
         }
     }
 
@@ -514,6 +686,13 @@ impl Thread<'_> {
         });
         accesses.has_other_threads |= accesses.first_thread != self.index;
         accesses.has_store |= is_store;
+    }
+
+    fn private(&self, array: usize) -> Memory {
+        Memory::Private {
+            array,
+            thread: self.index,
+        }
     }
 
     fn shared(&self, array: usize) -> Memory {
@@ -535,6 +714,9 @@ impl Thread<'_> {
                     Source::Shared { array, index } => {
                         self.access(self.shared(array.0), *index, false);
                     }
+                    Source::Array { array, index } => {
+                        self.access(self.private(array.0), *index, false);
+                    }
                     Source::SubgroupReduce(..) => {
                         self.n_subgroup_reductions += 1;
                         let Launch {
@@ -553,6 +735,9 @@ impl Thread<'_> {
                 }
                 Stmt::StoreShared { array, index, .. } => {
                     self.access(self.shared(array.0), *index, true);
+                }
+                Stmt::AddAssignArray { array, index, .. } => {
+                    self.access(self.private(array.0), *index, true);
                 }
                 Stmt::Barrier => self.n_barriers += 1,
                 Stmt::If { condition, body } => {
@@ -584,7 +769,11 @@ impl Thread<'_> {
                         }
                     }
                 }
-                Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::Update { .. } | Stmt::Shared(_) => {}
+                Stmt::Var { .. }
+                | Stmt::Assign { .. }
+                | Stmt::Update { .. }
+                | Stmt::Array(_)
+                | Stmt::Shared(_) => {}
             }
         }
         Ok(())
@@ -614,8 +803,10 @@ fn run_kernel(kernel: &Kernel, launch: &Launch) -> Result<Log, TooLong> {
                 set(*var, rest % size);
                 rest /= size;
             }
-            if let Some(var) = kernel.local_position {
-                set(var, local);
+            let mut rest = local;
+            for (var, size) in kernel.local_position.iter().zip(&launch.group_shape) {
+                set(*var, rest % size);
+                rest /= size;
             }
             if let Some(vars) = kernel.subgroup {
                 set(vars.index, local / launch.subgroup_size);
@@ -667,6 +858,7 @@ impl Log {
         for ((memory, index), accesses) in &self.accesses {
             let len = match memory {
                 Memory::Buffer(buffer) => buffer_lens[*buffer],
+                Memory::Private { array, .. } => kernel.arrays[*array].len as usize,
                 Memory::Shared { array, .. } => kernel.shared_arrays[*array].len as usize,
             };
             if *index as usize >= len {
@@ -682,9 +874,11 @@ impl Log {
 
     /// Return true if several threads accessed memory which was stored.
     fn has_parallel_stores(&self) -> bool {
-        let mut threads = (self.accesses.values())
-            .filter(|accesses| accesses.has_store)
-            .map(|accesses| accesses.first_thread);
+        let mut threads = (self.accesses.iter())
+            .filter(|((memory, _), accesses)| {
+                accesses.has_store && !matches!(memory, Memory::Private { .. })
+            })
+            .map(|(_, accesses)| accesses.first_thread);
         let first = threads.next();
         threads.any(|thread| Some(thread) != first)
     }

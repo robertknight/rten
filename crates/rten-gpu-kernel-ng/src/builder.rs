@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ir::{
-    Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId,
-    SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
+    SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -101,24 +101,30 @@ impl<'k> Builder<'k> {
         vars.map(|var| self.expr(ExprKind::Index(var)))
     }
 
-    /// Declare a variable which contains the thread's position in its group.
+    /// Declare variables which contain the thread's position in each dimension of its group.
     ///
-    /// Panics if this was already called, if the kernel uses [`thread_position`], or if `name` is
-    /// already used or is not an identifier.
+    /// Panics if this was already called, if the kernel uses [`thread_position`], if a name is
+    /// already used or is not an identifier, or unless there are between one and three dimensions.
+    /// There can only be one dimension if the kernel uses subgroups or
+    /// [`group_size`](Self::group_size).
     ///
     /// [`thread_position`]: Self::thread_position
-    pub fn local_position(self, name: &str) -> Expr<'k, u32> {
+    pub fn local_position<const N: usize>(self, names: [&str; N]) -> [Expr<'k, u32>; N] {
+        assert!((1..=3).contains(&N), "groups have one to three dimensions");
         let mut kernel = self.kernel.borrow_mut();
         kernel.set_grid_kind(GridKind::Groups);
         assert!(
-            kernel.local_position.is_none(),
+            kernel.local_position.is_empty(),
             "local position is already declared"
         );
-        let name = kernel.declare(name);
-        let var = kernel.add_var(name);
-        kernel.local_position = Some(var);
+        let vars = names.map(|name| {
+            let name = kernel.declare(name);
+            kernel.add_var(name)
+        });
+        kernel.local_position = vars.to_vec();
+        kernel.check_group_dims();
         drop(kernel);
-        self.expr(ExprKind::Index(var))
+        vars.map(|var| self.expr(ExprKind::Index(var)))
     }
 
     /// Declare variables which contain the thread's position in the subgroups of its group.
@@ -136,6 +142,7 @@ impl<'k> Builder<'k> {
             kernel.add_var(name)
         });
         kernel.subgroup = Some(SubgroupVars { index, lane, count });
+        kernel.check_group_dims();
         drop(kernel);
         let [index, lane, count] = [index, lane, count].map(|var| self.expr(ExprKind::Index(var)));
         Subgroup { index, lane, count }
@@ -155,7 +162,7 @@ impl<'k> Builder<'k> {
         kernel.shared_arrays.push(SharedArray {
             name,
             len,
-            usage: SharedUsage::Unused,
+            usage: SharedUsage::default(),
         });
         let id = SharedId(kernel.shared_arrays.len() - 1);
         kernel.body.push(Stmt::Shared(id));
@@ -166,15 +173,13 @@ impl<'k> Builder<'k> {
     /// arrays can be loaded afterwards.
     ///
     /// Panics if some threads might not reach this, or if the kernel uses
-    /// [`thread_position`](Self::thread_position). It can't be used inside loops, or inside
-    /// conditions which can be different for threads in the same group.
+    /// [`thread_position`](Self::thread_position). It can't be used inside loops or conditions which
+    /// can be different for threads in the same group.
     pub fn barrier(self) {
         let mut kernel = self.kernel.borrow_mut();
         kernel.set_grid_kind(GridKind::Groups);
         kernel.check_reached_by_group("barriers");
-        for array in &mut kernel.shared_arrays {
-            array.usage = SharedUsage::Unused;
-        }
+        kernel.clear_shared_usage();
         kernel.body.push(Stmt::Barrier);
     }
 
@@ -184,7 +189,7 @@ impl<'k> Builder<'k> {
     /// `let_` panics if some threads might not reach it, in the same way as
     /// [`barrier`](Self::barrier). This panics if the kernel uses
     /// [`thread_position`](Self::thread_position).
-    pub fn subgroup_sum(self, value: impl Operand<'k>) -> Load<'k> {
+    pub fn subgroup_sum(self, value: impl Operand<'k, f32>) -> Load<'k> {
         self.subgroup_reduce(ReduceOp::Sum, value)
     }
 
@@ -192,11 +197,11 @@ impl<'k> Builder<'k> {
     /// requirements as [`subgroup_sum`](Self::subgroup_sum).
     ///
     /// The result is not specified if any of the values are NaN.
-    pub fn subgroup_max(self, value: impl Operand<'k>) -> Load<'k> {
+    pub fn subgroup_max(self, value: impl Operand<'k, f32>) -> Load<'k> {
         self.subgroup_reduce(ReduceOp::Max, value)
     }
 
-    pub(crate) fn subgroup_reduce(self, op: ReduceOp, value: impl Operand<'k>) -> Load<'k> {
+    pub(crate) fn subgroup_reduce(self, op: ReduceOp, value: impl Operand<'k, f32>) -> Load<'k> {
         let value = value.into_expr(self, Private);
         self.kernel.borrow_mut().set_grid_kind(GridKind::Groups);
         Load {
@@ -207,11 +212,13 @@ impl<'k> Builder<'k> {
 
     /// Return the number of threads in each group. This is chosen when the kernel is launched.
     ///
-    /// Panics if the kernel uses [`thread_position`](Self::thread_position).
+    /// Panics if the kernel uses [`thread_position`](Self::thread_position), or if the group has
+    /// several dimensions.
     pub fn group_size(self) -> Expr<'k, u32> {
         let mut kernel = self.kernel.borrow_mut();
         kernel.set_grid_kind(GridKind::Groups);
         kernel.uses_group_size = true;
+        kernel.check_group_dims();
         drop(kernel);
         self.expr(ExprKind::GroupSize)
     }
@@ -225,7 +232,11 @@ impl<'k> Builder<'k> {
             Source::Buffer { index, .. } => kernel.check_expr_scope(index),
             Source::Shared { array, index } => {
                 kernel.check_expr_scope(index);
-                kernel.use_shared(array, SharedUsage::Loaded);
+                kernel.load_shared(array, false);
+            }
+            Source::Array { array, index } => {
+                kernel.check_expr_scope(index);
+                kernel.check_var_scope(kernel.arrays[array.0].var);
             }
             Source::Var(var) => kernel.check_var_scope(var),
             Source::SubgroupReduce(op, value) => {
@@ -233,6 +244,7 @@ impl<'k> Builder<'k> {
                 kernel.check_reached_by_group("subgroup reductions");
                 if !kernel.subgroup_ops.contains(&op) {
                     kernel.subgroup_ops.push(op);
+                    kernel.check_group_dims();
                 }
             }
         }
@@ -248,7 +260,7 @@ impl<'k> Builder<'k> {
     /// Declare a variable which can be modified.
     ///
     /// Panics if `name` is already used or is not an identifier.
-    pub fn var(self, name: &str, initial: impl Operand<'k>) -> Var<'k> {
+    pub fn var(self, name: &str, initial: impl Operand<'k, f32>) -> Var<'k> {
         let initial = initial.into_expr(self, Private);
         let mut kernel = self.kernel.borrow_mut();
         kernel.check_expr_scope(initial.id);
@@ -263,14 +275,27 @@ impl<'k> Builder<'k> {
         }
     }
 
+    /// Declare an array which can be modified. Each thread has its own copy, where all elements are
+    /// initially zero.
+    ///
+    /// Panics if `name` is already used or is not an identifier.
+    pub fn array(self, name: &str, len: u32) -> ArrayRef<'k> {
+        let mut kernel = self.kernel.borrow_mut();
+        let var = kernel.declare_local(name);
+        kernel.arrays.push(Array { var, len });
+        let id = ArrayId(kernel.arrays.len() - 1);
+        kernel.body.push(Stmt::Array(id));
+        ArrayRef { id, builder: self }
+    }
+
     /// Run a loop, where the variable `name` has each value from zero to `end - 1`.
     ///
     /// `body` is called once, to record the statements in the loop. Variables that it declares can
     /// only be used inside the loop, and their names can be used again afterwards.
     ///
     /// Panics if `name` is already used or is not an identifier.
-    pub fn for_(self, name: &str, end: Expr<'k, u32>, body: impl FnOnce(Expr<'k, u32>)) {
-        self.add_loop(name, end, None, body);
+    pub fn for_(self, name: &str, end: impl Operand<'k, u32>, body: impl FnOnce(Expr<'k, u32>)) {
+        self.add_loop(name, end.into_expr(self, Private), None, body);
     }
 
     /// Run a loop, where the variable `name` starts from `start` and increases by `step` after each
@@ -283,15 +308,18 @@ impl<'k> Builder<'k> {
     /// See [`for_`](Self::for_) for details of `body`.
     ///
     /// Panics if `name` is already used or is not an identifier, or if `step` is not calculated from
-    /// only parameters and the group size.
+    /// only constants, parameters and the group size.
     pub fn for_step(
         self,
         name: &str,
-        start: Expr<'k, u32>,
-        end: Expr<'k, u32>,
-        step: Expr<'k, u32>,
+        start: impl Operand<'k, u32>,
+        end: impl Operand<'k, u32>,
+        step: impl Operand<'k, u32>,
         body: impl FnOnce(Expr<'k, u32>),
     ) {
+        let start = start.into_expr(self, Private);
+        let end = end.into_expr(self, Private);
+        let step = step.into_expr(self, Private);
         let kernel = self.kernel.borrow();
         kernel.check_expr_scope(start.id);
         assert!(
@@ -317,15 +345,22 @@ impl<'k> Builder<'k> {
         kernel.check_expr_scope(end.id);
         let index = kernel.declare_local(name);
         // The step is always the same, so the start determines which values the variable has.
-        if steps.is_none_or(|steps| kernel.is_group_uniform(steps.start)) {
+        let has_uniform_start = steps.is_none_or(|steps| kernel.is_group_uniform(steps.start));
+        if has_uniform_start {
             kernel.group_uniform_vars.push(index);
         }
+        // Whether all threads in the group run the same iterations.
+        let is_group_uniform = has_uniform_start && kernel.is_group_uniform(end.id);
+        let usage = kernel.shared_usage();
         drop(kernel);
-        let body = self.record_block(false, || body(self.expr(ExprKind::Index(index))));
+        let body = self.record_block(is_group_uniform, || body(self.expr(ExprKind::Index(index))));
 
         let mut kernel = self.kernel.borrow_mut();
         // Remove the loop's variable.
         kernel.scope.pop();
+        kernel.check_next_iteration(&body);
+        // The body might not run.
+        kernel.add_shared_usage(usage);
         kernel.body.push(Stmt::For {
             index,
             end: end.id,
@@ -342,19 +377,13 @@ impl<'k> Builder<'k> {
         let kernel = self.kernel.borrow();
         kernel.check_expr_scope(condition.id);
         let is_group_uniform = kernel.is_group_uniform(condition.id);
-        let usage: Vec<_> = (kernel.shared_arrays.iter())
-            .map(|array| array.usage)
-            .collect();
+        let usage = kernel.shared_usage();
         drop(kernel);
         let body = self.record_block(is_group_uniform, body);
 
         let mut kernel = self.kernel.borrow_mut();
         // If the condition is false, barriers in the body have no effect.
-        for (array, usage) in kernel.shared_arrays.iter_mut().zip(usage) {
-            if usage > array.usage {
-                array.usage = usage;
-            }
-        }
+        kernel.add_shared_usage(usage);
         kernel.body.push(Stmt::If {
             condition: condition.id,
             body,
@@ -363,8 +392,7 @@ impl<'k> Builder<'k> {
 
     /// Return the statements that are recorded by a function.
     ///
-    /// `is_group_uniform` is true if either all or none of the threads in a group run the block,
-    /// and it only runs once.
+    /// `is_group_uniform` is true if all threads in a group run the block the same number of times.
     fn record_block(self, is_group_uniform: bool, f: impl FnOnce()) -> Vec<Stmt> {
         let mut kernel = self.kernel.borrow_mut();
         let n_outer_vars = kernel.scope.len();
@@ -411,22 +439,22 @@ mod sealed {
     pub struct Private;
 }
 
-/// A float that a statement uses. This can be an expression, a constant or a [`Var`].
+/// A value of type `T` that a statement uses. This can be an expression, a constant or a [`Var`].
 ///
 /// A [`Var`] is read when the statement runs.
-pub trait Operand<'k> {
+pub trait Operand<'k, T> {
     /// Return an expression which is only valid in the next statement.
     #[doc(hidden)]
-    fn into_expr(self, k: Builder<'k>, private: Private) -> Expr<'k, f32>;
+    fn into_expr(self, k: Builder<'k>, private: Private) -> Expr<'k, T>;
 }
 
-impl<'k> Operand<'k> for Expr<'k, f32> {
-    fn into_expr(self, _: Builder<'k>, _: Private) -> Expr<'k, f32> {
+impl<'k, T> Operand<'k, T> for Expr<'k, T> {
+    fn into_expr(self, _: Builder<'k>, _: Private) -> Expr<'k, T> {
         self
     }
 }
 
-impl<'k> Operand<'k> for f32 {
+impl<'k> Operand<'k, f32> for f32 {
     /// Panics if the value is not finite.
     fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, f32> {
         assert!(self.is_finite(), "constant {self} is not finite");
@@ -434,7 +462,13 @@ impl<'k> Operand<'k> for f32 {
     }
 }
 
-impl<'k> Operand<'k> for Var<'k> {
+impl<'k> Operand<'k, u32> for u32 {
+    fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, u32> {
+        k.expr(ExprKind::Integer(self))
+    }
+}
+
+impl<'k> Operand<'k, f32> for Var<'k> {
     fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, f32> {
         k.expr(ExprKind::Var(self.id))
     }
@@ -460,12 +494,26 @@ macro_rules! impl_operator {
     };
 }
 
-impl_operator!(Add, add, u32);
 impl_operator!(Add, add, f32);
 impl_operator!(Sub, sub, f32);
-impl_operator!(Mul, mul, u32);
 impl_operator!(Mul, mul, f32);
 impl_operator!(Div, div, f32);
+
+macro_rules! impl_integer_operator {
+    ($trait:ident, $method:ident) => {
+        impl<'k, Rhs: Operand<'k, u32>> $trait<Rhs> for Expr<'k, u32> {
+            type Output = Expr<'k, u32>;
+
+            fn $method(self, rhs: Rhs) -> Self {
+                let rhs = rhs.into_expr(self.builder, Private);
+                self.builder.expr(ExprKind::$trait(self.id, rhs.id))
+            }
+        }
+    };
+}
+
+impl_integer_operator!(Add, add);
+impl_integer_operator!(Mul, mul);
 
 impl<'k> Expr<'k, f32> {
     /// Compute the exponential function.
@@ -475,18 +523,28 @@ impl<'k> Expr<'k, f32> {
 }
 
 impl<'k> Expr<'k, u32> {
-    /// Return true if this is equal to a constant.
-    pub fn equals(self, value: u32) -> Expr<'k, bool> {
-        self.compare(CompareOp::Equal, value)
+    /// Return true if this is equal to another integer.
+    pub fn equals(self, other: impl Operand<'k, u32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Equal, other)
     }
 
-    /// Return true if this is greater than a constant.
-    pub fn greater_than(self, value: u32) -> Expr<'k, bool> {
-        self.compare(CompareOp::Greater, value)
+    /// Return true if this is greater than another integer.
+    pub fn greater_than(self, other: impl Operand<'k, u32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Greater, other)
     }
 
-    fn compare(self, op: CompareOp, value: u32) -> Expr<'k, bool> {
-        self.builder.expr(ExprKind::Compare(op, self.id, value))
+    /// Return true if this is less than another integer.
+    ///
+    /// [`Kernel::check_launch`] uses this to check statements inside [`Builder::if_`]. If they
+    /// calculate indices from this expression, its value is known to be less than `other`. They must
+    /// use the same [`Expr`], instead of one which is calculated in the same way.
+    pub fn less_than(self, other: impl Operand<'k, u32>) -> Expr<'k, bool> {
+        self.compare(CompareOp::Less, other)
+    }
+
+    fn compare(self, op: CompareOp, other: impl Operand<'k, u32>) -> Expr<'k, bool> {
+        let other = other.into_expr(self.builder, Private);
+        self.builder.expr(ExprKind::Compare(op, self.id, other.id))
     }
 }
 
@@ -513,8 +571,8 @@ pub struct Subgroup<'k> {
 
 /// An array which is shared by the threads in a group.
 ///
-/// Between barriers, an array can either be loaded, or be stored by one statement. Each thread must
-/// store to different elements, and the index has the same restrictions as for [`Output::store`].
+/// Between barriers, an array can either be loaded, or be stored by one statement. This includes
+/// uses in different iterations of a loop. Each thread must store to different elements, and the index has the same restrictions as for [`Output::store`].
 #[derive(Copy, Clone)]
 pub struct SharedArrayRef<'k> {
     id: SharedId,
@@ -537,7 +595,7 @@ impl<'k> SharedArrayRef<'k> {
     /// Store an element.
     ///
     /// Panics if the array was already used since the last barrier, or if `index` is not linear.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k>) {
+    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);
@@ -547,8 +605,45 @@ impl<'k> SharedArrayRef<'k> {
             "index for storing to \"{}\" is not linear",
             kernel.shared_arrays[self.id.0].name
         );
-        kernel.use_shared(self.id, SharedUsage::Stored);
+        let id = kernel.n_shared_stores;
+        kernel.n_shared_stores += 1;
+        kernel.store_shared(self.id, id, false);
         kernel.body.push(Stmt::StoreShared {
+            id,
+            array: self.id,
+            index: index.id,
+            value: value.id,
+        });
+    }
+}
+
+/// An array where each thread has its own copy.
+#[derive(Copy, Clone)]
+pub struct ArrayRef<'k> {
+    id: ArrayId,
+    builder: Builder<'k>,
+}
+
+impl<'k> ArrayRef<'k> {
+    /// Load the current value of an element. Use [`Builder::let_`] to get the result.
+    pub fn load(self, index: Expr<'k, u32>) -> Load<'k> {
+        Load {
+            source: Source::Array {
+                array: self.id,
+                index: index.id,
+            },
+            brand: PhantomData,
+        }
+    }
+
+    /// Add to an element.
+    pub fn add_assign(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
+        let value = value.into_expr(self.builder, Private);
+        let mut kernel = self.builder.kernel.borrow_mut();
+        kernel.check_var_scope(kernel.arrays[self.id.0].var);
+        kernel.check_expr_scope(index.id);
+        kernel.check_expr_scope(value.id);
+        kernel.body.push(Stmt::AddAssignArray {
             array: self.id,
             index: index.id,
             value: value.id,
@@ -576,8 +671,7 @@ impl<'k> Input<'k> {
     }
 }
 
-/// A value to load from a buffer, a shared array or a [`Var`], or the result of a subgroup
-/// reduction.
+/// A value to load from a buffer, an array or a [`Var`], or the result of a subgroup reduction.
 ///
 /// This is not an [`Expr`], because the result can depend on when the load happens. Assigning it to
 /// a variable using [`Builder::let_`] makes this explicit.
@@ -604,7 +698,7 @@ impl<'k> Var<'k> {
     }
 
     /// Replace the value.
-    pub fn set(self, value: impl Operand<'k>) {
+    pub fn set(self, value: impl Operand<'k, f32>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_var_scope(self.id);
@@ -616,18 +710,18 @@ impl<'k> Var<'k> {
     }
 
     /// Add to the value.
-    pub fn add_assign(self, value: impl Operand<'k>) {
+    pub fn add_assign(self, value: impl Operand<'k, f32>) {
         self.update(ReduceOp::Sum, value);
     }
 
     /// Replace the value with the maximum of itself and another value.
     ///
     /// The result is not specified if either is NaN.
-    pub fn max_assign(self, value: impl Operand<'k>) {
+    pub fn max_assign(self, value: impl Operand<'k, f32>) {
         self.update(ReduceOp::Max, value);
     }
 
-    pub(crate) fn update(self, op: ReduceOp, value: impl Operand<'k>) {
+    pub(crate) fn update(self, op: ReduceOp, value: impl Operand<'k, f32>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_var_scope(self.id);
@@ -652,10 +746,11 @@ impl<'k> Output<'k> {
     ///
     /// Each thread must store to a different element. To make it possible to check this, `index`
     /// must be a sum of positions and loop variables multiplied by strides, and an optional
-    /// offset. Strides and offsets are calculated from parameters and the group size. [`Kernel::check_launch`] checks their values.
+    /// offset. Strides and offsets are calculated from constants, parameters and the group size.
+    /// [`Kernel::check_launch`] checks their values.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k>) {
+    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);

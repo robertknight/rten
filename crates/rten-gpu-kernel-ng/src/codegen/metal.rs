@@ -1,7 +1,7 @@
 //! Translates kernels to Metal.
 
 use super::{Language, params_struct, write_block};
-use crate::ir::GridKind;
+use crate::ir::{GridKind, VarId};
 use crate::kernel::Kernel;
 
 /// Implements [`Kernel::to_metal`].
@@ -26,21 +26,35 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
         Some(GridKind::Groups) => ("group_position", "threadgroup_position_in_grid"),
         _ => ("thread_position", "thread_position_in_grid"),
     };
-    match kernel.grid_position.as_slice() {
+    // Metal requires all positions to have the same number of dimensions, except for indices.
+    let has_local_dims = kernel.local_position.len() > 1;
+    let n_dims = if has_local_dims {
+        kernel.grid_position.len().max(kernel.local_position.len())
+    } else {
+        kernel.grid_position.len()
+    };
+    let mut declare = |vars: &[VarId], position: &str, attribute: &str| match vars {
         [] => {}
-        [var] => {
+        [var] if n_dims == 1 => {
             let name = &kernel.vars[var.0];
             args.push(format!("uint {name} [[{attribute}]]"));
         }
         vars => {
-            args.push(format!("uint{} {position} [[{attribute}]]", vars.len()));
+            args.push(format!("uint{n_dims} {position} [[{attribute}]]"));
             for (var, field) in vars.iter().zip(["x", "y", "z"]) {
                 let name = &kernel.vars[var.0];
                 body += &format!("    const uint {name} = {position}.{field};\n");
             }
         }
-    }
-    if let Some(var) = kernel.local_position {
+    };
+    declare(&kernel.grid_position, position, attribute);
+    if has_local_dims {
+        declare(
+            &kernel.local_position,
+            "local_position",
+            "thread_position_in_threadgroup",
+        );
+    } else if let [var] = kernel.local_position.as_slice() {
         let name = &kernel.vars[var.0];
         args.push(format!("uint {name} [[thread_index_in_threadgroup]]"));
     }
@@ -147,7 +161,7 @@ mod tests {
             let output = k.output("output");
             let cols = k.param("cols");
             let [row, matrix] = k.group_position(["row", "matrix"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.for_step("col", local, cols, k.group_size(), |col| {
                 let x = k.let_("x", input.load(row * cols + col));
                 output.store(matrix * cols + col, x);
@@ -185,7 +199,7 @@ kernel void groups(
             let output = k.output("output");
             let [a, b] = ["a", "b"].map(|name| k.input(name));
             let [row] = k.group_position(["row"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let subgroup = k.subgroup(SubgroupNames {
                 index: "subgroup",
                 lane: "lane",
@@ -247,6 +261,44 @@ kernel void groups(
     const float v0 = input[x * params.a + y * params.b + z];
     const float v1 = input[(x + y) * (params.a + params.b)];
     const float v2 = input[x + (y + z * (params.a * params.b))];
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+
+    #[test]
+    fn test_group_dims() {
+        let kernel = Kernel::record("group_dims", |k| {
+            let output = k.output("output");
+            let n = k.param("n");
+            let [tile] = k.group_position(["tile"]);
+            let [x, y, z] = k.local_position(["x", "y", "z"]);
+            let sums = k.array("sums", 2);
+            k.for_step("start", 0, n, 8, |start| {
+                k.if_((start + x).less_than(n), || sums.add_assign(y, 0.5));
+                k.barrier();
+            });
+            let sum = k.let_("sum", sums.load(y));
+            output.store(((tile * 4 + z) * 2 + y) * 8 + x, sum);
+        });
+        let source = kernel.to_metal();
+        let expected = "
+    uint3 group_position [[threadgroup_position_in_grid]],
+    uint3 local_position [[thread_position_in_threadgroup]]
+) {
+    const uint tile = group_position.x;
+    const uint x = local_position.x;
+    const uint y = local_position.y;
+    const uint z = local_position.z;
+    float sums[2] = {};
+    for (uint start = 0u; start < params.n; start += 8u) {
+        if (start + x < params.n) {
+            sums[y] += 0.5f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float sum = sums[y];
+    output[((tile * 4u + z) * 2u + y) * 8u + x] = sum;
 }
 ";
         assert!(source.ends_with(expected), "{source}");

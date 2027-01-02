@@ -3,7 +3,7 @@
 //! Statements and expressions are almost the same in all languages. Each language has its own module
 //! for the code around them, such as the kernel's arguments.
 
-use crate::ir::{CompareOp, ExprId, ExprKind, ReduceOp, Source, Stmt};
+use crate::ir::{Array, CompareOp, ExprId, ExprKind, ReduceOp, Source, Stmt};
 use crate::kernel::Kernel;
 
 pub(crate) mod cuda;
@@ -11,7 +11,7 @@ pub(crate) mod metal;
 
 /// Names which are used by the generated code in any language, in addition to those declared by
 /// kernels.
-pub(crate) const RESERVED_NAMES: [&str; 13] = [
+pub(crate) const RESERVED_NAMES: [&str; 14] = [
     "GROUP_SIZE",
     "Params",
     "blockDim",
@@ -19,6 +19,7 @@ pub(crate) const RESERVED_NAMES: [&str; 13] = [
     "grid_index",
     "grid_size",
     "group_position",
+    "local_position",
     "params",
     "subgroup_max",
     "subgroup_sum",
@@ -65,6 +66,10 @@ fn write_block(
                     Source::Shared { array, index } => {
                         format!("{}[{}]", kernel.shared_arrays[array.0].name, expr(index))
                     }
+                    Source::Array { array, index } => {
+                        let var = kernel.arrays[array.0].var;
+                        format!("{}[{}]", kernel.vars[var.0], expr(index))
+                    }
                     Source::Var(var) => kernel.vars[var.0].clone(),
                     Source::SubgroupReduce(op, value) => {
                         let function = match (op, language) {
@@ -101,6 +106,23 @@ fn write_block(
                 let buffer = &kernel.buffers[buffer.0].name;
                 format!("{buffer}[{}] = {};", expr(index), expr(value))
             }
+            Stmt::Array(array) => {
+                let Array { var, len } = &kernel.arrays[array.0];
+                format!("float {}[{len}] = {{}};", kernel.vars[var.0])
+            }
+            Stmt::AddAssignArray {
+                array,
+                index,
+                value,
+            } => {
+                let var = kernel.arrays[array.0].var;
+                format!(
+                    "{}[{}] += {};",
+                    kernel.vars[var.0],
+                    expr(index),
+                    expr(value)
+                )
+            }
             Stmt::Shared(array) => {
                 let array = &kernel.shared_arrays[array.0];
                 let qualifier = match language {
@@ -113,6 +135,7 @@ fn write_block(
                 array,
                 index,
                 value,
+                ..
             } => {
                 let array = &kernel.shared_arrays[array.0].name;
                 format!("{array}[{}] = {};", expr(index), expr(value))
@@ -158,6 +181,7 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             Language::Cuda => "blockDim.x".to_string(),
         },
         ExprKind::Constant(value) => format!("{value:?}f"),
+        ExprKind::Integer(value) => format!("{value}u"),
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
         ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
@@ -171,12 +195,13 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
-        ExprKind::Compare(op, x, value) => {
+        ExprKind::Compare(op, x, y) => {
             let operator = match op {
                 CompareOp::Equal => "==",
                 CompareOp::Greater => ">",
+                CompareOp::Less => "<",
             };
-            format!("{} {operator} {value}u", write_expr(kernel, language, *x))
+            write_binary(kernel, language, id, *x, operator, *y)
         }
     }
 }
@@ -214,6 +239,7 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::GroupSize
         | ExprKind::Param(_)
         | ExprKind::Constant(_)
+        | ExprKind::Integer(_)
         | ExprKind::Var(_)
         | ExprKind::Exp(_) => 3,
     }
@@ -228,7 +254,7 @@ mod tests {
         let kernel = Kernel::record("math", |k| {
             let [a, b] = ["a", "b"].map(|name| k.input(name));
             let output = k.output("output");
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let x = k.let_("x", a.load(local));
             let y = k.let_("y", b.load(local));
             let highest = k.var("highest", f32::MIN);

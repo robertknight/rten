@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal};
 use crate::ir::{
-    Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray, SharedId,
-    SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
+    SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
 };
 
 /// The threads that a kernel is launched with.
@@ -24,12 +24,13 @@ pub enum Grid<'a> {
         /// kernel doesn't use it, in which case there is one group.
         count: &'a [u32],
 
-        /// Number of threads in each group.
-        size: u32,
+        /// Number of threads in each dimension of [`Builder::local_position`]. This has one
+        /// dimension if the kernel doesn't use it.
+        size: &'a [u32],
 
         /// The smallest size that subgroups can have on the GPU. This is the warp size for CUDA.
         ///
-        /// If the kernel uses subgroups, `size` must be a multiple of this.
+        /// If the kernel uses subgroups, the number of threads must be a multiple of this.
         min_subgroup_size: u32,
     },
 }
@@ -55,13 +56,14 @@ pub struct Kernel {
     /// Variables containing the position of the thread or its group in each dimension of the grid.
     pub(crate) grid_position: Vec<VarId>,
 
-    /// Variable containing the thread's position in its group.
-    pub(crate) local_position: Option<VarId>,
+    /// Variables containing the thread's position in each dimension of its group.
+    pub(crate) local_position: Vec<VarId>,
     pub(crate) subgroup: Option<SubgroupVars>,
     pub(crate) uses_group_size: bool,
 
     /// The subgroup reductions that the kernel uses.
     pub(crate) subgroup_ops: Vec<ReduceOp>,
+    pub(crate) arrays: Vec<Array>,
     pub(crate) shared_arrays: Vec<SharedArray>,
     pub(crate) exprs: Vec<ExprKind>,
     pub(crate) body: Vec<Stmt>,
@@ -75,12 +77,14 @@ pub struct Kernel {
     /// Number of loops and conditions that contain the code which is being recorded.
     pub(crate) depth: usize,
 
-    /// Number of these where threads in the same group can behave differently, or which can run
-    /// several times.
+    /// Number of these which threads in the same group can run a different number of times.
     pub(crate) varying_depth: usize,
 
     /// Loop variables which have the same value in all threads of a group that run an iteration.
     pub(crate) group_uniform_vars: Vec<VarId>,
+
+    /// Number of statements which store to shared arrays.
+    pub(crate) n_shared_stores: usize,
 }
 
 impl Kernel {
@@ -108,10 +112,11 @@ impl Kernel {
             vars: Vec::new(),
             grid_kind: None,
             grid_position: Vec::new(),
-            local_position: None,
+            local_position: Vec::new(),
             subgroup: None,
             uses_group_size: false,
             subgroup_ops: Vec::new(),
+            arrays: Vec::new(),
             shared_arrays: Vec::new(),
             exprs: Vec::new(),
             body: Vec::new(),
@@ -120,6 +125,7 @@ impl Kernel {
             depth: 0,
             varying_depth: 0,
             group_uniform_vars: Vec::new(),
+            n_shared_stores: 0,
         };
         kernel.name = kernel.declare(name);
         let kernel = RefCell::new(kernel);
@@ -141,7 +147,7 @@ impl Kernel {
     /// groups in each dimension of the grid as a `uint3`. The last one is not used by kernels whose
     /// grid contains groups and has one dimension, or which don't use their position in the grid.
     ///
-    /// Blocks must be launched with one dimension:
+    /// The grid of blocks must have one dimension:
     ///
     /// - If the grid contains threads, there must be enough blocks to contain all of them. The total
     ///   number of threads, including the unused ones in the last block, must fit in a `u32`.
@@ -150,7 +156,7 @@ impl Kernel {
         cuda::write_kernel(self)
     }
 
-    /// Check that a launch doesn't access elements outside of its buffers and shared arrays, and
+    /// Check that a launch doesn't access elements outside of its buffers and arrays, and
     /// that threads don't store to the same element.
     ///
     /// `params` and `buffer_lens` contain the value of each parameter and the number of elements in
@@ -171,8 +177,8 @@ impl Kernel {
         params: &[u32],
         buffer_lens: &[usize],
     ) -> Result<(), String> {
-        let (kind, grid, group_size, min_subgroup_size) = match grid {
-            Grid::Threads(count) => (GridKind::Threads, count, 1, 1),
+        let (kind, grid, group_shape, min_subgroup_size) = match grid {
+            Grid::Threads(count) => (GridKind::Threads, count, [1].as_slice(), 1),
             Grid::Groups {
                 count,
                 size,
@@ -188,9 +194,12 @@ impl Kernel {
             }
             _ => {}
         }
-        if group_size == 0 {
+        if group_shape.contains(&0) {
             return Err("group size is zero".to_string());
         }
+        let group_size = (group_shape.iter())
+            .try_fold(1u32, |size, dim| size.checked_mul(*dim))
+            .ok_or("group size overflows")?;
         if min_subgroup_size == 0 {
             return Err("subgroup size is zero".to_string());
         }
@@ -203,6 +212,11 @@ impl Kernel {
         }
         for (name, expected, actual) in [
             ("grid dimensions", self.grid_position.len(), grid.len()),
+            (
+                "group dimensions",
+                self.local_position.len().max(1),
+                group_shape.len(),
+            ),
             ("parameters", self.params.len(), params.len()),
             ("buffers", self.buffers.len(), buffer_lens.len()),
         ] {
@@ -219,12 +233,13 @@ impl Kernel {
             group_size,
             index_counts: vec![1; self.vars.len()],
             divided_loops: Vec::new(),
+            bounds: Vec::new(),
         };
         for (var, size) in self.grid_position.iter().zip(grid) {
             launch.index_counts[var.0] = *size;
         }
-        if let Some(var) = self.local_position {
-            launch.index_counts[var.0] = group_size;
+        for (var, size) in self.local_position.iter().zip(group_shape) {
+            launch.index_counts[var.0] = *size;
         }
         if let Some(vars) = self.subgroup {
             let max_subgroups = group_size / min_subgroup_size;
@@ -250,6 +265,15 @@ impl Kernel {
                     value: Source::Shared { array, index },
                     ..
                 } => self.check_index(self.shared_info(*array), *index, launch)?,
+                Stmt::Let {
+                    value: Source::Array { array, index },
+                    ..
+                }
+                | Stmt::AddAssignArray { array, index, .. } => {
+                    let Array { var, len } = &self.arrays[array.0];
+                    let array = (self.vars[var.0].as_str(), *len as usize);
+                    self.check_index(array, *index, launch)?;
+                }
                 Stmt::Store { buffer, index, .. } => {
                     let buffer = self.buffer_info(*buffer, launch);
                     self.check_store(buffer, *index, Scope::Launch, launch)?;
@@ -259,16 +283,22 @@ impl Kernel {
                 }
                 Stmt::If { condition, body } => {
                     // Use conditions like `lane == 0` to find which threads run the body.
-                    let zero_var = match self.exprs[condition.0] {
-                        ExprKind::Compare(CompareOp::Equal, x, 0) => match self.exprs[x.0] {
-                            ExprKind::Index(var) => Some(var),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
+                    let zero_var = self.zero_var(*condition);
                     let count =
                         zero_var.map(|var| std::mem::replace(&mut launch.index_counts[var.0], 1));
+                    // Use conditions like `row < rows` to limit the values that are used in the
+                    // body.
+                    let n_bounds = launch.bounds.len();
+                    if let ExprKind::Compare(CompareOp::Less, x, end) = self.exprs[condition.0] {
+                        let max_end = self.max_value(end, launch).ok_or("condition overflows")?;
+                        if max_end == 0 {
+                            // No thread runs the body.
+                            continue;
+                        }
+                        launch.bounds.push((x, max_end - 1));
+                    }
                     self.check_block(body, launch)?;
+                    launch.bounds.truncate(n_bounds);
                     if let (Some(var), Some(count)) = (zero_var, count) {
                         launch.index_counts[var.0] = count;
                     }
@@ -305,6 +335,7 @@ impl Kernel {
                     value: Source::Var(_) | Source::SubgroupReduce(..),
                     ..
                 }
+                | Stmt::Array(_)
                 | Stmt::Shared(_)
                 | Stmt::Barrier
                 | Stmt::Var { .. }
@@ -313,6 +344,18 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// Return the position or loop variable which is zero if a condition is true.
+    fn zero_var(&self, condition: ExprId) -> Option<VarId> {
+        match self.exprs[condition.0] {
+            ExprKind::Compare(CompareOp::Equal, x, y) => match (&self.exprs[x.0], &self.exprs[y.0])
+            {
+                (ExprKind::Index(var), ExprKind::Integer(0)) => Some(*var),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Check that a loop terminates and that its variable doesn't overflow.
@@ -331,7 +374,7 @@ impl Kernel {
     /// Return true if each value of a loop's variable is used by only one thread in a group.
     fn divides_group(&self, steps: &Steps) -> bool {
         let starts_from_local = match self.exprs[steps.start.0] {
-            ExprKind::Index(var) => self.local_position == Some(var),
+            ExprKind::Index(var) => self.local_position == [var],
             _ => false,
         };
         starts_from_local && matches!(self.exprs[steps.step.0], ExprKind::GroupSize)
@@ -385,26 +428,42 @@ impl Kernel {
         Ok(())
     }
 
-    /// Return the largest value of an integer expression in any thread or iteration of a loop, or
-    /// `None` if it can overflow.
+    /// Return the largest value of an integer expression in any thread or iteration of a loop that
+    /// runs the current statement, or `None` if it can overflow.
     fn max_value(&self, id: ExprId, launch: &Launch) -> Option<u32> {
         // Operators on integers never decrease if an operand increases, so the result is largest
         // when positions and loop variables are. If calculating this doesn't overflow, other values
         // don't either.
-        self.eval(id, launch, &|var| launch.index_counts[var.0] - 1)
+        let max = self.eval(
+            id,
+            launch,
+            &|var| launch.index_counts[var.0] - 1,
+            &|operand| self.max_value(operand, launch),
+        )?;
+        // A value which overflowed could also be less than the limit in a condition, but it might
+        // not be different in each thread. This is why the limit is only used afterwards.
+        let bounds = launch.bounds.iter().filter(|(expr, _)| *expr == id);
+        Some(bounds.fold(max, |max, (_, bound)| max.min(*bound)))
     }
 
     /// Return the value of an integer expression, or `None` if it overflows.
     ///
-    /// `index` returns the values of positions and loop variables.
-    fn eval(&self, id: ExprId, launch: &Launch, index: &dyn Fn(VarId) -> u32) -> Option<u32> {
-        let eval = |id| self.eval(id, launch, index);
+    /// `index` returns the values of positions and loop variables, and `operand` returns the values
+    /// of the expression's operands.
+    fn eval(
+        &self,
+        id: ExprId,
+        launch: &Launch,
+        index: &dyn Fn(VarId) -> u32,
+        operand: &dyn Fn(ExprId) -> Option<u32>,
+    ) -> Option<u32> {
         match self.exprs[id.0] {
             ExprKind::Index(var) => Some(index(var)),
             ExprKind::GroupSize => Some(launch.group_size),
             ExprKind::Param(param) => Some(launch.params[param]),
-            ExprKind::Add(x, y) => eval(x)?.checked_add(eval(y)?),
-            ExprKind::Mul(x, y) => eval(x)?.checked_mul(eval(y)?),
+            ExprKind::Integer(value) => Some(value),
+            ExprKind::Add(x, y) => operand(x)?.checked_add(operand(y)?),
+            ExprKind::Mul(x, y) => operand(x)?.checked_mul(operand(y)?),
             ExprKind::Constant(_)
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
@@ -420,59 +479,129 @@ impl Kernel {
     ///
     /// The index must not overflow in any thread.
     fn has_distinct_indices(&self, index: ExprId, scope: Scope, launch: &Launch) -> bool {
-        let eval = |values: &dyn Fn(VarId) -> u32| {
-            let value = self.eval(index, launch, values);
-            value.expect("index overflows")
+        let Some(vars) = self.find_determined_vars(index, scope, launch) else {
+            return false;
         };
-        let offset = eval(&|_| 0);
-        let stride = |var| eval(&|other| u32::from(other == var)) - offset;
+        // If a variable has only one value, threads with other values don't store.
+        let is_distinguished = |var: &VarId| launch.index_counts[var.0] == 1 || vars.contains(var);
 
         // The index must distinguish the threads in a group, even if the kernel doesn't declare
         // their positions. It can use the local position, both the subgroup and lane, or the
-        // variable of a loop that the threads divide between them. If a variable has only one
-        // value, threads with other values don't store.
-        let is_distinguished = |var: VarId| launch.index_counts[var.0] == 1 || stride(var) > 0;
+        // variable of a loop that the threads divide between them.
+        let has_local_position = !self.local_position.is_empty();
         let is_group_distinguished = launch.group_size == 1
-            || self.local_position.is_some_and(is_distinguished)
+            || (has_local_position && self.local_position.iter().all(is_distinguished))
             || (self.subgroup)
-                .is_some_and(|vars| is_distinguished(vars.index) && is_distinguished(vars.lane))
-            || launch.divided_loops.iter().copied().any(is_distinguished);
-        if !is_group_distinguished {
-            return false;
-        }
+                .is_some_and(|vars| is_distinguished(&vars.index) && is_distinguished(&vars.lane))
+            || launch.divided_loops.iter().any(is_distinguished);
+        let is_grid_distinguished =
+            scope == Scope::Group || self.grid_position.iter().all(is_distinguished);
+        is_group_distinguished && is_grid_distinguished
+    }
 
-        // Stride and largest value of each position and loop variable.
+    /// Return the positions and loop variables whose values can be calculated from the value of a
+    /// linear expression.
+    ///
+    /// Other variables don't affect the value. Returns `None` if different values of the variables
+    /// may have the same result.
+    fn find_determined_vars(
+        &self,
+        id: ExprId,
+        scope: Scope,
+        launch: &Launch,
+    ) -> Option<Vec<VarId>> {
+        let mut terms = Vec::new();
+        self.find_terms(id, launch, &mut terms);
+
+        let offset = self.eval_terms(id, launch, &|_| 0);
+        let mut vars = Vec::new();
+
+        // Stride and largest value of each term.
         let mut dims = Vec::new();
-        for (i, count) in launch.index_counts.iter().enumerate() {
-            let var = VarId(i);
-            let is_grid_position = self.grid_position.contains(&var);
-            if *count == 1 || (is_grid_position && scope == Scope::Group) {
-                continue;
+        for term in terms {
+            let max = match term {
+                Term::Var(var) => {
+                    // The group's position is the same in all threads that can use a shared array.
+                    if scope == Scope::Group && self.grid_position.contains(&var) {
+                        continue;
+                    }
+                    launch.index_counts[var.0] - 1
+                }
+                Term::Bounded(expr) => {
+                    let max = self.max_value(expr, launch);
+                    max.expect("bounded expression overflows")
+                }
+            };
+            if max > 0 {
+                let stride =
+                    self.eval_terms(id, launch, &|other| u32::from(other == term)) - offset;
+                if stride == 0 {
+                    continue;
+                }
+                dims.push((stride, max));
             }
-            let stride = stride(var);
-            // Different values of other variables can have the same index, as a thread can store to
-            // an element repeatedly.
-            if stride > 0 || is_grid_position {
-                dims.push((stride, count - 1));
+            match term {
+                Term::Var(var) => vars.push(var),
+                Term::Bounded(expr) => vars.extend(self.find_determined_vars(expr, scope, launch)?),
             }
         }
         dims.sort();
 
         // Largest distance from the offset using the dimensions visited so far. This is part of the
-        // largest index, so it can't overflow.
+        // largest value, so it can't overflow.
         let mut max_distance = 0;
-        dims.into_iter().all(|(stride, last)| {
+        let are_distinct = dims.into_iter().all(|(stride, max)| {
             let is_distinct = stride > max_distance;
-            max_distance += stride * last;
+            max_distance += stride * max;
             is_distinct
-        })
+        });
+        are_distinct.then_some(vars)
+    }
+
+    /// Find the values that an integer expression is calculated from, treating operands which are
+    /// limited by a condition as a single value.
+    fn find_terms(&self, id: ExprId, launch: &Launch, terms: &mut Vec<Term>) {
+        match self.exprs[id.0] {
+            ExprKind::Index(var) => {
+                if !terms.contains(&Term::Var(var)) {
+                    terms.push(Term::Var(var));
+                }
+            }
+            ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
+                for operand in [x, y] {
+                    if !launch.is_bounded(operand) {
+                        self.find_terms(operand, launch, terms);
+                    } else if !terms.contains(&Term::Bounded(operand)) {
+                        terms.push(Term::Bounded(operand));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Return the value of an integer expression, given the values of its [terms](Self::find_terms).
+    ///
+    /// Panics if it overflows.
+    fn eval_terms(&self, id: ExprId, launch: &Launch, values: &dyn Fn(Term) -> u32) -> u32 {
+        let value = self.eval(id, launch, &|var| values(Term::Var(var)), &|operand| {
+            Some(if launch.is_bounded(operand) {
+                values(Term::Bounded(operand))
+            } else {
+                self.eval_terms(operand, launch, values)
+            })
+        });
+        value.expect("expression overflows")
     }
 
     /// Return true if an integer expression is a sum of positions and loop variables multiplied by
     /// strides, and an offset.
     pub(crate) fn is_linear(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::Index(_) | ExprKind::GroupSize | ExprKind::Param(_) => true,
+            ExprKind::Index(_)
+            | ExprKind::GroupSize
+            | ExprKind::Param(_)
+            | ExprKind::Integer(_) => true,
             ExprKind::Add(x, y) => self.is_linear(x) && self.is_linear(y),
             ExprKind::Mul(x, y) => {
                 (self.is_uniform(x) && self.is_linear(y))
@@ -491,7 +620,7 @@ impl Kernel {
     /// loops.
     pub(crate) fn is_uniform(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::GroupSize | ExprKind::Param(_) => true,
+            ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Integer(_) => true,
             ExprKind::Index(_)
             | ExprKind::Constant(_)
             | ExprKind::Var(_)
@@ -507,7 +636,7 @@ impl Kernel {
     /// group.
     pub(crate) fn is_group_uniform(&self, id: ExprId) -> bool {
         match self.exprs[id.0] {
-            ExprKind::GroupSize | ExprKind::Param(_) => true,
+            ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Integer(_) => true,
             ExprKind::Index(var) => {
                 let is_group_position =
                     self.grid_kind == Some(GridKind::Groups) && self.grid_position.contains(&var);
@@ -515,10 +644,9 @@ impl Kernel {
                     || self.subgroup.is_some_and(|vars| vars.count == var)
                     || self.group_uniform_vars.contains(&var)
             }
-            ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
+            ExprKind::Add(x, y) | ExprKind::Mul(x, y) | ExprKind::Compare(_, x, y) => {
                 self.is_group_uniform(x) && self.is_group_uniform(y)
             }
-            ExprKind::Compare(_, x, _) => self.is_group_uniform(x),
             // Conditions don't depend on floats.
             ExprKind::Constant(_)
             | ExprKind::Var(_)
@@ -534,6 +662,17 @@ impl Kernel {
         assert!(
             previous.is_none_or(|previous| previous == kind),
             "kernels can't use both thread positions and groups"
+        );
+    }
+
+    /// Panic if the group has several dimensions, and the kernel uses something which doesn't
+    /// support them.
+    pub(crate) fn check_group_dims(&self) {
+        let needs_one_dim =
+            self.uses_group_size || self.subgroup.is_some() || !self.subgroup_ops.is_empty();
+        assert!(
+            self.local_position.len() <= 1 || !needs_one_dim,
+            "groups must have one dimension to use subgroups or the group size"
         );
     }
 
@@ -553,26 +692,93 @@ impl Kernel {
     pub(crate) fn check_reached_by_group(&self, operations: &str) {
         assert!(
             self.varying_depth == 0,
-            "{operations} can't be used inside loops, or conditions which depend on the thread"
+            "{operations} can't be used inside loops or conditions which depend on the thread"
         );
     }
 
-    /// Record that a shared array is used.
+    /// Record that a shared array is loaded.
+    ///
+    /// `is_next_iteration` is true if this is for the next iteration of a loop that was recorded.
     ///
     /// Panics if a barrier is needed first.
-    pub(crate) fn use_shared(&mut self, id: SharedId, usage: SharedUsage) {
+    pub(crate) fn load_shared(&mut self, id: SharedId, is_next_iteration: bool) {
         let array = &mut self.shared_arrays[id.0];
-        let is_allowed = match array.usage {
-            SharedUsage::Unused => true,
-            SharedUsage::Loaded => usage == SharedUsage::Loaded,
-            SharedUsage::Stored => false,
-        };
-        assert!(
-            is_allowed,
-            "shared array \"{}\" needs a barrier before it is used again",
-            array.name
-        );
-        array.usage = usage;
+        check_barrier(array, array.usage.stores.is_empty(), is_next_iteration);
+        array.usage.is_loaded = true;
+    }
+
+    /// Record that a shared array is stored by the statement with a given ID. See
+    /// [`load_shared`](Self::load_shared).
+    pub(crate) fn store_shared(&mut self, id: SharedId, store: usize, is_next_iteration: bool) {
+        let array = &mut self.shared_arrays[id.0];
+        // Launches are checked for conflicts between different iterations of the same statement.
+        let is_allowed =
+            !array.usage.is_loaded && array.usage.stores.iter().all(|other| *other == store);
+        check_barrier(array, is_allowed, is_next_iteration);
+        if array.usage.stores.is_empty() {
+            array.usage.stores.push(store);
+        }
+    }
+
+    /// Record that there is a barrier, so that shared arrays can be used in a different way.
+    pub(crate) fn clear_shared_usage(&mut self) {
+        for array in &mut self.shared_arrays {
+            array.usage = SharedUsage::default();
+        }
+    }
+
+    /// Return how each shared array may have been used since the last barrier.
+    pub(crate) fn shared_usage(&self) -> Vec<SharedUsage> {
+        (self.shared_arrays.iter())
+            .map(|array| array.usage.clone())
+            .collect()
+    }
+
+    /// Record that shared arrays may have been used in a different way, if a block didn't run.
+    pub(crate) fn add_shared_usage(&mut self, usage: Vec<SharedUsage>) {
+        for (array, usage) in self.shared_arrays.iter_mut().zip(usage) {
+            array.usage.is_loaded |= usage.is_loaded;
+            for store in usage.stores {
+                if !array.usage.stores.contains(&store) {
+                    array.usage.stores.push(store);
+                }
+            }
+        }
+    }
+
+    /// Record that the body of a loop runs again.
+    ///
+    /// Panics if a barrier is needed between uses of a shared array in different iterations.
+    pub(crate) fn check_next_iteration(&mut self, body: &[Stmt]) {
+        for stmt in body {
+            match stmt {
+                Stmt::Let {
+                    value: Source::Shared { array, .. },
+                    ..
+                } => self.load_shared(*array, true),
+                Stmt::StoreShared { id, array, .. } => self.store_shared(*array, *id, true),
+                Stmt::Barrier => self.clear_shared_usage(),
+                Stmt::If { body, .. } => {
+                    let usage = self.shared_usage();
+                    self.check_next_iteration(body);
+                    self.add_shared_usage(usage);
+                }
+                Stmt::For { body, .. } => {
+                    let usage = self.shared_usage();
+                    self.check_next_iteration(body);
+                    // Iterations of this loop were compared with each other when it was recorded.
+                    self.add_shared_usage(usage);
+                }
+                Stmt::Let { .. }
+                | Stmt::Var { .. }
+                | Stmt::Assign { .. }
+                | Stmt::Update { .. }
+                | Stmt::Store { .. }
+                | Stmt::Array(_)
+                | Stmt::AddAssignArray { .. }
+                | Stmt::Shared(_) => {}
+            }
+        }
     }
 
     /// Add a name that is used in the generated code.
@@ -613,7 +819,7 @@ impl Kernel {
     /// Panic if a variable was declared in a block which has ended.
     pub(crate) fn check_var_scope(&self, var: VarId) {
         let is_argument = self.grid_position.contains(&var)
-            || self.local_position == Some(var)
+            || self.local_position.contains(&var)
             || (self.subgroup)
                 .is_some_and(|vars| [vars.index, vars.lane, vars.count].contains(&var));
         assert!(
@@ -627,15 +833,19 @@ impl Kernel {
     pub(crate) fn check_expr_scope(&self, id: ExprId) {
         match self.exprs[id.0] {
             ExprKind::Index(var) | ExprKind::Var(var) => self.check_var_scope(var),
-            ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Constant(_) => {}
+            ExprKind::GroupSize
+            | ExprKind::Param(_)
+            | ExprKind::Constant(_)
+            | ExprKind::Integer(_) => {}
             ExprKind::Add(x, y)
             | ExprKind::Sub(x, y)
             | ExprKind::Mul(x, y)
-            | ExprKind::Div(x, y) => {
+            | ExprKind::Div(x, y)
+            | ExprKind::Compare(_, x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Exp(x) | ExprKind::Compare(_, x, _) => self.check_expr_scope(x),
+            ExprKind::Exp(x) => self.check_expr_scope(x),
         }
     }
 }
@@ -664,6 +874,41 @@ struct Launch<'a> {
     /// Variables of the loops containing the current statement, where each value is used by only one
     /// thread in a group.
     divided_loops: Vec<VarId>,
+
+    /// Largest values of expressions which are limited by conditions containing the current
+    /// statement.
+    bounds: Vec<(ExprId, u32)>,
+}
+
+impl Launch<'_> {
+    /// Return true if the value of an expression is limited by a condition.
+    fn is_bounded(&self, id: ExprId) -> bool {
+        self.bounds.iter().any(|(expr, _)| *expr == id)
+    }
+}
+
+/// A value that an integer expression is calculated from.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Term {
+    /// A position or loop variable.
+    Var(VarId),
+
+    /// An expression which is limited by a condition.
+    Bounded(ExprId),
+}
+
+/// Panic if a shared array can't be used because there is no barrier.
+fn check_barrier(array: &SharedArray, is_allowed: bool, is_next_iteration: bool) {
+    let when = if is_next_iteration {
+        "in the next iteration of a loop"
+    } else {
+        "again"
+    };
+    assert!(
+        is_allowed,
+        "shared array \"{}\" needs a barrier before it is used {when}",
+        array.name
+    );
 }
 
 /// Panic if a name can't be used in generated code.
@@ -1008,7 +1253,7 @@ mod tests {
             let output = k.output("output");
             let [cols, out_stride] = ["cols", "out_stride"].map(|name| k.param(name));
             let [row] = k.group_position(["row"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.for_step("col", local, cols, k.group_size(), |col| {
                 let x = k.let_("x", input.load(row * cols + col));
                 output.store(row * cols + col * out_stride, x * x);
@@ -1020,7 +1265,7 @@ mod tests {
             let output = k.output("output");
             let stride = k.param("stride");
             let [group] = k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let value = k.var("value", 1.0);
             let x = k.let_("x", value.get());
             output.store(group * k.group_size() + local * stride, x);
@@ -1038,7 +1283,7 @@ mod tests {
         fn overlapping_loop(k: Builder) {
             let output = k.output("output");
             let [start, end, step] = ["start", "end", "step"].map(|name| k.param(name));
-            k.local_position("local");
+            k.local_position(["local"]);
             let value = k.var("value", 1.0);
             k.for_step("i", start, end, step, |i| {
                 let x = k.let_("x", value.get());
@@ -1046,7 +1291,7 @@ mod tests {
             });
         }
 
-        let groups = |count, size| Grid::Groups {
+        let groups = |count, size: &'static [u32]| Grid::Groups {
             count,
             size,
             min_subgroup_size: 32,
@@ -1055,7 +1300,7 @@ mod tests {
         let cases = [
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[10, 1],
                 buffer_lens: &[30, 30],
                 expected: Ok(()),
@@ -1063,21 +1308,21 @@ mod tests {
             // There are more threads than columns.
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 32),
+                grid: groups(&[3], &[32]),
                 params: &[10, 1],
                 buffer_lens: &[30, 30],
                 expected: Ok(()),
             },
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 32),
+                grid: groups(&[3], &[32]),
                 params: &[1, 0],
                 buffer_lens: &[3, 3],
                 expected: Ok(()),
             },
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[10, 1],
                 buffer_lens: &[29, 30],
                 expected: Err("index 29 is out of bounds for buffer \"input\" with length 29"),
@@ -1085,7 +1330,7 @@ mod tests {
             // Each group stores a row to one element.
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[10, 0],
                 buffer_lens: &[30, 30],
                 expected: overlap,
@@ -1093,7 +1338,7 @@ mod tests {
             // Only one thread stores to each element.
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 1),
+                grid: groups(&[3], &[1]),
                 params: &[10, 0],
                 buffer_lens: &[30, 30],
                 expected: Ok(()),
@@ -1101,7 +1346,7 @@ mod tests {
             // Rows of the output overlap.
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[10, 2],
                 buffer_lens: &[30, 40],
                 expected: overlap,
@@ -1109,14 +1354,14 @@ mod tests {
             // Adding the group size to the column would overflow.
             Case {
                 kernel: square_rows,
-                grid: groups(&[1], 4),
+                grid: groups(&[1], &[4]),
                 params: &[u32::MAX - 2, 1],
                 buffer_lens: &[30, 30],
                 expected: Err("end is too large for loop \"col\""),
             },
             Case {
                 kernel: square_rows,
-                grid: groups(&[3], 0),
+                grid: groups(&[3], &[0]),
                 params: &[10, 1],
                 buffer_lens: &[30, 30],
                 expected: Err("group size is zero"),
@@ -1130,63 +1375,63 @@ mod tests {
             },
             Case {
                 kernel: store_local,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[1],
                 buffer_lens: &[12],
                 expected: Ok(()),
             },
             Case {
                 kernel: store_local,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[1],
                 buffer_lens: &[11],
                 expected: Err("index 11 is out of bounds for buffer \"output\" with length 11"),
             },
             Case {
                 kernel: store_local,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[0],
                 buffer_lens: &[12],
                 expected: overlap,
             },
             Case {
                 kernel: store_group,
-                grid: groups(&[3], 4),
+                grid: groups(&[3], &[4]),
                 params: &[],
                 buffer_lens: &[3],
                 expected: overlap,
             },
             Case {
                 kernel: store_group,
-                grid: groups(&[3], 1),
+                grid: groups(&[3], &[1]),
                 params: &[],
                 buffer_lens: &[3],
                 expected: Ok(()),
             },
             Case {
                 kernel: overlapping_loop,
-                grid: groups(&[], 4),
+                grid: groups(&[], &[4]),
                 params: &[0, 8, 4],
                 buffer_lens: &[8],
                 expected: overlap,
             },
             Case {
                 kernel: overlapping_loop,
-                grid: groups(&[], 1),
+                grid: groups(&[], &[1]),
                 params: &[0, 8, 4],
                 buffer_lens: &[8],
                 expected: Ok(()),
             },
             Case {
                 kernel: overlapping_loop,
-                grid: groups(&[], 1),
+                grid: groups(&[], &[1]),
                 params: &[0, 8, 0],
                 buffer_lens: &[8],
                 expected: Err("step is zero for loop \"i\""),
             },
             Case {
                 kernel: |_| {},
-                grid: groups(&[], 1),
+                grid: groups(&[], &[1]),
                 params: &[],
                 buffer_lens: &[],
                 expected: Err("kernel doesn't use groups"),
@@ -1232,14 +1477,14 @@ mod tests {
         // Each thread stores one element.
         fn store_local(k: Builder) {
             k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.shared_array("array", 64).store(local, one(k));
         }
 
         // The offset is the same for all threads in a group.
         fn store_group_offset(k: Builder) {
             let [group] = k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.shared_array("array", 64).store(group + local, one(k));
         }
 
@@ -1271,7 +1516,7 @@ mod tests {
         // The condition only applies to the first store.
         fn store_after_condition(k: Builder) {
             k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let array = k.shared_array("array", 64);
             let one = one(k);
             let zero = k.param("zero");
@@ -1284,7 +1529,7 @@ mod tests {
         fn store_output(k: Builder) {
             let output = k.output("output");
             let [group] = k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let one = one(k);
             k.if_(local.equals(0), || output.store(group, one));
         }
@@ -1293,7 +1538,7 @@ mod tests {
         fn store_output_sum_condition(k: Builder) {
             let output = k.output("output");
             let [group] = k.group_position(["group"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let one = one(k);
             k.if_((group * local).equals(0), || output.store(group, one));
         }
@@ -1401,7 +1646,7 @@ mod tests {
             let kernel = Kernel::record("test", kernel);
             let grid = Grid::Groups {
                 count: &[3],
-                size,
+                size: &[size],
                 min_subgroup_size: 32,
             };
             let params = vec![0; kernel.params.len()];
@@ -1413,26 +1658,230 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "barriers can't be used inside loops, or conditions which depend on the thread"
+        expected = "barriers can't be used inside loops or conditions which depend on the thread"
     )]
     fn test_barrier_in_condition() {
         Kernel::record("barrier_in_condition", |k| {
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.if_(local.equals(0), || k.barrier());
         });
     }
 
     #[test]
     #[should_panic(
-        expected = "subgroup reductions can't be used inside loops, or conditions which depend on the thread"
+        expected = "subgroup reductions can't be used inside loops or conditions which depend on the thread"
     )]
     fn test_subgroup_sum_in_loop() {
         Kernel::record("subgroup_sum_in_loop", |k| {
-            let n = k.param("n");
+            let [local] = k.local_position(["local"]);
             let x = k.let_("x", k.var("value", 1.0).get());
-            k.for_("i", n, |_| {
+            k.for_("i", local, |_| {
                 k.let_("sum", k.subgroup_sum(x));
             });
+        });
+    }
+
+    #[test]
+    fn test_check_conditions() {
+        struct Case {
+            kernel: fn(Builder),
+            grid: &'static [u32],
+            params: &'static [u32],
+            len: usize,
+            expected: Result<(), &'static str>,
+        }
+
+        // Each group stores a tile with 4x4 elements. Tiles can extend past the end of the matrix.
+        fn tiles(k: Builder) {
+            let output = k.output("output");
+            let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
+            let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
+            let [x, y] = k.local_position(["x", "y"]);
+            let row = tile_row * 4 + y;
+            let col = tile_col * 4 + x;
+            k.if_(row.less_than(rows), || {
+                k.if_(col.less_than(cols), || output.store(row * cols + col, 1.0));
+            });
+        }
+
+        // The condition on columns is missing, so threads store to the next row.
+        fn unlimited_cols(k: Builder) {
+            let output = k.output("output");
+            let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
+            let [tile_row] = k.group_position(["tile_row"]);
+            let [x, y] = k.local_position(["x", "y"]);
+            let row = tile_row * 4 + y;
+            k.if_(row.less_than(rows), || output.store(row * cols + x, 1.0));
+        }
+
+        // Tiles overlap.
+        fn overlapping_tiles(k: Builder) {
+            let output = k.output("output");
+            let n = k.param("n");
+            let [tile] = k.group_position(["tile"]);
+            let [x, y] = k.local_position(["x", "y"]);
+            let i = tile * 15 + (y * 4 + x);
+            k.if_(i.less_than(n), || output.store(i, 1.0));
+        }
+
+        // The limit doesn't apply after the condition.
+        fn use_after_condition(k: Builder) {
+            let input = k.input("input");
+            let n = k.param("n");
+            let [x, _] = k.local_position(["x", "y"]);
+            k.if_(x.less_than(n), || {
+                k.let_("v", input.load(x));
+            });
+            k.let_("v", input.load(x));
+        }
+
+        let overlap = Err("threads may store to the same element of buffer \"output\"");
+        let cases = [
+            Case {
+                kernel: tiles,
+                grid: &[3, 2],
+                params: &[6, 10],
+                len: 60,
+                expected: Ok(()),
+            },
+            Case {
+                kernel: tiles,
+                grid: &[3, 2],
+                params: &[6, 10],
+                len: 59,
+                expected: Err("index 59 is out of bounds for buffer \"output\" with length 59"),
+            },
+            // The matrix has one column or is empty.
+            Case {
+                kernel: tiles,
+                grid: &[1, 2],
+                params: &[6, 1],
+                len: 6,
+                expected: Ok(()),
+            },
+            Case {
+                kernel: tiles,
+                grid: &[3, 2],
+                params: &[6, 0],
+                len: 0,
+                expected: Ok(()),
+            },
+            Case {
+                kernel: unlimited_cols,
+                grid: &[2],
+                params: &[6, 4],
+                len: 24,
+                expected: Ok(()),
+            },
+            Case {
+                kernel: unlimited_cols,
+                grid: &[2],
+                params: &[6, 3],
+                len: 24,
+                expected: overlap,
+            },
+            Case {
+                kernel: overlapping_tiles,
+                grid: &[3],
+                params: &[40],
+                len: 40,
+                expected: overlap,
+            },
+            Case {
+                kernel: use_after_condition,
+                grid: &[],
+                params: &[2],
+                len: 2,
+                expected: Err("index 3 is out of bounds for buffer \"input\" with length 2"),
+            },
+            // A row that overflows could be less than the number of rows.
+            Case {
+                kernel: tiles,
+                grid: &[1, 1 << 30],
+                params: &[6, 10],
+                len: 60,
+                expected: Ok(()),
+            },
+            Case {
+                kernel: tiles,
+                grid: &[1, (1 << 30) + 1],
+                params: &[6, 10],
+                len: 60,
+                expected: Err("index for buffer \"output\" overflows"),
+            },
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let kernel = Kernel::record("test", case.kernel);
+            let grid = Grid::Groups {
+                count: case.grid,
+                size: &[4, 4],
+                min_subgroup_size: 32,
+            };
+            let result = kernel.check_launch(grid, case.params, &[case.len]);
+            let expected = case.expected.map_err(|err| err.to_string());
+            assert_eq!(result, expected, "case {i}");
+        }
+    }
+
+    #[test]
+    fn test_check_private_array() {
+        let kernel = Kernel::record("private_array", |k| {
+            let n = k.param("n");
+            let array = k.array("array", 4);
+            k.for_("i", n, |i| {
+                array.add_assign(i, 1.0);
+                k.let_("x", array.load(i));
+            });
+        });
+        let check = |n| kernel.check_launch(Grid::Threads(&[]), &[n], &[]);
+        assert_eq!(check(4), Ok(()));
+        let expected = "index 4 is out of bounds for buffer \"array\" with length 4";
+        assert_eq!(check(5), Err(expected.to_string()));
+    }
+
+    #[test]
+    fn test_barrier_in_loop() {
+        Kernel::record("barrier_in_loop", |k| {
+            let n = k.param("n");
+            let [local] = k.local_position(["local"]);
+            let array = k.shared_array("array", 32);
+            k.for_("i", n, |i| {
+                // The barrier in the first loop is between the store and load, and the second one
+                // is between the load and the store in the next iteration.
+                array.store(local, 1.0);
+                k.barrier();
+                k.for_("j", i + 1, |_| {
+                    k.let_("x", array.load(local));
+                    k.barrier();
+                });
+                k.barrier();
+            });
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "shared array \"array\" needs a barrier before it is used in the next iteration of a loop"
+    )]
+    fn test_store_in_next_iteration() {
+        Kernel::record("store_in_next_iteration", |k| {
+            let n = k.param("n");
+            let [local] = k.local_position(["local"]);
+            let array = k.shared_array("array", 32);
+            k.for_("i", n, |_| {
+                array.store(local, 1.0);
+                k.barrier();
+                k.let_("x", array.load(local));
+            });
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "groups must have one dimension to use subgroups or the group size")]
+    fn test_group_size_with_dims() {
+        Kernel::record("group_size_with_dims", |k| {
+            k.group_size();
+            k.local_position(["x", "y"]);
         });
     }
 
@@ -1459,7 +1908,7 @@ mod tests {
     fn test_load_after_conditional_barrier() {
         Kernel::record("load_after_conditional_barrier", |k| {
             let n = k.param("n");
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let array = k.shared_array("array", 32);
             array.store(local, 1.0);
             // There is no barrier if the condition is false.
@@ -1472,7 +1921,7 @@ mod tests {
     #[should_panic(expected = "shared array \"array\" needs a barrier before it is used again")]
     fn test_load_without_barrier() {
         Kernel::record("load_without_barrier", |k| {
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let array = k.shared_array("array", 32);
             array.store(local, k.let_("x", k.var("value", 1.0).get()));
             k.let_("y", array.load(local));
@@ -1483,7 +1932,7 @@ mod tests {
     #[should_panic(expected = "shared array \"array\" needs a barrier before it is used again")]
     fn test_store_without_barrier() {
         Kernel::record("store_without_barrier", |k| {
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let array = k.shared_array("array", 32);
             let x = k.let_("x", array.load(local));
             array.store(local, x);
@@ -1495,7 +1944,7 @@ mod tests {
     fn test_threads_and_groups() {
         Kernel::record("threads_and_groups", |k| {
             k.thread_position(["i"]);
-            k.local_position("local");
+            k.local_position(["local"]);
         });
     }
 
@@ -1504,7 +1953,7 @@ mod tests {
     fn test_varying_step() {
         Kernel::record("varying_step", |k| {
             let n = k.param("n");
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             k.for_step("i", local, n, local, |_| {});
         });
     }

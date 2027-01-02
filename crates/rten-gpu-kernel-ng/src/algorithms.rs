@@ -20,7 +20,7 @@ const MAX_SUBGROUPS: u32 = 32;
 pub fn group_sum<'k>(
     k: Builder<'k>,
     name: &str,
-    value: impl Operand<'k>,
+    value: impl Operand<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
     group_reduce(k, name, ReduceOp::Sum, value, subgroup)
@@ -33,7 +33,7 @@ pub fn group_sum<'k>(
 pub fn group_max<'k>(
     k: Builder<'k>,
     name: &str,
-    value: impl Operand<'k>,
+    value: impl Operand<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
     group_reduce(k, name, ReduceOp::Max, value, subgroup)
@@ -43,7 +43,7 @@ fn group_reduce<'k>(
     k: Builder<'k>,
     name: &str,
     op: ReduceOp,
-    value: impl Operand<'k>,
+    value: impl Operand<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
     let partials = k.shared_array(&format!("{name}_partials"), MAX_SUBGROUPS);

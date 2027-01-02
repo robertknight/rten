@@ -89,8 +89,8 @@
 //! # Mapping to generated code
 //!
 //! - A kernel describes what one thread does.
-//! - Each call to a method which declares a variable or shared array, stores a value, modifies a
-//!   [`Var`] or adds a barrier generates one statement. Statements have the same order as the calls.
+//! - Each call to a method which declares a variable or array, stores a value, modifies a [`Var`] or
+//!   [`ArrayRef`], or adds a barrier generates one statement. Statements have the same order as the calls.
 //! - [`Builder::for_`], [`Builder::for_step`] and [`Builder::if_`] generate a block, which contains
 //!   the statements recorded by their closure.
 //! - Functions such as [`group_sum`] are ordinary functions that call these methods, so their
@@ -102,9 +102,10 @@
 //! # Safety
 //!
 //! [`Kernel::check_launch`] checks that a launch only accesses elements which are inside its
-//! buffers and shared arrays, and that threads store to different elements. Indices are ordinary expressions. Since
-//! the values of parameters are known at launch, this can calculate the range of each index, for all
-//! threads and iterations of loops.
+//! buffers and arrays, and that threads store to different elements. Indices are ordinary
+//! expressions. Since the values of parameters are known at launch, this can calculate the range of
+//! each index, for all threads and iterations of loops. If an index is only valid in some of them,
+//! the kernel has to use a condition like `row < rows`. See [`Expr::less_than`].
 
 mod algorithms;
 mod builder;
@@ -117,6 +118,7 @@ mod property_tests;
 
 pub use algorithms::{group_max, group_sum};
 pub use builder::{
-    Builder, Expr, Input, Load, Operand, Output, SharedArrayRef, Subgroup, SubgroupNames, Var,
+    ArrayRef, Builder, Expr, Input, Load, Operand, Output, SharedArrayRef, Subgroup, SubgroupNames,
+    Var,
 };
 pub use kernel::{Grid, Kernel};

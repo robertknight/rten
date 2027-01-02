@@ -80,7 +80,7 @@ fn square_rows(k: Builder) {
     let output = k.output("output");
     let cols = k.param("cols");
     let [row] = k.group_position(["row"]);
-    let local = k.local_position("local");
+    let [local] = k.local_position(["local"]);
 
     k.for_step("col", local, cols, k.group_size(), |col| {
         let x = k.let_("x", input.load(row * cols + col));
@@ -94,7 +94,7 @@ fn normalize(k: Builder) {
     let output = k.output("output");
     let cols = k.param("cols");
     let [row] = k.group_position(["row"]);
-    let local = k.local_position("local");
+    let [local] = k.local_position(["local"]);
     let subgroup = k.subgroup(SubgroupNames {
         index: "subgroup",
         lane: "lane",
@@ -120,7 +120,7 @@ fn softmax(k: Builder) {
     let output = k.output("output");
     let cols = k.param("cols");
     let [row] = k.group_position(["row"]);
-    let local = k.local_position("local");
+    let [local] = k.local_position(["local"]);
     let subgroup = k.subgroup(SubgroupNames {
         index: "subgroup",
         lane: "lane",

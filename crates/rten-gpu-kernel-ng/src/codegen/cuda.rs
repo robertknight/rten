@@ -89,9 +89,9 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     if is_thread_grid || position.len() > 1 {
         args.push("const uint3 grid_size".to_string());
     }
-    if let Some(var) = kernel.local_position {
+    for (var, field) in kernel.local_position.iter().zip(["x", "y", "z"]) {
         let name = &kernel.vars[var.0];
-        lines.push(format!("const uint {name} = threadIdx.x;"));
+        lines.push(format!("const uint {name} = threadIdx.{field};"));
     }
     if let Some(vars) = kernel.subgroup {
         for (var, value) in [
@@ -194,7 +194,7 @@ extern \"C\" __global__ void test(
             let output = k.output("output");
             let cols = k.param("cols");
             let [row, matrix] = k.group_position(["row", "matrix"]);
-            let local = k.local_position("local");
+            let [local] = k.local_position(["local"]);
             let subgroup = k.subgroup(SubgroupNames {
                 index: "subgroup",
                 lane: "lane",
@@ -243,6 +243,43 @@ extern \"C\" __global__ void test(
     for (uint col = local; col < params.cols; col += blockDim.x) {
         output[(matrix * params.cols + row) * params.cols + col] = total;
     }
+}
+";
+        assert!(source.ends_with(expected), "{source}");
+    }
+
+    #[test]
+    fn test_group_dims() {
+        let kernel = Kernel::record("group_dims", |k| {
+            let output = k.output("output");
+            let n = k.param("n");
+            let [tile] = k.group_position(["tile"]);
+            let [x, y, z] = k.local_position(["x", "y", "z"]);
+            let sums = k.array("sums", 2);
+            k.for_step("start", 0, n, 8, |start| {
+                k.if_((start + x).less_than(n), || sums.add_assign(y, 0.5));
+                k.barrier();
+            });
+            let sum = k.let_("sum", sums.load(y));
+            output.store(((tile * 4 + z) * 2 + y) * 8 + x, sum);
+        });
+        let source = kernel.to_cuda();
+        let expected = "
+    const Params params
+) {
+    const uint tile = blockIdx.x;
+    const uint x = threadIdx.x;
+    const uint y = threadIdx.y;
+    const uint z = threadIdx.z;
+    float sums[2] = {};
+    for (uint start = 0u; start < params.n; start += 8u) {
+        if (start + x < params.n) {
+            sums[y] += 0.5f;
+        }
+        __syncthreads();
+    }
+    const float sum = sums[y];
+    output[((tile * 4u + z) * 2u + y) * 8u + x] = sum;
 }
 ";
         assert!(source.ends_with(expected), "{source}");
