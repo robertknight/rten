@@ -893,6 +893,7 @@ dependencies = [
  "rten-cuda",
  "rten-gpu",
  "rten-gpu-kernel",
+ "rten-gpu-kernel-ng",
  "rten-metal",
  "rten-vulkan",
 ]

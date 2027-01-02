@@ -481,7 +481,7 @@ impl<'a> TemplateRef<'a> {
         }
     }
 
-    fn from_ng<K: ng::KernelTemplate>(template: &'a K) -> TemplateRef<'a> {
+    pub(crate) fn from_ng<K: ng::KernelTemplate>(template: &'a K) -> TemplateRef<'a> {
         TemplateRef {
             key: template,
             record: |key| {

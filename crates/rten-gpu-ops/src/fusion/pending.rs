@@ -7,7 +7,7 @@ use crate::algorithms::matmul::{Attention, Bias, MatMul, MatMulOptions, attentio
 use crate::fusion::expression::{Expression, Value};
 use crate::kernels::images::{DepthwiseConv, DepthwiseConvInputs, DepthwiseConvParams};
 use crate::kernels::params::{AttentionParams, MatMulParams, WindowParams};
-use crate::kernels::rows::{Softmax, SoftmaxInputs, SoftmaxParams};
+use crate::kernels::softmax::{Softmax, SoftmaxInputs, SoftmaxParams};
 use crate::options::{BinaryOp, UnaryOp};
 
 /// Matrices which are multiplied to compute scores in attention.
@@ -267,11 +267,10 @@ impl PendingOp {
                     a: out,
                     bias: bias.as_ref(),
                 };
+                let call = KernelCall::from_ng(op, inputs, softmax_params);
                 // Safety: Each group of threads reads elements of one row before it
                 // overwrites them.
-                unsafe {
-                    enc.dispatch_in_place(&KernelCall::new(op, inputs, softmax_params), out, *grid)
-                }
+                unsafe { enc.dispatch_in_place(&call, out, *grid) }
             }
             Computation::Attention {
                 q,

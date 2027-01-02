@@ -1,6 +1,7 @@
 //! Kernels for each operation.
 //!
-//! Each kernel is a [`KernelTemplate`](rten_gpu_kernel::KernelTemplate). They are grouped by how they
+//! Each kernel is a [`KernelTemplate`](rten_gpu_kernel::KernelTemplate), except for [`softmax`] which
+//! uses the one from [`rten_gpu_kernel_ng`]. They are grouped by how they
 //! compute the output: [`rows`] has the kernels where a group of threads computes each row, and in
 //! [`positions`] the output depends on the positions of elements.
 
@@ -12,6 +13,7 @@ pub(crate) mod params;
 pub(crate) mod positions;
 pub(crate) mod recurrent;
 pub(crate) mod rows;
+pub(crate) mod softmax;
 pub(crate) mod sort;
 #[cfg(test)]
 pub(crate) mod variants;

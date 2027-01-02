@@ -55,6 +55,12 @@ pub fn cached_kernel<K: KernelTemplate>(template: &K) -> Arc<CachedKernel> {
     kernel::cached_kernel(&kernel::TemplateRef::new(template))
 }
 
+/// Return the recorded kernel for a template that is written using rten-gpu-kernel-ng. See
+/// [`cached_kernel`].
+pub fn cached_ng_kernel<K: rten_gpu_kernel_ng::KernelTemplate>(template: &K) -> Arc<CachedKernel> {
+    kernel::cached_kernel(&kernel::TemplateRef::from_ng(template))
+}
+
 inputs! {
     struct UnaryInputs<T> {
         a: T,

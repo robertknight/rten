@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rten_gpu::backend::CachedKernel;
-use rten_gpu::testing::cached_kernel;
+use rten_gpu::testing::{cached_kernel, cached_ng_kernel};
 use rten_gpu_kernel::KernelTemplate;
 
 use super::all_flags;
@@ -21,7 +21,8 @@ use super::positions::{
     ScatterElements, ScatterNd, Triangle, WindowSum,
 };
 use super::recurrent::{GruStep, LstmStep};
-use super::rows::{ArgMax, LayerNorm, LpNorm, Reduce, Softmax};
+use super::rows::{ArgMax, LayerNorm, LpNorm, Reduce};
+use super::softmax::Softmax;
 use super::sort::Sort;
 use super::winograd::{WinogradInput, WinogradOutput, WinogradWeights};
 use crate::fusion::expression::{Operand, Step};
@@ -97,7 +98,7 @@ pub(crate) fn kernel_variants(
     add(&mut kernels, [false, true].map(|min| ArgMax { min }));
     add(&mut kernels, [false, true].map(|l1| LpNorm { l1 }));
     add(&mut kernels, LayerNorm::all());
-    add(&mut kernels, Softmax::all());
+    kernels.extend(Softmax::all().map(|op| cached_ng_kernel(&op)));
     add(
         &mut kernels,
         [false, true].map(|has_bias| GruStep { has_bias }),

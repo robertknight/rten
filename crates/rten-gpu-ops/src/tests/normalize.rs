@@ -4,7 +4,8 @@ use rten_gpu::Device;
 
 use super::{check_values, device, eval, for_each_parallel, max_diff, pairs, values};
 use crate::ReduceOp;
-use crate::kernels::rows::{LayerNorm, Softmax};
+use crate::kernels::rows::LayerNorm;
+use crate::kernels::softmax::Softmax;
 
 /// Check the results of operations on rows.
 #[test]

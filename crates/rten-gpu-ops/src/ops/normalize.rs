@@ -1,13 +1,12 @@
 //! Softmax and normalization.
 
-use rten_gpu::{DimVec, GpuError, Grid, Tensor};
+use rten_gpu::{DimVec, GpuError, Grid, KernelCall, Tensor};
 
 use super::reduce::reduce_params;
 use crate::fusion::pending::{Computation, PendingOp, ScoreInputs};
 use crate::kernels::elementwise::{BatchNorm, BatchNormInputs, BatchNormParams, UnaryInputs};
-use crate::kernels::rows::{
-    LayerNorm, LayerNormInputs, LayerNormParams, LpNorm, Softmax, SoftmaxInputs, SoftmaxParams,
-};
+use crate::kernels::rows::{LayerNorm, LayerNormInputs, LayerNormParams, LpNorm};
+use crate::kernels::softmax::{Softmax, SoftmaxInputs, SoftmaxParams};
 use crate::op_encoder::OpEncoder;
 use crate::options::UnaryOp;
 use crate::shape::{merge_dims, split_last_array, split_last_dims, to_u32};
@@ -145,7 +144,8 @@ impl OpEncoder<'_> {
         let (params, grid) = softmax_params(a, bias)?;
         let a = self.contiguous(a)?;
         let out = self.alloc(a.shape())?;
-        self.dispatch(&op, SoftmaxInputs { a: &a, bias }, &out, &params, grid)?;
+        let inputs = SoftmaxInputs { a: &a, bias };
+        self.dispatch_call(&KernelCall::from_ng(&op, inputs, &params), &out, grid)?;
         Ok(out)
     }
 
