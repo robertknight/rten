@@ -119,10 +119,10 @@ pub(crate) fn kernel_variants(
             has_bias,
             ..conv
         });
-        add(&mut kernels, convs);
+        kernels.extend(convs.map(|conv| cached_ng_kernel(&conv)));
     }
-    let with_activation = |activation| DepthwiseConv { activation, ..conv };
-    add(&mut kernels, activations.map(with_activation));
+    let with_activation = |activation| cached_ng_kernel(&DepthwiseConv { activation, ..conv });
+    kernels.extend(activations.map(with_activation));
 
     add(&mut kernels, [WinogradWeights]);
     add(&mut kernels, [WinogradInput]);

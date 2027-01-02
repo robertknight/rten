@@ -1,12 +1,10 @@
-//! Depthwise convolutions.
+//! Depthwise convolutions, using a kernel which is written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel::grid::{BlockDim, Coord};
-use rten_gpu_kernel::{
-    Fields, KernelBuilder, KernelTemplate, Param, Recorder, Size, Slots, Stored, Varying, inputs,
-    params,
-};
+use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::old_elementwise::{apply_unary, load_args};
+use super::dims::clamp_position;
+use super::images::{load_or_zero, window_position};
+use super::math::apply_unary;
 use super::params::WindowParams;
 use crate::options::{N_ARGS, UnaryOp};
 
@@ -26,52 +24,71 @@ inputs! {
 }
 
 params! {
-    /// Parameters for [`DepthwiseConv`].
+    /// Parameters for [`DepthwiseConv`]. See [`WindowParams`].
     pub(crate) struct DepthwiseConvParams {
-        pub window: WindowParams,
+        pub in_channels: u32,
+        pub out_channels: u32,
+        pub in_h: u32,
+        pub in_w: u32,
+        pub out_h: u32,
+        pub out_w: u32,
+        pub kernel_h: u32,
+        pub kernel_w: u32,
+        pub stride_y: u32,
+        pub stride_x: u32,
+        pub dilation_y: u32,
+        pub dilation_x: u32,
+        pub pad_top: u32,
+        pub pad_left: u32,
 
         /// Additional parameters used by some activations. See [`UnaryOp::args`].
         pub args: [f32; N_ARGS],
     }
 }
 
-/// The height and width of images.
-type ImageSize = [Size; 2];
-
-/// Return the sizes and strides of the rows and columns of an image.
-pub(super) fn image_dims([height, width]: ImageSize) -> [[Size; 2]; 2] {
-    [[height, width], [width, 1.into()]]
-}
-
-/// Return the position of an element of a window in an input image.
-///
-/// `params` contains the stride, dilation and padding. See [`window_y`] and [`window_x`]. This wraps
-/// if the position is less than zero.
-pub(super) fn window_position<'r>(
-    r: &'r Recorder,
-    out: Varying<'r, u32>,
-    kernel: Varying<'r, u32>,
-    params: [Param<u32>; 3],
-) -> Varying<'r, u32> {
-    let [stride, dilation, padding] = params.map(|param| r.param(param));
-    out * stride + kernel * dilation - padding
-}
-
-/// Return the parameters for [`window_position`] in the Y dimension.
-pub(super) fn window_y(p: Fields<WindowParams>) -> [Param<u32>; 3] {
-    [p.stride_y, p.dilation_y, p.pad_top]
-}
-
-/// Return the parameters for [`window_position`] in the X dimension.
-pub(super) fn window_x(p: Fields<WindowParams>) -> [Param<u32>; 3] {
-    [p.stride_x, p.dilation_x, p.pad_left]
+impl DepthwiseConvParams {
+    pub fn new(window: &WindowParams, args: [f32; N_ARGS]) -> DepthwiseConvParams {
+        let &WindowParams {
+            in_channels,
+            out_channels,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            kernel_h,
+            kernel_w,
+            stride_y,
+            stride_x,
+            dilation_y,
+            dilation_x,
+            pad_top,
+            pad_left,
+        } = window;
+        DepthwiseConvParams {
+            in_channels,
+            out_channels,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            kernel_h,
+            kernel_w,
+            stride_y,
+            stride_x,
+            dilation_y,
+            dilation_x,
+            pad_top,
+            pad_left,
+            args,
+        }
+    }
 }
 
 /// Apply a convolution where each output channel has one input channel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DepthwiseConv {
-    /// Height and width of the kernel, if each thread computes several outputs. The strides
-    /// and dilations must be one in that case.
+    /// Height and width of the kernel, if each thread computes a [tile](DEPTHWISE_TILE) of the
+    /// output. The strides and dilations must be one in that case.
     pub tiled_kernel: Option<usize>,
     pub has_bias: bool,
     pub activation: UnaryOp<()>,
@@ -82,117 +99,130 @@ impl KernelTemplate for DepthwiseConv {
     type Inputs = DepthwiseConvInputs;
     type Params = DepthwiseConvParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let in_size = [p.window.in_h, p.window.in_w].map(Size::from);
-        let [out_h, out_w] = [p.window.out_h, p.window.out_w].map(Size::from);
-        let ([kernel_h, kernel_w], [grid_w, grid_h], [tile_h, tile_w]) = match self.tiled_kernel {
-            Some(size) => (
-                [Size::from(size as u32); 2],
-                [Size::LAUNCH; 2],
-                DEPTHWISE_TILE,
-            ),
-            None => (
-                [p.window.kernel_h, p.window.kernel_w].map(Size::from),
-                [out_w, out_h],
-                [1, 1],
-            ),
+        k: Builder<'k>,
+        inputs: Slots<DepthwiseConvInputs>,
+        p: Fields<'k, DepthwiseConvParams>,
+    ) {
+        let a = k.input(inputs.a);
+        let weights = k.input(inputs.weights);
+        let bias = self.has_bias.then(|| k.input(inputs.bias));
+        let output = k.output();
+        let [x, y, image] = k.thread_position(["x", "y", "image"]);
+
+        let batch = k.let_("batch", image / p.out_channels);
+        let channel = k.let_("channel", image % p.out_channels);
+        // The number of output channels is a multiple of the number of input channels.
+        let in_channel = channel / (p.out_channels / p.in_channels);
+        let in_image = k.let_("in_image", batch * p.in_channels + in_channel);
+        let bias = bias.map(|bias| k.let_("bias_value", bias.load(channel)));
+
+        // Add the bias to an element of the output, apply the activation and store it.
+        let finish = |out_y: Expr<'k, u32>, out_x: Expr<'k, u32>, sum: Expr<'k, f32>| {
+            let sum = match bias {
+                Some(bias) => k.let_("biased", sum + bias),
+                None => sum,
+            };
+            let value = apply_unary(k, self.activation.with_args(p.args), sum);
+            output.store((image * p.out_h + out_y) * p.out_w + out_x, value);
         };
-        let [in_channels, out_channels] = [p.window.in_channels, p.window.out_channels];
-        let grid = k.grid([grid_w, grid_h, out_channels.into(), Size::LAUNCH]);
-        let [x, y, channel, batch] = grid.coords();
 
-        let in_len = in_size[0] * in_size[1];
-        let [rows, cols] = image_dims(in_size);
-        let a = grid.indexed_input(
-            inputs.a,
-            &[(batch, in_len * in_channels)],
-            [[in_channels.into(), in_len], rows, cols],
-        );
-        let weights = grid.indexed_input(
-            inputs.weights,
-            &[(channel, kernel_h * kernel_w)],
-            image_dims([kernel_h, kernel_w]),
-        );
-        let bias = grid.input(inputs.bias, [0, 0, 1, 0]);
-
-        let out_len = out_h * out_w;
-        let out = grid.block_output(
-            &[(channel, out_len), (batch, out_len * out_channels)],
-            [
-                BlockDim::tiled(y, tile_h as u32, out_h, out_w),
-                BlockDim::tiled(x, tile_w as u32, out_w, 1),
-            ],
-        );
-
-        let activation = load_args(r, self.activation, p.args);
-        out.store(|c| {
-            // The number of output channels is a multiple of the number of input channels.
-            let in_channel = channel.position(r) * r.param(in_channels) / r.param(out_channels);
-            let load = |y, x| a.load_or([in_channel, y, x], 0.0);
-            // Return a function which finishes computing the elements of a block.
-            let finish = |sums: Vec<Vec<Varying<'r, f32>>>| {
-                move |[y, x]: [usize; 2]| {
-                    let mut sum = sums[y][x];
-                    if self.has_bias {
-                        sum = sum + bias.load(c);
-                    }
-                    apply_unary(activation, sum)
-                }
-            };
-
-            let Some(size) = self.tiled_kernel else {
-                let sum = r.sum_over(r.size_value(kernel_h), |ky| {
-                    let in_y = window_position(r, y.position(r), ky, window_y(p.window));
-                    r.sum_over(r.size_value(kernel_w), |kx| {
-                        let in_x = window_position(r, x.position(r), kx, window_x(p.window));
-                        load(in_y, in_x) * weights.load_clamped([ky, kx])
-                    })
+        let Some(size) = self.tiled_kernel else {
+            let sum = k.var("sum", 0.0);
+            k.for_("kernel_y", p.kernel_h, |kernel_y| {
+                let params = [p.stride_y, p.dilation_y, p.pad_top];
+                let position = window_position(y, kernel_y, params);
+                let (in_y, is_inside) = clamp_position(k, "in_y", position, p.in_h);
+                k.if_(is_inside, || {
+                    k.for_("kernel_x", p.kernel_w, |kernel_x| {
+                        let params = [p.stride_x, p.dilation_x, p.pad_left];
+                        let position = window_position(x, kernel_x, params);
+                        let (in_x, is_inside) = clamp_position(k, "in_x", position, p.in_w);
+                        k.if_(is_inside, || {
+                            let index = (in_image * p.in_h + in_y) * p.in_w + in_x;
+                            let pixel = k.let_("pixel", a.load(index));
+                            let index = (channel * p.kernel_h + kernel_y) * p.kernel_w + kernel_x;
+                            let weight = k.let_("weight", weights.load(index));
+                            sum.add_assign(pixel * weight);
+                        });
+                    });
                 });
-                return finish(vec![vec![sum]]);
-            };
+            });
+            finish(y, x, k.let_("total", sum.get()));
+            return;
+        };
 
-            let index = |i: usize| r.constant(i as u32).to_varying();
-            let first =
-                |coord: Coord, len: usize, pad| coord.position(r) * index(len) - r.param(pad);
-            let first_y = first(y, tile_h, p.window.pad_top);
-            let first_x = first(x, tile_w, p.window.pad_left);
+        let [tile_h, tile_w] = DEPTHWISE_TILE;
+        let size_u32 = size as u32;
+        let first_weight = k.let_("first_weight", channel * (size_u32 * size_u32));
+        let sums: Vec<Vec<_>> = (0..tile_h)
+            .map(|y| {
+                let sum = |x| k.var(&format!("sum_{y}_{x}"), 0.0);
+                (0..tile_w).map(sum).collect()
+            })
+            .collect();
 
-            // Process one row of the input at a time, to limit how many values are used at once.
-            let mut kernel_rows: Vec<Vec<_>> = Vec::new();
-            let mut sums = vec![vec![None; tile_w]; tile_h];
-            for in_y in 0..tile_h + size - 1 {
-                let input_y = first_y + index(in_y);
-                let row: Vec<_> = (0..tile_w + size - 1)
-                    .map(|in_x| load(input_y, first_x + index(in_x)))
-                    .collect();
-                if in_y < size {
-                    let load_weight = |x| weights.load_clamped([index(in_y), index(x)]);
-                    kernel_rows.push((0..size).map(load_weight).collect());
-                }
-                for (out_y, sums) in sums.iter_mut().enumerate() {
-                    let kernel_row = in_y.checked_sub(out_y).and_then(|y| kernel_rows.get(y));
-                    for (kernel_x, weight) in kernel_row.into_iter().flatten().enumerate() {
-                        for (out_x, sum) in sums.iter_mut().enumerate() {
-                            let x = row[out_x + kernel_x];
-                            *sum = Some(match *sum {
-                                Some(sum) => x.mul_add(*weight, sum),
-                                None => x * *weight,
-                            });
-                        }
+        // Return the input position that corresponds to the start of the tile.
+        let first = |name, tile: Expr<'k, u32>, len: usize, padding: Expr<'k, u32>| {
+            k.let_(name, (tile * len as u32).to_i32() - padding.to_i32())
+        };
+        let first_y = first("first_y", y, tile_h, p.pad_top);
+        let first_x = first("first_x", x, tile_w, p.pad_left);
+        let xs: Vec<_> = (0..tile_w + size - 1)
+            .map(|i| clamp_position(k, "in_x", first_x + i as i32, p.in_w))
+            .collect();
+
+        // Process one row of the input at a time, to limit how many values are used at once.
+        let mut kernel_rows: Vec<Vec<_>> = Vec::new();
+        for row in 0..tile_h + size - 1 {
+            let (in_y, is_y_inside) = clamp_position(k, "in_y", first_y + row as i32, p.in_h);
+            let row_start = k.let_unique("row_start", (in_image * p.in_h + in_y) * p.in_w);
+            let pixels: Vec<_> = (xs.iter().enumerate())
+                .map(|(i, &(in_x, is_x_inside))| {
+                    let is_inside = is_y_inside.and(is_x_inside);
+                    load_or_zero(
+                        k,
+                        &format!("pixel_{row}_{i}"),
+                        a,
+                        row_start + in_x,
+                        is_inside,
+                    )
+                })
+                .collect();
+            if row < size {
+                let load_weight = |i| {
+                    let index = first_weight + (row * size + i) as u32;
+                    k.let_(&format!("weight_{row}_{i}"), weights.load(index))
+                };
+                kernel_rows.push((0..size).map(load_weight).collect());
+            }
+            for (out_y, sums) in sums.iter().enumerate() {
+                let kernel_row = row.checked_sub(out_y).and_then(|y| kernel_rows.get(y));
+                for (kernel_x, weight) in kernel_row.into_iter().flatten().enumerate() {
+                    for (out_x, sum) in sums.iter().enumerate() {
+                        sum.add_assign(pixels[out_x + kernel_x] * *weight);
                     }
                 }
             }
-            let sums = sums.into_iter().map(|row| {
-                let row = row.into_iter();
-                row.map(|sum| sum.expect("kernel is empty")).collect()
+        }
+
+        // Store the tile using a loop, as there can only be one store for each output.
+        let tile = k.array("tile", (tile_h * tile_w) as u32);
+        for (i, sum) in sums.into_iter().flatten().enumerate() {
+            tile.store(i as u32, sum);
+        }
+        k.for_("tile_y", tile_h as u32, |tile_y| {
+            let out_y = k.let_("out_y", y * tile_h as u32 + tile_y);
+            k.if_(out_y.less_than(p.out_h), || {
+                k.for_("tile_x", tile_w as u32, |tile_x| {
+                    let out_x = k.let_("out_x", x * tile_w as u32 + tile_x);
+                    k.if_(out_x.less_than(p.out_w), || {
+                        let sum = k.let_("sum", tile.load(tile_y * tile_w as u32 + tile_x));
+                        finish(out_y, out_x, sum);
+                    });
+                });
             });
-            finish(sums.collect())
-        })
+        });
     }
 }

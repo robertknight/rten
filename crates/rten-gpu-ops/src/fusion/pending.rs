@@ -328,16 +328,13 @@ impl PendingOp {
                     has_bias: bias.is_some(),
                     activation: activation.without_args(),
                 };
-                let params = DepthwiseConvParams {
-                    window: *params,
-                    args: activation.args(),
-                };
+                let params = DepthwiseConvParams::new(params, activation.args());
                 let inputs = DepthwiseConvInputs {
                     a: input,
                     weights,
                     bias: bias.as_ref(),
                 };
-                enc.dispatch(&KernelCall::new(&kernel, inputs, &params), out, *grid)
+                enc.dispatch(&KernelCall::from_ng(&kernel, inputs, &params), out, *grid)
             }
             Computation::Elementwise(expr) => {
                 expr.with_kernel(|call, grid| enc.dispatch(call, out, grid))

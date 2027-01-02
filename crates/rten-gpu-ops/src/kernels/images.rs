@@ -111,7 +111,7 @@ impl From<&WindowParams> for ImageWindowParams {
 /// Return the position of an element of a window in an input image, which can be outside of it.
 ///
 /// `params` contains the stride, dilation and padding. See [`window_y`] and [`window_x`].
-fn window_position<'k>(
+pub(super) fn window_position<'k>(
     out: Expr<'k, u32>,
     kernel: Expr<'k, u32>,
     [stride, dilation, padding]: [Expr<'k, u32>; 3],
