@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, Div, Mul, Rem, Sub};
 
 use crate::ir::{
     Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ReduceOp, SharedArray,
@@ -567,6 +567,29 @@ macro_rules! impl_integer_operator {
 
 impl_integer_operator!(Add, add);
 impl_integer_operator!(Mul, mul);
+
+macro_rules! impl_integer_division {
+    ($trait:ident, $method:ident, $kind:ident) => {
+        /// Launches fail if the divisor is zero.
+        impl<'k, Rhs: Operand<'k, u32>> $trait<Rhs> for Expr<'k, u32> {
+            type Output = Expr<'k, u32>;
+
+            /// Panics if the divisor is not calculated from only constants, parameters and the
+            /// group size.
+            fn $method(self, rhs: Rhs) -> Self {
+                let rhs = rhs.into_expr(self.builder, Private);
+                assert!(
+                    self.builder.kernel.borrow().is_uniform(rhs.id),
+                    "divisor can be different in each thread"
+                );
+                self.builder.expr(ExprKind::$kind(self.id, rhs.id))
+            }
+        }
+    };
+}
+
+impl_integer_division!(Div, div, DivInteger);
+impl_integer_division!(Rem, rem, RemInteger);
 
 impl<'k> Expr<'k, f32> {
     /// Compute the exponential function.

@@ -252,6 +252,7 @@ kernel void groups(
             k.let_("v0", input.load(x * a + y * b + z));
             k.let_("v1", input.load((x + y) * (a + b)));
             k.let_("v2", input.load(x + (y + z * (a * b))));
+            k.let_("v3", input.load((x + y) / a % b + x * (y / (a * 2))));
         });
         let source = kernel.to_metal();
         let expected = "
@@ -261,6 +262,7 @@ kernel void groups(
     const float v0 = input[x * params.a + y * params.b + z];
     const float v1 = input[(x + y) * (params.a + params.b)];
     const float v2 = input[x + (y + z * (params.a * params.b))];
+    const float v3 = input[(x + y) / params.a % params.b + x * (y / (params.a * 2u))];
 }
 ";
         assert!(source.ends_with(expected), "{source}");

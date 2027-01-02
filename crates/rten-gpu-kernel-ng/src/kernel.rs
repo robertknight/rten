@@ -170,6 +170,7 @@ impl Kernel {
     ///
     /// - Strides in the index of a store are only supported if each one skips all the elements that
     ///   smaller strides can reach.
+    /// - Divisors can't be zero, even in statements that no thread runs.
     /// - Loops are assumed to use all values which are less than the end, even if the start or step
     ///   skips some of them.
     ///
@@ -246,6 +247,7 @@ impl Kernel {
             divided_loops: Vec::new(),
             bounds: Vec::new(),
         };
+        self.check_divisors(&launch)?;
         for (var, size) in self.grid_position.iter().zip(grid) {
             launch.index_counts[var.0] = *size;
         }
@@ -262,6 +264,21 @@ impl Kernel {
                 max_subgroups.checked_add(1).ok_or("too many subgroups")?;
         }
         self.check_block(&self.body, &mut launch)
+    }
+
+    /// Check that divisors are not zero.
+    fn check_divisors(&self, launch: &Launch) -> Result<(), String> {
+        for expr in &self.exprs {
+            if let ExprKind::DivInteger(_, divisor) | ExprKind::RemInteger(_, divisor) = expr {
+                let divisor = self
+                    .max_value(*divisor, launch)
+                    .ok_or("divisor overflows")?;
+                if divisor == 0 {
+                    return Err("divisor is zero".to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Implements [`check_launch`](Self::check_launch) for a list of statements.
@@ -444,18 +461,27 @@ impl Kernel {
         Ok(())
     }
 
-    /// Return the largest value of an integer expression in any thread or iteration of a loop that
+    /// Return an upper limit for an integer expression, in any thread or iteration of a loop that
     /// runs the current statement, or `None` if it can overflow.
+    ///
+    /// This is the exact value if the expression is [uniform](Self::is_uniform).
     fn max_value(&self, id: ExprId, launch: &Launch) -> Option<u32> {
-        // Operators on integers never decrease if an operand increases, so the result is largest
-        // when positions and loop variables are. If calculating this doesn't overflow, other values
-        // don't either.
-        let max = self.eval(
-            id,
-            launch,
-            &|var| launch.index_counts[var.0] - 1,
-            &|operand| self.max_value(operand, launch),
-        )?;
+        let max = match self.exprs[id.0] {
+            // The remainder can decrease if the dividend increases.
+            ExprKind::RemInteger(x, divisor) if !self.is_uniform(x) => {
+                let max_remainder = self.max_value(divisor, launch)? - 1;
+                self.max_value(x, launch)?.min(max_remainder)
+            }
+            // Other operators on integers never decrease if an operand increases, as divisors are
+            // the same in all threads. The result is largest when the operands are. If calculating
+            // this doesn't overflow, other values don't either.
+            _ => self.eval(
+                id,
+                launch,
+                &|var| launch.index_counts[var.0] - 1,
+                &|operand| self.max_value(operand, launch),
+            )?,
+        };
         // A value which overflowed could also be less than the limit in a condition, but it might
         // not be different in each thread. This is why the limit is only used afterwards.
         let bounds = launch.bounds.iter().filter(|(expr, _)| *expr == id);
@@ -481,6 +507,8 @@ impl Kernel {
             ExprKind::Integer(value) => Some(value),
             ExprKind::Add(x, y) => operand(x)?.checked_add(operand(y)?),
             ExprKind::Mul(x, y) => operand(x)?.checked_mul(operand(y)?),
+            ExprKind::DivInteger(x, y) => operand(x)?.checked_div(operand(y)?),
+            ExprKind::RemInteger(x, y) => operand(x)?.checked_rem(operand(y)?),
             ExprKind::Constant(_)
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
@@ -629,6 +657,7 @@ impl Kernel {
                 (self.is_uniform(x) && self.is_linear(y))
                     || (self.is_linear(x) && self.is_uniform(y))
             }
+            ExprKind::DivInteger(..) | ExprKind::RemInteger(..) => self.is_uniform(id),
             ExprKind::Constant(_)
             | ExprKind::Var(_)
             | ExprKind::Sub(..)
@@ -651,7 +680,10 @@ impl Kernel {
             | ExprKind::Exp(_)
             | ExprKind::Compare(..) => false,
             ExprKind::Named(_, x) => self.is_uniform(x),
-            ExprKind::Add(x, y) | ExprKind::Mul(x, y) => self.is_uniform(x) && self.is_uniform(y),
+            ExprKind::Add(x, y)
+            | ExprKind::Mul(x, y)
+            | ExprKind::DivInteger(x, y)
+            | ExprKind::RemInteger(x, y) => self.is_uniform(x) && self.is_uniform(y),
         }
     }
 
@@ -668,9 +700,11 @@ impl Kernel {
                     || self.group_uniform_vars.contains(&var)
             }
             ExprKind::Named(_, x) => self.is_group_uniform(x),
-            ExprKind::Add(x, y) | ExprKind::Mul(x, y) | ExprKind::Compare(_, x, y) => {
-                self.is_group_uniform(x) && self.is_group_uniform(y)
-            }
+            ExprKind::Add(x, y)
+            | ExprKind::Mul(x, y)
+            | ExprKind::DivInteger(x, y)
+            | ExprKind::RemInteger(x, y)
+            | ExprKind::Compare(_, x, y) => self.is_group_uniform(x) && self.is_group_uniform(y),
             // Conditions don't depend on floats.
             ExprKind::Constant(_)
             | ExprKind::Var(_)
@@ -874,6 +908,8 @@ impl Kernel {
             | ExprKind::Sub(x, y)
             | ExprKind::Mul(x, y)
             | ExprKind::Div(x, y)
+            | ExprKind::DivInteger(x, y)
+            | ExprKind::RemInteger(x, y)
             | ExprKind::Compare(_, x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
@@ -1918,6 +1954,57 @@ mod tests {
         assert_eq!(check(1, 5), Err(overlap.to_string()));
         // No thread runs the body.
         assert_eq!(check(5, 0), Ok(()));
+    }
+
+    #[test]
+    fn test_check_division() {
+        let kernel = Kernel::record("division", |k| {
+            let [a, b, c] = ["a", "b", "c"].map(|name| k.input(name));
+            let output = k.output("output");
+            let [n, m] = ["n", "m"].map(|name| k.param(name));
+            let [x] = k.thread_position(["x"]);
+            k.let_("quotient", a.load(x / n));
+            k.let_("remainder", b.load(x % n));
+            // The exact value is used if it is the same in all threads.
+            k.let_("uniform", c.load(m % n));
+            output.store(x * (m / n) + m % n, 1.0);
+        });
+        let check =
+            |params: [u32; 2], lens| kernel.check_launch(Grid::Threads(&[10]), &params, lens);
+        assert_eq!(check([4, 9], &[3, 4, 2, 20]), Ok(()));
+        let too_short = |name, len| {
+            Err(format!(
+                "index {len} is out of bounds for buffer \"{name}\" with length {len}"
+            ))
+        };
+        assert_eq!(check([4, 9], &[2, 4, 2, 20]), too_short("a", 2));
+        assert_eq!(check([4, 9], &[3, 3, 2, 20]), too_short("b", 3));
+        assert_eq!(check([4, 9], &[3, 4, 1, 20]), too_short("c", 1));
+        assert_eq!(check([4, 9], &[3, 4, 2, 19]), too_short("output", 19));
+        // The remainder is limited by the number of threads.
+        assert_eq!(check([20, 20], &[1, 10, 1, 10]), Ok(()));
+        let zero = Err("divisor is zero".to_string());
+        assert_eq!(check([0, 9], &[100, 100, 100, 100]), zero);
+    }
+
+    #[test]
+    #[should_panic(expected = "divisor can be different in each thread")]
+    fn test_varying_divisor() {
+        Kernel::record("varying_divisor", |k| {
+            let n = k.param("n");
+            let [x] = k.thread_position(["x"]);
+            let _ = n / x;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "index for storing to \"output\" is not linear")]
+    fn test_store_remainder() {
+        Kernel::record("store_remainder", |k| {
+            let output = k.output("output");
+            let [x] = k.thread_position(["x"]);
+            output.store(x % 4, 1.0);
+        });
     }
 
     #[test]

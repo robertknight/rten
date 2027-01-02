@@ -192,7 +192,10 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
         ExprKind::Sub(x, y) => write_binary(kernel, language, id, *x, "-", *y),
         ExprKind::Mul(x, y) => write_binary(kernel, language, id, *x, "*", *y),
-        ExprKind::Div(x, y) => write_binary(kernel, language, id, *x, "/", *y),
+        ExprKind::Div(x, y) | ExprKind::DivInteger(x, y) => {
+            write_binary(kernel, language, id, *x, "/", *y)
+        }
+        ExprKind::RemInteger(x, y) => write_binary(kernel, language, id, *x, "%", *y),
         ExprKind::Exp(x) => {
             let function = match language {
                 Language::Metal => "exp",
@@ -239,7 +242,10 @@ fn precedence(expr: &ExprKind) -> u32 {
     match expr {
         ExprKind::Compare(..) => 0,
         ExprKind::Add(..) | ExprKind::Sub(..) => 1,
-        ExprKind::Mul(..) | ExprKind::Div(..) => 2,
+        ExprKind::Mul(..)
+        | ExprKind::Div(..)
+        | ExprKind::DivInteger(..)
+        | ExprKind::RemInteger(..) => 2,
         ExprKind::Index(_)
         | ExprKind::Named(..)
         | ExprKind::GroupSize

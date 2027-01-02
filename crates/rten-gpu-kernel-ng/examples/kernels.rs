@@ -9,7 +9,7 @@
 
 use std::process::ExitCode;
 
-use rten_gpu_kernel_ng::{Builder, Kernel, SubgroupNames, group_max, group_sum};
+use rten_gpu_kernel_ng::{Builder, Expr, Kernel, SubgroupNames, group_max, group_sum};
 
 /// Square each element of a buffer.
 fn square(k: Builder) {
@@ -116,7 +116,20 @@ fn normalize(k: Builder) {
 
 /// Compute the softmax of each row of a matrix, using a group of threads for each row.
 fn softmax(k: Builder) {
+    record_softmax(k, false);
+}
+
+/// Like [`softmax`], but adds a bias to the input first.
+///
+/// The rows of the input have several dimensions, which the bias can be broadcast to. It has a
+/// stride for each of them, which is zero if it has the same elements for all positions.
+fn softmax_bias(k: Builder) {
+    record_softmax(k, true);
+}
+
+fn record_softmax(k: Builder, has_bias: bool) {
     let input = k.input("input");
+    let bias = has_bias.then(|| k.input("bias"));
     let output = k.output("output");
     let cols = k.param("cols");
     let [row] = k.group_position(["row"]);
@@ -127,26 +140,58 @@ fn softmax(k: Builder) {
         count: "n_subgroups",
     });
 
+    let bias = bias.map(|bias| {
+        let stride = k.param("bias_stride");
+        (bias, broadcast_offset(k, row), stride)
+    });
+    // Load an element in the group's row.
+    let load = |col| {
+        let x = k.let_("x", input.load(row * cols + col));
+        match bias {
+            Some((bias, offset, stride)) => {
+                x + k.let_("bias_value", bias.load(offset + col * stride))
+            }
+            None => x,
+        }
+    };
+
     // Find the highest value, which is subtracted to avoid overflow. This is finite even if all
     // elements are negative infinity.
     let thread_max = k.var("thread_max", f32::MIN);
     k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        thread_max.max_assign(x);
+        thread_max.max_assign(load(col));
     });
     let highest = group_max(k, "highest", thread_max, subgroup);
 
     let thread_sum = k.var("thread_sum", 0.0);
     k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        thread_sum.add_assign((x - highest).exp());
+        thread_sum.add_assign((load(col) - highest).exp());
     });
     let total = group_sum(k, "total", thread_sum, subgroup);
 
     k.for_step("col", local, cols, k.group_size(), |col| {
-        let x = k.let_("x", input.load(row * cols + col));
-        output.store(row * cols + col, (x - highest).exp() / total);
+        output.store(row * cols + col, (load(col) - highest).exp() / total);
     });
+}
+
+/// Return the offset of a row in a buffer which is broadcast to several dimensions.
+///
+/// This declares a parameter for the size and stride of each dimension, starting from the innermost
+/// one.
+fn broadcast_offset<'k>(k: Builder<'k>, row: Expr<'k, u32>) -> Expr<'k, u32> {
+    const DIMS: usize = 3;
+
+    let dims: [_; DIMS] = std::array::from_fn(|dim| {
+        ["size", "bias_stride"].map(|name| k.param(&format!("{name}{dim}")))
+    });
+    let mut rest = row;
+    let offsets = dims.map(|[size, stride]| {
+        let position = rest % size;
+        rest = rest / size;
+        position * stride
+    });
+    let offset = offsets.into_iter().reduce(|sum, offset| sum + offset);
+    k.let_("bias_offset", offset.expect("there are no dimensions"))
 }
 
 /// Multiply two matrices, using one thread for each element of the output.
@@ -262,7 +307,7 @@ fn tiled_matmul(k: Builder) {
 /// The name of a kernel and the function that records it.
 type Example = (&'static str, fn(Builder));
 
-const KERNELS: [Example; 10] = [
+const KERNELS: [Example; 11] = [
     ("square", square),
     ("multiply", multiply),
     ("copy_matrix", copy_matrix),
@@ -271,6 +316,7 @@ const KERNELS: [Example; 10] = [
     ("square_rows", square_rows),
     ("normalize", normalize),
     ("softmax", softmax),
+    ("softmax_bias", softmax_bias),
     ("matmul", matmul),
     ("tiled_matmul", tiled_matmul),
 ];

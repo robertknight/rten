@@ -85,6 +85,12 @@ pub(crate) enum ExprKind {
     Mul(ExprId, ExprId),
     Div(ExprId, ExprId),
 
+    /// Divide two integers, rounding down. The divisor is the same in all threads.
+    DivInteger(ExprId, ExprId),
+
+    /// Compute the remainder of dividing two integers. The divisor is the same in all threads.
+    RemInteger(ExprId, ExprId),
+
     /// Compute the exponential function of a float.
     Exp(ExprId),
 

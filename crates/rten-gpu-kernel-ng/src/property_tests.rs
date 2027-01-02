@@ -6,6 +6,7 @@
 //!
 //! The checks are allowed to reject launches which are safe.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -47,6 +48,10 @@ struct Generator<'k, 'r> {
 
     /// Positions, and the variables of loops that contain the current statement.
     indices: Vec<Expr<'k, u32>>,
+
+    /// Values which are limited by a condition containing the current statement, and which might
+    /// not be linear.
+    load_indices: Vec<Expr<'k, u32>>,
     /// Positions in the group.
     local: Vec<Expr<'k, u32>>,
     subgroup: Option<Subgroup<'k>>,
@@ -98,6 +103,7 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
         ignored_rule,
         uniforms,
         indices: Vec::new(),
+        load_indices: Vec::new(),
         local: Vec::new(),
         subgroup: None,
         uses_groups: false,
@@ -256,11 +262,11 @@ impl<'k> Generator<'k, '_> {
 
     /// Record a block which limits the value of an expression, and which can use it as an index.
     fn bounded_block(&mut self, depth: usize) {
-        let is_uniform = self.rng.u8(0..4) == 0;
-        let mut value = if is_uniform {
-            self.uniform()
-        } else {
-            self.store_index()
+        let kind = self.rng.u8(0..8);
+        let mut value = match kind {
+            0 | 1 => self.uniform(),
+            2 | 3 => self.expr(1),
+            _ => self.store_index(),
         };
         if self.rng.u8(0..8) == 0 {
             // This can overflow to a value which is less than the end.
@@ -270,20 +276,22 @@ impl<'k> Generator<'k, '_> {
         let arrays = self.arrays.clone();
         self.varying_depth += 1;
         self.k.if_(value.less_than(end), || {
-            let [n_uniforms, n_indices] = [&self.uniforms, &self.indices].map(|list| list.len());
-            let list = if is_uniform {
-                &mut self.uniforms
-            } else {
-                &mut self.indices
+            let [n_uniforms, n_indices, n_load_indices] =
+                [&self.uniforms, &self.indices, &self.load_indices].map(|list| list.len());
+            let list = match kind {
+                0 | 1 => &mut self.uniforms,
+                2 | 3 => &mut self.load_indices,
+                _ => &mut self.indices,
             };
             // Use this more often than the other values.
             list.extend([value; 2]);
-            if is_uniform {
+            if kind <= 1 {
                 self.store_with_stride(value);
             }
             self.block(depth + 1);
             self.uniforms.truncate(n_uniforms);
             self.indices.truncate(n_indices);
+            self.load_indices.truncate(n_load_indices);
         });
         self.varying_depth -= 1;
         self.add_usage(arrays);
@@ -528,7 +536,12 @@ impl<'k> Generator<'k, '_> {
                 let value = index.unwrap_or_else(|| self.uniform()) + self.uniform();
                 self.maybe_named(value)
             });
-            return self.maybe_named(a * b);
+            let index = if self.rng.bool() {
+                a * b
+            } else {
+                a + self.divide(b)
+            };
+            return self.maybe_named(index);
         }
         let mut indices = self.indices.clone();
         self.rng.shuffle(&mut indices);
@@ -568,9 +581,16 @@ impl<'k> Generator<'k, '_> {
 
     /// Return an integer expression which can be non-linear.
     fn expr(&mut self, depth: usize) -> Expr<'k, u32> {
-        match self.rng.u8(0..6) {
+        if !self.load_indices.is_empty() && self.rng.bool() {
+            return self.load_indices[self.rng.usize(0..self.load_indices.len())];
+        }
+        match self.rng.u8(0..7) {
             0 | 1 if depth > 0 => self.expr(depth - 1) + self.expr(depth - 1),
             2 if depth > 0 => self.expr(depth - 1) * self.expr(depth - 1),
+            6 if depth > 0 => {
+                let value = self.expr(depth - 1);
+                self.divide(value)
+            }
             3 => self.uniform(),
             _ if self.indices.is_empty() => self.uniform(),
             _ => self.indices[self.rng.usize(0..self.indices.len())],
@@ -578,7 +598,22 @@ impl<'k> Generator<'k, '_> {
     }
 
     fn uniform(&mut self) -> Expr<'k, u32> {
-        self.uniforms[self.rng.usize(0..self.uniforms.len())]
+        let value = self.uniforms[self.rng.usize(0..self.uniforms.len())];
+        if self.rng.u8(0..16) == 0 {
+            return self.divide(value);
+        }
+        value
+    }
+
+    /// Return the quotient or remainder of dividing a value.
+    fn divide(&mut self, value: Expr<'k, u32>) -> Expr<'k, u32> {
+        let divisor = self.uniforms[self.rng.usize(0..self.uniforms.len())];
+        match self.rng.u8(0..8) {
+            0 => value / divisor,
+            1 => value % divisor,
+            2..5 => value / self.rng.u32(1..=4),
+            _ => value % self.rng.u32(1..=4),
+        }
     }
 
     fn name(&mut self) -> String {
@@ -705,6 +740,7 @@ struct Thread<'a> {
     /// Number of barriers and subgroup reductions that the thread has reached.
     n_barriers: usize,
     n_subgroup_reductions: usize,
+    has_zero_divisor: Cell<bool>,
 }
 
 impl Thread<'_> {
@@ -716,8 +752,17 @@ impl Thread<'_> {
             ExprKind::Integer(value) => value,
             ExprKind::Add(x, y) => self.eval(x).wrapping_add(self.eval(y)),
             ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
+            ExprKind::DivInteger(x, y) => self.divide(x, y, u32::checked_div),
+            ExprKind::RemInteger(x, y) => self.divide(x, y, u32::checked_rem),
             _ => panic!("expression is not an integer"),
         }
+    }
+
+    fn divide(&self, x: ExprId, y: ExprId, op: fn(u32, u32) -> Option<u32>) -> u32 {
+        op(self.eval(x), self.eval(y)).unwrap_or_else(|| {
+            self.has_zero_divisor.set(true);
+            0
+        })
     }
 
     fn eval_condition(&self, id: ExprId) -> bool {
@@ -878,8 +923,12 @@ fn run_kernel(kernel: &Kernel, launch: &Launch) -> Result<Log, TooLong> {
                 values,
                 n_barriers: 0,
                 n_subgroup_reductions: 0,
+                has_zero_divisor: Cell::new(false),
             };
             thread.run(&kernel.body)?;
+            if thread.has_zero_divisor.get() {
+                (thread.log.problems).push("divisor is zero".to_string());
+            }
             let reached = (thread.n_barriers, thread.n_subgroup_reductions);
             if *expected.get_or_insert(reached) != reached {
                 (log.problems).push("threads reach different barriers".to_string());
