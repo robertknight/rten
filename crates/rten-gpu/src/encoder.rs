@@ -146,7 +146,9 @@ impl<'a> Encoder<'a> {
     /// [`finish`](Self::finish), and must not overlap an input. This fails if a tensor has the
     /// wrong type, or if the kernel would access elements outside of the tensors.
     ///
-    /// Panics if an optional input that the kernel uses is missing.
+    /// An optional input that the kernel uses must not be missing. This panics for kernels written
+    /// using rten-gpu-kernel, and fails for others. It also fails for the others if there is an
+    /// input that the kernel doesn't use.
     pub fn dispatch(
         &mut self,
         call: &KernelCall,
@@ -171,13 +173,13 @@ impl<'a> Encoder<'a> {
         output: &Tensor,
         grid: Grid,
     ) -> Result<(), GpuError> {
-        let kernel = cached_kernel(call.template);
-        let inputs: SmallVec<&Tensor, 5> = kernel.kernel().bind_inputs(&*call.inputs).collect();
+        let kernel = cached_kernel(&call.template);
+        let inputs = kernel.bind_inputs(&call.inputs)?;
         let buffers = self.use_tensors(&inputs, output, kernel.dtypes())?;
-        kernel.check_launch(&buffers, call.params, grid)?;
+        let grid = kernel.check_launch(self.device, &buffers, &call.params, grid)?;
         // Safety: `use_tensors` checked the types and keeps the buffers alive. `check_launch`
         // checked which elements are accessed.
-        unsafe { (self.commands).dispatch(&kernel, &buffers, call.params, grid) }
+        unsafe { (self.commands).dispatch(&kernel, &buffers, &call.params, grid) }
     }
 
     /// Multiply matrices using a BLAS library. Fails if the backend doesn't have one, or if the

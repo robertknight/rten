@@ -14,6 +14,12 @@ use rten_gpu::{Device, GpuError};
 
 use crate::commands::{CudaCommands, Queue};
 
+/// Number of threads in a warp.
+const WARP_SIZE: usize = 32;
+
+/// Maximum number of threads in each block for kernels which process rows.
+const MAX_ROW_BLOCK_SIZE: usize = 256;
+
 /// Convert the result of a driver function.
 pub(crate) fn check(result: cuda::CUresult) -> Result<(), GpuError> {
     if result == cuda::CUresult::CUDA_SUCCESS {
@@ -270,9 +276,9 @@ impl CudaDevice {
             return Ok(function);
         }
         // Unlock the map, so that other threads can use and compile kernels at the same time.
-        let source = PRELUDE.to_string() + &kernel.to_source(Language::Cuda)?;
+        let source = kernel.to_source(Language::Cuda, PRELUDE)?;
         dump_shader(kernel, ShaderCode::Source(Language::Cuda, &source))?;
-        let function = Module::compile(source, self.arch)?.function(kernel.kernel().name())?;
+        let function = Module::compile(source, self.arch)?.function(kernel.name())?;
         self.kernels.lock().unwrap().insert(kernel.id(), function);
         Ok(function)
     }
@@ -315,6 +321,16 @@ unsafe impl Device for CudaDevice {
 
     fn kernel_format(&self) -> KernelFormat {
         KernelFormat::Source(Language::Cuda)
+    }
+
+    fn row_group_size(&self, row_len: usize) -> usize {
+        (row_len / 4)
+            .next_multiple_of(WARP_SIZE)
+            .clamp(WARP_SIZE, MAX_ROW_BLOCK_SIZE)
+    }
+
+    fn min_subgroup_size(&self) -> usize {
+        WARP_SIZE
     }
 
     fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
@@ -369,6 +385,7 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+    rten_gpu::device_tests!(run_test: test_ng_kernels test_ng_invalid_launches);
     rten_gpu::device_tests!(run_test: test_alloc_zeros);
 
     #[test]

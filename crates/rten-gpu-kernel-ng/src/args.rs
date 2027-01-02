@@ -277,7 +277,7 @@ macro_rules! params {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, Params, Slots};
+    use super::{Fields, InputValues, Params, Slots};
     use crate::{Builder, Grid, Kernel, KernelTemplate};
 
     crate::inputs! {
@@ -333,11 +333,11 @@ mod tests {
         let with_b = Kernel::from_template(&Sum::WithB);
         let without_b = Kernel::from_template(&Sum::WithoutB);
         let [one, two] = [None, Some(2)].map(|b| SumInputs { a: 1, b });
-        assert_eq!(with_b.bind_inputs(&two), Ok(vec![2, 1]));
-        assert_eq!(without_b.bind_inputs(&one), Ok(vec![1]));
-        let error = with_b.bind_inputs(&one).unwrap_err();
+        assert_eq!(with_b.bind_inputs(two.values()), Ok(vec![2, 1]));
+        assert_eq!(without_b.bind_inputs(one.values()), Ok(vec![1]));
+        let error = with_b.bind_inputs(one.values()).unwrap_err();
         assert_eq!(error, "missing input \"b\"");
-        let error = without_b.bind_inputs(&two).unwrap_err();
+        let error = without_b.bind_inputs(two.values()).unwrap_err();
         assert_eq!(error, "input \"b\" is not used by the kernel");
     }
 

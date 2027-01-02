@@ -44,11 +44,13 @@ macro_rules! device_tests {
 }
 
 mod cpu;
+mod ng;
 pub use cpu::CpuDevice;
+pub use ng::{test_ng_invalid_launches, test_ng_kernels};
 
 /// Return the recorded kernel for a template, after recording it if this is the first use.
 pub fn cached_kernel<K: KernelTemplate>(template: &K) -> Arc<CachedKernel> {
-    kernel::cached_kernel(template)
+    kernel::cached_kernel(&kernel::TemplateRef::new(template))
 }
 
 inputs! {

@@ -12,14 +12,16 @@ include = ["/src"]
 # Support getting kernels as SPIR-V.
 spirv = ["rten-gpu-kernel/spirv"]
 # Tests which each backend should pass.
-testing = ["rten-gpu-kernel/interpreter"]
+testing = ["rten-gpu-kernel/interpreter", "rten-gpu-kernel-ng/interpreter"]
 
 [dependencies]
 rten-gpu-kernel = { path = "../rten-gpu-kernel", version = "0.28.0" }
+rten-gpu-kernel-ng = { path = "../rten-gpu-kernel-ng", version = "0.28.0" }
 smallvec = { workspace = true }
 
 [dev-dependencies]
 rten-gpu-kernel = { path = "../rten-gpu-kernel", features = ["interpreter"] }
+rten-gpu-kernel-ng = { path = "../rten-gpu-kernel-ng", features = ["interpreter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

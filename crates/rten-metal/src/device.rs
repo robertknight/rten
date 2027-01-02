@@ -17,9 +17,9 @@ use objc2_metal::{
 
 use rten_gpu::backend::{
     Buffer, BufferSlice, CachedKernel, Commands, KernelFormat, KernelId, Language, ShaderCode,
-    dump_shader,
+    ThreadGrid, dump_shader,
 };
-use rten_gpu::{BufferPool, Device, GpuError, Grid};
+use rten_gpu::{BufferPool, Device, GpuError};
 
 /// Number of threads in a SIMD group.
 const SIMD_WIDTH: usize = 32;
@@ -81,13 +81,8 @@ impl fmt::Debug for MetalDevice {
     }
 }
 
-/// Definitions used by all kernels.
+/// Definitions used by kernels that are written using rten-gpu-kernel.
 const PRELUDE: &str = include_str!("prelude.metal");
-
-/// Return the source of a kernel.
-fn kernel_source(kernel: &CachedKernel) -> Result<String, GpuError> {
-    Ok(PRELUDE.to_string() + &kernel.to_source(Language::Metal)?)
-}
 
 fn compile_library(
     device: &ProtocolObject<dyn MTLDevice>,
@@ -132,7 +127,7 @@ impl MetalDevice {
             return Ok(library);
         }
         // Unlock the map, so that other threads can compile kernels at the same time.
-        let source = kernel_source(kernel)?;
+        let source = kernel.to_source(Language::Metal, PRELUDE)?;
         dump_shader(kernel, ShaderCode::Source(Language::Metal, &source))?;
         let library = compile_library(&self.device, &source)?;
         let mut libraries = self.libraries.lock().unwrap();
@@ -163,10 +158,7 @@ impl MetalDevice {
             );
         }
         let function = library
-            .newFunctionWithName_constantValues_error(
-                &NSString::from_str(kernel.kernel().name()),
-                &values,
-            )
+            .newFunctionWithName_constantValues_error(&NSString::from_str(kernel.name()), &values)
             .map_err(framework_error)?;
         let pipeline = self
             .device
@@ -190,6 +182,18 @@ unsafe impl Device for MetalDevice {
 
     fn kernel_format(&self) -> KernelFormat {
         KernelFormat::Source(Language::Metal)
+    }
+
+    fn row_group_size(&self, row_len: usize) -> usize {
+        // Use more threads for long rows. This keeps the GPU busy if there are few rows. Otherwise
+        // fewer rows are processed at the same time, so that they stay in the cache if the kernel
+        // reads them several times.
+        (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS) * SIMD_WIDTH
+    }
+
+    fn min_subgroup_size(&self) -> usize {
+        // This is checked when creating a pipeline.
+        SIMD_WIDTH
     }
 
     fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
@@ -355,33 +359,16 @@ unsafe impl Commands for MetalCommands<'_> {
         kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError> {
-        // Get the number of threadgroups and the number of threads in each one, or the total
-        // number of threads if the size of threadgroups should be chosen automatically.
         let (size, group_threads) = match grid {
-            Grid::Elements(size) => (size, None),
-            Grid::Rows { count, row_len } => {
-                // Use more threads for long rows. This keeps the GPU busy if there are few rows.
-                // Otherwise fewer rows are processed at the same time, so that they stay in the
-                // cache if the kernel reads them several times.
-                let simd_groups = (row_len / 256).clamp(1, MAX_ROW_SIMD_GROUPS);
-                ([count, 1, 1], Some(simd_groups * SIMD_WIDTH))
-            }
-            Grid::Tiles(count) => {
-                let threads = kernel
-                    .kernel()
-                    .tile_threads()
-                    .expect("kernel should compute tiles");
-                (count, Some(threads))
-            }
+            ThreadGrid::Threads(size) => (size, 0),
+            ThreadGrid::Groups { count, size } => (count, size.iter().product()),
         };
         if size.contains(&0) {
             return Ok(());
         }
-        let pipeline = self
-            .device
-            .pipeline(kernel, group_threads.unwrap_or(0) as u32)?;
+        let pipeline = self.device.pipeline(kernel, group_threads as u32)?;
         let current = match &mut self.current {
             Some(current) => current,
             None => {
@@ -417,28 +404,30 @@ unsafe impl Commands for MetalCommands<'_> {
                 );
             }
         }
-        // Safety: The pointer is valid for the given length and the data is
-        // copied by the call.
-        unsafe {
-            encoder.setBytes_length_atIndex(
-                NonNull::from(params).cast::<c_void>(),
-                params.len(),
-                buffers.len(),
-            );
+        if kernel.has_params() {
+            // Safety: The pointer is valid for the given length and the data is
+            // copied by the call.
+            unsafe {
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(params).cast::<c_void>(),
+                    params.len(),
+                    buffers.len(),
+                );
+            }
         }
-        if let Some(threads) = group_threads {
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size(size),
-                mtl_size([threads, 1, 1]),
-            );
-        } else {
-            let max_threads = pipeline.maxTotalThreadsPerThreadgroup().min(256);
-            let width = size[0].min(max_threads);
-            let height = size[1].min(max_threads / width);
-            encoder.dispatchThreads_threadsPerThreadgroup(
-                mtl_size(size),
-                mtl_size([width, height, 1]),
-            );
+        match grid {
+            ThreadGrid::Threads(size) => {
+                let max_threads = pipeline.maxTotalThreadsPerThreadgroup().min(256);
+                let width = size[0].min(max_threads);
+                let height = size[1].min(max_threads / width);
+                encoder.dispatchThreads_threadsPerThreadgroup(
+                    mtl_size(size),
+                    mtl_size([width, height, 1]),
+                );
+            }
+            ThreadGrid::Groups { count, size } => {
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(count), mtl_size(size));
+            }
         }
 
         current.n_ops += 1;
@@ -506,5 +495,6 @@ mod tests {
     }
 
     rten_gpu::device_tests!(run_test);
+    rten_gpu::device_tests!(run_test: test_ng_kernels test_ng_invalid_launches);
     rten_gpu::device_tests!(run_test: test_alloc_zeros);
 }

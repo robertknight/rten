@@ -56,7 +56,7 @@
 //! a kernel and to launch it:
 //!
 //! ```
-//! use rten_gpu_kernel_ng::args::Params;
+//! use rten_gpu_kernel_ng::args::{InputValues, Params};
 //! use rten_gpu_kernel_ng::{Builder, Fields, Grid, Kernel, KernelTemplate, Slots, inputs, params};
 //!
 //! inputs! {
@@ -132,7 +132,7 @@
 //! assert!(kernel.check_launch(grid, &params.values(), &[7, 6]).is_err());
 //!
 //! // Get the buffers for a launch. Fails if an input is missing.
-//! let buffers = kernel.bind_inputs(&CopyInputs { input: "input buffer" });
+//! let buffers = kernel.bind_inputs(CopyInputs { input: "input buffer" }.values());
 //! assert_eq!(buffers, Ok(vec!["input buffer"]));
 //! ```
 //!

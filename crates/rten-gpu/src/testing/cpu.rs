@@ -5,12 +5,14 @@ use std::time::Instant;
 
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
 
-use crate::backend::{Buffer, BufferSlice, CachedKernel, Commands, KernelFormat, Timer};
-use crate::{BufferPool, DataType, Device, GpuError, Grid};
+use crate::backend::{
+    Buffer, BufferSlice, CachedKernel, Commands, KernelFormat, ThreadGrid, Timer,
+};
+use crate::{BufferPool, DataType, Device, GpuError};
 
 /// Runs kernels on the CPU by interpreting them, for use in tests when there is no GPU.
 ///
-/// This is slow, and only supports kernels that are written using rten-gpu-kernel.
+/// This is slow.
 #[derive(Debug, Default)]
 pub struct CpuDevice;
 
@@ -54,6 +56,15 @@ unsafe impl Device for CpuDevice {
         KernelFormat::Recorded
     }
 
+    fn row_group_size(&self, _row_len: usize) -> usize {
+        32
+    }
+
+    fn min_subgroup_size(&self) -> usize {
+        // Use several subgroups in each group, as kernels need to combine their results.
+        16
+    }
+
     fn compile(&self, _kernel: &CachedKernel) -> Result<(), GpuError> {
         Ok(())
     }
@@ -71,6 +82,7 @@ unsafe impl Device for CpuDevice {
 
     fn commands(&self) -> Result<Box<dyn Commands + '_>, GpuError> {
         Ok(Box::new(CpuCommands {
+            min_subgroup_size: self.min_subgroup_size(),
             timer: Timer::default(),
         }))
     }
@@ -78,6 +90,7 @@ unsafe impl Device for CpuDevice {
 
 /// Runs commands as soon as they are recorded.
 struct CpuCommands {
+    min_subgroup_size: usize,
     timer: Timer<Instant>,
 }
 
@@ -97,7 +110,7 @@ unsafe impl Commands for CpuCommands {
         kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError> {
         enum Data {
             Floats(Vec<f32>),
@@ -106,7 +119,7 @@ unsafe impl Commands for CpuCommands {
 
         self.timer.begin_command(|| Ok(Instant::now()))?;
         let (output, inputs) = buffers.split_last().expect("kernel should have an output");
-        let dtypes: Vec<_> = kernel.dtypes().collect();
+        let dtypes = kernel.dtypes();
         let (output_dtype, input_dtypes) = dtypes.split_last().unwrap();
         let load_data = |slice: &BufferSlice, dtype: &DataType| match dtype {
             DataType::Float32 => Data::Floats(load(slice).map(f32::from_bits).collect()),
@@ -127,7 +140,7 @@ unsafe impl Commands for CpuCommands {
             Data::Floats(data) => OutputData::F32(data),
             Data::Ints(data) => OutputData::I32(data),
         };
-        kernel.run(inputs, result_data, params, grid)?;
+        kernel.run(self.min_subgroup_size, inputs, result_data, params, grid)?;
         let bits: Vec<u32> = match result {
             Data::Floats(data) => data.into_iter().map(f32::to_bits).collect(),
             Data::Ints(data) => data.into_iter().map(|x| x as u32).collect(),
@@ -182,4 +195,5 @@ mod tests {
     }
 
     crate::device_tests!(run_test);
+    crate::device_tests!(run_test: test_ng_kernels test_ng_invalid_launches);
 }

@@ -33,11 +33,7 @@ pub fn dump_shader(kernel: &CachedKernel, code: ShaderCode) -> Result<(), GpuErr
     };
     let dir = Path::new(&dir);
     // Variants of a kernel have the same name.
-    let path = dir.join(format!(
-        "{}_{}.{extension}",
-        kernel.kernel().name(),
-        kernel.id()
-    ));
+    let path = dir.join(format!("{}_{}.{extension}", kernel.name(), kernel.id()));
     std::fs::create_dir_all(dir)
         .and_then(|_| std::fs::write(&path, content))
         .map_err(|err| GpuError::Framework(format!("failed to write {}: {err}", path.display())))

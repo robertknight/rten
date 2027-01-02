@@ -371,16 +371,16 @@ impl KernelTemplate for TiledMatMul {
     type Params = MatMulParams;
 
     fn record<'k>(&self, k: Builder<'k>, inputs: Slots<BinaryInputs>, p: Fields<'k, MatMulParams>) {
-        // Number of p.rows and columns in each tile of the output.
+        // Number of rows and columns in each tile of the output.
         const TILE: u32 = 64;
 
-        // Number of columns of `a` and p.rows of `b` to process at a time.
+        // Number of columns of `a` and rows of `b` to process at a time.
         const TILE_DEPTH: u32 = 32;
 
         // Number of threads in each dimension of a group.
         const GROUP: u32 = 16;
 
-        // Number of p.rows, columns and part of the p.depth for each thread.
+        // Number of rows, columns and part of the depth for each thread.
         const THREAD_TILE: u32 = TILE / GROUP;
         const THREAD_DEPTH: u32 = TILE_DEPTH / GROUP;
 
@@ -527,7 +527,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use rten_gpu_kernel_ng::args::{Inputs, Params};
+    use rten_gpu_kernel_ng::args::{InputValues, Inputs, Params};
     use rten_gpu_kernel_ng::{Grid, Kernel, KernelTemplate};
 
     use super::{
@@ -554,7 +554,7 @@ mod tests {
         out_len: usize,
     ) -> Vec<f32> {
         let kernel = Kernel::from_template(template);
-        let inputs = kernel.bind_inputs(&inputs).unwrap();
+        let inputs = kernel.bind_inputs(inputs.values()).unwrap();
         let mut buffers: Vec<Vec<f32>> = inputs.iter().map(|input| input.to_vec()).collect();
         // Use NaNs, so that tests fail if an element is not stored.
         buffers.push(vec![f32::NAN; out_len]);

@@ -772,6 +772,14 @@ mod tests {
             KernelFormat::Recorded
         }
 
+        fn row_group_size(&self, _row_len: usize) -> usize {
+            1
+        }
+
+        fn min_subgroup_size(&self) -> usize {
+            1
+        }
+
         fn compile(&self, _kernel: &CachedKernel) -> Result<(), GpuError> {
             Err(GpuError::Framework(OUT_OF_MEMORY.to_string()))
         }

@@ -867,6 +867,7 @@ version = "0.28.0"
 dependencies = [
  "libc",
  "rten-gpu-kernel",
+ "rten-gpu-kernel-ng",
  "smallvec",
 ]
 

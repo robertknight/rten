@@ -110,5 +110,5 @@ pub use buffer_pool::BufferPool;
 pub use device::Device;
 pub use encoder::Encoder;
 pub use error::GpuError;
-pub use kernel::{Grid, InputTensors, KernelCall};
+pub use kernel::{Grid, InputTensors, KernelCall, NgInputTensors};
 pub use tensor::{DataType, DimVec, Element, Tensor, checked_len};

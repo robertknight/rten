@@ -9,14 +9,25 @@ use crate::tensor::{Element, Tensor, as_bytes, checked_len};
 ///
 /// # Safety
 ///
-/// Buffers must not be used by anything else when they are allocated, and their content
-/// must be initialized.
+/// - Buffers must not be used by anything else when they are allocated, and their content
+///   must be initialized.
+/// - [`min_subgroup_size`](Self::min_subgroup_size) must be correct.
 pub unsafe trait Device: Debug + Send + Sync {
     /// Return the name of the GPU.
     fn name(&self) -> String;
 
     /// Return the format of the kernels that the device runs.
     fn kernel_format(&self) -> KernelFormat;
+
+    /// Return the number of threads to use in each group, for kernels where each group processes a
+    /// row with the given length.
+    ///
+    /// This is a multiple of the subgroup size, and is not zero.
+    fn row_group_size(&self, row_len: usize) -> usize;
+
+    /// Return a size which subgroups are never smaller than. This is the number of threads in a
+    /// warp for CUDA, or a SIMD group for Metal.
+    fn min_subgroup_size(&self) -> usize;
 
     /// Compile a kernel, if it has not been used before. This is done when it is first used
     /// otherwise.

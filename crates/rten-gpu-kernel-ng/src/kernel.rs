@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use crate::args::{FieldBuilder, InputValues, Inputs, Params};
+use crate::args::{FieldBuilder, Inputs, Params};
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal, spirv};
 use crate::ir::{
@@ -167,12 +167,48 @@ impl Kernel {
         kernel.into_inner()
     }
 
+    /// Return the name of the function in the generated code.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Return the number of buffers. These are the inputs that the kernel declares and the output.
+    pub fn n_buffers(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// Return true if the kernel has parameters. The generated function doesn't have an argument for
+    /// them otherwise.
+    pub fn has_params(&self) -> bool {
+        !self.params.is_empty()
+    }
+
+    /// Return the number of dimensions of the grid. See [`Grid`].
+    pub fn grid_dims(&self) -> usize {
+        self.grid_position.len()
+    }
+
+    /// Return the number of dimensions of each group. See [`Grid::Groups`].
+    pub fn group_dims(&self) -> usize {
+        self.local_position.len().max(1)
+    }
+
+    /// Return the number of threads in each dimension of a group, if the kernel only supports one
+    /// size.
+    pub fn required_group_size(&self) -> Option<&[u32]> {
+        self.required_group_size.as_deref()
+    }
+
     /// Return the values of the inputs that the kernel declares, in the same order. The buffers for a
     /// launch are these inputs followed by the output.
     ///
-    /// Fails if an input is missing, or if there is a value for one that the kernel doesn't declare.
-    pub fn bind_inputs<T>(&self, inputs: &impl InputValues<T>) -> Result<Vec<T>, String> {
-        let mut values: Vec<_> = (inputs.values())
+    /// `inputs` contains the [name and value](crate::args::InputValues::values) of each input. Fails
+    /// if an input is missing, or if there is a value for one that the kernel doesn't declare.
+    pub fn bind_inputs<T>(
+        &self,
+        inputs: impl IntoIterator<Item = (&'static str, Option<T>)>,
+    ) -> Result<Vec<T>, String> {
+        let mut values: Vec<_> = (inputs.into_iter())
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
         let bound: Result<Vec<T>, String> = (self.buffers.iter())
@@ -288,12 +324,8 @@ impl Kernel {
             ));
         }
         for (name, expected, actual) in [
-            ("grid dimensions", self.grid_position.len(), grid.len()),
-            (
-                "group dimensions",
-                self.local_position.len().max(1),
-                group_shape.len(),
-            ),
+            ("grid dimensions", self.grid_dims(), grid.len()),
+            ("group dimensions", self.group_dims(), group_shape.len()),
             ("parameters", self.params.len(), params.len()),
             ("buffers", self.buffers.len(), buffer_lens.len()),
         ] {

@@ -1,12 +1,17 @@
 //! Calls of kernels, and a cache of the kernels that have been recorded.
 //!
-//! Kernels are described by a [`KernelTemplate`]. Variants are recorded when they are first used.
+//! Kernels are described by a `KernelTemplate`. Variants are recorded when they are first used.
 //! Backends get the source from a [`CachedKernel`], and compile it.
+//!
+//! There are two kinds of kernel while operations are moved from [`rten_gpu_kernel`] to
+//! [`rten_gpu_kernel_ng`]. [`CachedKernel`] hides the differences from the rest of this crate and
+//! from backends.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -15,26 +20,29 @@ use rten_gpu_kernel::backend::{ElementType, Language, LaunchGrid};
 #[cfg(any(test, feature = "testing"))]
 use rten_gpu_kernel::interpreter::{InputData, OutputData};
 use rten_gpu_kernel::{Kernel, KernelTemplate};
+use rten_gpu_kernel_ng as ng;
 use smallvec::SmallVec;
 
-use crate::GpuError;
 use crate::backend::BufferSlice;
 use crate::tensor::{DataType, Tensor};
+use crate::{Device, GpuError};
 
 /// A tensor for each input of a kernel.
 pub type InputTensors<'t, K> = <<K as KernelTemplate>::Inputs as Inputs>::Values<&'t Tensor>;
+
+/// A tensor for each input of a kernel that is written using [`rten_gpu_kernel_ng`].
+pub type NgInputTensors<'t, K> =
+    <<K as ng::KernelTemplate>::Inputs as ng::args::Inputs>::Values<&'t Tensor>;
 
 /// A kernel, with the inputs and parameters to run it with.
 ///
 /// This doesn't depend on the type of the kernel, so code which uses it is only compiled once.
 pub struct KernelCall<'a> {
-    pub(crate) template: &'a dyn DynKernelTemplate,
-
-    /// The tensor for each input, or `None` for optional inputs which are missing.
-    pub(crate) inputs: SmallVec<Option<&'a Tensor>, 5>,
+    pub(crate) template: TemplateRef<'a>,
+    pub(crate) inputs: NamedInputs<'a>,
 
     /// The bytes of the kernel's parameters.
-    pub(crate) params: &'a [u8],
+    pub(crate) params: Cow<'a, [u8]>,
 }
 
 impl<'a> KernelCall<'a> {
@@ -44,15 +52,30 @@ impl<'a> KernelCall<'a> {
         params: &'a K::Params,
     ) -> KernelCall<'a> {
         KernelCall {
-            template,
-            inputs: inputs.values().collect(),
-            params: params.as_bytes(),
+            template: TemplateRef::new(template),
+            inputs: inputs.values().map(|input| ("", input)).collect(),
+            params: Cow::Borrowed(params.as_bytes()),
+        }
+    }
+
+    /// Create a call of a kernel that is written using [`rten_gpu_kernel_ng`].
+    pub fn from_ng<K: ng::KernelTemplate>(
+        template: &'a K,
+        inputs: NgInputTensors<'a, K>,
+        params: &K::Params,
+    ) -> KernelCall<'a> {
+        KernelCall {
+            template: TemplateRef::from_ng(template),
+            inputs: ng::args::InputValues::values(&inputs).collect(),
+            params: (ng::args::Params::values(params).iter())
+                .flat_map(|x| x.to_ne_bytes())
+                .collect(),
         }
     }
 
     /// Return the tensors that are used as inputs.
     pub fn inputs(&self) -> impl Iterator<Item = &'a Tensor> + '_ {
-        self.inputs.iter().copied().flatten()
+        self.inputs.iter().filter_map(|(_, input)| *input)
     }
 }
 
@@ -73,9 +96,33 @@ pub enum Grid {
     /// A group of threads computes each tile in a batch of matrices.
     ///
     /// This contains the number of tiles in the columns and rows of each matrix, and the
-    /// number of matrices. The number of threads is
-    /// [`Kernel::tile_threads`](rten_gpu_kernel::Kernel::tile_threads).
+    /// number of matrices. The kernel chooses the number of threads.
     Tiles([usize; 3]),
+}
+
+/// The threads that a device launches to run a kernel. This is created from a [`Grid`].
+///
+/// The grid is empty if any of the sizes are zero.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ThreadGrid {
+    /// Number of threads in each dimension. The device chooses how to divide them into groups.
+    Threads([usize; 3]),
+
+    /// Groups of threads.
+    Groups {
+        /// Number of groups in each dimension.
+        count: [usize; 3],
+
+        /// Number of threads in each dimension of a group.
+        size: [usize; 3],
+    },
+}
+
+impl ThreadGrid {
+    fn is_empty(&self) -> bool {
+        let (ThreadGrid::Threads(count) | ThreadGrid::Groups { count, .. }) = self;
+        count.contains(&0)
+    }
 }
 
 /// Identifies a [`CachedKernel`].
@@ -93,18 +140,30 @@ impl fmt::Display for KernelId {
 /// Backends use the [`id`](Self::id) to look up the code that they compiled for it.
 pub struct CachedKernel {
     id: KernelId,
-    kernel: Kernel,
+    kernel: Recorded,
+}
+
+/// A recorded kernel of either kind.
+enum Recorded {
+    Old(Kernel),
+    Ng {
+        kernel: ng::Kernel,
+        description: String,
+    },
 }
 
 impl fmt::Debug for CachedKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.kernel.description())
+        match &self.kernel {
+            Recorded::Old(kernel) => f.write_str(kernel.description()),
+            Recorded::Ng { description, .. } => f.write_str(description),
+        }
     }
 }
 
 impl CachedKernel {
     /// Create a `CachedKernel` with a new ID.
-    fn new(kernel: Kernel) -> CachedKernel {
+    fn new(kernel: Recorded) -> CachedKernel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
         CachedKernel {
@@ -118,46 +177,149 @@ impl CachedKernel {
         self.id
     }
 
-    pub fn kernel(&self) -> &Kernel {
-        &self.kernel
+    /// Return the name of the function in the kernel's code.
+    pub fn name(&self) -> &str {
+        match &self.kernel {
+            Recorded::Old(kernel) => kernel.name(),
+            Recorded::Ng { kernel, .. } => kernel.name(),
+        }
     }
 
-    /// Generate the source of the kernel. See [`Kernel::to_source`].
-    pub fn to_source(&self, language: Language) -> Result<String, GpuError> {
-        (self.kernel.to_source(language)).map_err(|err| self.write_error(err))
+    /// Return true if the kernel's code has an argument for the parameters.
+    pub fn has_params(&self) -> bool {
+        match &self.kernel {
+            Recorded::Old(_) => true,
+            Recorded::Ng { kernel, .. } => kernel.has_params(),
+        }
+    }
+
+    /// Return the number of threads in each dimension of a group, if the kernel only supports one
+    /// size.
+    pub fn required_group_size(&self) -> Option<[usize; 3]> {
+        match &self.kernel {
+            Recorded::Old(kernel) => kernel.tile_threads().map(|threads| [threads, 1, 1]),
+            Recorded::Ng { kernel, .. } => {
+                let mut size = [1; 3];
+                for (size, required) in size.iter_mut().zip(kernel.required_group_size()?) {
+                    *size = *required as usize;
+                }
+                Some(size)
+            }
+        }
+    }
+
+    /// Generate the source of the kernel.
+    ///
+    /// `prelude` contains the definitions which kernels that are written using [`rten_gpu_kernel`]
+    /// need. See [`Kernel::to_source`].
+    pub fn to_source(&self, language: Language, prelude: &str) -> Result<String, GpuError> {
+        match &self.kernel {
+            Recorded::Old(kernel) => {
+                let source = (kernel.to_source(language)).map_err(|err| self.write_error(err))?;
+                Ok(prelude.to_string() + &source)
+            }
+            Recorded::Ng { kernel, .. } => Ok(match language {
+                Language::Metal => kernel.to_metal(),
+                Language::Cuda => kernel.to_cuda(),
+            }),
+        }
     }
 
     /// Generate the code of a SPIR-V shader which runs the kernel.
     ///
     /// See [`Kernel::to_spirv`] for how to use this. The push constants for the parameters are
     /// the bytes of the kernel's parameter struct.
+    ///
+    /// Kernels that are written using [`rten_gpu_kernel_ng`] are not supported yet, because they
+    /// have different push constants.
     #[cfg(feature = "spirv")]
     pub fn to_spirv(&self) -> Result<Vec<u32>, GpuError> {
-        (self.kernel.to_spirv()).map_err(|err| self.write_error(err))
+        match &self.kernel {
+            Recorded::Old(kernel) => kernel.to_spirv().map_err(|err| self.write_error(err)),
+            Recorded::Ng { .. } => Err(GpuError::Unsupported("SPIR-V for this kind of kernel")),
+        }
+    }
+
+    /// Return the tensors for the inputs that the kernel loads, in the order that its arguments
+    /// have.
+    pub(crate) fn bind_inputs<'t>(
+        &self,
+        inputs: &NamedInputs<'t>,
+    ) -> Result<SmallVec<&'t Tensor, 5>, GpuError> {
+        match &self.kernel {
+            Recorded::Old(kernel) => {
+                let inputs: SmallVec<_, 5> = inputs.iter().map(|(_, input)| *input).collect();
+                Ok(kernel.bind_inputs(&*inputs).collect())
+            }
+            Recorded::Ng { kernel, .. } => {
+                let inputs = kernel.bind_inputs(inputs.iter().copied());
+                Ok(inputs.map_err(|err| self.launch_error(err))?.into())
+            }
+        }
     }
 
     /// Return the type of elements in each input that the kernel loads, and the output.
-    pub(crate) fn dtypes(&self) -> impl Iterator<Item = DataType> + '_ {
-        let types = (self.kernel.input_types()).chain([self.kernel.output_type()]);
-        types.map(|ty| match ty {
-            ElementType::F32 => DataType::Float32,
-            ElementType::I32 => DataType::Int32,
-        })
+    pub(crate) fn dtypes(&self) -> SmallVec<DataType, 6> {
+        match &self.kernel {
+            Recorded::Old(kernel) => (kernel.input_types())
+                .chain([kernel.output_type()])
+                .map(|ty| match ty {
+                    ElementType::F32 => DataType::Float32,
+                    ElementType::I32 => DataType::Int32,
+                })
+                .collect(),
+            Recorded::Ng { kernel, .. } => {
+                std::iter::repeat_n(DataType::Float32, kernel.n_buffers()).collect()
+            }
+        }
     }
 
-    /// Check that the kernel only accesses elements which are inside its buffers.
+    /// Check that the kernel only accesses elements which are inside its buffers, and return the
+    /// threads to launch.
     ///
     /// This fails if the caller calculated the parameters incorrectly.
     pub(crate) fn check_launch(
         &self,
+        device: &dyn Device,
         buffers: &[BufferSlice],
         params: &[u8],
         grid: Grid,
-    ) -> Result<(), GpuError> {
+    ) -> Result<ThreadGrid, GpuError> {
+        let threads = match grid {
+            Grid::Elements(size) => ThreadGrid::Threads(size),
+            Grid::Rows { count, row_len } => ThreadGrid::Groups {
+                count: [count, 1, 1],
+                size: [device.row_group_size(row_len), 1, 1],
+            },
+            Grid::Tiles(count) => {
+                let error = || self.launch_error("kernel doesn't compute tiles".to_string());
+                ThreadGrid::Groups {
+                    count,
+                    size: self.required_group_size().ok_or_else(error)?,
+                }
+            }
+        };
         let buffer_lens = (buffers.iter()).map(|slice| slice.byte_len / size_of::<f32>());
-        self.kernel
-            .check_launch(params, buffer_lens, launch_grid(grid))
-            .map_err(|err| self.launch_error(err))
+        let result = match &self.kernel {
+            Recorded::Old(kernel) => {
+                let grid = match grid {
+                    Grid::Elements(size) => LaunchGrid::Elements(size),
+                    Grid::Rows { count, .. } => LaunchGrid::Rows(count),
+                    Grid::Tiles(count) => LaunchGrid::Tiles(count),
+                };
+                kernel.check_launch(params, buffer_lens, grid)
+            }
+            // There are no threads, so the other arguments are not used.
+            Recorded::Ng { .. } if threads.is_empty() => Ok(()),
+            Recorded::Ng { kernel, .. } => {
+                let buffer_lens: SmallVec<usize, 6> = buffer_lens.collect();
+                NgGrid::new(kernel, threads, device.min_subgroup_size()).and_then(|grid| {
+                    kernel.check_launch(grid.as_grid(), &to_integers(params), &buffer_lens)
+                })
+            }
+        };
+        result.map_err(|err| self.launch_error(err))?;
+        Ok(threads)
     }
 
     /// Run the kernel on the CPU.
@@ -166,18 +328,47 @@ impl CachedKernel {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn run(
         &self,
+        min_subgroup_size: usize,
         inputs: Vec<InputData>,
         output: OutputData,
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError> {
-        /// Number of threads that compute each row on GPUs.
-        const THREADS: usize = 32;
-
-        let mut buffers = rten_gpu_kernel::interpreter::Buffers::from_args(inputs, output);
-        self.kernel
-            .run(params, &mut buffers, launch_grid(grid), THREADS)
-            .map_err(|err| self.launch_error(err))
+        if grid.is_empty() {
+            return Ok(());
+        }
+        let result = match &self.kernel {
+            Recorded::Old(kernel) => {
+                let (grid, threads) = match grid {
+                    ThreadGrid::Threads(size) => (LaunchGrid::Elements(size), 1),
+                    ThreadGrid::Groups { count, size } => {
+                        let grid = match kernel.tile_threads() {
+                            Some(_) => LaunchGrid::Tiles(count),
+                            None => LaunchGrid::Rows(count[0]),
+                        };
+                        (grid, size[0])
+                    }
+                };
+                let mut buffers = rten_gpu_kernel::interpreter::Buffers::from_args(inputs, output);
+                kernel.run(params, &mut buffers, grid, threads)
+            }
+            Recorded::Ng { kernel, .. } => {
+                let OutputData::F32(output) = output else {
+                    panic!("output has wrong type");
+                };
+                let mut buffers: Vec<Vec<f32>> = (inputs.iter())
+                    .map(|input| match input {
+                        InputData::F32(data) => data.to_vec(),
+                        InputData::I32(_) => panic!("input has wrong type"),
+                    })
+                    .chain([output.to_vec()])
+                    .collect();
+                NgGrid::new(kernel, grid, min_subgroup_size)
+                    .and_then(|grid| kernel.run(grid.as_grid(), &to_integers(params), &mut buffers))
+                    .map(|_| output.copy_from_slice(buffers.last().unwrap()))
+            }
+        };
+        result.map_err(|err| self.launch_error(err))
     }
 
     fn write_error(&self, details: String) -> GpuError {
@@ -189,30 +380,113 @@ impl CachedKernel {
     }
 }
 
-fn launch_grid(grid: Grid) -> LaunchGrid {
-    match grid {
-        Grid::Elements(size) => LaunchGrid::Elements(size),
-        Grid::Rows { count, .. } => LaunchGrid::Rows(count),
-        Grid::Tiles(count) => LaunchGrid::Tiles(count),
+/// The grid for a kernel that is written using [`rten_gpu_kernel_ng`].
+struct NgGrid {
+    /// Number of threads or groups in each of the kernel's dimensions.
+    count: SmallVec<u32, 3>,
+
+    /// Number of threads in each dimension of a group, if there are groups.
+    group_size: Option<SmallVec<u32, 3>>,
+    min_subgroup_size: u32,
+}
+
+impl NgGrid {
+    /// Fails if a size is too large, or is not one in a dimension that the kernel doesn't have.
+    fn new(
+        kernel: &ng::Kernel,
+        grid: ThreadGrid,
+        min_subgroup_size: usize,
+    ) -> Result<NgGrid, String> {
+        let convert = |sizes: [usize; 3], n_dims: usize| {
+            if sizes[n_dims..].iter().any(|size| *size != 1) {
+                return Err(format!("{sizes:?} has more than {n_dims} dimensions"));
+            }
+            (sizes[..n_dims].iter())
+                .map(|size| u32::try_from(*size).map_err(|_| "grid is too large".to_string()))
+                .collect::<Result<_, _>>()
+        };
+        let (count, group_size) = match grid {
+            ThreadGrid::Threads(count) => (count, None),
+            ThreadGrid::Groups { count, size } => {
+                (count, Some(convert(size, kernel.group_dims())?))
+            }
+        };
+        Ok(NgGrid {
+            count: convert(count, kernel.grid_dims())?,
+            group_size,
+            min_subgroup_size: min_subgroup_size as u32,
+        })
+    }
+
+    fn as_grid(&self) -> ng::Grid<'_> {
+        match &self.group_size {
+            Some(size) => ng::Grid::Groups {
+                count: &self.count,
+                size,
+                min_subgroup_size: self.min_subgroup_size,
+            },
+            None => ng::Grid::Threads(&self.count),
+        }
     }
 }
 
-/// The parts of [`KernelTemplate`] which are needed to look up kernels, without the
-/// template's type.
+/// Return the integers that the parameters of a kernel contain.
+fn to_integers(params: &[u8]) -> SmallVec<u32, 16> {
+    let (params, rest) = params.as_chunks::<4>();
+    assert!(rest.is_empty());
+    params.iter().map(|x| u32::from_ne_bytes(*x)).collect()
+}
+
+/// The name and tensor for each input of a kernel. The tensor is `None` for optional inputs which
+/// are missing.
+///
+/// Names are empty for kernels that are written using [`rten_gpu_kernel`], where inputs are
+/// identified by their position.
+pub(crate) type NamedInputs<'t> = SmallVec<(&'static str, Option<&'t Tensor>), 5>;
+
+/// A kernel's template, without its type.
 ///
 /// This allows [`cached_kernel`] to be compiled once, instead of for every template.
-pub(crate) trait DynKernelTemplate: Any {
+pub(crate) struct TemplateRef<'a> {
+    key: &'a dyn TemplateKey,
+
+    /// Record the kernel for `key`.
+    record: fn(&dyn Any) -> Recorded,
+}
+
+impl<'a> TemplateRef<'a> {
+    pub(crate) fn new<K: KernelTemplate>(template: &'a K) -> TemplateRef<'a> {
+        TemplateRef {
+            key: template,
+            record: |key| Recorded::Old(Kernel::from_template(key.downcast_ref::<K>().unwrap())),
+        }
+    }
+
+    fn from_ng<K: ng::KernelTemplate>(template: &'a K) -> TemplateRef<'a> {
+        TemplateRef {
+            key: template,
+            record: |key| {
+                let template = key.downcast_ref::<K>().unwrap();
+                Recorded::Ng {
+                    kernel: ng::Kernel::from_template(template),
+                    description: format!("{template:?}"),
+                }
+            },
+        }
+    }
+}
+
+/// The parts of a template which are needed to look up its kernel.
+trait TemplateKey: Any {
     fn hash_value(&self) -> u64;
 
     /// Return true if `other` has the same type and value.
     fn is_equal(&self, other: &dyn Any) -> bool;
 
     fn to_key(&self) -> Box<dyn Any + Send>;
-
-    fn to_kernel(&self) -> Kernel;
 }
 
-impl<K: KernelTemplate> DynKernelTemplate for K {
+impl<K: Clone + Eq + Hash + Send + 'static> TemplateKey for K {
     fn hash_value(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.hash(&mut hasher);
@@ -226,27 +500,22 @@ impl<K: KernelTemplate> DynKernelTemplate for K {
     fn to_key(&self) -> Box<dyn Any + Send> {
         Box::new(self.clone())
     }
-
-    fn to_kernel(&self) -> Kernel {
-        Kernel::from_template(self)
-    }
 }
 
 /// Return the recorded kernel for a template, after recording it if this is the first use.
-pub(crate) fn cached_kernel(template: &dyn DynKernelTemplate) -> Arc<CachedKernel> {
+pub(crate) fn cached_kernel(template: &TemplateRef) -> Arc<CachedKernel> {
     /// Kernels for each type of template and hash of its value.
     type Cache = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<CachedKernel>)>>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
+    let key = template.key;
     let mut cache = CACHE.lock().unwrap();
-    let variants = cache
-        .entry((template.type_id(), template.hash_value()))
-        .or_default();
-    if let Some((_, kernel)) = variants.iter().find(|(key, _)| template.is_equal(&**key)) {
+    let variants = cache.entry((key.type_id(), key.hash_value())).or_default();
+    if let Some((_, kernel)) = (variants.iter()).find(|(existing, _)| key.is_equal(&**existing)) {
         return kernel.clone();
     }
-    let kernel = Arc::new(CachedKernel::new(template.to_kernel()));
-    variants.push((template.to_key(), kernel.clone()));
+    let kernel = Arc::new(CachedKernel::new((template.record)(key)));
+    variants.push((key.to_key(), kernel.clone()));
     kernel
 }
 
@@ -257,8 +526,9 @@ mod tests {
         Fields, Kernel, KernelBuilder, KernelTemplate, Slots, Stored, inputs, params,
     };
 
-    use super::{CachedKernel, Grid, cached_kernel};
+    use super::{CachedKernel, Grid, Recorded, TemplateRef, cached_kernel};
     use crate::backend::{Buffer, BufferSlice};
+    use crate::testing::CpuDevice;
 
     inputs! {
         struct SumInputs<T> {
@@ -344,7 +614,7 @@ mod tests {
             is_valid,
         } in cases
         {
-            let kernel = CachedKernel::new(Kernel::from_template(&Sum { scale: 1 }));
+            let kernel = CachedKernel::new(Recorded::Old(Kernel::from_template(&Sum { scale: 1 })));
             let grid = Grid::Rows {
                 count: 2,
                 row_len: row_len as usize,
@@ -353,7 +623,12 @@ mod tests {
                 rows: 2,
                 cols: row_len,
             };
-            let result = kernel.check_launch(&[slice(byte_len), slice(8)], params.as_bytes(), grid);
+            let result = kernel.check_launch(
+                &CpuDevice,
+                &[slice(byte_len), slice(8)],
+                params.as_bytes(),
+                grid,
+            );
             assert_eq!(result.is_ok(), is_valid, "{result:?}");
         }
     }
@@ -380,11 +655,14 @@ mod tests {
             }
         }
 
-        let sum = |scale| cached_kernel(&Sum { scale }).id();
+        let sum = |scale| cached_kernel(&TemplateRef::new(&Sum { scale })).id();
         assert_eq!(sum(1), sum(1));
         assert_ne!(sum(1), sum(2));
 
         // Types of kernel with equal fields are different.
-        assert_ne!(cached_kernel(&OtherSum { scale: 1 }).id(), sum(1));
+        assert_ne!(
+            cached_kernel(&TemplateRef::new(&OtherSum { scale: 1 })).id(),
+            sum(1)
+        );
     }
 }

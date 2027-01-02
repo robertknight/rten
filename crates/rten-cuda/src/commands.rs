@@ -5,21 +5,17 @@ use std::sync::Arc;
 
 use cudarc::cublas::sys as blas;
 use cudarc::driver::sys as cuda;
-use rten_gpu::backend::{Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, Timer};
+use rten_gpu::backend::{
+    Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, ThreadGrid, Timer,
+};
 use rten_gpu::blas::{BlasMatMul, BlasMatrix};
-use rten_gpu::{BufferPool, GpuError, Grid, checked_len};
+use rten_gpu::{BufferPool, GpuError, checked_len};
 
 use crate::device::{CudaBuffer, CudaDevice, check, check_blas};
-
-/// Number of threads in a warp.
-const WARP_SIZE: usize = 32;
 
 /// Number of threads in each block for kernels where each thread computes one
 /// element.
 const BLOCK_SIZE: usize = 256;
-
-/// Maximum number of threads in each block for kernels which process rows.
-const MAX_ROW_BLOCK_SIZE: usize = 256;
 
 /// Memory on the CPU which the GPU can copy from asynchronously.
 ///
@@ -172,7 +168,7 @@ impl<'a> CudaCommands<'a> {
         params: &[u8],
         grid: [u32; 3],
         blocks: u32,
-        block_size: usize,
+        block_size: [usize; 3],
     ) -> Result<(), GpuError> {
         if blocks == 0 {
             return Ok(());
@@ -188,9 +184,12 @@ impl<'a> CudaCommands<'a> {
             .iter()
             .map(|address| (&raw const *address).cast_mut().cast())
             .collect();
-        args.push(params.as_ptr().cast_mut().cast());
+        if kernel.has_params() {
+            args.push(params.as_ptr().cast_mut().cast());
+        }
         args.push(grid.as_ptr().cast_mut().cast());
 
+        let [block_width, block_height, block_depth] = block_size.map(|size| size as u32);
         // Safety: The arguments match the kernel's parameters. They are copied by
         // the call. The caller keeps the buffers alive until the kernel has
         // completed.
@@ -200,9 +199,9 @@ impl<'a> CudaCommands<'a> {
                 blocks,
                 1,
                 1,
-                block_size as u32,
-                1,
-                1,
+                block_width,
+                block_height,
+                block_depth,
                 0,
                 self.queue().stream,
                 args.as_mut_ptr(),
@@ -257,34 +256,22 @@ unsafe impl Commands for CudaCommands<'_> {
         kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError> {
         match grid {
-            Grid::Elements(size) => {
+            ThreadGrid::Threads(size) => {
                 // Kernels use 32-bit thread indices.
                 let n_threads = checked_len(&size)
                     .filter(|len| *len <= u32::MAX as usize - BLOCK_SIZE)
                     .ok_or(TOO_LARGE)?;
                 let blocks = n_threads.div_ceil(BLOCK_SIZE) as u32;
                 let size = size.map(|size| size as u32);
-                self.launch(kernel, buffers, params, size, blocks, BLOCK_SIZE)
+                self.launch(kernel, buffers, params, size, blocks, [BLOCK_SIZE, 1, 1])
             }
-            Grid::Rows { count, row_len } => {
-                let blocks = to_int(count)? as u32;
-                let block_size = (row_len / 4)
-                    .next_multiple_of(WARP_SIZE)
-                    .clamp(WARP_SIZE, MAX_ROW_BLOCK_SIZE);
-                let grid = [blocks, 1, 1];
-                self.launch(kernel, buffers, params, grid, blocks, block_size)
-            }
-            Grid::Tiles(count) => {
+            ThreadGrid::Groups { count, size } => {
                 let blocks = to_int(checked_len(&count).ok_or(TOO_LARGE)?)? as u32;
                 let grid = count.map(|size| size as u32);
-                let block_size = kernel
-                    .kernel()
-                    .tile_threads()
-                    .expect("kernel should compute tiles");
-                self.launch(kernel, buffers, params, grid, blocks, block_size)
+                self.launch(kernel, buffers, params, grid, blocks, size)
             }
         }
     }

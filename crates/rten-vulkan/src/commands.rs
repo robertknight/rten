@@ -2,8 +2,10 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use ash::vk;
-use rten_gpu::backend::{Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, Timer};
-use rten_gpu::{BufferPool, GpuError, Grid, checked_len};
+use rten_gpu::backend::{
+    Buffer, BufferSlice, CachedKernel, Commands, HostMemory, Staging, ThreadGrid, Timer,
+};
+use rten_gpu::{BufferPool, GpuError, checked_len};
 
 use crate::context::{
     Context, HostBuffer, MAX_BUFFERS, MAX_PUSH_CONSTANTS, VulkanBuffer, vk_error,
@@ -18,10 +20,6 @@ const COMMANDS_PER_BUFFER: usize = 64;
 /// Number of invocations in each workgroup for kernels where each invocation
 /// computes one element.
 pub(crate) const ELEMENTS_WORKGROUP_SIZE: usize = 256;
-
-/// Range of sizes for workgroups in kernels which process rows.
-const MIN_ROW_WORKGROUP_SIZE: usize = 32;
-const MAX_ROW_WORKGROUP_SIZE: usize = 256;
 
 /// Size of the elements in all buffers used by kernels.
 const ELEMENT_SIZE: usize = 4;
@@ -522,10 +520,10 @@ unsafe impl Commands for VulkanCommands<'_> {
         kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError> {
         match grid {
-            Grid::Elements(size) => {
+            ThreadGrid::Threads(size) => {
                 let n_elements = checked_len(&size)
                     .filter(|len| *len <= u32::MAX as usize)
                     .ok_or(TOO_LARGE)?;
@@ -539,23 +537,26 @@ unsafe impl Commands for VulkanCommands<'_> {
                     ELEMENTS_WORKGROUP_SIZE,
                 )
             }
-            Grid::Rows { count, row_len } => {
-                let n_rows = u32::try_from(count).map_err(|_| TOO_LARGE)?;
-                let workgroup_size = (row_len / 4)
-                    .clamp(MIN_ROW_WORKGROUP_SIZE, MAX_ROW_WORKGROUP_SIZE)
-                    .next_power_of_two();
-                let grid = [n_rows, 1, 1];
-                self.launch_linear(kernel, buffers, params, grid, count, workgroup_size)
-            }
-            Grid::Tiles(count) => {
+            ThreadGrid::Groups { count, size } => {
+                let grid = count.map(|size| size as u32);
+                let workgroup_size = size.iter().product();
+                if kernel.required_group_size().is_none() {
+                    // Kernels which process rows only use one dimension of the grid.
+                    if count[0] > u32::MAX as usize {
+                        return Err(TOO_LARGE);
+                    }
+                    return self.launch_linear(
+                        kernel,
+                        buffers,
+                        params,
+                        grid,
+                        count[0],
+                        workgroup_size,
+                    );
+                }
                 if count.contains(&0) {
                     return Ok(());
                 }
-                let workgroup_size = kernel
-                    .kernel()
-                    .tile_threads()
-                    .expect("kernel should compute tiles");
-                let grid = count.map(|size| size as u32);
                 self.launch(kernel, buffers, params, grid, count, workgroup_size)
             }
         }

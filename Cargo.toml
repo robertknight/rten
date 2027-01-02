@@ -61,3 +61,5 @@ typeid = "1.0.3"
 # optimizations.
 [profile.dev.package.rten-gpu-kernel]
 opt-level = 2
+[profile.dev.package.rten-gpu-kernel-ng]
+opt-level = 2

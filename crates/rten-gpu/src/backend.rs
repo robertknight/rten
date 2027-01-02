@@ -22,13 +22,13 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use crate::blas::BlasMatMul;
-use crate::{BufferPool, GpuError, Grid};
+use crate::{BufferPool, GpuError};
 
 mod dump;
 mod staging;
 mod timer;
 
-pub use crate::kernel::{CachedKernel, KernelId};
+pub use crate::kernel::{CachedKernel, KernelId, ThreadGrid};
 pub use dump::{ShaderCode, dump_shader};
 pub use rten_gpu_kernel::backend::Language;
 pub use staging::{HostMemory, Staging};
@@ -124,7 +124,8 @@ pub unsafe trait Commands {
     /// Run a kernel. This does nothing if the grid is empty.
     ///
     /// The buffers are the kernel's first arguments, followed by `params`, which
-    /// contains the kernel's parameter struct. The kernel only writes to the last buffer.
+    /// contains the kernel's parameter struct. This is not an argument if
+    /// [`CachedKernel::has_params`] returns false. The kernel only writes to the last buffer.
     ///
     /// # Safety
     ///
@@ -141,7 +142,7 @@ pub unsafe trait Commands {
         kernel: &CachedKernel,
         buffers: &[BufferSlice],
         params: &[u8],
-        grid: Grid,
+        grid: ThreadGrid,
     ) -> Result<(), GpuError>;
 
     /// Multiply matrices using a BLAS library. Fails if there isn't one.

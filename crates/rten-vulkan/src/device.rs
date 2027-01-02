@@ -12,6 +12,10 @@ use rten_gpu::{Device, GpuError};
 use crate::commands::{ELEMENTS_WORKGROUP_SIZE, Queue, VulkanCommands};
 use crate::context::{Context, MAX_BUFFERS, MAX_PUSH_CONSTANTS, vk_error};
 
+/// Range of sizes for workgroups in kernels which process rows.
+const MIN_ROW_WORKGROUP_SIZE: usize = 32;
+const MAX_ROW_WORKGROUP_SIZE: usize = 256;
+
 /// A kernel and the number of invocations in each workgroup.
 type PipelineKey = (KernelId, u32);
 
@@ -190,12 +194,22 @@ unsafe impl Device for VulkanDevice {
         KernelFormat::SpirV
     }
 
+    fn row_group_size(&self, row_len: usize) -> usize {
+        (row_len / 4)
+            .clamp(MIN_ROW_WORKGROUP_SIZE, MAX_ROW_WORKGROUP_SIZE)
+            .next_power_of_two()
+    }
+
+    fn min_subgroup_size(&self) -> usize {
+        // Kernels that are supported by this crate don't depend on the size.
+        1
+    }
+
     fn compile(&self, kernel: &CachedKernel) -> Result<(), GpuError> {
         // The size used for a launch can be different, but this checks that the kernel is valid.
         let workgroup_size = kernel
-            .kernel()
-            .tile_threads()
-            .unwrap_or(ELEMENTS_WORKGROUP_SIZE);
+            .required_group_size()
+            .map_or(ELEMENTS_WORKGROUP_SIZE, |size| size.iter().product());
         self.pipeline(kernel, workgroup_size as u32)?;
         Ok(())
     }
