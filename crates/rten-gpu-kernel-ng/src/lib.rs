@@ -154,6 +154,13 @@
 //! operator in an expression is a separate instruction. The instructions have the same order as the
 //! statements, and their results have the names of variables.
 //!
+//! # Types
+//!
+//! Positions, loop variables and sizes are `u32`. Values that are stored in variables and buffers are
+//! `f32` or `i32`, see [`Element`]. A `u32` can be converted to these types, but not the other way
+//! around. This means that indices never depend on values in memory, so they can be checked before a
+//! launch.
+//!
 //! # Testing
 //!
 //! With the `interpreter` feature, `Kernel::run` runs a kernel on the CPU. This uses the SPIR-V code, and
@@ -183,8 +190,9 @@ mod property_tests;
 pub use algorithms::{group_max, group_min, group_product, group_sum};
 pub use args::{Fields, Slots};
 pub use builder::{
-    ArrayRef, Builder, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef, Subgroup,
-    SubgroupNames, Value, Var,
+    ArrayRef, Builder, Element, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef,
+    Subgroup, SubgroupNames, Value, Var,
 };
+pub use ir::ElementType;
 pub use kernel::{Grid, Kernel};
 pub use template::KernelTemplate;

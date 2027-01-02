@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use crate::codegen::spirv::module::{BuiltIn, HEADER_LEN, Id, StorageClass, decoration, glsl, op};
 use crate::ir::GridKind;
-use crate::{Grid, Kernel};
+use crate::{ElementType, Grid, Kernel};
 
 impl Kernel {
     /// Run the kernel on the CPU, after checking the launch with
@@ -25,10 +25,26 @@ impl Kernel {
     ///
     /// `buffers` contains the elements of each buffer, in the order that the kernel declares them.
     /// Subgroups have the smallest size that the grid allows.
+    ///
+    /// Panics if the kernel has a buffer which doesn't contain floats. Use
+    /// [`run_with_bits`](Self::run_with_bits) for these.
     pub fn run(&self, grid: Grid, params: &[u32], buffers: &mut [Vec<f32>]) -> Result<(), String> {
         let buffer_lens: Vec<usize> = buffers.iter().map(|buffer| buffer.len()).collect();
         self.check_launch(grid, params, &buffer_lens)?;
         self.run_unchecked(grid, params, buffers)
+    }
+
+    /// Run the kernel in the same way as [`run`](Self::run), using buffers which contain the bits of
+    /// each element.
+    pub fn run_with_bits(
+        &self,
+        grid: Grid,
+        params: &[u32],
+        buffers: &mut [Vec<u32>],
+    ) -> Result<(), String> {
+        let buffer_lens: Vec<usize> = buffers.iter().map(|buffer| buffer.len()).collect();
+        self.check_launch(grid, params, &buffer_lens)?;
+        self.run_bits_unchecked(grid, params, buffers)
     }
 
     /// Implements [`run`](Self::run). This returns an error for invalid launches, unless they have a
@@ -38,6 +54,27 @@ impl Kernel {
         grid: Grid,
         params: &[u32],
         buffers: &mut [Vec<f32>],
+    ) -> Result<(), String> {
+        assert!(
+            self.buffer_types().all(|ty| ty == ElementType::F32),
+            "a buffer doesn't contain floats"
+        );
+        let mut bits: Vec<Vec<u32>> = (buffers.iter())
+            .map(|buffer| buffer.iter().map(|x| x.to_bits()).collect())
+            .collect();
+        let result = self.run_bits_unchecked(grid, params, &mut bits);
+        for (buffer, bits) in buffers.iter_mut().zip(bits) {
+            *buffer = bits.into_iter().map(f32::from_bits).collect();
+        }
+        result
+    }
+
+    /// Implements [`run_with_bits`](Self::run_with_bits), without checking the launch.
+    fn run_bits_unchecked(
+        &self,
+        grid: Grid,
+        params: &[u32],
+        buffers: &mut [Vec<u32>],
     ) -> Result<(), String> {
         /// Number of threads in each group if the grid contains threads.
         const THREADS: u32 = 32;
@@ -124,6 +161,12 @@ impl Value {
 impl From<f32> for Value {
     fn from(value: f32) -> Value {
         Value::Scalar(value.to_bits())
+    }
+}
+
+impl From<i32> for Value {
+    fn from(value: i32) -> Value {
+        Value::Scalar(value.cast_unsigned())
     }
 }
 
@@ -312,7 +355,8 @@ struct Element {
 /// State which is used by several threads.
 struct Memory<'a> {
     dispatch: &'a Dispatch<'a>,
-    buffers: &'a mut [Vec<f32>],
+    /// The bits of each element.
+    buffers: &'a mut [Vec<u32>],
     buffer_accesses: Vec<Vec<Accesses>>,
 
     /// Arrays which are shared by the current group.
@@ -333,7 +377,7 @@ enum Wait {
 }
 
 /// Run all groups in a dispatch.
-fn run_shader(code: &[u32], dispatch: &Dispatch, buffers: &mut [Vec<f32>]) -> Result<(), String> {
+fn run_shader(code: &[u32], dispatch: &Dispatch, buffers: &mut [Vec<u32>]) -> Result<(), String> {
     let shader = Shader::new(code, dispatch.group_size);
     assert_eq!(shader.buffers.len(), buffers.len());
     let mut memory = Memory {
@@ -390,16 +434,20 @@ fn run_group(shader: &Shader, memory: &mut Memory, group: [u32; 3]) -> Result<()
             }
             Some(Wait::Reduce { op, value, result }) => {
                 for subgroup in threads.chunks_mut(memory.dispatch.subgroup_size as usize) {
-                    let values = (subgroup.iter()).map(|thread| thread.value(value).float());
+                    let bits = subgroup.iter().map(|thread| thread.value(value).scalar());
+                    let values = bits.clone().map(f32::from_bits);
+                    let integers = bits.map(u32::cast_signed);
                     let reduced = match op {
-                        op::GROUP_NON_UNIFORM_F_ADD => values.reduce(|x, y| x + y),
-                        op::GROUP_NON_UNIFORM_F_MUL => values.reduce(|x, y| x * y),
-                        op::GROUP_NON_UNIFORM_F_MIN => values.reduce(f32::min),
-                        op::GROUP_NON_UNIFORM_F_MAX => values.reduce(f32::max),
+                        op::GROUP_NON_UNIFORM_S_MIN => integers.min().map(Value::from),
+                        op::GROUP_NON_UNIFORM_S_MAX => integers.max().map(Value::from),
+                        op::GROUP_NON_UNIFORM_F_ADD => values.reduce(|x, y| x + y).map(Value::from),
+                        op::GROUP_NON_UNIFORM_F_MUL => values.reduce(|x, y| x * y).map(Value::from),
+                        op::GROUP_NON_UNIFORM_F_MIN => values.reduce(f32::min).map(Value::from),
+                        op::GROUP_NON_UNIFORM_F_MAX => values.reduce(f32::max).map(Value::from),
                         _ => panic!("unsupported reduction {op}"),
                     };
                     for thread in subgroup {
-                        thread.values[result as usize] = reduced.unwrap().into();
+                        thread.values[result as usize] = reduced.unwrap();
                     }
                 }
             }
@@ -462,6 +510,8 @@ impl Thread<'_> {
                     op::GROUP_NON_UNIFORM_F_ADD
                     | op::GROUP_NON_UNIFORM_F_MUL
                     | op::GROUP_NON_UNIFORM_F_MIN
+                    | op::GROUP_NON_UNIFORM_S_MIN
+                    | op::GROUP_NON_UNIFORM_S_MAX
                     | op::GROUP_NON_UNIFORM_F_MAX,
                     [_, result, _, _, value],
                 ) => {
@@ -501,16 +551,19 @@ impl Thread<'_> {
                 }
                 (op::EXT_INST, [_, result, _, function, args @ ..]) => {
                     let arg = |index: usize| self.value(args[index]).float();
-                    let value = match *function {
-                        glsl::F_ABS => arg(0).abs(),
-                        glsl::EXP => arg(0).exp(),
-                        glsl::LOG => arg(0).ln(),
-                        glsl::SQRT => arg(0).sqrt(),
-                        glsl::F_MIN => arg(0).min(arg(1)),
-                        glsl::F_MAX => arg(0).max(arg(1)),
+                    let integer = |index: usize| self.value(args[index]).scalar().cast_signed();
+                    let value: Value = match *function {
+                        glsl::S_MIN => integer(0).min(integer(1)).into(),
+                        glsl::S_MAX => integer(0).max(integer(1)).into(),
+                        glsl::F_ABS => arg(0).abs().into(),
+                        glsl::EXP => arg(0).exp().into(),
+                        glsl::LOG => arg(0).ln().into(),
+                        glsl::SQRT => arg(0).sqrt().into(),
+                        glsl::F_MIN => arg(0).min(arg(1)).into(),
+                        glsl::F_MAX => arg(0).max(arg(1)).into(),
                         function => panic!("unsupported function {function}"),
                     };
-                    (*result, value.into())
+                    (*result, value)
                 }
                 // Values don't have types, so there is nothing to do for `BITCAST`.
                 (op::COPY_OBJECT | op::BITCAST, [_, result, value]) => {
@@ -549,10 +602,10 @@ impl Thread<'_> {
             Variable::PushConstants => memory.dispatch.push_constants[element],
             Variable::Buffer(buffer) => {
                 let element = buffer_element(buffer).ok_or(OUT_OF_BOUNDS)?;
-                let value = memory.buffers[buffer].get(element).ok_or(OUT_OF_BOUNDS)?;
+                let value = *memory.buffers[buffer].get(element).ok_or(OUT_OF_BOUNDS)?;
                 let thread = self.global_index(memory.dispatch);
                 memory.buffer_accesses[buffer][element].add(thread, false)?;
-                value.to_bits()
+                value
             }
             Variable::Shared(array) => {
                 let element = memory.shared[array].get_mut(element).ok_or(OUT_OF_BOUNDS)?;
@@ -595,7 +648,7 @@ impl Thread<'_> {
                 let offset = memory.dispatch.buffer_offsets[buffer] as usize;
                 let element = element.checked_sub(offset).ok_or(OUT_OF_BOUNDS)?;
                 let dest = memory.buffers[buffer].get_mut(element);
-                *dest.ok_or(OUT_OF_BOUNDS)? = f32::from_bits(value);
+                *dest.ok_or(OUT_OF_BOUNDS)? = value;
                 let thread = self.global_index(memory.dispatch);
                 memory.buffer_accesses[buffer][element].add(thread, true)?;
             }
@@ -711,7 +764,7 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
 mod tests {
     use super::Accesses;
     use crate::ir::{BufferId, ExprId, Stmt};
-    use crate::{Builder, Grid, Kernel, SubgroupNames};
+    use crate::{Builder, ElementType, Grid, Kernel, SubgroupNames, group_max, group_min};
 
     /// Two groups with two subgroups of two threads.
     const GROUPS: Grid = Grid::Groups {
@@ -791,7 +844,7 @@ mod tests {
                 record: |k| {
                     let [local] = k.local_position(["local"]);
                     k.named_input("input");
-                    k.let_("x", k.shared_array("shared", 4).load(local));
+                    k.let_("x", k.shared_array::<f32>("shared", 4).load(local));
                 },
                 expected: "load before storing to element 0 of \"shared\" in thread 0 of group [0, 0, 0]",
             },
@@ -901,6 +954,43 @@ mod tests {
             3. - y * 0.5 + (y + x) * (2. * x)
         });
         assert_eq!(buffers[1], expected);
+    }
+
+    /// Test variables, shared arrays, reductions and outputs which contain integers.
+    #[test]
+    fn test_integers() {
+        fn record(k: Builder, is_max: bool) {
+            let output = k.output();
+            let [group] = k.group_position(["group"]);
+            let [local] = k.local_position(["local"]);
+            let subgroup = k.subgroup(SubgroupNames {
+                index: "subgroup",
+                lane: "lane",
+                count: "n_subgroups",
+            });
+            // Values are -5 to -2 in the first group and -1 to 2 in the second.
+            let position = group * 4 + local + (u32::MAX - 4);
+            let value = k.let_("value", position.to_i32());
+            let result = if is_max {
+                let highest = k.var("highest", i32::MIN);
+                highest.max_assign(value);
+                group_max(k, "result", highest, subgroup)
+            } else {
+                let lowest = k.var("lowest", i32::MAX);
+                lowest.min_assign(value);
+                group_min(k, "result", lowest, subgroup)
+            };
+            k.if_(local.equals(0), || output.store(group, result));
+        }
+
+        for (is_max, expected) in [(false, [-5, -1]), (true, [-2, 2])] {
+            let kernel = Kernel::record("integers", |k| record(k, is_max));
+            assert!(kernel.buffer_types().eq([ElementType::I32]));
+            let mut buffers = [vec![0; 2]];
+            kernel.run_with_bits(GROUPS, &[], &mut buffers).unwrap();
+            let result: Vec<i32> = buffers[0].iter().map(|x| x.cast_signed()).collect();
+            assert_eq!(result, expected);
+        }
     }
 
     /// Test errors for statements which [`Builder`] doesn't allow.

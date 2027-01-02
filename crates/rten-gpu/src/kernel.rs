@@ -287,9 +287,12 @@ impl CachedKernel {
                     ElementType::I32 => DataType::Int32,
                 })
                 .collect(),
-            Recorded::Ng { kernel, .. } => {
-                std::iter::repeat_n(DataType::Float32, kernel.n_buffers()).collect()
-            }
+            Recorded::Ng { kernel, .. } => (kernel.buffer_types())
+                .map(|ty| match ty {
+                    ng::ElementType::F32 => DataType::Float32,
+                    ng::ElementType::I32 => DataType::Int32,
+                })
+                .collect(),
         }
     }
 
@@ -372,19 +375,32 @@ impl CachedKernel {
                 kernel.run(params, &mut buffers, grid, threads)
             }
             Recorded::Ng { kernel, .. } => {
-                let OutputData::F32(output) = output else {
-                    panic!("output has wrong type");
+                let to_bits = |data: InputData| -> Vec<u32> {
+                    match data {
+                        InputData::F32(data) => data.iter().map(|x| x.to_bits()).collect(),
+                        InputData::I32(data) => data.iter().map(|x| x.cast_unsigned()).collect(),
+                    }
                 };
-                let mut buffers: Vec<Vec<f32>> = (inputs.iter())
-                    .map(|input| match input {
-                        InputData::F32(data) => data.to_vec(),
-                        InputData::I32(_) => panic!("input has wrong type"),
-                    })
-                    .chain([output.to_vec()])
+                let output_bits = to_bits(match &output {
+                    OutputData::F32(data) => InputData::F32(data),
+                    OutputData::I32(data) => InputData::I32(data),
+                });
+                let mut buffers: Vec<Vec<u32>> = (inputs.into_iter().map(to_bits))
+                    .chain([output_bits])
                     .collect();
                 NgGrid::new(kernel, grid, min_subgroup_size)
-                    .and_then(|grid| kernel.run(grid.as_grid(), &to_integers(params), &mut buffers))
-                    .map(|_| output.copy_from_slice(buffers.last().unwrap()))
+                    .and_then(|grid| {
+                        kernel.run_with_bits(grid.as_grid(), &to_integers(params), &mut buffers)
+                    })
+                    .map(|_| {
+                        let bits = buffers.last().unwrap();
+                        match output {
+                            OutputData::F32(data) => (data.iter_mut().zip(bits))
+                                .for_each(|(x, bits)| *x = f32::from_bits(*bits)),
+                            OutputData::I32(data) => (data.iter_mut().zip(bits))
+                                .for_each(|(x, bits)| *x = bits.cast_signed()),
+                        }
+                    })
             }
         };
         result.map_err(|err| self.launch_error(err))

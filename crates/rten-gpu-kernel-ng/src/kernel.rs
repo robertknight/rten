@@ -6,8 +6,9 @@ use crate::args::{FieldBuilder, Inputs, Params};
 use crate::builder::Builder;
 use crate::codegen::{self, cuda, metal, spirv};
 use crate::ir::{
-    Array, Buffer, BufferId, CompareOp, ExprId, ExprKind, GridKind, ParamField, ParamType,
-    ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, Buffer, BufferId, CompareOp, ElementType, ExprId, ExprKind, GridKind, ParamField,
+    ParamType, ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars,
+    VarId,
 };
 use crate::template::KernelTemplate;
 
@@ -73,7 +74,7 @@ pub struct Kernel {
     pub(crate) uses_group_size: bool,
 
     /// The subgroup reductions that the kernel uses.
-    pub(crate) subgroup_ops: Vec<ReduceOp>,
+    pub(crate) subgroup_ops: Vec<(ReduceOp, ElementType)>,
 
     /// Variables which can be modified.
     pub(crate) mutable_vars: Vec<VarId>,
@@ -174,6 +175,11 @@ impl Kernel {
     /// Return the number of buffers. These are the inputs that the kernel declares and the output.
     pub fn n_buffers(&self) -> usize {
         self.buffers.len()
+    }
+
+    /// Return the type of the elements in each buffer.
+    pub fn buffer_types(&self) -> impl Iterator<Item = ElementType> {
+        self.buffers.iter().map(|buffer| buffer.ty)
     }
 
     /// Return true if the kernel has parameters. The generated function doesn't have an argument for
@@ -476,7 +482,7 @@ impl Kernel {
                     }
                 }
                 Stmt::LetInteger { .. }
-                | Stmt::LetFloat { .. }
+                | Stmt::LetElement { .. }
                 | Stmt::Let {
                     value: Source::Var(_) | Source::SubgroupReduce(..),
                     ..
@@ -623,12 +629,14 @@ impl Kernel {
             ExprKind::DivInteger(x, y) => operand(x)?.checked_div(operand(y)?),
             ExprKind::RemInteger(x, y) => operand(x)?.checked_rem(operand(y)?),
             ExprKind::Constant(_)
-            | ExprKind::Var(_)
+            | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
+            | ExprKind::SignedInteger(_)
+            | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => {
@@ -776,12 +784,14 @@ impl Kernel {
             }
             ExprKind::DivInteger(..) | ExprKind::RemInteger(..) => self.is_uniform(id),
             ExprKind::Constant(_)
-            | ExprKind::Var(_)
+            | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
+            | ExprKind::SignedInteger(_)
+            | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
@@ -795,12 +805,14 @@ impl Kernel {
             ExprKind::GroupSize | ExprKind::Param(_) | ExprKind::Integer(_) => true,
             ExprKind::Index(_)
             | ExprKind::Constant(_)
-            | ExprKind::Var(_)
+            | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
+            | ExprKind::SignedInteger(_)
+            | ExprKind::ToSigned(_)
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
@@ -832,12 +844,14 @@ impl Kernel {
             | ExprKind::Compare(_, x, y) => self.is_group_uniform(x) && self.is_group_uniform(y),
             // This isn't tracked for floats.
             ExprKind::Constant(_)
-            | ExprKind::Var(_)
+            | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
+            | ExprKind::SignedInteger(_)
+            | ExprKind::ToSigned(_)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => false,
         }
@@ -964,7 +978,7 @@ impl Kernel {
                 }
                 Stmt::Let { .. }
                 | Stmt::LetInteger { .. }
-                | Stmt::LetFloat { .. }
+                | Stmt::LetElement { .. }
                 | Stmt::Var { .. }
                 | Stmt::Assign { .. }
                 | Stmt::Update { .. }
@@ -1051,14 +1065,15 @@ impl Kernel {
     /// Panic if an expression uses a variable that was declared in a block which has ended.
     pub(crate) fn check_expr_scope(&self, id: ExprId) {
         match self.exprs[id.0] {
-            ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var) => {
+            ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var, _) => {
                 self.check_var_scope(var)
             }
             ExprKind::GroupSize
             | ExprKind::Param(_)
             | ExprKind::FloatParam(_)
             | ExprKind::Constant(_)
-            | ExprKind::Integer(_) => {}
+            | ExprKind::Integer(_)
+            | ExprKind::SignedInteger(_) => {}
             ExprKind::Add(x, y)
             | ExprKind::Sub(x, y)
             | ExprKind::Mul(x, y)
@@ -1070,7 +1085,9 @@ impl Kernel {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
             }
-            ExprKind::Function(_, x) | ExprKind::ToFloat(x) => self.check_expr_scope(x),
+            ExprKind::Function(_, x) | ExprKind::ToFloat(x) | ExprKind::ToSigned(x) => {
+                self.check_expr_scope(x)
+            }
             ExprKind::Select {
                 condition,
                 if_true,
@@ -1783,7 +1800,7 @@ mod tests {
         fn load_subgroups(k: Builder) {
             k.group_position(["group"]);
             let subgroup = k.subgroup(SUBGROUP);
-            let array = k.shared_array("array", 4);
+            let array = k.shared_array::<f32>("array", 4);
             k.for_("i", subgroup.count, |i| {
                 k.let_("x", array.load(i));
             });
@@ -2294,7 +2311,7 @@ mod tests {
     fn test_store_without_barrier() {
         Kernel::record("store_without_barrier", |k| {
             let [local] = k.local_position(["local"]);
-            let array = k.shared_array("array", 32);
+            let array = k.shared_array::<f32>("array", 32);
             let x = k.let_("x", array.load(local));
             array.store(local, x);
         });

@@ -6,8 +6,9 @@ use std::ops::{Add, Div, Mul, Range, Rem, Sub};
 
 use crate::args::InputSlot;
 use crate::ir::{
-    Array, ArrayId, Buffer, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ParamType,
-    ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars, VarId,
+    Array, ArrayId, Buffer, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function, GridKind,
+    ParamType, ReduceOp, SharedArray, SharedId, SharedUsage, Source, Steps, Stmt, SubgroupVars,
+    VarId,
 };
 use crate::kernel::Kernel;
 
@@ -47,7 +48,7 @@ impl<'k> Builder<'k> {
 
     fn add_input(self, name: &str) -> Input<'k> {
         Input {
-            id: self.add_buffer(name, false),
+            id: self.add_buffer(name, ElementType::F32, false),
             brand: PhantomData,
         }
     }
@@ -55,20 +56,21 @@ impl<'k> Builder<'k> {
     /// Declare the buffer that the kernel writes, which is named `output`.
     ///
     /// Panics if this was already called, or if the name is used for something else.
-    pub fn output(self) -> Output<'k> {
+    pub fn output<T: Element>(self) -> Output<'k, T> {
         self.add_output("output")
     }
 
     /// Declare a buffer that the kernel writes, for tests which have several.
     #[cfg(test)]
-    pub(crate) fn named_output(self, name: &str) -> Output<'k> {
+    pub(crate) fn named_output<T: Element>(self, name: &str) -> Output<'k, T> {
         self.add_output(name)
     }
 
-    fn add_output(self, name: &str) -> Output<'k> {
+    fn add_output<T: Element>(self, name: &str) -> Output<'k, T> {
         Output {
-            id: self.add_buffer(name, true),
+            id: self.add_buffer(name, T::TYPE, true),
             builder: self,
+            ty: PhantomData,
         }
     }
 
@@ -202,19 +204,24 @@ impl<'k> Builder<'k> {
     /// Panics if this is used inside a loop or condition, if the kernel uses
     /// [`thread_position`](Self::thread_position), or if `name` is already used or is not an
     /// identifier.
-    pub fn shared_array(self, name: &str, len: u32) -> SharedArrayRef<'k> {
+    pub fn shared_array<T: Element>(self, name: &str, len: u32) -> SharedArrayRef<'k, T> {
         let mut kernel = self.kernel.borrow_mut();
         kernel.set_grid_kind(GridKind::Groups);
         kernel.check_not_nested("shared arrays");
         let name = kernel.declare(name);
         kernel.shared_arrays.push(SharedArray {
             name,
+            ty: T::TYPE,
             len,
             usage: SharedUsage::default(),
         });
         let id = SharedId(kernel.shared_arrays.len() - 1);
         kernel.body.push(Stmt::Shared(id));
-        SharedArrayRef { id, builder: self }
+        SharedArrayRef {
+            id,
+            builder: self,
+            ty: PhantomData,
+        }
     }
 
     /// Wait until all threads in the group reach this statement. Values that they stored in shared
@@ -251,7 +258,7 @@ impl<'k> Builder<'k> {
     /// requirements as [`subgroup_sum`](Self::subgroup_sum).
     ///
     /// The result is not specified if any of the values are NaN.
-    pub fn subgroup_min(self, value: impl Operand<'k, f32>) -> Load<'k> {
+    pub fn subgroup_min<T: Element>(self, value: impl Operand<'k, T>) -> Load<'k, T> {
         self.subgroup_reduce(ReduceOp::Min, value)
     }
 
@@ -259,16 +266,21 @@ impl<'k> Builder<'k> {
     /// requirements as [`subgroup_sum`](Self::subgroup_sum).
     ///
     /// The result is not specified if any of the values are NaN.
-    pub fn subgroup_max(self, value: impl Operand<'k, f32>) -> Load<'k> {
+    pub fn subgroup_max<T: Element>(self, value: impl Operand<'k, T>) -> Load<'k, T> {
         self.subgroup_reduce(ReduceOp::Max, value)
     }
 
-    pub(crate) fn subgroup_reduce(self, op: ReduceOp, value: impl Operand<'k, f32>) -> Load<'k> {
+    pub(crate) fn subgroup_reduce<T>(
+        self,
+        op: ReduceOp,
+        value: impl Operand<'k, T>,
+    ) -> Load<'k, T> {
         let value = value.into_expr(self, Private);
         self.kernel.borrow_mut().set_grid_kind(GridKind::Groups);
         Load {
             source: Source::SubgroupReduce(op, value.id),
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 
@@ -298,7 +310,7 @@ impl<'k> Builder<'k> {
     /// Declare a variable which can be modified.
     ///
     /// Panics if `name` is already used or is not an identifier.
-    pub fn var(self, name: &str, initial: impl Operand<'k, f32>) -> Var<'k> {
+    pub fn var<T: Element>(self, name: &str, initial: impl Operand<'k, T>) -> Var<'k, T> {
         let initial = initial.into_expr(self, Private);
         let mut kernel = self.kernel.borrow_mut();
         kernel.check_expr_scope(initial.id);
@@ -306,11 +318,13 @@ impl<'k> Builder<'k> {
         kernel.mutable_vars.push(var);
         kernel.body.push(Stmt::Var {
             var,
+            ty: T::TYPE,
             initial: initial.id,
         });
         Var {
             id: var,
             builder: self,
+            ty: PhantomData,
         }
     }
 
@@ -449,11 +463,12 @@ impl<'k> Builder<'k> {
         std::mem::replace(&mut kernel.body, outer_body)
     }
 
-    fn add_buffer(self, name: &str, is_output: bool) -> BufferId {
+    fn add_buffer(self, name: &str, ty: ElementType, is_output: bool) -> BufferId {
         let mut kernel = self.kernel.borrow_mut();
         let name = kernel.declare(name);
         kernel.buffers.push(Buffer {
             name,
+            ty,
             is_output,
             is_stored: false,
         });
@@ -476,6 +491,35 @@ use sealed::Private;
 mod sealed {
     /// Prevents methods of public traits from being called outside of this crate.
     pub struct Private;
+}
+
+/// Types of values which can be stored in variables, shared arrays and buffers. These are `f32` and
+/// `i32`.
+///
+/// Integers that are used as indices have the type `u32`. They can be converted to an `i32`, but not
+/// the other way around, so they never depend on values in memory. This is necessary to check them
+/// when a kernel is launched.
+pub trait Element: Copy + for<'k> Operand<'k, Self> {
+    #[doc(hidden)]
+    const TYPE: ElementType;
+
+    /// The lowest finite value.
+    const MIN: Self;
+
+    /// The highest finite value.
+    const MAX: Self;
+}
+
+impl Element for f32 {
+    const TYPE: ElementType = ElementType::F32;
+    const MIN: f32 = f32::MIN;
+    const MAX: f32 = f32::MAX;
+}
+
+impl Element for i32 {
+    const TYPE: ElementType = ElementType::I32;
+    const MIN: i32 = i32::MIN;
+    const MAX: i32 = i32::MAX;
 }
 
 /// A value of type `T` that a statement uses. This can be an expression, a constant or a [`Var`].
@@ -507,9 +551,15 @@ impl<'k> Operand<'k, u32> for u32 {
     }
 }
 
-impl<'k> Operand<'k, f32> for Var<'k> {
-    fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, f32> {
-        k.expr(ExprKind::Var(self.id))
+impl<'k> Operand<'k, i32> for i32 {
+    fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, i32> {
+        k.expr(ExprKind::SignedInteger(self))
+    }
+}
+
+impl<'k, T: Element> Operand<'k, T> for Var<'k, T> {
+    fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, T> {
+        k.expr(ExprKind::Var(self.id, T::TYPE))
     }
 }
 
@@ -531,10 +581,10 @@ pub trait LetValue<'k> {
     fn declare(self, k: Builder<'k>, name: &str, private: Private) -> Expr<'k, Self::Type>;
 }
 
-impl<'k> LetValue<'k> for Load<'k> {
-    type Type = f32;
+impl<'k, T: Element> LetValue<'k> for Load<'k, T> {
+    type Type = T;
 
-    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, f32> {
+    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, T> {
         let mut kernel = k.kernel.borrow_mut();
         match self.source {
             Source::Buffer { index, .. } => kernel.check_expr_scope(index),
@@ -550,6 +600,7 @@ impl<'k> LetValue<'k> for Load<'k> {
             Source::SubgroupReduce(op, value) => {
                 kernel.check_expr_scope(value);
                 kernel.check_reached_by_group("subgroup reductions");
+                let op = (op, T::TYPE);
                 if !kernel.subgroup_ops.contains(&op) {
                     kernel.subgroup_ops.push(op);
                     kernel.check_group_dims();
@@ -559,10 +610,11 @@ impl<'k> LetValue<'k> for Load<'k> {
         let var = kernel.declare_local(name);
         kernel.body.push(Stmt::Let {
             var,
+            ty: T::TYPE,
             value: self.source,
         });
         drop(kernel);
-        k.expr(ExprKind::Var(var))
+        k.expr(ExprKind::Var(var, T::TYPE))
     }
 }
 
@@ -582,19 +634,20 @@ impl<'k> LetValue<'k> for Expr<'k, u32> {
     }
 }
 
-impl<'k> LetValue<'k> for Expr<'k, f32> {
-    type Type = f32;
+impl<'k, T: Element> LetValue<'k> for Expr<'k, T> {
+    type Type = T;
 
-    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, f32> {
+    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, T> {
         let mut kernel = k.kernel.borrow_mut();
         kernel.check_expr_scope(self.id);
         let var = kernel.declare_local(name);
-        kernel.body.push(Stmt::LetFloat {
+        kernel.body.push(Stmt::LetElement {
             var,
+            ty: T::TYPE,
             value: self.id,
         });
         drop(kernel);
-        k.expr(ExprKind::Var(var))
+        k.expr(ExprKind::Var(var, T::TYPE))
     }
 }
 
@@ -675,6 +728,11 @@ impl<'k> Expr<'k, u32> {
     /// Convert to the nearest float.
     pub fn to_f32(self) -> Expr<'k, f32> {
         self.builder.expr(ExprKind::ToFloat(self.id))
+    }
+
+    /// Convert to an integer that can be stored. Values above [`i32::MAX`] become negative.
+    pub fn to_i32(self) -> Expr<'k, i32> {
+        self.builder.expr(ExprKind::ToSigned(self.id))
     }
 }
 
@@ -791,28 +849,30 @@ pub struct Subgroup<'k> {
 /// Between barriers, an array can either be loaded, or be stored by one statement. This includes
 /// uses in different iterations of a loop. Each thread must store to different elements, and the index has the same restrictions as for [`Output::store`].
 #[derive(Copy, Clone)]
-pub struct SharedArrayRef<'k> {
+pub struct SharedArrayRef<'k, T = f32> {
     id: SharedId,
     builder: Builder<'k>,
+    ty: PhantomData<T>,
 }
 
-impl<'k> SharedArrayRef<'k> {
+impl<'k, T: Element> SharedArrayRef<'k, T> {
     /// Load an element. Use [`Builder::let_`] to get its value, which panics if the array was stored
     /// since the last barrier.
-    pub fn load(self, index: Expr<'k, u32>) -> Load<'k> {
+    pub fn load(self, index: Expr<'k, u32>) -> Load<'k, T> {
         Load {
             source: Source::Shared {
                 array: self.id,
                 index: index.id,
             },
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 
     /// Store an element.
     ///
     /// Panics if the array was already used since the last barrier, or if `index` is not linear.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
+    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);
@@ -850,6 +910,7 @@ impl<'k> ArrayRef<'k> {
                 index: index.id,
             },
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 
@@ -884,6 +945,7 @@ impl<'k> Input<'k> {
                 index: index.id,
             },
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 }
@@ -893,29 +955,32 @@ impl<'k> Input<'k> {
 /// This is not an [`Expr`], because the result can depend on when the load happens. Assigning it to
 /// a variable using [`Builder::let_`] makes this explicit.
 #[must_use = "values are only loaded if they are passed to `let_`"]
-pub struct Load<'k> {
+pub struct Load<'k, T = f32> {
     source: Source,
     brand: Brand<'k>,
+    ty: PhantomData<T>,
 }
 
 /// A variable which can be modified. Each thread has its own value.
 #[derive(Copy, Clone)]
-pub struct Var<'k> {
+pub struct Var<'k, T = f32> {
     id: VarId,
     builder: Builder<'k>,
+    ty: PhantomData<T>,
 }
 
-impl<'k> Var<'k> {
+impl<'k, T: Element> Var<'k, T> {
     /// Load the current value. Use [`Builder::let_`] to get the result.
-    pub fn get(self) -> Load<'k> {
+    pub fn get(self) -> Load<'k, T> {
         Load {
             source: Source::Var(self.id),
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 
     /// Replace the value.
-    pub fn set(self, value: impl Operand<'k, f32>) {
+    pub fn set(self, value: impl Operand<'k, T>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_var_scope(self.id);
@@ -926,6 +991,35 @@ impl<'k> Var<'k> {
         });
     }
 
+    /// Replace the value with the minimum of itself and another value.
+    ///
+    /// The result is not specified if either is NaN.
+    pub fn min_assign(self, value: impl Operand<'k, T>) {
+        self.update(ReduceOp::Min, value);
+    }
+
+    /// Replace the value with the maximum of itself and another value.
+    ///
+    /// The result is not specified if either is NaN.
+    pub fn max_assign(self, value: impl Operand<'k, T>) {
+        self.update(ReduceOp::Max, value);
+    }
+
+    pub(crate) fn update(self, op: ReduceOp, value: impl Operand<'k, T>) {
+        let value = value.into_expr(self.builder, Private);
+        let mut kernel = self.builder.kernel.borrow_mut();
+        kernel.check_var_scope(self.id);
+        kernel.check_expr_scope(value.id);
+        kernel.body.push(Stmt::Update {
+            var: self.id,
+            ty: T::TYPE,
+            op,
+            value: value.id,
+        });
+    }
+}
+
+impl<'k> Var<'k, f32> {
     /// Add to the value.
     pub fn add_assign(self, value: impl Operand<'k, f32>) {
         self.update(ReduceOp::Sum, value);
@@ -935,42 +1029,17 @@ impl<'k> Var<'k> {
     pub fn mul_assign(self, value: impl Operand<'k, f32>) {
         self.update(ReduceOp::Product, value);
     }
-
-    /// Replace the value with the minimum of itself and another value.
-    ///
-    /// The result is not specified if either is NaN.
-    pub fn min_assign(self, value: impl Operand<'k, f32>) {
-        self.update(ReduceOp::Min, value);
-    }
-
-    /// Replace the value with the maximum of itself and another value.
-    ///
-    /// The result is not specified if either is NaN.
-    pub fn max_assign(self, value: impl Operand<'k, f32>) {
-        self.update(ReduceOp::Max, value);
-    }
-
-    pub(crate) fn update(self, op: ReduceOp, value: impl Operand<'k, f32>) {
-        let value = value.into_expr(self.builder, Private);
-        let mut kernel = self.builder.kernel.borrow_mut();
-        kernel.check_var_scope(self.id);
-        kernel.check_expr_scope(value.id);
-        kernel.body.push(Stmt::Update {
-            var: self.id,
-            op,
-            value: value.id,
-        });
-    }
 }
 
 /// A buffer that the kernel writes.
 #[derive(Copy, Clone)]
-pub struct Output<'k> {
+pub struct Output<'k, T = f32> {
     id: BufferId,
     builder: Builder<'k>,
+    ty: PhantomData<T>,
 }
 
-impl<'k> Output<'k> {
+impl<'k, T: Element> Output<'k, T> {
     /// Store an element.
     ///
     /// Each thread must store to a different element. To make it possible to check this, `index`
@@ -979,7 +1048,7 @@ impl<'k> Output<'k> {
     /// [`Kernel::check_launch`] checks their values.
     ///
     /// Panics if `index` doesn't have this form, or if the kernel already stores to this output.
-    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, f32>) {
+    pub fn store(self, index: Expr<'k, u32>, value: impl Operand<'k, T>) {
         let value = value.into_expr(self.builder, Private);
         let mut kernel = self.builder.kernel.borrow_mut();
         kernel.check_expr_scope(index.id);

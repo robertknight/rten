@@ -13,8 +13,8 @@ pub(crate) mod module;
 use module::{BuiltIn, Id, Module, StorageClass, Type, glsl, op};
 
 use crate::ir::{
-    Array, ArrayId, BufferId, CompareOp, ExprId, ExprKind, Function, GridKind, ReduceOp, SharedId,
-    Source, Stmt, VarId,
+    Array, ArrayId, BufferId, CompareOp, ElementType, ExprId, ExprKind, Function, GridKind,
+    ReduceOp, SharedId, Source, Stmt, VarId,
 };
 use crate::kernel::Kernel;
 
@@ -31,7 +31,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
     let mut module = Module::new();
     let buffers = (kernel.buffers.iter().enumerate())
         .map(|(binding, buffer)| {
-            let id = module.buffer(binding as u32, buffer.is_output);
+            let id = module.buffer(binding as u32, buffer.ty.into(), buffer.is_output);
             module.name(id, &buffer.name);
             id
         })
@@ -47,7 +47,7 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
 
     let shared_arrays = (kernel.shared_arrays.iter())
         .map(|array| {
-            let ty = module.array_type(array.len);
+            let ty = module.array_type(array.ty.into(), array.len);
             let id = module.global_variable(StorageClass::Workgroup, ty);
             module.name(id, &array.name);
             id
@@ -74,6 +74,15 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> Vec<u32> {
     writer.write_positions();
     writer.write_block(&kernel.body);
     (writer.module).finish(&kernel.name, group_size, kernel.uses_subgroups())
+}
+
+impl From<ElementType> for Type {
+    fn from(ty: ElementType) -> Type {
+        match ty {
+            ElementType::F32 => Type::F32,
+            ElementType::I32 => Type::I32,
+        }
+    }
 }
 
 struct Writer<'a> {
@@ -194,13 +203,15 @@ impl Writer<'_> {
         // Select the array inside the struct.
         let field = self.module.u32(0);
         let class = StorageClass::StorageBuffer;
-        (self.module).access(self.buffers[buffer.0], class, Type::F32, &[field, index])
+        let ty = self.kernel.buffers[buffer.0].ty.into();
+        (self.module).access(self.buffers[buffer.0], class, ty, &[field, index])
     }
 
     fn shared_element(&mut self, array: SharedId, index: ExprId) -> Id {
         let (index, _) = self.write_expr(index);
+        let ty = self.kernel.shared_arrays[array.0].ty.into();
         let array = self.shared_arrays[array.0];
-        (self.module).access(array, StorageClass::Workgroup, Type::F32, &[index])
+        (self.module).access(array, StorageClass::Workgroup, ty, &[index])
     }
 
     fn array_element(&mut self, array: ArrayId, index: ExprId) -> Id {
@@ -217,18 +228,18 @@ impl Writer<'_> {
 
     fn write_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Let { var, value } => {
-                let value = self.write_source(value);
+            Stmt::Let { var, ty, value } => {
+                let value = self.write_source(value, (*ty).into());
                 self.declare(*var, value);
             }
-            Stmt::LetInteger { var, value } | Stmt::LetFloat { var, value } => {
+            Stmt::LetInteger { var, value } | Stmt::LetElement { var, value, .. } => {
                 let (value, ty) = self.write_expr(*value);
                 // The value can be the result of another variable, which has a different name.
                 let value = (self.module).instruction(op::COPY_OBJECT, ty, &[value]);
                 self.declare(*var, value);
             }
-            Stmt::Var { var, initial } => {
-                let ty = self.module.type_id(Type::F32);
+            Stmt::Var { var, ty, initial } => {
+                let ty = self.module.type_id((*ty).into());
                 let pointer = self.module.local_variable(ty);
                 self.declare(*var, pointer);
                 let (value, _) = self.write_expr(*initial);
@@ -238,9 +249,9 @@ impl Writer<'_> {
                 let (value, _) = self.write_expr(*value);
                 self.module.store(self.var(*var), value);
             }
-            Stmt::Update { var, op, value } => {
+            Stmt::Update { var, ty, op, value } => {
                 let pointer = self.var(*var);
-                self.write_update(pointer, *op, *value);
+                self.write_update(pointer, (*ty).into(), *op, *value);
             }
             Stmt::Store {
                 buffer,
@@ -253,7 +264,7 @@ impl Writer<'_> {
             }
             Stmt::Array(array) => {
                 let Array { var, len } = &self.kernel.arrays[array.0];
-                let ty = self.module.array_type(*len);
+                let ty = self.module.array_type(Type::F32, *len);
                 let pointer = self.module.local_variable(ty);
                 self.declare(*var, pointer);
                 // Set all elements to zero. This is not part of the variable's declaration, because
@@ -267,7 +278,7 @@ impl Writer<'_> {
                 value,
             } => {
                 let pointer = self.array_element(*array, *index);
-                self.write_update(pointer, ReduceOp::Sum, *value);
+                self.write_update(pointer, Type::F32, ReduceOp::Sum, *value);
             }
             // These are declared outside of the function.
             Stmt::Shared(_) => {}
@@ -353,21 +364,29 @@ impl Writer<'_> {
         self.module.label(merge);
     }
 
-    /// Combine the float that a pointer refers to with another value.
-    fn write_update(&mut self, pointer: Id, op: ReduceOp, value: ExprId) {
+    /// Combine the value that a pointer refers to with another value of the same type.
+    fn write_update(&mut self, pointer: Id, ty: Type, op: ReduceOp, value: ExprId) {
         let (value, _) = self.write_expr(value);
         let m = &mut self.module;
-        let previous = m.load(Type::F32, pointer);
+        let previous = m.load(ty, pointer);
+        let is_float = ty == Type::F32;
         let result = match op {
-            ReduceOp::Sum => m.instruction(op::F_ADD, Type::F32, &[previous, value]),
-            ReduceOp::Product => m.instruction(op::F_MUL, Type::F32, &[previous, value]),
-            ReduceOp::Min => m.glsl(glsl::F_MIN, &[previous, value]),
-            ReduceOp::Max => m.glsl(glsl::F_MAX, &[previous, value]),
+            ReduceOp::Sum => m.instruction(op::F_ADD, ty, &[previous, value]),
+            ReduceOp::Product => m.instruction(op::F_MUL, ty, &[previous, value]),
+            ReduceOp::Min => {
+                let function = if is_float { glsl::F_MIN } else { glsl::S_MIN };
+                m.glsl(function, ty, &[previous, value])
+            }
+            ReduceOp::Max => {
+                let function = if is_float { glsl::F_MAX } else { glsl::S_MAX };
+                m.glsl(function, ty, &[previous, value])
+            }
         };
         m.store(pointer, result);
     }
 
-    fn write_source(&mut self, source: &Source) -> Id {
+    /// Write the instructions which load a value, given its type.
+    fn write_source(&mut self, source: &Source, ty: Type) -> Id {
         let pointer = match *source {
             Source::Buffer { buffer, index } => self.buffer_element(buffer, index),
             Source::Shared { array, index } => self.shared_element(array, index),
@@ -375,18 +394,21 @@ impl Writer<'_> {
             Source::Var(var) => self.var(var),
             Source::SubgroupReduce(op, value) => {
                 let (value, _) = self.write_expr(value);
+                let is_float = ty == Type::F32;
                 let op = match op {
                     ReduceOp::Sum => op::GROUP_NON_UNIFORM_F_ADD,
                     ReduceOp::Product => op::GROUP_NON_UNIFORM_F_MUL,
-                    ReduceOp::Min => op::GROUP_NON_UNIFORM_F_MIN,
-                    ReduceOp::Max => op::GROUP_NON_UNIFORM_F_MAX,
+                    ReduceOp::Min if is_float => op::GROUP_NON_UNIFORM_F_MIN,
+                    ReduceOp::Min => op::GROUP_NON_UNIFORM_S_MIN,
+                    ReduceOp::Max if is_float => op::GROUP_NON_UNIFORM_F_MAX,
+                    ReduceOp::Max => op::GROUP_NON_UNIFORM_S_MAX,
                 };
                 let scope = self.module.u32(SCOPE_SUBGROUP);
                 let operands = [scope, GROUP_OPERATION_REDUCE, value];
-                return self.module.instruction(op, Type::F32, &operands);
+                return self.module.instruction(op, ty, &operands);
             }
         };
-        self.module.load(Type::F32, pointer)
+        self.module.load(ty, pointer)
     }
 
     /// Write the instructions which calculate an expression. Returns the result and its type.
@@ -403,6 +425,12 @@ impl Writer<'_> {
                 let value = self.module.instruction(op::BITCAST, Type::F32, &[bits]);
                 return (value, Type::F32);
             }
+            ExprKind::SignedInteger(value) => return (self.module.i32(value), Type::I32),
+            ExprKind::ToSigned(x) => {
+                let (x, _) = self.write_expr(x);
+                let value = self.module.instruction(op::BITCAST, Type::I32, &[x]);
+                return (value, Type::I32);
+            }
             ExprKind::ToFloat(x) => {
                 let (x, _) = self.write_expr(x);
                 let value = (self.module).instruction(op::CONVERT_U_TO_F, Type::F32, &[x]);
@@ -410,15 +438,16 @@ impl Writer<'_> {
             }
             ExprKind::Integer(value) => return (self.module.u32(value), Type::U32),
             ExprKind::Constant(value) => return (self.module.f32(value), Type::F32),
-            ExprKind::Var(var) => {
+            ExprKind::Var(var, ty) => {
+                let ty = ty.into();
                 let is_mutable = self.kernel.is_mutable(var);
                 let id = self.var(var);
                 let value = if is_mutable {
-                    self.module.load(Type::F32, id)
+                    self.module.load(ty, id)
                 } else {
                     id
                 };
-                return (value, Type::F32);
+                return (value, ty);
             }
             ExprKind::Function(function, x) => {
                 let function = match function {
@@ -428,7 +457,7 @@ impl Writer<'_> {
                     Function::Sqrt => glsl::SQRT,
                 };
                 let (x, _) = self.write_expr(x);
-                return (self.module.glsl(function, &[x]), Type::F32);
+                return (self.module.glsl(function, Type::F32, &[x]), Type::F32);
             }
             ExprKind::Select {
                 condition,

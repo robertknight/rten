@@ -74,7 +74,9 @@ pub mod op {
     pub const EXECUTION_MODE_ID: u32 = 331;
     pub const GROUP_NON_UNIFORM_F_ADD: u32 = 350;
     pub const GROUP_NON_UNIFORM_F_MUL: u32 = 352;
+    pub const GROUP_NON_UNIFORM_S_MIN: u32 = 353;
     pub const GROUP_NON_UNIFORM_F_MIN: u32 = 355;
+    pub const GROUP_NON_UNIFORM_S_MAX: u32 = 356;
     pub const GROUP_NON_UNIFORM_F_MAX: u32 = 358;
 }
 
@@ -85,7 +87,9 @@ pub mod glsl {
     pub const LOG: u32 = 28;
     pub const SQRT: u32 = 31;
     pub const F_MIN: u32 = 37;
+    pub const S_MIN: u32 = 39;
     pub const F_MAX: u32 = 40;
+    pub const S_MAX: u32 = 42;
 }
 
 mod capability {
@@ -146,6 +150,7 @@ pub type Id = u32;
 pub enum Type {
     Bool,
     U32,
+    I32,
     F32,
 
     /// A vector of 3 unsigned integers.
@@ -285,10 +290,10 @@ impl Module {
         id
     }
 
-    /// Call a function from the GLSL.std.450 instruction set, which returns a float.
-    pub fn glsl(&mut self, function: u32, args: &[Id]) -> Id {
+    /// Call a function from the GLSL.std.450 instruction set.
+    pub fn glsl(&mut self, function: u32, ty: Type, args: &[Id]) -> Id {
         let operands = [&[self.glsl, function], args].concat();
-        self.instruction(op::EXT_INST, Type::F32, &operands)
+        self.instruction(op::EXT_INST, ty, &operands)
     }
 
     /// Return the ID of a type or constant, after declaring it if this is the first use.
@@ -316,6 +321,7 @@ impl Module {
         match ty {
             Type::Bool => self.global(op::TYPE_BOOL, None, &[]),
             Type::U32 => self.global(op::TYPE_INT, None, &[32, 0]),
+            Type::I32 => self.global(op::TYPE_INT, None, &[32, 1]),
             Type::F32 => self.global(op::TYPE_FLOAT, None, &[32]),
             Type::Uvec3 => {
                 let element = self.type_id(Type::U32);
@@ -327,6 +333,11 @@ impl Module {
     pub fn u32(&mut self, value: u32) -> Id {
         let ty = self.type_id(Type::U32);
         self.global(op::CONSTANT, Some(ty), &[value])
+    }
+
+    pub fn i32(&mut self, value: i32) -> Id {
+        let ty = self.type_id(Type::I32);
+        self.global(op::CONSTANT, Some(ty), &[value.cast_unsigned()])
     }
 
     pub fn f32(&mut self, value: f32) -> Id {
@@ -342,9 +353,9 @@ impl Module {
         id
     }
 
-    /// Return the type of an array of floats.
-    pub fn array_type(&mut self, len: u32) -> Id {
-        let element = self.type_id(Type::F32);
+    /// Return the type of an array.
+    pub fn array_type(&mut self, ty: Type, len: u32) -> Id {
+        let element = self.type_id(ty);
         let len = self.u32(len);
         self.global(op::TYPE_ARRAY, None, &[element, len])
     }
@@ -382,9 +393,9 @@ impl Module {
         self.global_variable(class, block)
     }
 
-    /// Declare a buffer of floats.
-    pub fn buffer(&mut self, binding: u32, is_writable: bool) -> Id {
-        let element = self.type_id(Type::F32);
+    /// Declare a buffer, given the type of its elements.
+    pub fn buffer(&mut self, binding: u32, ty: Type, is_writable: bool) -> Id {
+        let element = self.type_id(ty);
         let array = self.declare_global(op::TYPE_RUNTIME_ARRAY, None, &[element]);
         self.decorate(array, decoration::ARRAY_STRIDE, &[4]);
         let id = self.block(StorageClass::StorageBuffer, &[(array, "elements")]);

@@ -20,20 +20,28 @@ pub(crate) struct ExprId(pub usize);
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct VarId(pub usize);
 
-/// A buffer of floats.
+/// Type of the elements in a buffer, and of other values that are stored in memory.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ElementType {
+    F32,
+    I32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Buffer {
     pub name: String,
+    pub ty: ElementType,
     pub is_output: bool,
 
     /// Whether there is a statement which stores to this buffer.
     pub is_stored: bool,
 }
 
-/// An array of floats which is shared by the threads in a group.
+/// An array which is shared by the threads in a group.
 #[derive(Debug)]
 pub(crate) struct SharedArray {
     pub name: String,
+    pub ty: ElementType,
     pub len: u32,
 
     /// How the array has been used since the last barrier.
@@ -77,12 +85,13 @@ pub(crate) enum ExprKind {
 
     Constant(f32),
     Integer(u32),
+    SignedInteger(i32),
 
-    /// A variable declared by [`Stmt::Let`], [`Stmt::LetFloat`] or [`Stmt::Var`].
+    /// A variable declared by [`Stmt::Let`], [`Stmt::LetElement`] or [`Stmt::Var`].
     ///
     /// For a mutable variable, this is only used in the statement that it was created for, because
     /// the value can change afterwards.
-    Var(VarId),
+    Var(VarId, ElementType),
     Add(ExprId, ExprId),
     Sub(ExprId, ExprId),
     Mul(ExprId, ExprId),
@@ -99,6 +108,9 @@ pub(crate) enum ExprKind {
 
     /// Convert an integer to the nearest float.
     ToFloat(ExprId),
+
+    /// Convert a `u32` to an `i32` with the same bits.
+    ToSigned(ExprId),
 
     /// Compare two integers.
     Compare(CompareOp, ExprId, ExprId),
@@ -171,7 +183,8 @@ pub(crate) enum Source {
     SubgroupReduce(ReduceOp, ExprId),
 }
 
-/// An operator which combines several floats.
+/// An operator which combines several values. Integers only support [`Min`](Self::Min) and
+/// [`Max`](Self::Max).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ReduceOp {
     Sum,
@@ -190,24 +203,27 @@ pub(crate) enum Stmt {
     /// Declare a constant variable.
     Let {
         var: VarId,
+        ty: ElementType,
         value: Source,
     },
 
-    /// Declare a constant variable which contains an integer.
+    /// Declare a constant variable which contains a `u32`.
     LetInteger {
         var: VarId,
         value: ExprId,
     },
 
-    /// Declare a constant variable which contains a float.
-    LetFloat {
+    /// Declare a constant variable which contains the result of a float or `i32` expression.
+    LetElement {
         var: VarId,
+        ty: ElementType,
         value: ExprId,
     },
 
     /// Declare a mutable variable.
     Var {
         var: VarId,
+        ty: ElementType,
         initial: ExprId,
     },
     Assign {
@@ -218,6 +234,7 @@ pub(crate) enum Stmt {
     /// Combine the value of a variable with another value.
     Update {
         var: VarId,
+        ty: ElementType,
         op: ReduceOp,
         value: ExprId,
     },

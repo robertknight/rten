@@ -4,7 +4,8 @@
 //! for the code around them, such as the kernel's arguments.
 
 use crate::ir::{
-    Array, CompareOp, ExprId, ExprKind, Function, ParamField, ParamType, ReduceOp, Source, Stmt,
+    Array, CompareOp, ElementType, ExprId, ExprKind, Function, ParamField, ParamType, ReduceOp,
+    Source, Stmt,
 };
 use crate::kernel::Kernel;
 
@@ -69,6 +70,14 @@ fn params_struct(kernel: &Kernel) -> String {
     format!("struct {} {{\n{fields}}};\n\n", kernel.params_name)
 }
 
+/// Return the name of a type.
+fn element_type(ty: ElementType) -> &'static str {
+    match ty {
+        ElementType::F32 => "float",
+        ElementType::I32 => "int",
+    }
+}
+
 /// Write a list of statements.
 fn write_block(
     kernel: &Kernel,
@@ -81,7 +90,7 @@ fn write_block(
     let expr = |id: &ExprId| write_expr(kernel, language, *id);
     for stmt in block {
         let text = match stmt {
-            Stmt::Let { var, value } => {
+            Stmt::Let { var, ty, value } => {
                 let value = match value {
                     Source::Buffer { buffer, index } => {
                         format!("{}[{}]", kernel.buffers[buffer.0].name, expr(index))
@@ -108,30 +117,35 @@ fn write_block(
                         format!("{function}({})", expr(value))
                     }
                 };
-                format!("const float {} = {value};", kernel.vars[var.0])
+                let ty = element_type(*ty);
+                format!("const {ty} {} = {value};", kernel.vars[var.0])
             }
             Stmt::LetInteger { var, value } => {
                 format!("const uint {} = {};", kernel.vars[var.0], expr(value))
             }
-            Stmt::LetFloat { var, value } => {
-                format!("const float {} = {};", kernel.vars[var.0], expr(value))
+            Stmt::LetElement { var, ty, value } => {
+                let ty = element_type(*ty);
+                format!("const {ty} {} = {};", kernel.vars[var.0], expr(value))
             }
-            Stmt::Var { var, initial } => {
-                format!("float {} = {};", kernel.vars[var.0], expr(initial))
+            Stmt::Var { var, ty, initial } => {
+                let ty = element_type(*ty);
+                format!("{ty} {} = {};", kernel.vars[var.0], expr(initial))
             }
             Stmt::Assign { var, value } => {
                 format!("{} = {};", kernel.vars[var.0], expr(value))
             }
-            Stmt::Update { var, op, value } => {
+            Stmt::Update { var, ty, op, value } => {
                 let var = &kernel.vars[var.0];
                 let value = expr(value);
-                match (op, language) {
-                    (ReduceOp::Sum, _) => format!("{var} += {value};"),
-                    (ReduceOp::Product, _) => format!("{var} *= {value};"),
-                    (ReduceOp::Min, Language::Metal) => format!("{var} = min({var}, {value});"),
-                    (ReduceOp::Min, Language::Cuda) => format!("{var} = fminf({var}, {value});"),
-                    (ReduceOp::Max, Language::Metal) => format!("{var} = max({var}, {value});"),
-                    (ReduceOp::Max, Language::Cuda) => format!("{var} = fmaxf({var}, {value});"),
+                // `fminf` and `fmaxf` return the other value if one is NaN.
+                let is_cuda_float = language == Language::Cuda && *ty == ElementType::F32;
+                match op {
+                    ReduceOp::Sum => format!("{var} += {value};"),
+                    ReduceOp::Product => format!("{var} *= {value};"),
+                    ReduceOp::Min if !is_cuda_float => format!("{var} = min({var}, {value});"),
+                    ReduceOp::Min => format!("{var} = fminf({var}, {value});"),
+                    ReduceOp::Max if !is_cuda_float => format!("{var} = max({var}, {value});"),
+                    ReduceOp::Max => format!("{var} = fmaxf({var}, {value});"),
                 }
             }
             Stmt::Store {
@@ -165,7 +179,8 @@ fn write_block(
                     Language::Metal => "threadgroup",
                     Language::Cuda => "__shared__",
                 };
-                format!("{qualifier} float {}[{}];", array.name, array.len)
+                let ty = element_type(array.ty);
+                format!("{qualifier} {ty} {}[{}];", array.name, array.len)
             }
             Stmt::StoreShared {
                 array,
@@ -218,10 +233,13 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         },
         ExprKind::Constant(value) => format!("{value:?}f"),
         ExprKind::Integer(value) => format!("{value}u"),
+        // The digits of `i32::MIN` are too large for an `int`.
+        ExprKind::SignedInteger(i32::MIN) => format!("({} - 1)", i32::MIN + 1),
+        ExprKind::SignedInteger(value) => value.to_string(),
         ExprKind::Param(param) | ExprKind::FloatParam(param) => {
             format!("params.{}", kernel.params[*param])
         }
-        ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var) => {
+        ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var, _) => {
             kernel.vars[var.0].clone()
         }
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
@@ -244,6 +262,7 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
+        ExprKind::ToSigned(x) => format!("int({})", write_expr(kernel, language, *x)),
         ExprKind::ToFloat(x) => format!("float({})", write_expr(kernel, language, *x)),
         ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
             let operator = match op {
@@ -304,9 +323,11 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::Param(_)
         | ExprKind::FloatParam(_)
         | ExprKind::ToFloat(_)
+        | ExprKind::ToSigned(_)
+        | ExprKind::SignedInteger(_)
         | ExprKind::Constant(_)
         | ExprKind::Integer(_)
-        | ExprKind::Var(_)
+        | ExprKind::Var(..)
         | ExprKind::Function(..) => 4,
     }
 }
@@ -367,5 +388,47 @@ mod tests {
         ] {
             assert!(source.ends_with(&expected), "{source}");
         }
+    }
+
+    #[test]
+    fn test_integers() {
+        let kernel = Kernel::record("integers", |k| {
+            let output = k.output();
+            let [local] = k.local_position(["local"]);
+            let shared = k.shared_array("shared", 4);
+            let value = k.let_("value", local.to_i32());
+            shared.store(local, value);
+            let lowest = k.var("lowest", i32::MIN);
+            lowest.min_assign(-3);
+            lowest.max_assign(value);
+            let result = k.let_("result", k.subgroup_min(lowest));
+            output.store(local, result);
+        });
+        let metal = "
+    threadgroup int shared[4];
+    const int value = int(local);
+    shared[local] = value;
+    int lowest = (-2147483647 - 1);
+    lowest = min(lowest, -3);
+    lowest = max(lowest, value);
+    const int result = simd_min(lowest);
+    output[local] = result;
+}
+";
+        let cuda = (metal.replace("threadgroup", "__shared__")).replace("simd_min", "subgroup_min");
+        let sources = [
+            (kernel.to_metal(), metal, "    device int* output"),
+            (kernel.to_cuda(), &cuda, "    int* output\n"),
+        ];
+        for (source, body, output) in sources {
+            assert!(source.ends_with(body), "{source}");
+            assert!(source.contains(output), "{source}");
+        }
+        let function = "
+__device__ int subgroup_min(int value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = min(value, __shfl_xor_sync(0xffffffffu, value, offset));
+";
+        assert!(kernel.to_cuda().contains(function));
     }
 }

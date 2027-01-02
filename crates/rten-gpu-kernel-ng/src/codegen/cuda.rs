@@ -1,24 +1,29 @@
 //! Translates kernels to CUDA.
 
-use super::{Language, params_struct, write_block};
-use crate::ir::{GridKind, ReduceOp};
+use super::{Language, element_type, params_struct, write_block};
+use crate::ir::{ElementType, GridKind, ReduceOp};
 use crate::kernel::Kernel;
 
 /// Return the definition of a function which combines a value from each thread in a warp.
 ///
 /// All threads in the warp must call this.
-fn subgroup_function(op: ReduceOp) -> String {
+fn subgroup_function(op: ReduceOp, ty: ElementType) -> String {
     let other = "__shfl_xor_sync(0xffffffffu, value, offset)";
+    let [min, max] = match ty {
+        ElementType::F32 => ["fminf", "fmaxf"],
+        ElementType::I32 => ["min", "max"],
+    };
     let (name, description, update) = match op {
         ReduceOp::Sum => ("sum", "sum", format!("value += {other};")),
         ReduceOp::Product => ("product", "product", format!("value *= {other};")),
-        ReduceOp::Min => ("min", "minimum", format!("value = fminf(value, {other});")),
-        ReduceOp::Max => ("max", "maximum", format!("value = fmaxf(value, {other});")),
+        ReduceOp::Min => ("min", "minimum", format!("value = {min}(value, {other});")),
+        ReduceOp::Max => ("max", "maximum", format!("value = {max}(value, {other});")),
     };
+    let ty = element_type(ty);
     format!(
         "\
 // Return the {description} of a value from each thread in a warp.
-__device__ float subgroup_{name}(float value) {{
+__device__ {ty} subgroup_{name}({ty} value) {{
     for (int offset = 16; offset > 0; offset /= 2) {{
         {update}
     }}
@@ -34,14 +39,15 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     let mut source = "typedef unsigned int uint;\n\n".to_string();
     source += &params_struct(kernel);
 
-    for op in &kernel.subgroup_ops {
-        source += &subgroup_function(*op);
+    for (op, ty) in &kernel.subgroup_ops {
+        source += &subgroup_function(*op, *ty);
     }
 
     let mut args = Vec::new();
     for buffer in &kernel.buffers {
         let qualifier = if buffer.is_output { "" } else { "const " };
-        args.push(format!("{qualifier}float* {}", buffer.name));
+        let ty = element_type(buffer.ty);
+        args.push(format!("{qualifier}{ty}* {}", buffer.name));
     }
     if !kernel.params.is_empty() {
         args.push(format!("const {} params", kernel.params_name));

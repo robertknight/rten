@@ -1,6 +1,6 @@
 //! Translates kernels to Metal.
 
-use super::{Language, params_struct, write_block};
+use super::{Language, element_type, params_struct, write_block};
 use crate::ir::{GridKind, VarId};
 use crate::kernel::Kernel;
 
@@ -13,8 +13,8 @@ pub(crate) fn write_kernel(kernel: &Kernel) -> String {
     let mut args = Vec::new();
     for (i, buffer) in kernel.buffers.iter().enumerate() {
         let qualifier = if buffer.is_output { "" } else { "const " };
-        let name = &buffer.name;
-        args.push(format!("{qualifier}device float* {name} [[buffer({i})]]"));
+        let (name, ty) = (&buffer.name, element_type(buffer.ty));
+        args.push(format!("{qualifier}device {ty}* {name} [[buffer({i})]]"));
     }
     if !kernel.params.is_empty() {
         source += &params_struct(kernel);

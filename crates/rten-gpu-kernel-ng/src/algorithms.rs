@@ -1,6 +1,6 @@
 //! Functions which record several statements.
 
-use crate::builder::{Builder, Expr, Operand, Subgroup};
+use crate::builder::{Builder, Element, Expr, Operand, Subgroup};
 use crate::ir::ReduceOp;
 
 /// The largest number of subgroups that reductions support.
@@ -22,7 +22,7 @@ pub fn group_sum<'k>(
     value: impl Operand<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
-    group_reduce(k, name, ReduceOp::Sum, value, subgroup)
+    group_reduce(k, name, ReduceOp::Sum, 0.0, value, subgroup)
 }
 
 /// Return the product of a value from each thread in a group. This works in the same way as
@@ -33,42 +33,44 @@ pub fn group_product<'k>(
     value: impl Operand<'k, f32>,
     subgroup: Subgroup<'k>,
 ) -> Expr<'k, f32> {
-    group_reduce(k, name, ReduceOp::Product, value, subgroup)
+    group_reduce(k, name, ReduceOp::Product, 1.0, value, subgroup)
 }
 
 /// Return the minimum of a value from each thread in a group. This works in the same way as
 /// [`group_sum`].
 ///
 /// The result is not specified if any of the values are NaN.
-pub fn group_min<'k>(
+pub fn group_min<'k, T: Element>(
     k: Builder<'k>,
     name: &str,
-    value: impl Operand<'k, f32>,
+    value: impl Operand<'k, T>,
     subgroup: Subgroup<'k>,
-) -> Expr<'k, f32> {
-    group_reduce(k, name, ReduceOp::Min, value, subgroup)
+) -> Expr<'k, T> {
+    group_reduce(k, name, ReduceOp::Min, T::MAX, value, subgroup)
 }
 
 /// Return the maximum of a value from each thread in a group. This works in the same way as
 /// [`group_sum`].
 ///
 /// The result is not specified if any of the values are NaN.
-pub fn group_max<'k>(
+pub fn group_max<'k, T: Element>(
     k: Builder<'k>,
     name: &str,
-    value: impl Operand<'k, f32>,
+    value: impl Operand<'k, T>,
     subgroup: Subgroup<'k>,
-) -> Expr<'k, f32> {
-    group_reduce(k, name, ReduceOp::Max, value, subgroup)
+) -> Expr<'k, T> {
+    group_reduce(k, name, ReduceOp::Max, T::MIN, value, subgroup)
 }
 
-fn group_reduce<'k>(
+/// Combine a value from each thread in a group. `initial` is a value which doesn't change the result.
+fn group_reduce<'k, T: Element>(
     k: Builder<'k>,
     name: &str,
     op: ReduceOp,
-    value: impl Operand<'k, f32>,
+    initial: T,
+    value: impl Operand<'k, T>,
     subgroup: Subgroup<'k>,
-) -> Expr<'k, f32> {
+) -> Expr<'k, T> {
     let partials = k.shared_array(&format!("{name}_partials"), MAX_SUBGROUPS);
     let partial = k.let_(&format!("{name}_partial"), k.subgroup_reduce(op, value));
     let result = k.var(&format!("{name}_result"), partial);
@@ -80,12 +82,6 @@ fn group_reduce<'k>(
         });
         k.barrier();
 
-        let initial = match op {
-            ReduceOp::Sum => 0.0,
-            ReduceOp::Product => 1.0,
-            ReduceOp::Min => f32::MAX,
-            ReduceOp::Max => f32::MIN,
-        };
         result.set(initial);
         k.for_("i", subgroup.count, |i| {
             let partial = k.let_("partial", partials.load(i));
