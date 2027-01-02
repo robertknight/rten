@@ -33,3 +33,10 @@ pub(super) fn element_index<'k>(
         .reduce(|sum, offset| sum + offset)
         .expect("should have at least one dimension")
 }
+
+/// Convert an index to a position in a dimension. Negative indices are relative to the end.
+///
+/// The result is outside of the dimension if the index is out of range.
+pub(super) fn resolve_index<'k>(index: Expr<'k, i32>, size: Expr<'k, u32>) -> Expr<'k, i32> {
+    index.less_than(0).select(index + size.to_i32(), index)
+}

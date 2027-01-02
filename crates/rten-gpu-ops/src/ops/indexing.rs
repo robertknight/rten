@@ -145,14 +145,9 @@ impl OpEncoder<'_> {
             axis_size: to_u32(a.shape()[dim])?,
             axis_stride: to_u32(out.strides()[dim])?,
         };
-        let grid = elementwise_grid(&shape);
-        self.dispatch(
-            &ScatterElements,
-            ScatterInputs { indices, updates },
-            &out,
-            &params,
-            grid,
-        )?;
+        let inputs = ScatterInputs { indices, updates };
+        let call = KernelCall::from_ng(&ScatterElements, inputs, &params);
+        self.dispatch_call(&call, &out, elementwise_grid(&shape))?;
         Ok(out)
     }
 
@@ -202,16 +197,12 @@ impl OpEncoder<'_> {
         let indices = self.contiguous(indices)?;
         let updates = self.contiguous(updates)?;
         let grid = Grid::Elements([slice_len, outer_shape.iter().product(), 1]);
-        self.dispatch(
-            &ScatterNd { index_len },
-            ScatterInputs {
-                indices: &indices,
-                updates: &updates,
-            },
-            &out,
-            &params,
-            grid,
-        )?;
+        let op = ScatterNd { index_len };
+        let inputs = ScatterInputs {
+            indices: &indices,
+            updates: &updates,
+        };
+        self.dispatch_call(&KernelCall::from_ng(&op, inputs, &params), &out, grid)?;
         Ok(out)
     }
 

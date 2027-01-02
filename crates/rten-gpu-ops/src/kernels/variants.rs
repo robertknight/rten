@@ -87,11 +87,8 @@ pub(crate) fn kernel_variants(
     kernels.extend(
         [false, true].map(|interleaved| cached_ng_kernel(&RotaryEmbedding { interleaved })),
     );
-    add(&mut kernels, [ScatterElements]);
-    add(
-        &mut kernels,
-        (1..=MAX_DIMS).map(|index_len| ScatterNd { index_len }),
-    );
+    kernels.push(cached_ng_kernel(&ScatterElements));
+    kernels.extend((1..=MAX_DIMS).map(|index_len| cached_ng_kernel(&ScatterNd { index_len })));
 
     kernels.extend(ReduceOp::ALL.map(|op| cached_ng_kernel(&Reduce { op })));
     kernels.extend([false, true].map(|min| cached_ng_kernel(&ArgMax { min })));

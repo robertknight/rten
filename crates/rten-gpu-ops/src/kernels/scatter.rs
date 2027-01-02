@@ -1,11 +1,9 @@
-//! Operations which store elements at positions that are given by a tensor.
+//! Operations which store elements at positions that are given by a tensor, using kernels which are
+//! written using [`rten_gpu_kernel_ng`].
 
-use rten_gpu_kernel::grid::IndexedInput;
-use rten_gpu_kernel::{
-    Fields, Input, KernelBuilder, KernelTemplate, Param, Recorder, Size, Slots, Stored, Varying,
-    inputs, params,
-};
+use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
+use super::dims::{element_index, resolve_index, tensor_position};
 use crate::shape::MAX_DIMS;
 
 inputs! {
@@ -43,16 +41,19 @@ params! {
     }
 }
 
-/// Convert an index to a position in a dimension. Negative indices are relative to the end.
-fn resolve_index<'r>(
-    r: &'r Recorder,
-    index: Varying<'r, i32>,
-    size: Param<u32>,
-) -> Varying<'r, u32> {
-    let position = index.to_u32();
-    // Adding the size to a negative value which was converted wraps to the position.
-    let from_end = position + r.param(size);
-    index.lt(0).select::<u32>(from_end, position)
+/// Convert an index which was loaded from a tensor to a position in a dimension.
+///
+/// Returns the position, and a condition which is true if the index is valid. The position is always
+/// inside the dimension. Negative indices are relative to the end.
+fn checked_position<'k>(
+    k: Builder<'k>,
+    index: Expr<'k, i32>,
+    size: Expr<'k, u32>,
+) -> (Expr<'k, u32>, Expr<'k, bool>) {
+    let resolved = k.let_unique("resolved", resolve_index(index, size));
+    let position = k.let_unique("position", resolved.clamp_index(size));
+    // Clamping changes positions which are outside of the dimension.
+    (position, position.to_i32().equals(resolved))
 }
 
 /// Replace elements of the output, whose positions in one dimension are given by a tensor. Other
@@ -68,24 +69,30 @@ impl KernelTemplate for ScatterElements {
     type Inputs = ScatterInputs;
     type Params = ScatterElementsParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let grid = k.grid(p.shape);
-        let indices: Input<i32> = grid.input(inputs.indices, p.indices_strides);
-        let updates: Input = grid.input(inputs.updates, p.updates_strides);
-        let strides = p.out_strides.map(Size::from);
-        let outer: Vec<_> = std::iter::zip(grid.coords(), strides).collect();
-        let size = p.axis_size;
-        let out = grid.indexed_output(&outer, &[[size.into(), p.axis_stride.into()]]);
-        out.store(|c| {
-            let position = resolve_index(r, indices.load(c), size);
-            (vec![position], updates.load(c))
-        })
+        k: Builder<'k>,
+        inputs: Slots<ScatterInputs>,
+        p: Fields<'k, ScatterElementsParams>,
+    ) {
+        let indices = k.typed_input::<i32>(inputs.indices);
+        let updates = k.input(inputs.updates);
+        let output = k.atomic_output();
+        let thread = tensor_position(k, p.shape);
+
+        let index = k.let_(
+            "index",
+            indices.load(element_index(thread, p.indices_strides)),
+        );
+        let (position, is_valid) = checked_position(k, index, p.axis_size);
+        k.if_(is_valid, || {
+            let update = k.let_(
+                "update",
+                updates.load(element_index(thread, p.updates_strides)),
+            );
+            let outer = element_index(thread, p.out_strides);
+            output.store(outer + position * p.axis_stride, update);
+        });
     }
 }
 
@@ -105,35 +112,33 @@ impl KernelTemplate for ScatterNd {
     type Inputs = ScatterInputs;
     type Params = ScatterNdParams;
 
-    fn record<'r>(
+    fn record<'k>(
         &self,
-        k: KernelBuilder<'r>,
-        inputs: Slots<Self::Inputs>,
-        p: Fields<Self::Params>,
-    ) -> Stored<'r> {
-        let r = k.recorder();
-        let slice_len = p.slice_len;
-        let grid = k.grid([slice_len.into(), Size::LAUNCH, 1.into()]);
-        let [element, update, _] = grid.coords();
-        let index_len = Size::from(self.index_len as u32);
-        let indices: IndexedInput<i32, 1> = grid.indexed_input(
-            inputs.indices,
-            &[(update, index_len)],
-            [[index_len, 1.into()]],
-        );
-        let updates: Input =
-            grid.input(inputs.updates, [Size::from(1), slice_len.into(), 0.into()]);
-        let sizes = &p.sizes[..self.index_len];
-        let dims: Vec<_> = std::iter::zip(sizes, p.strides)
-            .map(|(size, stride)| [(*size).into(), stride.into()])
+        k: Builder<'k>,
+        inputs: Slots<ScatterInputs>,
+        p: Fields<'k, ScatterNdParams>,
+    ) {
+        let indices = k.typed_input::<i32>(inputs.indices);
+        let updates = k.input(inputs.updates);
+        let output = k.atomic_output();
+        let [element, slice] = k.thread_position(["element", "slice"]);
+
+        let dims: Vec<_> = (0..self.index_len)
+            .map(|dim| {
+                let index = indices.load(slice * self.index_len as u32 + dim as u32);
+                let index = k.let_unique("index", index);
+                let (position, is_valid) = checked_position(k, index, p.sizes[dim]);
+                (position * p.strides[dim], is_valid)
+            })
             .collect();
-        let out = grid.indexed_output(&[(element, 1.into())], &dims);
-        out.store(|c| {
-            let positions = sizes.iter().enumerate().map(|(i, size)| {
-                let index = indices.load_clamped([r.constant(i as u32).to_varying()]);
-                resolve_index(r, index, *size)
-            });
-            (positions.collect(), updates.load(c))
-        })
+        let (start, is_valid) = (dims.into_iter())
+            .reduce(|(start, is_valid), (offset, is_dim_valid)| {
+                (start + offset, is_valid.and(is_dim_valid))
+            })
+            .expect("should index at least one dimension");
+        k.if_(is_valid, || {
+            let update = k.let_("update", updates.load(slice * p.slice_len + element));
+            output.store(start + element, update);
+        });
     }
 }

@@ -3,7 +3,7 @@
 
 use rten_gpu_kernel_ng::{Builder, Expr, Fields, KernelTemplate, Slots, inputs, params};
 
-use super::dims::{element_index, tensor_position};
+use super::dims::{element_index, resolve_index, tensor_position};
 use crate::shape::MAX_DIMS;
 
 inputs! {
@@ -127,13 +127,6 @@ fn diagonal_positions<'k>(
 ) -> [Expr<'k, u32>; 2] {
     // Add the number of rows to both, so that they aren't negative.
     [col + p.rows, row + p.offset]
-}
-
-/// Convert an index to a position in a dimension. Negative indices are relative to the end.
-///
-/// The result is outside of the dimension if the index is out of range.
-fn resolve_index<'k>(index: Expr<'k, i32>, size: Expr<'k, u32>) -> Expr<'k, i32> {
-    index.less_than(0).select(index + size.to_i32(), index)
 }
 
 /// Copy the elements of matrices on one side of a diagonal, and set the others to a constant.
