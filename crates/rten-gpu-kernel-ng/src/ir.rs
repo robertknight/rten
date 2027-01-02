@@ -63,6 +63,9 @@ pub(crate) enum ExprKind {
     /// variable of a loop.
     Index(VarId),
 
+    /// An integer variable declared by [`Stmt::LetInteger`], and its value.
+    Named(VarId, ExprId),
+
     /// The number of threads in each group.
     GroupSize,
 
@@ -133,6 +136,12 @@ pub(crate) enum Stmt {
     Let {
         var: VarId,
         value: Source,
+    },
+
+    /// Declare a constant variable which contains an integer.
+    LetInteger {
+        var: VarId,
+        value: ExprId,
     },
 
     /// Declare a mutable variable.

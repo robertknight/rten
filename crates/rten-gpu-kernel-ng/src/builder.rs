@@ -127,6 +127,21 @@ impl<'k> Builder<'k> {
         vars.map(|var| self.expr(ExprKind::Index(var)))
     }
 
+    /// Only allow the kernel to be launched with a given number of threads in each dimension of a
+    /// group. Otherwise it can be launched with any number.
+    ///
+    /// Panics if this was already called, if the kernel uses
+    /// [`thread_position`](Self::thread_position), if a dimension is zero, or if
+    /// [`local_position`](Self::local_position) has a different number of dimensions.
+    pub fn require_group_size<const N: usize>(self, size: [u32; N]) {
+        assert!(!size.contains(&0), "group size is zero");
+        let mut kernel = self.kernel.borrow_mut();
+        kernel.set_grid_kind(GridKind::Groups);
+        let previous = kernel.required_group_size.replace(size.to_vec());
+        assert!(previous.is_none(), "group size is already declared");
+        kernel.check_group_dims();
+    }
+
     /// Declare variables which contain the thread's position in the subgroups of its group.
     ///
     /// Panics if this was already called, if the kernel uses [`thread_position`], or if a name is
@@ -223,38 +238,14 @@ impl<'k> Builder<'k> {
         self.expr(ExprKind::GroupSize)
     }
 
-    /// Declare a constant variable which contains a loaded value.
+    /// Declare a constant variable which contains a loaded value or an integer.
+    ///
+    /// Naming an integer makes the generated code easier to follow if it is used several times.
+    /// Otherwise its expression is written in each statement that uses it.
     ///
     /// Panics if `name` is already used or is not an identifier.
-    pub fn let_(self, name: &str, value: Load<'k>) -> Expr<'k, f32> {
-        let mut kernel = self.kernel.borrow_mut();
-        match value.source {
-            Source::Buffer { index, .. } => kernel.check_expr_scope(index),
-            Source::Shared { array, index } => {
-                kernel.check_expr_scope(index);
-                kernel.load_shared(array, false);
-            }
-            Source::Array { array, index } => {
-                kernel.check_expr_scope(index);
-                kernel.check_var_scope(kernel.arrays[array.0].var);
-            }
-            Source::Var(var) => kernel.check_var_scope(var),
-            Source::SubgroupReduce(op, value) => {
-                kernel.check_expr_scope(value);
-                kernel.check_reached_by_group("subgroup reductions");
-                if !kernel.subgroup_ops.contains(&op) {
-                    kernel.subgroup_ops.push(op);
-                    kernel.check_group_dims();
-                }
-            }
-        }
-        let var = kernel.declare_local(name);
-        kernel.body.push(Stmt::Let {
-            var,
-            value: value.source,
-        });
-        drop(kernel);
-        self.expr(ExprKind::Var(var))
+    pub fn let_<V: LetValue<'k>>(self, name: &str, value: V) -> Expr<'k, V::Type> {
+        value.declare(self, name, Private)
     }
 
     /// Declare a variable which can be modified.
@@ -471,6 +462,68 @@ impl<'k> Operand<'k, u32> for u32 {
 impl<'k> Operand<'k, f32> for Var<'k> {
     fn into_expr(self, k: Builder<'k>, _: Private) -> Expr<'k, f32> {
         k.expr(ExprKind::Var(self.id))
+    }
+}
+
+/// A value that [`Builder::let_`] can assign to a variable. This is a [`Load`] or an integer
+/// expression.
+pub trait LetValue<'k> {
+    /// Type of the variable.
+    type Type;
+
+    /// Declare a variable with a given name.
+    #[doc(hidden)]
+    fn declare(self, k: Builder<'k>, name: &str, private: Private) -> Expr<'k, Self::Type>;
+}
+
+impl<'k> LetValue<'k> for Load<'k> {
+    type Type = f32;
+
+    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, f32> {
+        let mut kernel = k.kernel.borrow_mut();
+        match self.source {
+            Source::Buffer { index, .. } => kernel.check_expr_scope(index),
+            Source::Shared { array, index } => {
+                kernel.check_expr_scope(index);
+                kernel.load_shared(array, false);
+            }
+            Source::Array { array, index } => {
+                kernel.check_expr_scope(index);
+                kernel.check_var_scope(kernel.arrays[array.0].var);
+            }
+            Source::Var(var) => kernel.check_var_scope(var),
+            Source::SubgroupReduce(op, value) => {
+                kernel.check_expr_scope(value);
+                kernel.check_reached_by_group("subgroup reductions");
+                if !kernel.subgroup_ops.contains(&op) {
+                    kernel.subgroup_ops.push(op);
+                    kernel.check_group_dims();
+                }
+            }
+        }
+        let var = kernel.declare_local(name);
+        kernel.body.push(Stmt::Let {
+            var,
+            value: self.source,
+        });
+        drop(kernel);
+        k.expr(ExprKind::Var(var))
+    }
+}
+
+impl<'k> LetValue<'k> for Expr<'k, u32> {
+    type Type = u32;
+
+    fn declare(self, k: Builder<'k>, name: &str, _: Private) -> Expr<'k, u32> {
+        let mut kernel = k.kernel.borrow_mut();
+        kernel.check_expr_scope(self.id);
+        let var = kernel.declare_local(name);
+        kernel.body.push(Stmt::LetInteger {
+            var,
+            value: self.id,
+        });
+        drop(kernel);
+        k.expr(ExprKind::Named(var, self.id))
     }
 }
 

@@ -96,7 +96,7 @@
 //! - Functions such as [`group_sum`] are ordinary functions that call these methods, so their
 //!   statements are part of the kernel.
 //! - Operators on an [`Expr`] don't generate statements. They build an expression, which is written
-//!   in each statement that uses it.
+//!   in each statement that uses it. [`Builder::let_`] gives an integer a name instead.
 //! - Buffers, parameters and variables have the names that the kernel gives them.
 //!
 //! # Safety
@@ -118,7 +118,7 @@ mod property_tests;
 
 pub use algorithms::{group_max, group_sum};
 pub use builder::{
-    ArrayRef, Builder, Expr, Input, Load, Operand, Output, SharedArrayRef, Subgroup, SubgroupNames,
-    Var,
+    ArrayRef, Builder, Expr, Input, LetValue, Load, Operand, Output, SharedArrayRef, Subgroup,
+    SubgroupNames, Var,
 };
 pub use kernel::{Grid, Kernel};

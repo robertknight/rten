@@ -83,6 +83,9 @@ fn write_block(
                 };
                 format!("const float {} = {value};", kernel.vars[var.0])
             }
+            Stmt::LetInteger { var, value } => {
+                format!("const uint {} = {};", kernel.vars[var.0], expr(value))
+            }
             Stmt::Var { var, initial } => {
                 format!("float {} = {};", kernel.vars[var.0], expr(initial))
             }
@@ -183,7 +186,9 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
         ExprKind::Constant(value) => format!("{value:?}f"),
         ExprKind::Integer(value) => format!("{value}u"),
         ExprKind::Param(param) => format!("params.{}", kernel.params[*param]),
-        ExprKind::Index(var) | ExprKind::Var(var) => kernel.vars[var.0].clone(),
+        ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var) => {
+            kernel.vars[var.0].clone()
+        }
         ExprKind::Add(x, y) => write_binary(kernel, language, id, *x, "+", *y),
         ExprKind::Sub(x, y) => write_binary(kernel, language, id, *x, "-", *y),
         ExprKind::Mul(x, y) => write_binary(kernel, language, id, *x, "*", *y),
@@ -236,6 +241,7 @@ fn precedence(expr: &ExprKind) -> u32 {
         ExprKind::Add(..) | ExprKind::Sub(..) => 1,
         ExprKind::Mul(..) | ExprKind::Div(..) => 2,
         ExprKind::Index(_)
+        | ExprKind::Named(..)
         | ExprKind::GroupSize
         | ExprKind::Param(_)
         | ExprKind::Constant(_)

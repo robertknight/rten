@@ -275,7 +275,8 @@ kernel void groups(
             let [x, y, z] = k.local_position(["x", "y", "z"]);
             let sums = k.array("sums", 2);
             k.for_step("start", 0, n, 8, |start| {
-                k.if_((start + x).less_than(n), || sums.add_assign(y, 0.5));
+                let i = k.let_("i", start + x);
+                k.if_(i.less_than(n), || sums.add_assign(y, 0.5));
                 k.barrier();
             });
             let sum = k.let_("sum", sums.load(y));
@@ -292,7 +293,8 @@ kernel void groups(
     const uint z = local_position.z;
     float sums[2] = {};
     for (uint start = 0u; start < params.n; start += 8u) {
-        if (start + x < params.n) {
+        const uint i = start + x;
+        if (i < params.n) {
             sums[y] += 0.5f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

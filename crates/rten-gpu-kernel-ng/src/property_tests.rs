@@ -127,7 +127,7 @@ fn record_kernel(k: Builder, rng: &mut Rng, ignored_rule: Option<Rule>) {
         generator.use_array_without_barrier();
     }
     if generator.ignores(Rule::GroupReachesBarriers) && !generator.local.is_empty() {
-        generator.wait_in_varying_loop();
+        generator.wait_in_varying_block();
     }
     generator.block(0);
 }
@@ -176,16 +176,19 @@ impl<'k> Generator<'k, '_> {
     /// Record several statements. `depth` is the number of blocks that contain them.
     fn block(&mut self, depth: usize) {
         let max_len = if depth == 0 { 6 } else { 3 };
+        let n_indices = self.indices.len();
         for _ in 0..self.rng.usize(1..=max_len) {
             self.statement(depth);
         }
+        // Remove integers that the block declared.
+        self.indices.truncate(n_indices);
     }
 
     fn statement(&mut self, depth: usize) {
         let k = self.k;
         let can_wait = self.uses_groups
             && (self.varying_depth == 0 || self.ignores(Rule::GroupReachesBarriers));
-        match self.rng.u8(0..14) {
+        match self.rng.u8(0..15) {
             0 => {
                 let index = self.expr(2);
                 let name = self.name();
@@ -228,6 +231,15 @@ impl<'k> Generator<'k, '_> {
             }
             10 | 11 if depth < 3 => self.for_loop(depth),
             12 if depth < 3 => self.bounded_block(depth),
+            14 => {
+                let value = if self.rng.bool() {
+                    self.store_index()
+                } else {
+                    self.uniform() + self.uniform()
+                };
+                let name = self.name();
+                self.indices.push(k.let_(&name, value));
+            }
             13 if !self.private_arrays.is_empty() => {
                 let array = self.private_arrays[0];
                 let index = self.expr(1);
@@ -345,16 +357,18 @@ impl<'k> Generator<'k, '_> {
         }
     }
 
-    /// Record a loop containing a barrier, where threads run a different number of iterations.
+    /// Record a barrier in a loop or condition, which threads run a different number of times.
     ///
     /// This does nothing in some kernels, so that it doesn't hide other ways to break the rule.
-    fn wait_in_varying_loop(&mut self) {
+    fn wait_in_varying_block(&mut self) {
         let k = self.k;
         let local = self.local[0];
+        let value = self.maybe_named(local);
         let n = self.uniform();
-        match self.rng.u8(0..4) {
-            0 => k.for_("iteration", local, |_| k.barrier()),
-            1 => k.for_step("iteration", local, n, 1, |_| k.barrier()),
+        match self.rng.u8(0..6) {
+            0 => k.for_("iteration", value, |_| k.barrier()),
+            1 => k.for_step("iteration", value, n, 1, |_| k.barrier()),
+            2 => k.if_(value.equals(1), || k.barrier()),
             // Let the other statements break the rule.
             _ => {}
         }
@@ -419,15 +433,16 @@ impl<'k> Generator<'k, '_> {
             });
             return;
         }
-        let steps = match (self.rng.u8(0..8), local, self.group_size) {
+        let steps = match (self.rng.u8(0..9), local, self.group_size) {
             (0..=2, Some(local), Some(group_size)) => Some((local, group_size)),
             // Different threads can use the same values.
-            (3, Some(local), _) => Some((local, self.uniform())),
+            (3 | 8, Some(local), _) => Some((local, self.uniform())),
             (4, _, Some(group_size)) => Some((self.expr(1), group_size)),
             (5, ..) => Some((self.expr(1), self.uniform())),
             _ => None,
         };
         let body = |index| {
+            let index = self.maybe_named(index);
             self.indices.push(index);
             self.varying_depth += 1;
             self.block(depth + 1);
@@ -465,7 +480,7 @@ impl<'k> Generator<'k, '_> {
         };
         match self.rng.u8(0..8) {
             0 => value.equals(1),
-            1 => value.greater_than(self.rng.u32(0..2)),
+            1 | 2 => value.greater_than(0),
             _ => value.equals(0),
         }
     }
@@ -480,9 +495,10 @@ impl<'k> Generator<'k, '_> {
             let [a, b] = [(); 2].map(|_| {
                 let index = self.rng.usize(0..self.indices.len().max(1));
                 let index = self.indices.get(index).copied();
-                index.unwrap_or_else(|| self.uniform()) + self.uniform()
+                let value = index.unwrap_or_else(|| self.uniform()) + self.uniform();
+                self.maybe_named(value)
             });
-            return a * b;
+            return self.maybe_named(a * b);
         }
         let mut indices = self.indices.clone();
         self.rng.shuffle(&mut indices);
@@ -509,6 +525,15 @@ impl<'k> Generator<'k, '_> {
             index = index + self.uniform();
         }
         index
+    }
+
+    /// Give an integer a name in some kernels.
+    fn maybe_named(&mut self, value: Expr<'k, u32>) -> Expr<'k, u32> {
+        if self.rng.bool() {
+            return value;
+        }
+        let name = self.name();
+        self.k.let_(&name, value)
     }
 
     /// Return an integer expression which can be non-linear.
@@ -655,7 +680,7 @@ struct Thread<'a> {
 impl Thread<'_> {
     fn eval(&self, id: ExprId) -> u32 {
         match self.kernel.exprs[id.0] {
-            ExprKind::Index(var) => self.values[var.0],
+            ExprKind::Index(var) | ExprKind::Named(var, _) => self.values[var.0],
             ExprKind::GroupSize => self.launch.group_size,
             ExprKind::Param(param) => self.launch.params[param],
             ExprKind::Integer(value) => value,
@@ -730,6 +755,7 @@ impl Thread<'_> {
                     }
                     Source::Var(_) => {}
                 },
+                Stmt::LetInteger { var, value } => self.values[var.0] = self.eval(*value),
                 Stmt::Store { buffer, index, .. } => {
                     self.access(Memory::Buffer(buffer.0), *index, true);
                 }

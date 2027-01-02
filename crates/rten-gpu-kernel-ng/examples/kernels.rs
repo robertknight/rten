@@ -170,8 +170,6 @@ fn matmul(k: Builder) {
 }
 
 /// Multiply two matrices, using a group of threads for each tile of the output.
-///
-/// Groups must have 16x16 threads.
 fn tiled_matmul(k: Builder) {
     // Number of rows and columns in each tile of the output.
     const TILE: u32 = 64;
@@ -179,9 +177,12 @@ fn tiled_matmul(k: Builder) {
     // Number of columns of `a` and rows of `b` to process at a time.
     const TILE_DEPTH: u32 = 32;
 
+    // Number of threads in each dimension of a group.
+    const GROUP: u32 = 16;
+
     // Number of rows, columns and part of the depth for each thread.
-    const THREAD_TILE: u32 = TILE / 16;
-    const THREAD_DEPTH: u32 = TILE_DEPTH / 16;
+    const THREAD_TILE: u32 = TILE / GROUP;
+    const THREAD_DEPTH: u32 = TILE_DEPTH / GROUP;
 
     let a = k.input("a");
     let b = k.input("b");
@@ -190,6 +191,7 @@ fn tiled_matmul(k: Builder) {
     let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
     let [thread_col, thread_row] = k.local_position(["thread_col", "thread_row"]);
 
+    k.require_group_size([GROUP, GROUP]);
     let a_tile = k.shared_array("a_tile", TILE * TILE_DEPTH);
     let b_tile = k.shared_array("b_tile", TILE_DEPTH * TILE);
     let sums = k.array("sums", THREAD_TILE * THREAD_TILE);
@@ -198,10 +200,10 @@ fn tiled_matmul(k: Builder) {
         // Copy part of each input to shared memory. Elements outside of the matrices are zero.
         k.for_("i", THREAD_TILE, |i| {
             k.for_("j", THREAD_DEPTH, |j| {
-                let y = thread_row * THREAD_TILE + i;
-                let x = thread_col * THREAD_DEPTH + j;
-                let row = tile_row * TILE + y;
-                let col = start + x;
+                let y = k.let_("y", thread_row * THREAD_TILE + i);
+                let x = k.let_("x", thread_col * THREAD_DEPTH + j);
+                let row = k.let_("row", tile_row * TILE + y);
+                let col = k.let_("col", start + x);
                 let value = k.var("value", 0.0);
                 k.if_(row.less_than(rows), || {
                     k.if_(col.less_than(depth), || {
@@ -213,10 +215,10 @@ fn tiled_matmul(k: Builder) {
         });
         k.for_("i", THREAD_DEPTH, |i| {
             k.for_("j", THREAD_TILE, |j| {
-                let y = thread_row * THREAD_DEPTH + i;
-                let x = thread_col * THREAD_TILE + j;
-                let row = start + y;
-                let col = tile_col * TILE + x;
+                let y = k.let_("y", thread_row * THREAD_DEPTH + i);
+                let x = k.let_("x", thread_col * THREAD_TILE + j);
+                let row = k.let_("row", start + y);
+                let col = k.let_("col", tile_col * TILE + x);
                 let value = k.var("value", 0.0);
                 k.if_(row.less_than(depth), || {
                     k.if_(col.less_than(cols), || {
@@ -230,10 +232,10 @@ fn tiled_matmul(k: Builder) {
 
         k.for_("d", TILE_DEPTH, |d| {
             k.for_("i", THREAD_TILE, |i| {
-                let row = thread_row * THREAD_TILE + i;
+                let row = k.let_("row", thread_row * THREAD_TILE + i);
                 let x = k.let_("x", a_tile.load(row * TILE_DEPTH + d));
                 k.for_("j", THREAD_TILE, |j| {
-                    let col = thread_col * THREAD_TILE + j;
+                    let col = k.let_("col", thread_col * THREAD_TILE + j);
                     let y = k.let_("y", b_tile.load(d * TILE + col));
                     sums.add_assign(i * THREAD_TILE + j, x * y);
                 });
@@ -245,8 +247,8 @@ fn tiled_matmul(k: Builder) {
 
     k.for_("i", THREAD_TILE, |i| {
         k.for_("j", THREAD_TILE, |j| {
-            let row = tile_row * TILE + (thread_row * THREAD_TILE + i);
-            let col = tile_col * TILE + (thread_col * THREAD_TILE + j);
+            let row = k.let_("row", tile_row * TILE + (thread_row * THREAD_TILE + i));
+            let col = k.let_("col", tile_col * TILE + (thread_col * THREAD_TILE + j));
             k.if_(row.less_than(rows), || {
                 k.if_(col.less_than(cols), || {
                     let sum = k.let_("sum", sums.load(i * THREAD_TILE + j));

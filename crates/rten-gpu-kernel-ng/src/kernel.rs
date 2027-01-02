@@ -58,6 +58,9 @@ pub struct Kernel {
 
     /// Variables containing the thread's position in each dimension of its group.
     pub(crate) local_position: Vec<VarId>,
+
+    /// Number of threads in each dimension of a group, if the kernel only supports one size.
+    pub(crate) required_group_size: Option<Vec<u32>>,
     pub(crate) subgroup: Option<SubgroupVars>,
     pub(crate) uses_group_size: bool,
 
@@ -113,6 +116,7 @@ impl Kernel {
             grid_kind: None,
             grid_position: Vec::new(),
             local_position: Vec::new(),
+            required_group_size: None,
             subgroup: None,
             uses_group_size: false,
             subgroup_ops: Vec::new(),
@@ -224,6 +228,13 @@ impl Kernel {
                 return Err(format!("expected {expected} {name} but got {actual}"));
             }
         }
+        if let Some(required) = &self.required_group_size
+            && required != group_shape
+        {
+            return Err(format!(
+                "group size is {group_shape:?} but the kernel requires {required:?}"
+            ));
+        }
         if grid.contains(&0) {
             return Ok(());
         }
@@ -331,7 +342,8 @@ impl Kernel {
                         launch.divided_loops.pop();
                     }
                 }
-                Stmt::Let {
+                Stmt::LetInteger { .. }
+                | Stmt::Let {
                     value: Source::Var(_) | Source::SubgroupReduce(..),
                     ..
                 }
@@ -459,6 +471,7 @@ impl Kernel {
     ) -> Option<u32> {
         match self.exprs[id.0] {
             ExprKind::Index(var) => Some(index(var)),
+            ExprKind::Named(_, x) => operand(x),
             ExprKind::GroupSize => Some(launch.group_size),
             ExprKind::Param(param) => Some(launch.params[param]),
             ExprKind::Integer(value) => Some(value),
@@ -567,16 +580,20 @@ impl Kernel {
                     terms.push(Term::Var(var));
                 }
             }
+            ExprKind::Named(_, x) => self.find_operand_terms(x, launch, terms),
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => {
-                for operand in [x, y] {
-                    if !launch.is_bounded(operand) {
-                        self.find_terms(operand, launch, terms);
-                    } else if !terms.contains(&Term::Bounded(operand)) {
-                        terms.push(Term::Bounded(operand));
-                    }
-                }
+                self.find_operand_terms(x, launch, terms);
+                self.find_operand_terms(y, launch, terms);
             }
             _ => {}
+        }
+    }
+
+    fn find_operand_terms(&self, id: ExprId, launch: &Launch, terms: &mut Vec<Term>) {
+        if !launch.is_bounded(id) {
+            self.find_terms(id, launch, terms);
+        } else if !terms.contains(&Term::Bounded(id)) {
+            terms.push(Term::Bounded(id));
         }
     }
 
@@ -602,6 +619,7 @@ impl Kernel {
             | ExprKind::GroupSize
             | ExprKind::Param(_)
             | ExprKind::Integer(_) => true,
+            ExprKind::Named(_, x) => self.is_linear(x),
             ExprKind::Add(x, y) => self.is_linear(x) && self.is_linear(y),
             ExprKind::Mul(x, y) => {
                 (self.is_uniform(x) && self.is_linear(y))
@@ -628,6 +646,7 @@ impl Kernel {
             | ExprKind::Div(..)
             | ExprKind::Exp(_)
             | ExprKind::Compare(..) => false,
+            ExprKind::Named(_, x) => self.is_uniform(x),
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) => self.is_uniform(x) && self.is_uniform(y),
         }
     }
@@ -644,6 +663,7 @@ impl Kernel {
                     || self.subgroup.is_some_and(|vars| vars.count == var)
                     || self.group_uniform_vars.contains(&var)
             }
+            ExprKind::Named(_, x) => self.is_group_uniform(x),
             ExprKind::Add(x, y) | ExprKind::Mul(x, y) | ExprKind::Compare(_, x, y) => {
                 self.is_group_uniform(x) && self.is_group_uniform(y)
             }
@@ -665,8 +685,8 @@ impl Kernel {
         );
     }
 
-    /// Panic if the group has several dimensions, and the kernel uses something which doesn't
-    /// support them.
+    /// Panic if the group has several dimensions and the kernel uses something which doesn't support
+    /// them, or if it requires a size with a different number of dimensions.
     pub(crate) fn check_group_dims(&self) {
         let needs_one_dim =
             self.uses_group_size || self.subgroup.is_some() || !self.subgroup_ops.is_empty();
@@ -674,6 +694,12 @@ impl Kernel {
             self.local_position.len() <= 1 || !needs_one_dim,
             "groups must have one dimension to use subgroups or the group size"
         );
+        if let Some(size) = &self.required_group_size {
+            assert!(
+                self.local_position.is_empty() || self.local_position.len() == size.len(),
+                "required group size and local position have different numbers of dimensions"
+            );
+        }
     }
 
     /// Panic if a loop or condition is being recorded.
@@ -770,6 +796,7 @@ impl Kernel {
                     self.add_shared_usage(usage);
                 }
                 Stmt::Let { .. }
+                | Stmt::LetInteger { .. }
                 | Stmt::Var { .. }
                 | Stmt::Assign { .. }
                 | Stmt::Update { .. }
@@ -832,7 +859,9 @@ impl Kernel {
     /// Panic if an expression uses a variable that was declared in a block which has ended.
     pub(crate) fn check_expr_scope(&self, id: ExprId) {
         match self.exprs[id.0] {
-            ExprKind::Index(var) | ExprKind::Var(var) => self.check_var_scope(var),
+            ExprKind::Index(var) | ExprKind::Named(var, _) | ExprKind::Var(var) => {
+                self.check_var_scope(var)
+            }
             ExprKind::GroupSize
             | ExprKind::Param(_)
             | ExprKind::Constant(_)
@@ -1697,8 +1726,8 @@ mod tests {
             let [rows, cols] = ["rows", "cols"].map(|name| k.param(name));
             let [tile_col, tile_row] = k.group_position(["tile_col", "tile_row"]);
             let [x, y] = k.local_position(["x", "y"]);
-            let row = tile_row * 4 + y;
-            let col = tile_col * 4 + x;
+            let row = k.let_("row", tile_row * 4 + y);
+            let col = k.let_("col", tile_col * 4 + x);
             k.if_(row.less_than(rows), || {
                 k.if_(col.less_than(cols), || output.store(row * cols + col, 1.0));
             });
@@ -1821,6 +1850,48 @@ mod tests {
             let expected = case.expected.map_err(|err| err.to_string());
             assert_eq!(result, expected, "case {i}");
         }
+    }
+
+    #[test]
+    fn test_required_group_size() {
+        let kernel = Kernel::record("required_group_size", |k| {
+            k.require_group_size([4, 2]);
+            k.local_position(["x", "y"]);
+        });
+        let check = |size| {
+            let grid = Grid::Groups {
+                count: &[],
+                size,
+                min_subgroup_size: 32,
+            };
+            kernel.check_launch(grid, &[], &[])
+        };
+        assert_eq!(check(&[4, 2]), Ok(()));
+        let expected = "group size is [2, 4] but the kernel requires [4, 2]";
+        assert_eq!(check(&[2, 4]), Err(expected.to_string()));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "required group size and local position have different numbers of dimensions"
+    )]
+    fn test_required_group_size_dims() {
+        Kernel::record("required_group_size_dims", |k| {
+            k.local_position(["x", "y"]);
+            k.require_group_size([64]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "variable \"j\" is used outside of the block that declares it")]
+    fn test_named_integer_scope() {
+        Kernel::record("named_integer_scope", |k| {
+            let input = k.input("input");
+            let n = k.param("n");
+            let mut last = None;
+            k.for_("i", n, |i| last = Some(k.let_("j", i * 2)));
+            k.let_("x", input.load(last.unwrap()));
+        });
     }
 
     #[test]
