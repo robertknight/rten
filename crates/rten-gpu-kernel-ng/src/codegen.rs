@@ -262,6 +262,10 @@ fn write_expr(kernel: &Kernel, language: Language, id: ExprId) -> String {
             };
             format!("{function}({})", write_expr(kernel, language, *x))
         }
+        ExprKind::ClampIndex { value, size } => {
+            let [value, size] = [value, size].map(|id| write_expr(kernel, language, *id));
+            format!("min(uint({value}), {size} - 1u)")
+        }
         ExprKind::ToSigned(x) => format!("int({})", write_expr(kernel, language, *x)),
         ExprKind::ToFloat(x) => format!("float({})", write_expr(kernel, language, *x)),
         ExprKind::Compare(op, x, y) | ExprKind::CompareFloats(op, x, y) => {
@@ -324,6 +328,7 @@ fn precedence(expr: &ExprKind) -> u32 {
         | ExprKind::FloatParam(_)
         | ExprKind::ToFloat(_)
         | ExprKind::ToSigned(_)
+        | ExprKind::ClampIndex { .. }
         | ExprKind::SignedInteger(_)
         | ExprKind::Constant(_)
         | ExprKind::Integer(_)
@@ -393,10 +398,12 @@ mod tests {
     #[test]
     fn test_integers() {
         let kernel = Kernel::record("integers", |k| {
+            let indices = k.named_typed_input::<i32>("indices");
             let output = k.output();
             let [local] = k.local_position(["local"]);
             let shared = k.shared_array("shared", 4);
-            let value = k.let_("value", local.to_i32());
+            let index = k.let_("index", indices.load(local)).clamp_index(8);
+            let value = k.let_("value", (index + local).to_i32());
             shared.store(local, value);
             let lowest = k.var("lowest", i32::MIN);
             lowest.min_assign(-3);
@@ -406,7 +413,8 @@ mod tests {
         });
         let metal = "
     threadgroup int shared[4];
-    const int value = int(local);
+    const int index = indices[local];
+    const int value = int(min(uint(index), 8u - 1u) + local);
     shared[local] = value;
     int lowest = (-2147483647 - 1);
     lowest = min(lowest, -3);

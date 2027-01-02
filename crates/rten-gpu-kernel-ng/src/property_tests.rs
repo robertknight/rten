@@ -589,12 +589,17 @@ impl<'k> Generator<'k, '_> {
         if !self.load_indices.is_empty() && self.rng.bool() {
             return self.load_indices[self.rng.usize(0..self.load_indices.len())];
         }
-        match self.rng.u8(0..7) {
+        match self.rng.u8(0..8) {
             0 | 1 if depth > 0 => self.expr(depth - 1) + self.expr(depth - 1),
             2 if depth > 0 => self.expr(depth - 1) * self.expr(depth - 1),
             6 if depth > 0 => {
                 let value = self.expr(depth - 1);
                 self.divide(value)
+            }
+            7 if depth > 0 => {
+                let value = self.expr(depth - 1);
+                let size = self.uniform();
+                value.to_i32().clamp_index(size)
             }
             3 => self.uniform(),
             _ if self.indices.is_empty() => self.uniform(),
@@ -759,6 +764,11 @@ impl Thread<'_> {
             ExprKind::Mul(x, y) => self.eval(x).wrapping_mul(self.eval(y)),
             ExprKind::DivInteger(x, y) => self.divide(x, y, u32::checked_div),
             ExprKind::RemInteger(x, y) => self.divide(x, y, u32::checked_rem),
+            // This has the same bits.
+            ExprKind::ToSigned(x) => self.eval(x),
+            ExprKind::ClampIndex { value, size } => self.divide(value, size, |value, size| {
+                Some(value.min(size.checked_sub(1)?))
+            }),
             _ => panic!("expression is not an integer"),
         }
     }

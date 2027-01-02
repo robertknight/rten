@@ -36,6 +36,12 @@ impl<'k> Builder<'k> {
     ///
     /// Panics if the name is already used or is not an identifier.
     pub fn input(self, input: InputSlot) -> Input<'k> {
+        self.typed_input(input)
+    }
+
+    /// Declare a buffer that the kernel reads, which contains values of type `T`. Otherwise this is
+    /// the same as [`input`](Self::input).
+    pub fn typed_input<T: Element>(self, input: InputSlot) -> Input<'k, T> {
         self.add_input(input.name())
     }
 
@@ -46,10 +52,17 @@ impl<'k> Builder<'k> {
         self.add_input(name)
     }
 
-    fn add_input(self, name: &str) -> Input<'k> {
+    /// Declare an input in the same way as [`named_input`](Self::named_input), with a given type.
+    #[cfg(test)]
+    pub(crate) fn named_typed_input<T: Element>(self, name: &str) -> Input<'k, T> {
+        self.add_input(name)
+    }
+
+    fn add_input<T: Element>(self, name: &str) -> Input<'k, T> {
         Input {
-            id: self.add_buffer(name, ElementType::F32, false),
+            id: self.add_buffer(name, T::TYPE, false),
             brand: PhantomData,
+            ty: PhantomData,
         }
     }
 
@@ -496,9 +509,9 @@ mod sealed {
 /// Types of values which can be stored in variables, shared arrays and buffers. These are `f32` and
 /// `i32`.
 ///
-/// Integers that are used as indices have the type `u32`. They can be converted to an `i32`, but not
-/// the other way around, so they never depend on values in memory. This is necessary to check them
-/// when a kernel is launched.
+/// Integers that are used as indices have the type `u32`. They can be converted to an `i32`. The
+/// only way to convert an `i32` to an index is [`Expr::clamp_index`], which limits its value. This
+/// is necessary to check indices when a kernel is launched, as values in memory are not known.
 pub trait Element: Copy + for<'k> Operand<'k, Self> {
     #[doc(hidden)]
     const TYPE: ElementType;
@@ -736,6 +749,27 @@ impl<'k> Expr<'k, u32> {
     }
 }
 
+impl<'k> Expr<'k, i32> {
+    /// Convert a value to an index which is less than `size`.
+    ///
+    /// Values which are negative or too large are replaced by `size - 1`. The result can't be used
+    /// to store to an [`Output`] or shared array, because it might be the same in several threads.
+    ///
+    /// Launches fail if the size is zero. Panics if the size is not calculated from only constants,
+    /// parameters and the group size.
+    pub fn clamp_index(self, size: impl Operand<'k, u32>) -> Expr<'k, u32> {
+        let size = size.into_expr(self.builder, Private);
+        assert!(
+            self.builder.kernel.borrow().is_uniform(size.id),
+            "size for clamped index can be different in each thread"
+        );
+        self.builder.expr(ExprKind::ClampIndex {
+            value: self.id,
+            size: size.id,
+        })
+    }
+}
+
 impl<'k> Expr<'k, f32> {
     /// Compute the absolute value.
     pub fn abs(self) -> Expr<'k, f32> {
@@ -931,14 +965,15 @@ impl<'k> ArrayRef<'k> {
 
 /// A buffer that the kernel reads.
 #[derive(Copy, Clone)]
-pub struct Input<'k> {
+pub struct Input<'k, T = f32> {
     id: BufferId,
     brand: Brand<'k>,
+    ty: PhantomData<T>,
 }
 
-impl<'k> Input<'k> {
+impl<'k, T: Element> Input<'k, T> {
     /// Load an element. Use [`Builder::let_`] to get its value.
-    pub fn load(self, index: Expr<'k, u32>) -> Load<'k> {
+    pub fn load(self, index: Expr<'k, u32>) -> Load<'k, T> {
         Load {
             source: Source::Buffer {
                 buffer: self.id,

@@ -157,9 +157,9 @@
 //! # Types
 //!
 //! Positions, loop variables and sizes are `u32`. Values that are stored in variables and buffers are
-//! `f32` or `i32`, see [`Element`]. A `u32` can be converted to these types, but not the other way
-//! around. This means that indices never depend on values in memory, so they can be checked before a
-//! launch.
+//! `f32` or `i32`, see [`Element`]. A `u32` can be converted to these types. Converting an `i32` to a
+//! `u32` is only possible with [`Expr::clamp_index`], so that there is always a known limit for
+//! indices which depend on values in memory.
 //!
 //! # Testing
 //!

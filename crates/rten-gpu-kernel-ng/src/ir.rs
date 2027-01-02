@@ -103,6 +103,13 @@ pub(crate) enum ExprKind {
     /// Compute the remainder of dividing two integers. The divisor is the same in all threads.
     RemInteger(ExprId, ExprId),
 
+    /// Return `min(value as u32, size - 1)`, given an `i32` value. The size is the same in all threads
+    /// and is not zero.
+    ClampIndex {
+        value: ExprId,
+        size: ExprId,
+    },
+
     /// Apply a function to a float.
     Function(Function, ExprId),
 

@@ -426,6 +426,14 @@ impl Writer<'_> {
                 return (value, Type::F32);
             }
             ExprKind::SignedInteger(value) => return (self.module.i32(value), Type::I32),
+            ExprKind::ClampIndex { value, size } => {
+                let [(value, _), (size, _)] = [value, size].map(|id| self.write_expr(id));
+                let m = &mut self.module;
+                let value = m.instruction(op::BITCAST, Type::U32, &[value]);
+                let one = m.u32(1);
+                let max = m.instruction(op::I_SUB, Type::U32, &[size, one]);
+                return (m.glsl(glsl::U_MIN, Type::U32, &[value, max]), Type::U32);
+            }
             ExprKind::ToSigned(x) => {
                 let (x, _) = self.write_expr(x);
                 let value = self.module.instruction(op::BITCAST, Type::I32, &[x]);

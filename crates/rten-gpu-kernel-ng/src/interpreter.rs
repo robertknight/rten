@@ -553,6 +553,10 @@ impl Thread<'_> {
                     let arg = |index: usize| self.value(args[index]).float();
                     let integer = |index: usize| self.value(args[index]).scalar().cast_signed();
                     let value: Value = match *function {
+                        glsl::U_MIN => {
+                            let [x, y] = [0, 1].map(|index| self.value(args[index]).scalar());
+                            Value::Scalar(x.min(y))
+                        }
                         glsl::S_MIN => integer(0).min(integer(1)).into(),
                         glsl::S_MAX => integer(0).max(integer(1)).into(),
                         glsl::F_ABS => arg(0).abs().into(),
@@ -741,6 +745,7 @@ fn binary_op(op: u32, x: Value, y: Value) -> Result<Value, String> {
     };
     let value = match op {
         op::I_ADD => integer(u32::wrapping_add),
+        op::I_SUB => integer(u32::wrapping_sub),
         op::I_MUL => integer(u32::wrapping_mul),
         op::U_DIV => divide(u32::checked_div)?,
         op::U_MOD => divide(u32::checked_rem)?,

@@ -50,6 +50,7 @@ pub mod op {
     pub const BITCAST: u32 = 124;
     pub const I_ADD: u32 = 128;
     pub const F_ADD: u32 = 129;
+    pub const I_SUB: u32 = 130;
     pub const F_SUB: u32 = 131;
     pub const I_MUL: u32 = 132;
     pub const F_MUL: u32 = 133;
@@ -87,6 +88,7 @@ pub mod glsl {
     pub const LOG: u32 = 28;
     pub const SQRT: u32 = 31;
     pub const F_MIN: u32 = 37;
+    pub const U_MIN: u32 = 38;
     pub const S_MIN: u32 = 39;
     pub const F_MAX: u32 = 40;
     pub const S_MAX: u32 = 42;

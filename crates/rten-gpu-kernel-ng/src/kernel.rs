@@ -365,7 +365,7 @@ impl Kernel {
             divided_loops: Vec::new(),
             bounds: Vec::new(),
         };
-        self.check_divisors(&launch)?;
+        self.check_nonzero(&launch)?;
         for (var, size) in self.grid_position.iter().zip(grid) {
             launch.index_counts[var.0] = *size;
         }
@@ -384,16 +384,19 @@ impl Kernel {
         self.check_block(&self.body, &mut launch)
     }
 
-    /// Check that divisors are not zero.
-    fn check_divisors(&self, launch: &Launch) -> Result<(), String> {
+    /// Check that divisors and the sizes for clamped indices are not zero.
+    fn check_nonzero(&self, launch: &Launch) -> Result<(), String> {
         for expr in &self.exprs {
-            if let ExprKind::DivInteger(_, divisor) | ExprKind::RemInteger(_, divisor) = expr {
-                let divisor = self
-                    .max_value(*divisor, launch)
-                    .ok_or("divisor overflows")?;
-                if divisor == 0 {
-                    return Err("divisor is zero".to_string());
+            let (name, value) = match expr {
+                ExprKind::DivInteger(_, divisor) | ExprKind::RemInteger(_, divisor) => {
+                    ("divisor", divisor)
                 }
+                ExprKind::ClampIndex { size, .. } => ("size for clamped index", size),
+                _ => continue,
+            };
+            let value = (self.max_value(*value, launch)).ok_or(format!("{name} overflows"))?;
+            if value == 0 {
+                return Err(format!("{name} is zero"));
             }
         }
         Ok(())
@@ -591,6 +594,8 @@ impl Kernel {
                 let max_remainder = self.max_value(divisor, launch)? - 1;
                 self.max_value(x, launch)?.min(max_remainder)
             }
+            // The value can depend on the content of buffers.
+            ExprKind::ClampIndex { size, .. } => self.max_value(size, launch)? - 1,
             // Other operators on integers never decrease if an operand increases, as divisors are
             // the same in all threads. The result is largest when the operands are. If calculating
             // this doesn't overflow, other values don't either.
@@ -632,6 +637,7 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
@@ -640,7 +646,7 @@ impl Kernel {
             | ExprKind::Compare(..)
             | ExprKind::CompareFloats(..)
             | ExprKind::Select { .. } => {
-                unreachable!("expression is not an integer")
+                unreachable!("expression can't be evaluated")
             }
         }
     }
@@ -787,6 +793,7 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
@@ -808,6 +815,7 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
@@ -847,6 +855,7 @@ impl Kernel {
             | ExprKind::Var(..)
             | ExprKind::Sub(..)
             | ExprKind::Div(..)
+            | ExprKind::ClampIndex { .. }
             | ExprKind::Function(..)
             | ExprKind::FloatParam(_)
             | ExprKind::ToFloat(_)
@@ -1084,6 +1093,10 @@ impl Kernel {
             | ExprKind::CompareFloats(_, x, y) => {
                 self.check_expr_scope(x);
                 self.check_expr_scope(y);
+            }
+            ExprKind::ClampIndex { value, size } => {
+                self.check_expr_scope(value);
+                self.check_expr_scope(size);
             }
             ExprKind::Function(_, x) | ExprKind::ToFloat(x) | ExprKind::ToSigned(x) => {
                 self.check_expr_scope(x)
@@ -2179,6 +2192,57 @@ mod tests {
         assert_eq!(check([20, 20], &[1, 10, 1, 10]), Ok(()));
         let zero = Err("divisor is zero".to_string());
         assert_eq!(check([0, 9], &[100, 100, 100, 100]), zero);
+    }
+
+    #[test]
+    fn test_clamp_index() {
+        let kernel = Kernel::record("clamp_index", |k| {
+            let indices = k.named_typed_input::<i32>("indices");
+            let data = k.named_input("data");
+            let output = k.output();
+            let [size, stride] = ["size", "stride"].map(|name| k.param(name));
+            let [x] = k.thread_position(["x"]);
+            let index = k.let_("index", indices.load(x)).clamp_index(size);
+            output.store(x, k.let_("element", data.load(index * stride + 2)));
+        });
+        let check = |params: [u32; 2], data_len| {
+            kernel.check_launch(Grid::Threads(&[10]), &params, &[10, data_len, 10])
+        };
+        // The limit doesn't depend on the number of threads.
+        assert_eq!(check([4, 5], 18), Ok(()));
+        let expected = "index 17 is out of bounds for buffer \"data\" with length 17";
+        assert_eq!(check([4, 5], 17), Err(expected.to_string()));
+        let expected = "size for clamped index is zero";
+        assert_eq!(check([0, 5], 18), Err(expected.to_string()));
+    }
+
+    #[test]
+    #[should_panic(expected = "size for clamped index can be different in each thread")]
+    fn test_varying_clamp_size() {
+        Kernel::record("varying_clamp_size", |k| {
+            let [x] = k.thread_position(["x"]);
+            x.to_i32().clamp_index(x);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "index for storing to \"output\" is not linear")]
+    fn test_store_clamped_index() {
+        Kernel::record("store_clamped_index", |k| {
+            let output = k.output();
+            let [x] = k.thread_position(["x"]);
+            output.store(x.to_i32().clamp_index(100), 1.0);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "barriers")]
+    fn test_barrier_in_clamped_condition() {
+        Kernel::record("barrier_in_clamped_condition", |k| {
+            let [group] = k.group_position(["group"]);
+            let index = group.to_i32().clamp_index(4);
+            k.if_(index.less_than(2), || k.barrier());
+        });
     }
 
     #[test]
